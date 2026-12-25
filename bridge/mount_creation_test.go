@@ -301,3 +301,46 @@ func TestNFSMountProvisioningRequiresInteractiveCaller(t *testing.T) {
 		})
 	}
 }
+
+type settlingNFSCustody struct {
+	fakeNFSCustody
+	settle func() error
+}
+
+func (c *settlingNFSCustody) SettleFailedStart(context.Context, time.Duration) error {
+	return c.settle()
+}
+
+// A cancelled administrator prompt must not block Mount Now, Start or Stop. An
+// attempt that cannot prove it mounted nothing still blocks the next one.
+func TestFailedMountFreesThePathOnlyWhenItSettles(t *testing.T) {
+	isolateNFSCustody(t)
+	const path = "/fixture/volume"
+	declined := errors.New("prompt cancelled")
+	settled := errors.New("prompt still open")
+	created := 0
+	newNFSController = func(mountbroker.Creator, mountbroker.Spec, string, bool) (nfsMountController, error) {
+		created++
+		c := &settlingNFSCustody{fakeNFSCustody: fakeNFSCustody{path: path}, settle: func() error { return settled }}
+		if created == 1 {
+			c.start = func() error { return declined }
+		}
+		return c, nil
+	}
+	mount := func() error { return startOwnedNFSMount("127.0.0.1:12049", mountNowTestExportPath, path, true) }
+	retained := func() bool {
+		globalMu.Lock()
+		defer globalMu.Unlock()
+		return globalNFSController != nil && globalMountPath == path
+	}
+	if err := mount(); !errors.Is(err, declined) || !retained() {
+		t.Fatalf("unsettled attempt: %v retained=%v", err, retained())
+	}
+	if err := mount(); err == nil || created != 1 {
+		t.Fatalf("an unsettled attempt was replaced: %v created=%d", err, created)
+	}
+	settled = nil // the user cancelled the prompt some minutes later
+	if err := mount(); err != nil || created != 2 || !retained() {
+		t.Fatalf("Mount Now after the cancel: %v created=%d", err, created)
+	}
+}

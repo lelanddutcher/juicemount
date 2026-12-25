@@ -222,6 +222,13 @@ func startEngineShadowWithLevelLocked(cfg ServerConfig, level enginehost.Level, 
 	}
 }
 
+// directHelperConfig is the launch config of the helper of the installed app.
+func directHelperConfig(volume func() health.FUSEConfig, socketBase, fuseLog string) enginehost.Config {
+	conf := serve.DirectHelperConfig(volume, socketBase, engineHelperLogPath(fuseLog), engineHelperAllowed)
+	conf.Away = func() bool { return engineEndNow.Load() || serverAway() }
+	return conf
+}
+
 // startEngineDirectLocked starts the standalone helper (no FUSE mount) unless
 // one already runs from an earlier soft stop (the caller has checked reuse
 // against globalDirectConfig). fresh reports a launch by this call. Caller
@@ -236,13 +243,30 @@ func startEngineDirectLocked(cfg ServerConfig, fuseLog string, volume func() hea
 	if err != nil {
 		return false, fmt.Errorf("engine direct: socket directory: %w", err)
 	}
-	sup, err := enginehost.StartDirect(serve.DirectHelperConfig(volume, socketBase, engineHelperLogPath(fuseLog), engineHelperAllowed))
+	sup, err := enginehost.StartDirect(directHelperConfig(volume, socketBase, fuseLog))
 	if err != nil {
 		return false, fmt.Errorf("engine direct: %w", err)
 	}
 	pin.SetBlockCacheMetricsSource(serve.DirectHelperMetrics(sup))
 	globalDirectEngine, globalDirectConfig = sup, &reuse
 	return true, nil
+}
+
+// juiceFSHealthProbe says who knows whether JuiceFS works; /health shows it as
+// "fuse". At direct that is the engine helper, also in the installed app: the
+// volume owner mounts nothing then and would report a missing mount for ever.
+func juiceFSHealthProbe(direct *enginehost.Supervisor, owner *ownerFacade, fuse *health.FUSEManager) func() health.FUSESteadyEvidence {
+	switch {
+	case direct != nil:
+		return serve.DirectHelperEvidence(direct)
+	case owner != nil:
+		// The serving process has no child or Link node. Query only its
+		// selected owner for the original Wait and complete mount identity.
+		return owner.fuseEvidence
+	case fuse != nil:
+		return fuse.SteadyEvidence
+	}
+	return nil
 }
 
 // volumeFUSEConfig is the one description of this volume's JuiceFS process: a
@@ -300,8 +324,23 @@ func attachEngineDirectReach() {
 	})
 }
 
+// serverAwayLook bounds one question to the metadata server and the store.
+const serverAwayLook = 2 * time.Second
+
+// serverAway reports whether the server cannot be reached now. Offline mode
+// follows the metadata server only, and some seconds late, so ask both.
+var serverAway = func() bool {
+	if pin.IsOffline() {
+		return true
+	}
+	globalMu.Lock()
+	mon := globalMonitor
+	globalMu.Unlock()
+	return mon != nil && mon.ServerAway(serverAwayLook)
+}
+
 // stopEngineShadow stops the helpers (each bounded by the supervisor's 30 s
-// stop bound plus SIGTERM and SIGKILL) and forgets them.
+// stop bound plus SIGTERM and SIGKILL, or 3 s without a server) and forgets them.
 func stopEngineShadow() {
 	globalMu.Lock()
 	s, d := globalEngine, globalDirectEngine

@@ -139,7 +139,7 @@ func TestNFSObservedStatFailureAndAbsenceStillReachRecovery(t *testing.T) {
 		want        string
 		wantRetires int32
 	}{
-		{"stat failure", errors.New("stat failed"), false, "stale: stat failed", 1},
+		{"stat failure", errors.New("stat failed"), true, "stale: stat failed", 1},
 		{"verified absence", nil, false, nfsMsgNotMounted, 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

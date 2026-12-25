@@ -16,7 +16,7 @@ type originalDescriptor struct {
 }
 
 func (*originalDescriptor) FSID() [2]int32 { return testEntry().FSID }
-func (d *originalDescriptor) Detach() error {
+func (d *originalDescriptor) DetachDead() error {
 	d.detaches++
 	if d.detachErr != nil {
 		return d.detachErr
@@ -31,6 +31,7 @@ func armedFixture(t *testing.T) (Creator, Record, *originalDescriptor) {
 	c := testCreator(t)
 	r := observedOperation(t, &c)
 	mounted := true
+	c.ServiceDead = func() bool { return true }
 	c.Observe = func(context.Context) (mounttable.Snapshot, error) {
 		if mounted {
 			return testSnapshot(testEntry()), nil

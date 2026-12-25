@@ -75,6 +75,7 @@ public extension NFSBridge {
         public var error: String?
         public var pendingFiles: Int = 0
         public var pendingSymlinks: Int = 0
+        public var pendingFolders: Int = 0
         public var pendingBytes: Int64 = 0
         public var inProgress: Int64 = 0
         public var succeeded: Int64 = 0
@@ -97,6 +98,20 @@ public extension NFSBridge {
             pendingFiles > 0 || pendingSymlinks > 0 || inProgress > 0 || stalledFiles > 0
                 || failedFiles > 0 || declinedFiles > 0
                 || replacementConflicts > 0 || replacementWaiting > 0
+        }
+
+        /// Whether the end of the background service would leave something behind:
+        /// saves that run, wait, are held or failed, and new folders. A declined
+        /// file is final and counts for nothing. nil: no clear answer. Without a
+        /// queue nothing can wait in it.
+        public var savesWait: Bool? {
+            switch effectiveEnabledForCurrentResponse {
+            case true:
+                return pendingFiles + pendingSymlinks + pendingFolders + Int(inProgress) + stalledFiles
+                    + failedFiles + replacementConflicts + replacementWaiting > 0
+            case false: return false
+            default: return nil
+            }
         }
 
         public var safetyState: SpoolSafetyState {
@@ -134,6 +149,7 @@ public extension NFSBridge {
             case enabled, error
             case pendingFiles = "pending_files"
             case pendingSymlinks = "pending_symlinks"
+            case pendingFolders = "pending_folders"
             case pendingBytes = "pending_bytes"
             case inProgress = "in_progress"
             case succeeded, failed, quarantined
@@ -161,6 +177,7 @@ public extension NFSBridge {
             self.error = try c.decodeIfPresent(String.self, forKey: .error)
             self.pendingFiles = try c.decodeIfPresent(Int.self, forKey: .pendingFiles) ?? 0
             self.pendingSymlinks = try c.decodeIfPresent(Int.self, forKey: .pendingSymlinks) ?? 0
+            self.pendingFolders = try c.decodeIfPresent(Int.self, forKey: .pendingFolders) ?? 0
             self.pendingBytes = try c.decodeIfPresent(Int64.self, forKey: .pendingBytes) ?? 0
             self.inProgress = try c.decodeIfPresent(Int64.self, forKey: .inProgress) ?? 0
             self.succeeded = try c.decodeIfPresent(Int64.self, forKey: .succeeded) ?? 0

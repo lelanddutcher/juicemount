@@ -19,6 +19,7 @@ import (
 	"unicode"
 
 	"github.com/lelanddutcher/juicemount/internal/nfsexport"
+	"github.com/lelanddutcher/juicemount/internal/procid"
 )
 
 const (
@@ -49,6 +50,15 @@ type Receipt struct {
 	MntFromName string    `json:"mntfromname"`
 	Generation  uint64    `json:"generation"`
 	CreatedAt   time.Time `json:"created_at"`
+}
+
+// what names the mount for the log. The path of a cache mount holds the
+// installation's token, so it stays out.
+func (r Receipt) what() string {
+	if r.Type == TypeNFS {
+		return fmt.Sprintf("volume %q", r.MntOnName)
+	}
+	return "the cache mount"
 }
 
 // validate checks a receipt's internal consistency, including that the
@@ -244,7 +254,10 @@ func (s *Store) UIDs() ([]uint32, error) {
 
 // Put durably records a new receipt. It refuses to overwrite an existing op
 // and refuses past the per-uid limit.
-func (s *Store) Put(r Receipt) error {
+func (s *Store) Put(r Receipt) error { return s.PutServed(r, procid.ID{}) }
+
+// PutServed is Put with the process that registers the receipt.
+func (s *Store) PutServed(r Receipt, server procid.ID) error {
 	if err := r.validate(); err != nil {
 		return err
 	}
@@ -274,7 +287,57 @@ func (s *Store) Put(r Receipt) error {
 	if err := os.Remove(s.withdrawnPath(r.UID, r.OpID)); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
+	if err := s.putServer(dir, r.OpID, server); err != nil {
+		return err
+	}
 	return s.writeAtomic(dir, r.OpID+".json", data)
+}
+
+// The server file names the process that registered the receipt:
+//
+//	<root>/<uid>/<op_id>.server   JSON of procid.ID, mode 0600, beside the receipt
+//
+// It is not part of the receipt, because an earlier helper build refuses a
+// receipt with a field that it does not know, and then every new one. Such a
+// build ignores this file. It is written before the receipt, and it only ever
+// proves that this one process has ended.
+func (s *Store) serverPath(uid uint32, op string) string {
+	return filepath.Join(s.uidDir(uid), op+".server")
+}
+
+func (s *Store) putServer(dir, op string, server procid.ID) error {
+	if server == (procid.ID{}) {
+		// A file of an earlier receipt with this op must not speak for this one.
+		err := os.Remove(filepath.Join(dir, op+".server"))
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return err
+	}
+	data, err := json.Marshal(server)
+	if err != nil {
+		return err
+	}
+	return s.writeAtomic(dir, op+".server", data)
+}
+
+// Server returns the process that registered the receipt, or the zero ID.
+func (s *Store) Server(uid uint32, op string) procid.ID {
+	if !opIDPattern.MatchString(op) {
+		return procid.ID{}
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	f, err := os.OpenFile(s.serverPath(uid, op), os.O_RDONLY|syscall.O_NOFOLLOW, 0)
+	if err != nil {
+		return procid.ID{}
+	}
+	defer f.Close()
+	var id procid.ID
+	if json.NewDecoder(io.LimitReader(f, 256)).Decode(&id) != nil {
+		return procid.ID{}
+	}
+	return id
 }
 
 func (s *Store) hook(stage string) error {
@@ -409,7 +472,7 @@ func (s *Store) listLocked(uid uint32) ([]Receipt, error) {
 	return out, nil
 }
 
-// Delete removes a receipt (and its withdrawn mark) durably. Deleting an
+// Delete removes a receipt (and the files beside it) durably. Deleting an
 // absent receipt is not an error.
 func (s *Store) Delete(uid uint32, op string) error {
 	if !opIDPattern.MatchString(op) {
@@ -421,8 +484,10 @@ func (s *Store) Delete(uid uint32, op string) error {
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
-	if err := os.Remove(s.withdrawnPath(uid, op)); err != nil && !errors.Is(err, os.ErrNotExist) {
-		return err
+	for _, beside := range []string{s.withdrawnPath(uid, op), s.serverPath(uid, op)} {
+		if err := os.Remove(beside); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
 	}
 	return syncDir(s.uidDir(uid))
 }

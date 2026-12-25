@@ -109,11 +109,7 @@ final class MenuBarController: NSObject {
         // Re-render the icon every time server.state mutates by polling at 1Hz.
         // We retain the timer so deinit can cancel it (otherwise it leaks forever).
         stateTimer?.invalidate()
-        stateTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
-            Task { @MainActor in
-                self?.refreshIcon()
-            }
-        }
+        stateTimer = MainLoop.every(1) { [weak self] in self?.refreshIcon() }
     }
 
     // MARK: - Icon rendering (approved icon/state spec, 2026-06-10)

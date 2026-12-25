@@ -21,3 +21,14 @@ func OpenAt(dir *os.File, leaf string, flags int, mode os.FileMode) (*os.File, e
 	}
 	return os.NewFile(uintptr(fd), leaf), nil
 }
+
+// CloseLock releases a flock and closes its file. Close alone is not enough: a
+// child process that is just starting holds a copy of every descriptor until
+// its exec, and the lock stays held as long as any copy is open.
+func CloseLock(f *os.File) error {
+	if f == nil {
+		return nil
+	}
+	_ = unix.Flock(int(f.Fd()), unix.LOCK_UN)
+	return f.Close()
+}

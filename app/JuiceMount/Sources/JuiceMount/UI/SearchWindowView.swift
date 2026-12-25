@@ -169,7 +169,7 @@ struct SearchWindowView: View {
                     if ids.count == 1, let id = ids.first { proxy.scrollTo(id) }
                     // An open preview follows the selection.
                     if QuickLookCoordinator.shared.isVisible, !ids.isEmpty {
-                        QuickLookCoordinator.shared.show(urls: selectedURLs(ids))
+                        QuickLookCoordinator.shared.show(urls: selectedURLs(ids), on: server.preferences.mountPoint)
                     }
                 }
         }
@@ -300,13 +300,7 @@ struct SearchWindowView: View {
     private func revealInFinder(ids: Set<NFSBridge.SearchResult.ID>) {
         let urls = selectedResults(ids).compactMap { fileURL(for: $0) }
         if urls.isEmpty { return }
-        if urls.count == 1 {
-            NSWorkspace.shared.activateFileViewerSelecting(urls)
-        } else {
-            // For multiple selections, open Finder windows for each unique parent dir
-            // (better UX than 10 windows is to just reveal them)
-            NSWorkspace.shared.activateFileViewerSelecting(urls)
-        }
+        VolumePath.reveal(urls)
     }
 
     private func moveSelection(by step: Int) -> KeyPress.Result {
@@ -326,7 +320,7 @@ struct SearchWindowView: View {
     }
 
     private func quickLook(ids: Set<NFSBridge.SearchResult.ID>) {
-        QuickLookCoordinator.shared.show(urls: selectedURLs(ids))
+        QuickLookCoordinator.shared.show(urls: selectedURLs(ids), on: server.preferences.mountPoint)
     }
 
     private func togglePreview() {
@@ -347,7 +341,7 @@ struct SearchWindowView: View {
     private func fileURL(for result: NFSBridge.SearchResult) -> URL? {
         let mountPoint = server.preferences.mountPoint
         let fullPath = mountPoint.hasSuffix("/") ? mountPoint + result.path : mountPoint + "/" + result.path
-        return URL(fileURLWithPath: fullPath)
+        return VolumePath.url(fullPath, isDirectory: result.isDir)
     }
 
     // MARK: - Display helpers

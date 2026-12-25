@@ -7,6 +7,8 @@ import (
 	"sync"
 	"syscall"
 	"time"
+
+	"github.com/lelanddutcher/juicemount/internal/procid"
 )
 
 // Policy holds the convergence timings (design §3).
@@ -106,6 +108,19 @@ type RetireRequest struct {
 
 func (r RetireRequest) wantsForce() bool { return r.EjectNow || r.Liveness.provenGone() }
 
+// why is for the log.
+func (r RetireRequest) why() string {
+	switch {
+	case r.Liveness == LivenessDead:
+		return "its server has ended"
+	case r.Liveness == LivenessWedged:
+		return "its server does not answer"
+	case r.EjectNow:
+		return "somebody asked for it now, with files open"
+	}
+	return "only when no file on it is open"
+}
+
 // Outcome is the result (or current progress) of a retirement.
 type Outcome struct {
 	OpID     string
@@ -169,6 +184,9 @@ type Service struct {
 	// the op again.
 	parked map[jobKey]bool
 
+	// processGone is procid.ID.Gone (a test seam).
+	processGone func(procid.ID) bool
+
 	// orphanFired is a test seam run after an orphan timer fires and before
 	// it takes the lock.
 	orphanFired func(uid uint32, op string)
@@ -199,6 +217,7 @@ type kcall struct {
 type job struct {
 	key     jobKey
 	receipt Receipt
+	server  procid.ID // the process that registered the receipt
 	caller  Caller
 	done    chan struct{}
 	wake    chan struct{}
@@ -264,6 +283,7 @@ func NewService(cfg Config) (*Service, error) {
 		inflight: map[FSID]*kcall{}, jobs: map[jobKey]*job{},
 		results: map[jobKey]Outcome{}, orphans: map[jobKey]chan struct{}{},
 		withdrawn: map[jobKey]bool{}, parked: map[jobKey]bool{},
+		processGone: procid.ID.Gone,
 	}, nil
 }
 
@@ -319,7 +339,7 @@ func (s *Service) Register(caller Caller, req RegisterRequest) (Receipt, error) 
 	if s.opIDUsedLocked(jobKey{caller.UID, req.OpID}) {
 		return Receipt{}, ErrOpIDReused
 	}
-	if err := s.store.Put(r); err != nil {
+	if err := s.store.PutServed(r, caller.Process); err != nil {
 		return Receipt{}, err
 	}
 	return r, nil
@@ -418,7 +438,7 @@ func (s *Service) startOrJoin(caller Caller, opID string, req RetireRequest) (*j
 			s.mu.Unlock()
 			continue
 		}
-		j := &job{key: key, receipt: r, caller: caller, req: req,
+		j := &job{key: key, receipt: r, server: s.store.Server(caller.UID, opID), caller: caller, req: req,
 			done: make(chan struct{}), wake: make(chan struct{}, 1),
 			out: Outcome{OpID: opID, State: StateVerify}}
 		s.jobs[key] = j
@@ -463,6 +483,11 @@ func (s *Service) join(j *job, req RetireRequest) bool {
 // the same job instead of the stale CANCELLED.
 func (s *Service) run(j *job) {
 	var out Outcome
+	began, asked := s.clock.Now(), "by the sweep after its service had gone"
+	if pid := j.caller.Process.PID; pid != 0 {
+		asked = fmt.Sprintf("by process %d", pid)
+	}
+	s.logf("unmount of %s begins: uid=%d op=%s, asked for %s, %s", j.receipt.what(), j.key.uid, j.key.op, asked, j.request().why())
 	for {
 		out = s.converge(j)
 		if s.afterConverge != nil {
@@ -479,6 +504,8 @@ func (s *Service) run(j *job) {
 		}
 		s.logf("unmountd: op=%s revived by a request that arrived as it was withdrawn", j.key.op)
 	}
+	s.logf("unmount of %s ended after %s: %s (%s), %d calls, forced=%v, uid=%d op=%s", j.receipt.what(),
+		s.clock.Now().Sub(began).Round(time.Second), out.State, out.Reason, out.Syscalls, out.Forced, j.key.uid, j.key.op)
 	j.update(func(o *Outcome) { *o = out })
 	if s.beforeRemove != nil {
 		s.beforeRemove(j.key.op)
@@ -586,14 +613,33 @@ func (s *Service) issue(fsid FSID, flags int) (*kcall, bool) {
 // call, and the next pass forces). An ordinary call is never issued after
 // the proof is recorded. Lock order: j.mu, then s.mu (issue); nothing takes
 // them in the reverse order.
+//
+// The end of the NFS server is asked for here, right before each ordinary call
+// and for every job, also one that its owner started: an owner can die between
+// two tries, and the next ordinary call would then hang for ever.
 func (s *Service) issueFor(j *job, flags int) (c *kcall, started, escalated bool) {
 	j.mu.Lock()
 	defer j.mu.Unlock()
+	if !j.cancelled && flags&FlagForce == 0 && !j.req.wantsForce() && s.serverGone(j.receipt, j.server) {
+		s.logf("unmountd: op=%s: the service that served this NFS mount has ended (process %d); forcing", j.receipt.OpID, j.server.PID)
+		j.req.Liveness = LivenessDead
+	}
 	if j.cancelled || flags&FlagForce == 0 && j.req.wantsForce() {
 		return nil, false, true
 	}
 	c, started = s.issue(j.receipt.FSID, flags)
+	if started && flags&FlagForce != 0 && !j.out.Forced {
+		s.logf("forcing the unmount of %s: %s, uid=%d op=%s", j.receipt.what(), j.req.why(), j.key.uid, j.key.op)
+	}
 	return c, started, false
+}
+
+// serverGone proves that nothing serves this mount any more. It holds for NFS
+// only: the server runs in the process that registered the mount, and a later
+// service makes a new export and refuses the old one. juicefs, behind a macFUSE
+// mount, is a process of its own and can outlive the service.
+func (s *Service) serverGone(r Receipt, server procid.ID) bool {
+	return r.Type == TypeNFS && s.processGone(server)
 }
 
 func (s *Service) inflightFor(fsid FSID) *kcall {

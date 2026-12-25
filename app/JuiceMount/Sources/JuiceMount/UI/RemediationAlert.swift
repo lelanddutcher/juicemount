@@ -33,7 +33,7 @@ public enum RemediationCategory {
     case stopFailed
     /// LB-2 "Mount Now" (POST-start re-mount of the user-visible NFS
     /// volume) failed.
-    case mountFailed
+    case mountFailed(MountStatus.Problem?)
     /// Generic fallback when the call site doesn't have a specific
     /// remediation script. Better than nothing; consider adding a
     /// dedicated case if a specific category becomes common.
@@ -73,6 +73,7 @@ public enum RemediationCategory {
                    "accepting connections. The server-side container " +
                    "may be stopped or restarting."
         }
+        if case .mountFailed(let problem?) = self, problem.kind == "files" { return problem.text }
         if lower.contains("permission denied") || lower.contains("eacces") {
             return "Permission denied. Creating the mount folder needs " +
                    "your administrator approval, and macOS separately " +
@@ -110,15 +111,26 @@ public enum RemediationCategory {
             return "The /verify-pins endpoint didn't respond. The " +
                    "NFS server may be shutting down or already stopped."
         case .startFailed:
-            if lower.contains("belongs to another app build") || lower.contains("background service is unavailable") {
+            if let names = StartRefusal.environmentNames(rawError) { return StartRefusal.environmentCause(names) }
+            if lower.contains("belongs to another app build") {
                 return "Another JuiceMount copy or a stale Login Item " +
                        "registration may be holding the background " +
                        "service, so this copy can't use it. Your " +
                        "existing storage was left untouched."
             }
-            return "The NFS server couldn't initialize. The most " +
-                   "common cause is a configuration error: wrong " +
-                   "Redis URL, wrong bucket, or wrong credentials."
+            if rawError.contains(ServingAgentPlist.wrongPlacePrefix) {
+                return ServingAgentPlist.wrongPlacePrefix + " Its " +
+                       "background service would be gone with it."
+            }
+            if lower.contains("macos is still checking") {
+                return "macOS checks a new app before its first start " +
+                       "and has not finished."
+            }
+            if lower.contains("shutdown is incomplete") || lower.contains("session is not over") {
+                return "An earlier JuiceMount session on this Mac has " +
+                       "not ended yet. Nothing was changed."
+            }
+            return StartFailure.cause(rawError)
         case .stopFailed:
             return "The teardown sequence hit an error. The mount " +
                    "may be in an inconsistent state — check " +
@@ -129,6 +141,7 @@ public enum RemediationCategory {
                        "prompt for one, is already waiting. The password " +
                        "dialog may be hidden behind other windows."
             }
+            if case .mountFailed(let problem?) = self { return problem.text }
             return "macOS couldn't mount the NFS volume. Common " +
                    "causes: the admin-password prompt was cancelled, " +
                    "or something else is occupying the mount point."
@@ -167,11 +180,26 @@ public enum RemediationCategory {
                    "If any are red, fix the backend first " +
                    "(usually a network issue)."
         case .startFailed:
-            if lower.contains("belongs to another app build") || lower.contains("background service is unavailable") {
+            if let names = StartRefusal.environmentNames(rawError) { return StartRefusal.environmentStep(names) }
+            if rawError.contains(ServingAgentPlist.wrongPlacePrefix) {
+                return "Move JuiceMount to the Applications folder, open " +
+                       "it there, then click Start."
+            }
+            if lower.contains("macos is still checking") {
+                return "Wait a minute, then click Start JuiceMount. If " +
+                       "this repeats, restart the Mac."
+            }
+            if lower.contains("shutdown is incomplete") || lower.contains("session is not over") {
+                return "Click Stop everything in the menu, then Start " +
+                       "JuiceMount. If this repeats, restart the Mac. " +
+                       "Files that wait for upload are safe on this Mac."
+            }
+            if lower.contains("belongs to another app build") {
                 return "Quit any other JuiceMount copy, then open System " +
                        "Settings → General → Login Items & Extensions, " +
                        "toggle JuiceMount off and on, and click Start again."
             }
+            if let step = StartFailure.step(rawError) { return step }
             return "Open Preferences, verify the active profile's " +
                    "Redis URL and bucket URL. Test them from " +
                    "terminal with:\n" +
@@ -189,6 +217,7 @@ public enum RemediationCategory {
                        "already closed, wait a moment while the mount " +
                        "finishes, then check the menu bar before trying again."
             }
+            if case .mountFailed(let problem) = self, let step = MountRowDecision.nextStep(problem) { return step }
             return "Click Mount Now again and approve the password " +
                    "prompt. If a stuck volume still occupies the mount " +
                    "point, quit JuiceMount and restart the Mac. " +
@@ -216,7 +245,13 @@ public func presentRemediation(
     // helper is not approved or not answering. That is not a configuration
     // error, so it gets its own alert with the one fix that works.
     if UnmountHelperDecision.isStartGateRefusal(rawError) {
-        presentHelperApproval(category, message: rawError, extraContext: extraContext)
+        presentLoginItems(category, title: "Turn on JuiceMount's background helper", message: rawError, extraContext: extraContext)
+        return
+    }
+    // macOS did not run the background service: only Login Items or a restart
+    // helps, so the alert has that button.
+    if ServingAgentDecision.offersLoginItems(rawError) {
+        presentLoginItems(category, title: "JuiceMount's background service did not start", message: rawError, extraContext: extraContext)
         return
     }
     let work = {
@@ -258,10 +293,10 @@ public func presentRemediation(
 
 /// Start refused by the helper gate: say why, offer the Login Items pane.
 /// Nothing was mounted or changed. Safe to call from any queue.
-private func presentHelperApproval(_ category: RemediationCategory, message: String, extraContext: String?) {
+private func presentLoginItems(_ category: RemediationCategory, title: String, message: String, extraContext: String?) {
     let work = {
         let alert = NSAlert()
-        alert.messageText = "Turn on JuiceMount's background helper"
+        alert.messageText = title
         alert.informativeText = message
         alert.alertStyle = .warning
         let open = alert.addButton(withTitle: "Open Login Items…")
@@ -284,6 +319,23 @@ private func presentHelperApproval(_ category: RemediationCategory, message: Str
         work()
     } else {
         DispatchQueue.main.async(execute: work)
+    }
+}
+
+/// Files that were in the volume's folder moved to a folder in the user's home.
+/// `seen` runs off the main thread after the user has read it.
+func presentKeptFiles(_ kept: MountStatus.Kept, seen: @escaping @Sendable () -> Void) {
+    DispatchQueue.main.async {
+        let alert = NSAlert()
+        alert.messageText = KeptFilesNotice.title(kept)
+        alert.informativeText = KeptFilesNotice.text(kept)
+        alert.addButton(withTitle: "Open Folder")
+        alert.addButton(withTitle: "OK")
+        NSApp.activate(ignoringOtherApps: true)
+        if alert.runModal() == .alertFirstButtonReturn {
+            NSWorkspace.shared.open(URL(fileURLWithPath: kept.folder, isDirectory: true))
+        }
+        DispatchQueue.global(qos: .utility).async(execute: seen)
     }
 }
 

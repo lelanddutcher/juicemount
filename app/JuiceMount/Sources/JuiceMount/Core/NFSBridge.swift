@@ -1210,6 +1210,7 @@ public enum NFSBridge {
         case startFailed(String)
         case decodingFailed(String)
         case searchFailed(String)
+        case noAnswer
 
         public var errorDescription: String? {
             switch self {
@@ -1217,6 +1218,7 @@ public enum NFSBridge {
             case .startFailed(let msg):      return "Failed to start: \(msg)"
             case .decodingFailed(let msg):   return "Failed to decode response: \(msg)"
             case .searchFailed(let msg):     return "Search failed: \(msg)"
+            case .noAnswer:                  return "JuiceMount's background service does not answer"
             }
         }
     }
@@ -1226,9 +1228,19 @@ public enum NFSBridge {
     /// are NOT persisted to `log show`, which kept the Swift state machine
     /// invisible across rounds of the stuck-offline bug. This routes key
     /// UI-state events into the same log everything else uses (prefixed
-    /// "[swift]"). Cheap — a buffered file write on the Go side.
+    /// "[swift]"). It never waits: the line goes to the background service, which
+    /// may stand still, and many callers are on the main thread.
     public static func appLog(_ message: String) {
-        message.withMutableCString { NFSServerLog($0) }
+        logQueue.async { message.withMutableCString { NFSServerLog($0) } }
+    }
+
+    private static let logQueue = DispatchQueue(label: "com.juicemount.log", qos: .utility)
+
+    /// The last lines before the app ends, but no longer than this.
+    public static func flushLog(within seconds: Double) {
+        let written = DispatchSemaphore(value: 0)
+        logQueue.async { written.signal() }
+        _ = written.wait(timeout: .now() + seconds)
     }
 
     // MARK: - Lifecycle
@@ -1295,8 +1307,11 @@ public enum NFSBridge {
     ///
     /// Returns the typed outcome: `complete` comes only from the C result;
     /// on failure the engine's recorded reason explains why.
+    ///
+    /// Unfinished uploads never hold it back: the confirmation says they stay
+    /// queued on this Mac and resume on the next Start.
     @discardableResult static func stop() -> ShutdownOutcome {
-        shutdown(allowPending: false)
+        outcome(of: NFSServerShutdownForced())
     }
 
     /// Legacy low-level soft stop. It leaves FUSE + NFS mounted, so it must not
@@ -1307,10 +1322,35 @@ public enum NFSBridge {
         NFSServerStop() != 0
     }
 
-    /// Hard stop (alias for `stop()`). Kept for callers that want to be
-    /// explicit about intent (e.g. applicationWillTerminate).
-    @discardableResult static func shutdown(allowPending: Bool = false) -> ShutdownOutcome {
-        let result = allowPending ? NFSServerShutdownForced() : NFSServerShutdown()
+    /// The same teardown for Quit, logout, restart and update. The service
+    /// records that the user did not stop the volume, so it comes back.
+    @discardableResult static func quit(allowPending: Bool) -> ShutdownOutcome {
+        outcome(of: NFSServerQuit(allowPending ? 1 : 0))
+    }
+
+    /// What Quit has to ask about. Blocking (1 s bound); off the main thread.
+    static var quitState: QuitState { QuitState(rawValue: NFSServerQuitState()) ?? .unknown }
+
+    /// Why the volume is not mounted, and which files moved. Off the main thread.
+    static func mountStatus() -> MountStatus {
+        guard let cstr = NFSServerMountStatus() else { return MountStatus() }
+        defer { NFSServerFreeString(cstr) }
+        return .decode(String(cString: cstr))
+    }
+
+    /// The user has read about this folder. Off the main thread.
+    static func keptFilesSeen(_ folder: String) {
+        folder.withCString { _ = NFSServerKeptFilesSeen(UnsafeMutablePointer(mutating: $0)) }
+    }
+
+    /// Ask the previous build's service to make room. Blocking.
+    static func handOver(stopVolume: Bool) -> HandOverReply {
+        guard let cstr = NFSServerHandOver(stopVolume ? 1 : 0) else { return .decode(nil) }
+        defer { NFSServerFreeString(cstr) }
+        return .decode(String(cString: cstr))
+    }
+
+    private static func outcome(of result: Int32) -> ShutdownOutcome {
         guard result == 0 else { return .completed }
         return ShutdownOutcome.resolve(cResult: result, fetchedJSON: lastShutdownOutcomeJSON())
     }
@@ -1329,8 +1369,8 @@ public enum NFSBridge {
     /// and the JuiceFS daemon alive so the subsequent Start avoids the
     /// admin password re-prompt for re-mount. Wired to the "Stop mount
     /// and finish sync" menu item.
-    @discardableResult public static func stopMount() -> Bool {
-        NFSServerStopMount() != 0
+    @discardableResult static func stopMount() -> ShutdownOutcome {
+        outcome(of: NFSServerStopMount())
     }
 
     public static var isRunning: Bool {
@@ -1339,6 +1379,12 @@ public enum NFSBridge {
 
     public static var autoStartEligible: Bool {
         NFSServerAutoStartEligible() == 1
+    }
+
+    /// The app has just been opened while the service already runs the volume. A
+    /// volume that somebody ejected comes back (bridge/ejected.go).
+    public static func appLaunched() {
+        NFSServerAppLaunched()
     }
 
     /// Feed macOS's authoritative path-cost signal into the Go policy engine.
@@ -1357,6 +1403,7 @@ public enum NFSBridge {
         }
         defer { NFSServerFreeString(cstr) }
         let json = String(cString: cstr)
+        guard ServiceSilence.isAnswer(json) else { throw BridgeError.noAnswer }
         guard let data = json.data(using: .utf8) else {
             throw BridgeError.decodingFailed("invalid utf8")
         }

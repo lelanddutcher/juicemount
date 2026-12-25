@@ -35,13 +35,7 @@ final class FinderService: NSObject {
         // Filter to folders (and also accept files — pin individual files too).
         // We do NOT prevalidate that the path is under /Volumes/zpool because
         // the user might have an unusual mount point in Preferences.
-        let pinnable = urls.filter { url in
-            (try? url.resourceValues(forKeys: [.isReadableKey]))?.isReadable ?? true
-        }
-        guard !pinnable.isEmpty else {
-            errorPtr.pointee = "JuiceMount: nothing readable in the selection."
-            return
-        }
+        // The filter asks the volume, so it runs on the background queue below.
 
         // Run pinning on a background queue. The user already saw the menu
         // dismiss; we don't want to block the Finder process while we walk
@@ -49,6 +43,10 @@ final class FinderService: NSObject {
         DispatchQueue.global(qos: .userInitiated).async {
             var totalFiles = 0
             var failures: [String] = []
+            let pinnable = urls.filter { url in
+                (try? url.resourceValues(forKeys: [.isReadableKey]))?.isReadable ?? true
+            }
+            if pinnable.isEmpty { failures.append("nothing readable in the selection") }
             for url in pinnable {
                 do {
                     let result = try NFSBridge.pin(url.path)

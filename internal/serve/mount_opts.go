@@ -37,6 +37,34 @@ import (
 // opt-in JM_NFS_READAHEAD="0..16" preserve/extend field overrides.
 const maxNFSReadahead = 16
 
+// deadTimeout is how many seconds a volume may get no answer at all before macOS
+// gives it up and unmounts it by force. The eject helper removes a dead volume long
+// before that; this is for the case that the helper hangs too. Without it every
+// program that touches the volume, Finder too, waits until the Mac restarts.
+//
+// Only silence counts. "Try later" is an answer, so a server that is away does not
+// end the volume. A service that macOS suspends, or that gets no processor time,
+// is silent: 45 s took the volume of one that was suspended for two minutes
+// (macOS 27, 2026-12-24), so this is much longer. JM_NFS_DEADTIMEOUT="60..3600"
+// changes it, "0" leaves the option out.
+const deadTimeout = 300
+
+func deadTimeoutOpt() string {
+	v := strings.TrimSpace(os.Getenv("JM_NFS_DEADTIMEOUT"))
+	if v == "0" {
+		return ""
+	}
+	n := deadTimeout
+	if v != "" {
+		if own, err := strconv.Atoi(v); err == nil && own >= 60 && own <= 3600 {
+			n = own
+		} else {
+			jmlog.Warn("JM_NFS_DEADTIMEOUT ignored: want 0, or whole seconds from 60 to 3600", "value", v)
+		}
+	}
+	return ",deadtimeout=" + strconv.Itoa(n)
+}
+
 func NFSMountOpts(port string) string {
 	ra := netprofile.Default().NFSReadahead()
 	if v := strings.TrimSpace(os.Getenv("JM_NFS_READAHEAD")); v != "" {
@@ -82,8 +110,8 @@ func NFSMountOptsWithReadahead(port string, readahead int) string {
 		ac = "actimeo=3600"
 	}
 	return fmt.Sprintf(
-		"port=%s,mountport=%s,hard,intr,timeo=400,retrans=2,mutejukebox,nonegnamecache,nordirplus,locallocks,rsize=1048576,wsize=%d,dsize=1048576,readahead=%d,%s,vers=3,tcp",
-		port, port, writeSizeFor(networkBuffers()), readahead, ac)
+		"port=%s,mountport=%s,hard,intr,timeo=400,retrans=2,mutejukebox,nonegnamecache,nordirplus,locallocks,rsize=1048576,wsize=%d,dsize=1048576,readahead=%d,%s,vers=3,tcp%s",
+		port, port, writeSizeFor(networkBuffers()), readahead, ac, deadTimeoutOpt())
 }
 
 func parseACRegWindow(v string) (lo, hi int, ok bool) {

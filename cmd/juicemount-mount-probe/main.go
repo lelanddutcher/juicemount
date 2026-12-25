@@ -32,6 +32,9 @@ func main() {
 	if len(os.Args) > 1 && os.Args[1] == "--fuse-custodian" {
 		os.Exit(fusecustody.Run(os.Args[2:], os.Stdin, os.Stdout, os.Stderr))
 	}
+	if len(os.Args) > 1 && os.Args[1] == mounttable.NFSStateFlag {
+		os.Exit(mounttable.RunNFSState(os.Args[2:], os.Stdout, os.Stderr, mounttable.CaptureNFSState))
+	}
 	os.Exit(run(os.Args[1:], os.Stdout, os.Stderr, mounttable.CaptureSnapshot))
 }
 

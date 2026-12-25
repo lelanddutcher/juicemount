@@ -52,6 +52,9 @@ func onUMount(ctx context.Context, w *response, userHandle Handler) error {
 	if err != nil {
 		return err
 	}
+	if h, ok := userHandle.(UnmountNoter); ok {
+		h.Unmounted(w.conn)
+	}
 
 	return w.writeHeader(ResponseCodeSuccess)
 }

@@ -25,7 +25,34 @@ struct ShutdownOutcomeProbe {
         check(outcome("network_volumes_permission_denied").reason == .networkVolumesPermissionDenied, "decode NV denied")
         check(outcome("fuse_admission_pending").reason == .fuseAdmissionPending, "decode admission pending")
         check(outcome("fuse_or_link_retained").reason == .fuseOrLinkRetained, "decode retained")
+        check(outcome("uploads_pending").reason == .uploadsPending, "decode uploads pending")
+        check(ShutdownMessage.forOutcome(outcome("uploads_pending")).body.contains("The volume stays on"), "uploads pending says nothing was changed")
+        check(outcome("earlier_session_alive").reason == .earlierSessionAlive, "decode earlier session")
+        for text in [ShutdownMessage.forOutcome(outcome("earlier_session_alive")).body, ShutdownMessage.statusLine(outcome("earlier_session_alive"))] {
+            check(text.contains("Wait a minute, then try again") && text.contains("restart the Mac"), "an earlier session names the next step, then the restart: \(text)")
+        }
+        check(outcome("volume_kept").reason == .volumeKept, "decode volume kept")
+        for text in [ShutdownMessage.forOutcome(outcome("volume_kept")).body, ShutdownMessage.statusLine(outcome("volume_kept"))] {
+            check(text.contains("The volume stays on") && text.contains("then try again"), "a refused Stop says that the volume is on, and what helps: \(text)")
+        }
+        check(outcome("volume_unknown").reason == .volumeUnknown, "decode volume unknown")
+        for text in [ShutdownMessage.forOutcome(outcome("volume_unknown")).body, ShutdownMessage.statusLine(outcome("volume_unknown"))] {
+            check(text.contains("state of the volume is not known") && text.contains("try Stop again") && !text.contains("stays on"), "a Stop that nobody could check says so: \(text)")
+        }
+        let files = ShutdownMessage.volumeKept(fileApps: ["Resolve", "Preview"], folderApps: ["Terminal"])
+        check(files.contains("open in: Resolve, Preview.") && !files.contains("Terminal"), "a refused Stop names the apps with open files: \(files)")
+        let folder = ShutdownMessage.volumeKept(fileApps: [], folderApps: ["Terminal"])
+        check(folder.contains("in use by: Terminal.") && !folder.contains("open"), "a refused Stop names the app that is in a folder: \(folder)")
+        check(ShutdownMessage.volumeKept(fileApps: ["A", "B", "C", "D"], folderApps: []).contains("A, B, C and others."), "a long list is cut")
         check(outcome("brand_new").reason == .unknown("brand_new"), "unknown reason kept as unknown")
+        for reason in ["incomplete", "fuse_or_link_retained"] {
+            for text in [ShutdownMessage.forOutcome(outcome(reason)).body, ShutdownMessage.statusLine(outcome(reason))] {
+                check(text.contains("by itself") && !text.contains("Retry Stop"), "\(reason): nobody has to stop it again: \(text)")
+            }
+            check(ShutdownMessage.quitChoices(outcome(reason)).contains("the volume comes back"), "\(reason): what happens without a click")
+        }
+        check(ShutdownMessage.quitChoices(outcome("volume_kept")).contains("leaves the volume on"), "Quit anyway with an open file")
+        check(!ShutdownMessage.quitChoices(outcome("earlier_session_alive")).contains("comes back"), "no promise for an earlier session")
         check(outcome("network_volumes_permission_denied").detail == "d", "detail carried")
 
         // The "not granted" wording appears ONLY for the denied reason.

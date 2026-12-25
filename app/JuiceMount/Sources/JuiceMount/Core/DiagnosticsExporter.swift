@@ -94,6 +94,7 @@ public final class DiagnosticsExporter {
         collectCommand(["/usr/sbin/nfsstat", "-m"],
                        file: "nfsstat.txt",
                        into: stageRoot, errors: &errors)
+        collectHelperLog(into: stageRoot, errors: &errors)
         collectSystemInfo(into: stageRoot, errors: &errors)
 
         // Write any errors.txt last so it captures everything above.
@@ -293,6 +294,15 @@ public final class DiagnosticsExporter {
         try? writeRedacted(result.stdout, to: dest, maxBytes: 1 * 1024 * 1024)
     }
 
+    private func collectHelperLog(into stage: URL, errors: inout [String]) {
+        let result = runProcess(launchPath: HelperLog.command[0],
+                                args: Array(HelperLog.command.dropFirst()), timeout: 60)
+        if result.exitCode != 0 { errors.append("eject-helper.log: exit=\(result.exitCode)") }
+        let body = HelperLog.report(stdout: result.stdout, stderr: result.stderr,
+                                    exitCode: result.exitCode, isUnsafe: { CredentialMarkers.found(in: $0) })
+        try? writeRedacted(body, to: stage.appendingPathComponent("eject-helper.log"), maxBytes: 1 * 1024 * 1024)
+    }
+
     private func collectSystemInfo(into stage: URL, errors: inout [String]) {
         let dest = stage.appendingPathComponent("system.txt")
         var lines: [String] = []
@@ -402,26 +412,7 @@ public final class DiagnosticsExporter {
         try output.write(to: destination, atomically: true, encoding: .utf8)
     }
 
-    // Omit the entire artifact when a marker appears: values in JSON or logs
-    // can be on later lines and cannot be safely redacted line by line.
-    // "fingerprint": the enrollment fingerprint is a function of this Mac's
-    // secret, and the Mac accepts it as proof that a server knows that
-    // secret, so it must not reach a diagnostics zip attached to an issue.
-    private static let credentialMarkers =
-        ["password", "passwd", "secret", "token", "credential",
-         "authorization", "cookie", "api_key", "apikey",
-         "access_key", "private_key", "signature", "bearer",
-         "x-amz", "redis_url", "fingerprint", "://"]
-
-    private static func hasCredentialMarker(_ text: String) -> Bool {
-        let lowered = text.lowercased()
-        return credentialMarkers.contains(where: lowered.contains)
-    }
-
-    static func redact(_ text: String) -> String {
-        return hasCredentialMarker(text)
-            ? "(content omitted: credential-bearing content)\n" : text
-    }
+    static func redact(_ text: String) -> String { CredentialMarkers.redact(text) }
 
     private final class RequestCapture {
         private let lock = NSLock()

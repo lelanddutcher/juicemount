@@ -108,7 +108,7 @@ func (s *SpoolStore) PreparePrivateBirth(path string, seed []byte) (c *PrivateBi
 	}
 	size := int64(len(seed))
 	if size > 0 && !s.reserveCapacityOrWait(size, nil) {
-		return nil, ErrSpoolFull
+		return nil, s.noRoom()
 	}
 	reserved := size > 0
 	defer func() {

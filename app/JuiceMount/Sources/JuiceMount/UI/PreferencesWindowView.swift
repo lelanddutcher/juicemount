@@ -890,7 +890,7 @@ struct PreferencesWindowView: View {
                     HStack(spacing: 14) {
                         healthDot("Redis", healthy: server.stats.healthRedis)
                         healthDot("MinIO", healthy: server.stats.healthMinIO)
-                        healthDot("FUSE",  healthy: server.stats.healthFUSE)
+                        healthDot(server.preferences.engineName, healthy: server.stats.healthFUSE)
                     }
                 }
             } header: {
@@ -1084,7 +1084,7 @@ struct PreferencesWindowView: View {
         panel.canChooseDirectories = true
         panel.canChooseFiles = false
         panel.canCreateDirectories = true
-        panel.directoryURL = URL(fileURLWithPath: "/Volumes")
+        panel.directoryURL = URL(fileURLWithPath: "/Volumes", isDirectory: true)
         if panel.runModal() == .OK, let url = panel.url {
             preferences.mountPoint = url.path
         }
@@ -1289,7 +1289,7 @@ struct PreferencesWindowView: View {
                     alert.addButton(withTitle: "Reveal in Finder")
                     alert.addButton(withTitle: "OK")
                     if alert.runModal() == .alertFirstButtonReturn {
-                        NSWorkspace.shared.activateFileViewerSelecting([destination])
+                        VolumePath.reveal([destination])
                     }
                 }
             } catch {

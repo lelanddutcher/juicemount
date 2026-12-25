@@ -2096,7 +2096,10 @@ func (d *Drainer) failTransient(row *metadata.SpoolRow, err error) {
 	// don't spend this photo's per-file budget on a network outage. The
 	// dispatcher is already parked offline, so this just resets the in-flight
 	// row to `ready`; it drains on reconnect.
-	if isInfraUnavailable(err) || pin.IsOffline() || errors.Is(err, pin.ErrFUSEIdentityGate) {
+	//
+	// The same holds while a stop ends JuiceFS or the engine helper under an
+	// upload: the error is ours, and its number depends on where the call hung.
+	if isInfraUnavailable(err) || pin.IsOffline() || pin.FUSEIdentityEnding() || errors.Is(err, pin.ErrFUSEIdentityGate) {
 		if rErr := d.spool.Meta().DeferReady(row.ID, time.Now().Add(infraUnavailableBackoff)); rErr != nil {
 			log.Printf("drainer: infra-pause reset %d: %v", row.ID, rErr)
 		}

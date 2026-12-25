@@ -84,11 +84,18 @@ type gateAllow struct {
 	pending string
 }
 
+const uninstallRmdirLines = `if sudo -n /bin/rmdir "\$dir" 2>/dev/null; then` +
+	`|elif \[ -t 0 \] && \[ "\$ASSUME_YES" -ne 1 \] && note "removing \$dir requires your admin password:" && sudo /bin/rmdir "\$dir"; then` +
+	`|warn "could not remove the mount folder \$dir — remove it manually: sudo rm \\"\$dir/\$MOUNT_MARKER\\" && sudo /bin/rmdir \\"\$dir\\""`
+
 var gateAllowlist = []gateAllow{
 	{
 		path: "internal/nfscustody/native_darwin.go", pattern: "unmount( call",
-		line: regexp.MustCompile(`funmount\(fd, 0\)`),
-		why:  "custody funmount(fd): the descriptor was opened on the owned NFS mount, so the detach is bound to that one kernel mount instance, not to a path",
+		line: regexp.MustCompile(`return funmount\(fd, force \? MNT_FORCE : 0\);`),
+		why: "custody funmount(fd): the descriptor was opened on the owned NFS mount, so the detach is bound to that one kernel mount instance, not to a path. " +
+			"force is true only in the custodian's cleanup after a crash: the server is proven dead (its process, the custodian's parent, has ended), " +
+			"no service can come back to the mount (each one makes a new export generation), and the eject helper has not ended the mount in 40 s. " +
+			"TestForcedDetachHasOneCaller and mountbroker's TestCustodianNeverForcesTheMountOfALiveService hold that",
 	},
 	{
 		path: "internal/fusecustody/native_darwin.go", pattern: "unmount( call",
@@ -102,7 +109,7 @@ var gateAllowlist = []gateAllow{
 	},
 	{
 		path: "server/juicefarm/entrypoint.sh", pattern: "umount",
-		line: regexp.MustCompile(`^ *umount -f "\$MNT"|`+"`umount -f`"+` answers`),
+		line: regexp.MustCompile(`^ *umount -f "\$MNT"|` + "`umount -f`" + ` answers`),
 		why:  "Linux container entrypoint unmounting the juicefs mount it created itself at $MNT inside its own mount namespace during container shutdown; no Mac mount is reachable",
 	},
 	{
@@ -114,6 +121,12 @@ var gateAllowlist = []gateAllow{
 		path: "scripts/uninstall.sh", pattern: "sudo",
 		line: regexp.MustCompile(`SUDOERS_FILE|/etc/sudoers\.d/juicemount-mount|Legacy sudoers rule`),
 		why:  "removes the legacy /etc/sudoers.d/juicemount-mount rule that older versions offered; that rule granted passwordless umount, so removing it is the hardening step",
+	},
+	{
+		path: "scripts/uninstall.sh", pattern: "sudo",
+		line: regexp.MustCompile(`^\s*(` + uninstallRmdirLines + `)$`),
+		why: "rmdir of the empty mount folder that JuiceMount kept in /Volumes; only an administrator can remove a folder there. rmdir unmounts nothing: " +
+			"a mounted folder is busy, and one with a file in it is refused. The three lines are named in full, so no other command passes",
 	},
 	{
 		path: "cmd/jmctl/main.go", pattern: "umount",
@@ -443,6 +456,61 @@ func TestNoPathBasedUnmountInProduction(t *testing.T) {
 		}
 	}
 	t.Logf("inspected %d production files", scanned)
+}
+
+// TestForcedDetachHasOneCaller: a forced unmount drops the writes that the Mac
+// still holds. So exactly one place in production asks for one, the custodian's
+// cleanup, after it has the proof that the server is dead.
+func TestForcedDetachHasOneCaller(t *testing.T) {
+	root, err := filepath.Abs("../..")
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]int{
+		"internal/nfscustody/native_darwin.go: return funmount(fd, force ? MNT_FORCE : 0);":                        1,
+		"internal/nfscustody/native_darwin.go: if rc, err := C.jm_nfs_funmount_fd(C.int(fd), flag); rc != 0 {":     1,
+		"internal/nfscustody/native_darwin.go: if err := funmount(r.fd, force); err != nil {":                      1,
+		"internal/nfscustody/native_darwin.go: func (r *nativeRoot) Detach() error     { return r.detach(false) }": 1,
+		"internal/nfscustody/native_darwin.go: func (r *nativeRoot) DetachDead() error { return r.detach(true) }":  1,
+		"internal/mountbroker/retirement.go: if err := a.custody.DetachDead(); err != nil {":                       1,
+	}
+	use := regexp.MustCompile(`\bfunmount\(|\bjm_nfs_funmount_fd\(C|\.detach\(|\.DetachDead\b`)
+	got := map[string]int{}
+	for _, rel := range gateRepoFiles(t, root) {
+		if isGateTestOrVendored(rel) || !strings.HasSuffix(rel, ".go") || strings.HasPrefix(rel, "internal/fusecustody/") {
+			continue
+		}
+		src, err := os.ReadFile(filepath.Join(root, rel))
+		if err != nil {
+			continue // deleted in the working tree but still in the index
+		}
+		for _, line := range strings.Split(string(src), "\n") {
+			line = strings.TrimPrefix(strings.TrimSpace(line), "if (__builtin_available(macOS 16.0, *)) ")
+			if !strings.HasPrefix(line, "//") && use.MatchString(line) {
+				got[rel+": "+line]++
+			}
+		}
+	}
+	for line, n := range got {
+		if n != want[line] {
+			t.Errorf("%d x %s\nwant %d. Force only after mountbroker.waitForOthers has proven the server dead", n, line, want[line])
+		}
+	}
+	for line := range want {
+		if got[line] == 0 {
+			t.Errorf("not found any more: %s", line)
+		}
+	}
+	src, err := os.ReadFile(filepath.Join(root, "internal/mountbroker/retirement.go"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, cleanup, _ := strings.Cut(string(src), "\nfunc (a *ArmedDescriptorRetirement) Cleanup(")
+	cleanup, _, _ = strings.Cut(cleanup, "\n}\n")
+	proof, force := strings.Index(cleanup, "a.waitForOthers(ctx)"), strings.Index(cleanup, ".DetachDead()")
+	if proof < 0 || force < proof {
+		t.Errorf("Cleanup must wait for the proof (%d) before it forces (%d)", proof, force)
+	}
 }
 
 // TestNoPathBasedUnmountGateDetects proves each detector fires on the

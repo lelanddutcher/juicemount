@@ -20,8 +20,12 @@ import (
 //	               descendant present → WAIT_NESTED (issue nothing) → VERIFY
 //	               two consecutive descendant-free snapshots → FORCE(MNT_FORCE)
 //	any call outliving Watch → IN_KERNEL: issue NOTHING for that fsid until the
-//	call returns; poll snapshots; absent → RETIRED.
+//	call returns; poll snapshots; absent → RETIRED, for NFS only once the call
+//	has returned.
 //	success → VERIFY_ABSENT (re-snapshot, anomaly check) → RETIRED.
+//
+// "Proven dead" comes from the request, or for NFS from the helper itself: the
+// process that registered the mount has ended or is ending (serverGone).
 //
 // Why a proven-dead server goes straight to MNT_FORCE: an ordinary unmount
 // sets MNT_LUNMOUNT and then blocks in VFS_SYNC(MNT_WAIT) against the dead
@@ -170,6 +174,13 @@ func (s *Service) converge(j *job) Outcome {
 				}
 				switch Verify(r, caller, snap).Kind {
 				case VerdictAbsent:
+					if r.Type == TypeNFS {
+						// The kernel leaves a mount out of its list while it
+						// unmounts it, and an NFS unmount still needs the server
+						// then. Whoever hears "retired" ends that server.
+						set(StateInKernel, "fsid absent, but its unmount call has not returned")
+						continue
+					}
 					return retire("fsid absent while the call was in the kernel")
 				case VerdictVoid:
 					return void()

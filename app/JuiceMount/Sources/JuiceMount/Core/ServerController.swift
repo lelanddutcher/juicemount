@@ -22,6 +22,9 @@ public final class ServerController {
     public private(set) var state: ServerState = .idle
     public private(set) var stats: NFSBridge.Stats = .zero
     public private(set) var lastError: String?
+    /// After an update: what the previous version still has to finish before
+    /// this one can start. nil when nothing is waited for.
+    public private(set) var handOverStatus: String?
     public private(set) var offlineChangeInFlight = false
 
     /// Live JuiceMount Link pairing/route verification shown in Preferences.
@@ -76,6 +79,35 @@ public final class ServerController {
     /// metrics fetch can't flash a false "not mounted".
     public private(set) var volumeMounted: Bool = true
 
+    /// Why the last mount did not work, while the service runs without the
+    /// volume. Nil while an attempt is under way.
+    public private(set) var mountProblem: MountStatus.Problem?
+
+    /// The service's word for a mounted volume that does not answer, else nil.
+    private(set) var volumeSilent: String?
+
+    /// Whether the background service still answers.
+    private var serviceSilence = ServiceSilence()
+    private var silentWord: String? { serviceSilence.silent ? ServiceSilence.word : volumeSilent }
+
+    /// The short word for a volume that is not there or does not answer.
+    var volumeTrouble: String? {
+        MountRowDecision.headline(mountProblem, volumeMounted: volumeMounted, silent: silentWord)
+    }
+
+    /// The line "Volume" in the health details.
+    var volumeDetail: (word: String, ok: Bool) {
+        MountRowDecision.detail(mountProblem, volumeMounted: volumeMounted, silent: silentWord, serving: isRunningLike)
+    }
+
+    /// Folders of moved files that this app has already named.
+    private var keptFoldersShown: Set<String> = []
+
+    /// The text beside "Mount Now", nil when there is nothing to mount.
+    var mountRowText: String? {
+        MountRowDecision.text(problem: mountProblem, volumeMounted: volumeMounted, silent: silentWord, serving: isRunningLike)
+    }
+
     /// True while a /mount-now round-trip is in flight (it can sit on the
     /// macOS admin-password prompt). Drives the Mount Now button spinner
     /// and double-click guard.
@@ -92,6 +124,21 @@ public final class ServerController {
     /// Typed reason of the last incomplete Stop, for views that offer a
     /// remedy (e.g. a Network Volumes settings link). Nil after a clean stop.
     private(set) var lastShutdownOutcome: ShutdownOutcome?
+    /// Stops in a row that did not complete.
+    private var stopsFailed = 0
+    /// Why the last Stop left the volume on. The menu shows it above the
+    /// buttons for some minutes, or until the next Start or Stop.
+    private(set) var stopRefusal: String?
+
+    /// What helps in an error or disconnected state; names the button to click.
+    var stoppedHelp: String {
+        StoppedDecision.help(error: lastError ?? "", stopsFailed: stopsFailed,
+                             loginItems: offersLoginItems, disconnected: state == .disconnected)
+    }
+    var offersLoginItems: Bool {
+        guard case .error(let text) = state else { return false }
+        return ServingAgentDecision.offersLoginItems(text)
+    }
 
     /// SSD cache size (GB) the live JuiceFS daemon is believed to have been
     /// launched with. `--cache-size` is minted when the daemon is spawned,
@@ -161,7 +208,7 @@ public final class ServerController {
     /// one slow cgo op freeze every poll behind it → stuck "Starting…").
     private let pollQueue = DispatchQueue(label: "com.juicemount.poll", qos: .userInitiated)
 
-    private var pollTask: Task<Void, Never>?
+    private var pollTimer: Timer?
 
     /// F2 drop-if-pending/single-flight flags (all touched on MainActor
     /// only). A poll that finds its predecessor still executing is DROPPED
@@ -221,6 +268,9 @@ public final class ServerController {
         // Start observing path cost before auto-start. The first update is
         // awaited on workQueue in start(), never on MainActor.
         NetworkCostMonitor.shared.begin()
+        ServingService.handOverContext = .init(
+            mountPoint: preferences.mountPoint, metricsAddr: preferences.metricsAddr,
+            show: { [weak self] text in Task { @MainActor in self?.handOverStatus = text } })
         // Reflect the actual Go-side state on launch
         if NFSBridge.isRunning {
             self.state = .running
@@ -258,11 +308,15 @@ public final class ServerController {
     }
 
     private func start(config cfg: NFSBridge.ServerConfig, automatic: Bool = false) {
-        guard case .idle = state else { return }
+        switch state {
+        case .idle, .error, .disconnected: break
+        case .starting, .running, .syncing, .degraded: return
+        }
         guard !lifecycleOperationInFlight, !linkTestInFlight else { return }
         lifecycleGeneration &+= 1
         let generation = lifecycleGeneration
         state = .starting
+        stopRefusal = nil
         effectiveSpoolEnabled = nil
         effectiveRecoveryEnabled = nil
         userStopRequested = false
@@ -277,12 +331,22 @@ public final class ServerController {
         workQueue.async { [weak self] in
             guard let self else { return }
             do {
+                // The service may already have the volume on, for example after
+                // it came back by itself. Then there is nothing to start.
+                if NFSBridge.isRunning {
+                    Task { @MainActor in
+                        guard generation == self.lifecycleGeneration, !self.userStopRequested else { return }
+                        self.joinRunningService()
+                    }
+                    return
+                }
                 NetworkCostMonitor.shared.waitForInitialPathAndApply()
                 let addr = try (automatic ? NFSBridge.autoStart(config: cfg) : NFSBridge.start(config: cfg))
                 if automatic && addr == "automatic_start_superseded" {
+                    let running = NFSBridge.isRunning
                     Task { @MainActor in
                         guard generation == self.lifecycleGeneration else { return }
-                        self.state = .idle
+                        if running { self.joinRunningService() } else { self.state = .idle }
                     }
                     return
                 }
@@ -316,7 +380,9 @@ public final class ServerController {
                     // the transition to .running/.degraded/.disconnected).
                     self.state = .starting
                     self.awaitingFirstHealth = true
+                    self.volumeSilent = nil
                     self.lastError = nil
+                    self.stopsFailed = 0
                     self.appliedServerConfig = cfg
                     // Record the daemon's minted cache size only when this
                     // start could have spawned it (nil = no live daemon).
@@ -351,30 +417,75 @@ public final class ServerController {
         }
     }
 
+    /// The service already has the volume on. Show what it reports; its settings
+    /// are not known to this app (restartConfigurationStatus says so).
+    private func joinRunningService() {
+        NFSBridge.appLog("the service already runs the volume; the app joins it")
+        state = .starting
+        awaitingFirstHealth = true
+        volumeSilent = nil
+        lastError = nil
+        stopsFailed = 0
+        startPolling()
+    }
+
+    /// macOS refused the unmount: the service goes on, and so does the app. A
+    /// Stop that the volume refused is no fault, so the menu shows no error.
+    private func volumeKeptAfterStop(_ outcome: ShutdownOutcome, mountPoint: String, generation: UInt64) {
+        NFSBridge.appLog("stop refused, the volume stays on: \(outcome.detail)")
+        lastShutdownOutcome = outcome
+        userStopRequested = false
+        joinRunningService()
+        stopRefusal = ShutdownMessage.statusLine(outcome)
+        Task { @MainActor [weak self] in
+            if let census = await VolumeHolders.census(path: mountPoint), self?.lifecycleGeneration == generation {
+                self?.stopRefusal = ShutdownMessage.volumeKept(fileApps: census.fileApps, folderApps: census.folderApps)
+            }
+            try? await Task.sleep(nanoseconds: 300_000_000_000)
+            if self?.lifecycleGeneration == generation { self?.stopRefusal = nil }
+        }
+    }
+
+    /// Off the main thread: a Stop that did not complete, but left nothing.
+    private nonisolated static func nothingLeftToStop(mountPoint: String) -> Bool {
+        StoppedDecision.nothingLeft(state: NFSBridge.quitState,
+                                    volumeMounted: { MountTable.isMounted(mountPoint, within: 2) })
+    }
+
     public func stop(completion: (@MainActor () -> Void)? = nil) {
         log.info("Stopping server (full unmount)")
         lifecycleGeneration &+= 1
         let generation = lifecycleGeneration
         lifecycleOperationInFlight = true
         userStopRequested = true
+        stopRefusal = nil
         effectiveSpoolEnabled = nil
         effectiveRecoveryEnabled = nil
-        pollTask?.cancel()
-        pollTask = nil
+        pollTimer?.invalidate()
+        pollTimer = nil
+        let mountPoint = preferences.mountPoint
         workQueue.async { [weak self] in
-            let outcome = NFSBridge.stop()
+            var outcome = NFSBridge.stop()
+            if !outcome.complete, Self.nothingLeftToStop(mountPoint: mountPoint) { outcome = .completed }
             Task { @MainActor in
                 guard self?.lifecycleGeneration == generation else { return }
                 self?.lifecycleOperationInFlight = false
+                if outcome.reason == .volumeKept {
+                    self?.volumeKeptAfterStop(outcome, mountPoint: mountPoint, generation: generation)
+                    return
+                }
                 guard outcome.complete else {
                     let message = ShutdownMessage.statusLine(outcome)
                     NFSBridge.appLog("stop incomplete: reason=\(outcome.reason) detail=\(outcome.detail)")
                     self?.lastShutdownOutcome = outcome
+                    self?.stopsFailed += 1
                     self?.state = .error(message)
                     self?.lastError = message
                     return
                 }
                 self?.lastShutdownOutcome = nil
+                self?.stopsFailed = 0
+                self?.lastError = nil
                 self?.state = .idle
                 self?.stats = .zero
                 self?.awaitingFirstHealth = false
@@ -400,21 +511,31 @@ public final class ServerController {
         let generation = lifecycleGeneration
         lifecycleOperationInFlight = true
         userStopRequested = true
+        stopRefusal = nil
         effectiveSpoolEnabled = nil
         effectiveRecoveryEnabled = nil
-        pollTask?.cancel()
-        pollTask = nil
+        pollTimer?.invalidate()
+        pollTimer = nil
+        let mountPoint = preferences.mountPoint
         workQueue.async { [weak self] in
-            let stopped = NFSBridge.stopMount()
+            var outcome = NFSBridge.stopMount()
+            if !outcome.complete, Self.nothingLeftToStop(mountPoint: mountPoint) { outcome = .completed }
             Task { @MainActor in
                 guard self?.lifecycleGeneration == generation else { return }
                 self?.lifecycleOperationInFlight = false
-                guard stopped else {
-                    let message = "Shutdown is incomplete. Retry Stop before starting again."
+                if outcome.reason == .volumeKept {
+                    self?.volumeKeptAfterStop(outcome, mountPoint: mountPoint, generation: generation)
+                    return
+                }
+                guard outcome.complete else {
+                    let message = ShutdownMessage.statusLine(outcome)
+                    self?.stopsFailed += 1
                     self?.state = .error(message)
                     self?.lastError = message
                     return
                 }
+                self?.stopsFailed = 0
+                self?.lastError = nil
                 self?.state = .idle
                 self?.stats = .zero
                 self?.awaitingFirstHealth = false
@@ -656,7 +777,9 @@ public final class ServerController {
             // one loopback GET, no new polling loop and nothing on an NFS
             // hot path.
             let hp: NFSBridge.HealthProbe? = NFSBridge.healthProbe(metricsAddr: metricsAddr)
-            Task { @MainActor in
+            let mount = NFSBridge.mountStatus()
+            // The menu keeps up while a message of JuiceMount is open.
+            MainLoop.run {
                 guard let self else { return }
                 self.cacheRefreshInFlight = false
                 guard generation == self.lifecycleGeneration else { return }
@@ -697,14 +820,23 @@ public final class ServerController {
                     ? sp?.effectiveRecoveryEnabledForCurrentResponse : nil
 
                 // NFS-mounted (LB-2). Only the monitor's explicit
-                // "not mounted" verdict flips this off — "stale"/"
-                // unresponsive" are a different condition (wedged mount,
-                // remedied by Force Eject, not Mount Now). Keep last-known
+                // "not mounted" verdict flips this off. "stale" and
+                // "unresponsive" are a mounted volume that does not answer
+                // (volumeSilent): Mount Now cannot help it. Keep last-known
                 // when the probe is unreachable.
+                // The service's own word on a failed mount comes first: it is
+                // there before the monitor has looked.
+                self.mountProblem = self.userStopRequested ? nil : mount.problem
+                self.showKeptFiles(mount.kept)
                 if let hp {
                     let prevMounted = self.volumeMounted
                     let nfsLabel = hp.components["nfs"] ?? ""
-                    self.volumeMounted = !nfsLabel.contains("not mounted")
+                    self.volumeMounted = mount.problem == nil && !nfsLabel.contains("not mounted")
+                    let silent = VolumeAnswer.silent(nfsLabel) ? nfsLabel : nil
+                    if (silent == nil) != (self.volumeSilent == nil) {
+                        NFSBridge.appLog("volume answers: \(silent == nil) (nfs=\(nfsLabel))")
+                    }
+                    self.volumeSilent = silent
                     if prevMounted != self.volumeMounted {
                         NFSBridge.appLog("volumeMounted \(prevMounted) -> \(self.volumeMounted) (nfs=\(nfsLabel))")
                     }
@@ -798,6 +930,7 @@ public final class ServerController {
         let addr = preferences.metricsAddr
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             let result = NFSBridge.mountNow(metricsAddr: addr)
+            let problem = result?.ok == true ? nil : NFSBridge.mountStatus().problem
             Task { @MainActor in
                 guard let self else { return }
                 self.mountNowInFlight = false
@@ -810,10 +943,19 @@ public final class ServerController {
                 } else {
                     let raw = result?.error ?? "control plane unreachable — is the server running?"
                     NFSBridge.appLog("mount-now failed: \(raw)")
-                    presentRemediation(.mountFailed, rawError: raw)
+                    self.mountProblem = problem
+                    presentRemediation(.mountFailed(problem), rawError: raw)
                 }
             }
         }
+    }
+
+    /// Say once which files moved out of the volume's folder, and open their
+    /// folder on request. The files stay where they are.
+    private func showKeptFiles(_ kept: [MountStatus.Kept]?) {
+        guard let notice = KeptFilesNotice.next(kept, shown: keptFoldersShown) else { return }
+        keptFoldersShown.insert(notice.folder)
+        presentKeptFiles(notice) { NFSBridge.keptFilesSeen(notice.folder) }
     }
 
     /// Posts a user notification when auto-offline mode transitions.
@@ -901,42 +1043,43 @@ public final class ServerController {
     // MARK: - Polling
 
     private func startPolling() {
-        pollTask?.cancel()
+        pollTimer?.invalidate()
         lastPollTickAt = Date()
         startRecoveryWatchdog()
-        pollTask = Task { [weak self] in
-            var tick = 0
-            while !Task.isCancelled {
-                self?.lastPollTickAt = Date()   // heartbeat for the recovery watchdog
-                self?.refreshStats()
-                // QA-23 fix (2026-05-18): the offline/cache state was only
-                // refreshing on UI events (popover open, toggle click). After
-                // auto-offline recovered the header banner "Offline · Xm"
-                // stayed stuck because offlineState was never re-read.
-                //
-                // QA-26 (2026-05-21): bumped cadence from every-5th (10s) to
-                // every-2nd (4s). The semi-stale window after a second wifi-
-                // recovery was on the order of minutes; cutting the worst-case
-                // re-converge time matters more than the extra HTTP calls
-                // (loopback, ~ms each).
-                tick &+= 1
-                if tick % 2 == 0 {
-                    self?.refreshCacheStatus()
-                }
-                // QA-26 backstop (2026-05-21): if the state machine has been
-                // stuck in .disconnected/.degraded for ≥3 consecutive ticks
-                // (~6s) AND the Go-side /health endpoint reports healthy,
-                // force-transition to .running. This is independent of the
-                // cgo Stats path and protects against any future stuck-state
-                // failure mode where Stats keeps reporting unhealthy while
-                // the Go monitor disagrees. Costs one extra HTTP call per
-                // tick only while stuck — zero overhead in the healthy case.
-                if let self {
-                    self.runStuckStateBackstop()
-                }
-                try? await Task.sleep(for: .seconds(2))
-            }
+        pollTick = 0
+        serviceSilence.answers()
+        pollTimer = MainLoop.every(2) { [weak self] in self?.pollOnce() }
+    }
+
+    private var pollTick = 0
+
+    private func pollOnce() {
+        lastPollTickAt = Date()   // heartbeat for the recovery watchdog
+        serviceSilence.asks()
+        refreshStats()
+        // QA-23 fix (2026-05-18): the offline/cache state was only
+        // refreshing on UI events (popover open, toggle click). After
+        // auto-offline recovered the header banner "Offline · Xm"
+        // stayed stuck because offlineState was never re-read.
+        //
+        // QA-26 (2026-05-21): bumped cadence from every-5th (10s) to
+        // every-2nd (4s). The semi-stale window after a second wifi-
+        // recovery was on the order of minutes; cutting the worst-case
+        // re-converge time matters more than the extra HTTP calls
+        // (loopback, ~ms each).
+        pollTick &+= 1
+        if pollTick % 2 == 0 {
+            refreshCacheStatus()
         }
+        // QA-26 backstop (2026-05-21): if the state machine has been
+        // stuck in .disconnected/.degraded for ≥3 consecutive ticks
+        // (~6s) AND the Go-side /health endpoint reports healthy,
+        // force-transition to .running. This is independent of the
+        // cgo Stats path and protects against any future stuck-state
+        // failure mode where Stats keeps reporting unhealthy while
+        // the Go monitor disagrees. Costs one extra HTTP call per
+        // tick only while stuck — zero overhead in the healthy case.
+        runStuckStateBackstop()
     }
 
     /// QA-26: counter for consecutive ticks observed in a non-healthy state.
@@ -1048,7 +1191,19 @@ public final class ServerController {
             // survives a wedged workQueue — but while it gated on Overall it
             // no-op'd for the entire NFS-recovery lag, so a flap left the menu
             // bar stuck "Disconnected" even though the backend was reachable.
-            guard let probe = NFSBridge.healthProbe(metricsAddr: metricsAddr), probe.coreHealthy else { return }
+            guard let probe = NFSBridge.healthProbe(metricsAddr: metricsAddr), probe.coreHealthy else {
+                // The service came back by itself, but its storage does not
+                // answer yet: join it all the same.
+                guard NFSBridge.isRunning else { return }
+                Task { @MainActor in
+                    guard let self, !self.userStopRequested else { return }
+                    switch self.state {
+                    case .idle, .error: self.joinRunningService()
+                    default: break
+                    }
+                }
+                return
+            }
             Task { @MainActor in
                 guard let self, !self.userStopRequested else { return }
                 if Int(Date().timeIntervalSince(self.lastPollTickAt)) > 15 {
@@ -1105,16 +1260,21 @@ public final class ServerController {
                 let confirmingProbe = needsConfirmation
                     ? NFSBridge.healthProbe(metricsAddr: metricsAddr)
                     : nil
-                Task { @MainActor in
+                MainLoop.run {
                     self.statsRefreshInFlight = false
+                    if self.serviceSilence.silent { NFSBridge.appLog("the background service answers again") }
+                    self.serviceSilence.answers()
                     self.stats = s
                     self.updateStateFromStats(s, confirmingProbe: confirmingProbe)
                 }
             } catch {
                 // Bridge may be torn down — release the slot so a later
                 // tick can retry.
-                Task { @MainActor in
+                var answered = true
+                if case NFSBridge.BridgeError.noAnswer = error { answered = false }
+                MainLoop.run {
                     self.statsRefreshInFlight = false
+                    if answered { self.serviceSilence.answers() }
                 }
             }
         }
@@ -1279,10 +1439,10 @@ public extension ServerController {
     ///     offline, and the VISION spec colors it blue so users learn it's
     ///     not a fault. (Same precedence the popover status dot has always
     ///     used.)
-    ///  4. degraded — .degraded/.starting, or running with the volume NOT
-    ///     mounted (LB-2: the server is fine but Finder has nothing — amber,
-    ///     with "Mount Now" as the popover remedy).
-    ///  5. healthy  — .running/.syncing with the volume mounted.
+    ///  4. degraded — .degraded/.starting, or running with a volume that is
+    ///     not mounted (LB-2: the server is fine but Finder has nothing —
+    ///     amber, with "Mount Now" as the popover remedy) or does not answer.
+    ///  5. healthy  — .running/.syncing with a volume that answers.
     var glanceState: GlanceState {
         // R-8: trust cacheStatus.offline_mode (read via the in-process cgo
         // NFSServerCacheStatus on every refresh — it CANNOT go stale the way the
@@ -1302,10 +1462,10 @@ public extension ServerController {
         case .starting:
             return effectivelyOffline ? .offlineFiles : .degraded
         case .degraded:
-            if !volumeMounted { return .degraded }
+            if volumeTrouble != nil { return .degraded }
             return effectivelyOffline ? .offlineFiles : .degraded
         case .running, .syncing:
-            if !volumeMounted { return .degraded }
+            if volumeTrouble != nil { return .degraded }
             return effectivelyOffline ? .offlineFiles : .healthy
         }
     }
@@ -1317,7 +1477,7 @@ public extension ServerController {
         case .healthy:      return "Healthy"
         case .degraded:
             if case .starting = state { return "Starting…" }
-            if !volumeMounted { return "Volume not mounted" }
+            if let volumeTrouble { return volumeTrouble }
             return "Degraded"
         case .offlineFiles: return "Offline files mode"
         case .fault:        return state == .disconnected ? "Disconnected" : "Fault"

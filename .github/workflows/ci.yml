@@ -207,6 +207,9 @@ jobs:
           JM_NET_SERVER_URL: https://link.example.com:30193
           JM_NET_NAS_ROUTE: 192.0.2.0/24
         run: |
+          bash test/lifecycle/test_run.sh
+          python3 scripts/check-volume-paths.py
+          python3 scripts/test_check_volume_paths.py
           find scripts server/scripts test -type f -name '*.sh' -print0 | xargs -0 -n1 bash -n
           node --check internal/manager/static/app.js
           docker compose -f server/docker-compose.yml config --quiet
@@ -356,6 +359,28 @@ jobs:
           JM_ADHOC: '1'
           JM_QUICK: '1'
         run: scripts/build-app.sh --release
+      - name: Administrator step for the mount folder, as root in /Volumes
+        run: |
+          export JM_ROOT_PROVISION_HELPER="$PWD/build/JuiceMount.app/Contents/MacOS/juicemount-mount-probe"
+          go test -count=1 -v -run '^TestRootProvision$' ./internal/nfscustody
+      - name: A volume that macOS gives up, on the real kernel
+        timeout-minutes: 10
+        run: |
+          export JM_DEAD_MOUNT_PROBE="$PWD/build/JuiceMount.app/Contents/MacOS/juicemount-mount-probe"
+          go test -count=1 -v -timeout 9m -run '^TestMacOSCallsAGivenUpMountDead$' ./cmd/juicemount-mount-probe
+      - name: An eject while the server is away, a volume that comes back, and the menu, on the real kernel
+        timeout-minutes: 12
+        run: bash scripts/mac-volume-tests.sh "$PWD/build/JuiceMount.app/Contents/MacOS/juicemount-mount-probe"
+      - name: The eject helper's lines are in the system log
+        run: |
+          export JM_SYSLOG_MARK="probe-$RANDOM-$RANDOM"
+          go test -count=1 -v -run '^TestSystemLogLine$' ./cmd/juicemount-unmountd
+          for _ in $(seq 20); do
+            /usr/bin/log show --last 3m --style compact --predicate 'subsystem == "com.juicemount.unmountd"' > "$RUNNER_TEMP/helper.log" || true
+            if grep -F "\"/Volumes/Probe\" begins: $JM_SYSLOG_MARK" "$RUNNER_TEMP/helper.log"; then exit 0; fi
+            sleep 2
+          done
+          cat "$RUNNER_TEMP/helper.log"; exit 1
       - name: Scan macOS Go module graphs
         run: bash scripts/check-go-security.sh --mac-shipped
       - name: Verify exact linked identity and reject a stale expectation
@@ -378,8 +403,32 @@ jobs:
             app/JuiceMount/Tests/IsolationContractProbe.swift app/JuiceMount/Sources/JuiceMount/Core/IsolationContract.swift
           "$scratch/isolation-contract-probe"
           swiftc -parse-as-library -o "$scratch/serving-agent-decision-probe" \
-            app/JuiceMount/Tests/ServingAgentDecisionProbe.swift app/JuiceMount/Sources/JuiceMount/Core/ServingAgentDecision.swift
+            app/JuiceMount/Tests/ServingAgentDecisionProbe.swift app/JuiceMount/Sources/JuiceMount/Core/{ServingAgentDecision,SlowAnswer}.swift
           "$scratch/serving-agent-decision-probe"
+          swiftc -parse-as-library -o "$scratch/permission-check-probe" \
+            app/JuiceMount/Tests/PermissionCheckProbe.swift app/JuiceMount/Sources/JuiceMount/Core/PermissionChecks.swift
+          "$scratch/permission-check-probe"
+          swiftc -parse-as-library -o "$scratch/lifecycle-decision-probe" \
+            app/JuiceMount/Tests/LifecycleDecisionProbe.swift app/JuiceMount/Sources/JuiceMount/Core/LifecycleDecisions.swift
+          "$scratch/lifecycle-decision-probe"
+          swiftc -parse-as-library -o "$scratch/main-loop-probe" \
+            app/JuiceMount/Tests/MainLoopProbe.swift app/JuiceMount/Sources/JuiceMount/Core/MainLoop.swift
+          "$scratch/main-loop-probe"
+          swiftc -parse-as-library -o "$scratch/menu-column-probe" \
+            app/JuiceMount/Tests/MenuColumnProbe.swift app/JuiceMount/Sources/JuiceMount/UI/MenuColumn.swift
+          "$scratch/menu-column-probe"
+          swiftc -parse-as-library -o "$scratch/control-fetch-probe" \
+            app/JuiceMount/Tests/ControlFetchProbe.swift app/JuiceMount/Sources/JuiceMount/Core/ControlFetch.swift
+          "$scratch/control-fetch-probe"
+          swiftc -parse-as-library -o "$scratch/spool-status-decision-probe" \
+            app/JuiceMount/Tests/SpoolStatusDecisionProbe.swift app/JuiceMount/Sources/JuiceMount/Core/SpoolStatus.swift
+          "$scratch/spool-status-decision-probe"
+          swiftc -parse-as-library -o "$scratch/shutdown-outcome-probe" \
+            app/JuiceMount/Tests/ShutdownOutcomeProbe.swift app/JuiceMount/Sources/JuiceMount/Core/ShutdownOutcome.swift
+          "$scratch/shutdown-outcome-probe"
+          swiftc -parse-as-library -o "$scratch/helper-log-probe" \
+            app/JuiceMount/Tests/HelperLogProbe.swift app/JuiceMount/Sources/JuiceMount/Core/{HelperLog,CredentialMarkers}.swift
+          "$scratch/helper-log-probe"
           JM_PRIVATE_NETWORK_BUILD_CACHE="$scratch/preflight" python3 app/JuiceMount/Tests/private_network_preflight_probe.py
           swiftc -parse-as-library -o "$scratch/search-navigation-probe" \
             app/JuiceMount/Tests/SearchNavigationProbe.swift app/JuiceMount/Sources/JuiceMount/Core/SearchNavigation.swift
@@ -388,6 +437,7 @@ jobs:
             app/JuiceMount/Tests/FailedSavesProbe.swift app/JuiceMount/Sources/JuiceMount/Core/FailedSaves.swift
           "$scratch/failed-saves-probe"
           export P96_PRIVATE_TMPDIR="$scratch"
+          python3 scripts/test_uninstall.py
           python3 scripts/test_verify_codesign_runtime.py
           python3 scripts/test_verify_macos26_artifact.py
           P96_SOURCE_APP=build/JuiceMount.app \

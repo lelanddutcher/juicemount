@@ -11,7 +11,9 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"os/user"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"syscall"
@@ -91,8 +93,8 @@ func classifyProvision(path string) (mode string, parentDev, parentIno, leafDev,
 	if err != nil {
 		return "", 0, 0, 0, 0, err
 	}
-	if st.Mode&unix.S_IFMT != unix.S_IFDIR || st.Uid != 0 {
-		return "", 0, 0, 0, 0, errors.New("migration requires an existing root-owned directory")
+	if st.Mode&unix.S_IFMT != unix.S_IFDIR || st.Uid == uint32(os.Getuid()) {
+		return "", 0, 0, 0, 0, errors.New("migration requires an existing directory of the system or of another account")
 	}
 	return "migrate", parentDev, parentIno, uint64(st.Dev), st.Ino, nil
 }
@@ -171,6 +173,11 @@ func (c *Controller) provision(rec mountbroker.Record) error {
 	if err != nil {
 		return err
 	}
+	if mode == "migrate" {
+		if err := occupiedFolder(c.spec.MountPath); err != nil {
+			return err
+		}
+	}
 	nonce := make([]byte, 16)
 	if _, err := rand.Read(nonce); err != nil {
 		return err
@@ -186,7 +193,8 @@ func (c *Controller) provision(rec mountbroker.Record) error {
 	if err != nil {
 		return err
 	}
-	cmd.Stderr = os.Stderr
+	var said boundedText
+	cmd.Stderr = io.MultiWriter(os.Stderr, &said)
 	c.mu.Lock()
 	c.provisionAttempted = true
 	c.provisionCmd = cmd
@@ -207,7 +215,94 @@ func (c *Controller) provision(rec mountbroker.Record) error {
 	_, drainErr := io.Copy(io.Discard, reader)
 	waitErr := cmd.Wait()
 	close(done)
+	if promptDeclined(raw, said.String(), waitErr) {
+		c.mu.Lock()
+		c.provisionWaitErr = waitErr
+		c.provisionSettled = true // the helper was never launched
+		c.mu.Unlock()
+		return &PromptDeclinedError{Path: req.Path, Mode: req.Mode}
+	}
 	return c.finishProvision(req, raw, readErr, drainErr, waitErr)
+}
+
+// ErrNeedsAdministrator: the folder below /Volumes is missing or belongs to
+// someone else, and this attempt may not show the administrator prompt.
+var ErrNeedsAdministrator = errors.New("the mount folder needs an administrator")
+
+// ForeignFolderError: another account of this Mac made the mount folder. An
+// administrator can hand it over while it is empty and nothing is mounted there.
+type ForeignFolderError struct {
+	Path, Owner string
+	Refused     bool // the administrator step found it in use
+}
+
+func (e *ForeignFolderError) Error() string {
+	if e.Refused {
+		return fmt.Sprintf("The folder %s belongs to the account %s of this Mac. JuiceMount takes it over only while it is empty and nothing is mounted there. Eject the volume in that account and move the files out of the folder, then choose Mount Now.", e.Path, e.Owner)
+	}
+	return fmt.Sprintf("The folder %s belongs to the account %s of this Mac. Choose Mount Now and type the password of an administrator to use it in this account.", e.Path, e.Owner)
+}
+
+// needsAdministrator names the owner of a folder that keeps this user out.
+func needsAdministrator(path string, user uint32, err error) error {
+	if foreign := foreignFolder(path, user); foreign != nil {
+		err = foreign
+	}
+	return fmt.Errorf("%w: %w", ErrNeedsAdministrator, err)
+}
+
+// foreignFolder is nil when the folder is missing, the user's, or the system's.
+func foreignFolder(path string, user uint32) *ForeignFolderError {
+	var st unix.Stat_t
+	if unix.Lstat(path, &st) != nil || st.Mode&unix.S_IFMT != unix.S_IFDIR || st.Uid == 0 || st.Uid == user {
+		return nil
+	}
+	return &ForeignFolderError{Path: path, Owner: accountName(st.Uid)}
+}
+
+func accountName(uid uint32) string {
+	id := strconv.FormatUint(uint64(uid), 10)
+	if u, err := user.LookupId(id); err == nil && u.Username != "" {
+		return u.Username
+	}
+	return "with the number " + id
+}
+
+// PromptDeclinedError means the administrator prompt ended without starting
+// the privileged helper: nothing was created or changed.
+type PromptDeclinedError struct{ Path, Mode string }
+
+func (e *PromptDeclinedError) Error() string {
+	what := "create the folder " + e.Path
+	if e.Mode == "migrate" {
+		what = "give this user the folder " + e.Path
+	}
+	return "JuiceMount needs an administrator to " + what + ". Nothing was changed. Choose Mount Now to try again."
+}
+
+// boundedText keeps the first part of a child's error text.
+type boundedText struct{ b []byte }
+
+func (t *boundedText) Write(p []byte) (int, error) {
+	if room := maxProvisionFrame - len(t.b); room > 0 {
+		t.b = append(t.b, p[:min(room, len(p))]...)
+	}
+	return len(p), nil
+}
+func (t *boundedText) String() string { return string(t.b) }
+
+// AppleScript ends its error text with the error number. These numbers mean
+// that authorization itself ended, before "do shell script" ran anything:
+// user canceled (-128), authorization denied, canceled or not possible without
+// a user (-60005, -60006, -60007), and no user interaction allowed (-1713).
+var promptDeclinedText = regexp.MustCompile(`\((-128|-60005|-60006|-60007|-1713)\)\s*$`)
+
+// promptDeclined is true only for the wrapper's own normal exit 1 with no
+// helper output. Any other ending stays uncertain (finishProvision).
+func promptDeclined(raw []byte, said string, waitErr error) bool {
+	var exited *exec.ExitError
+	return errors.As(waitErr, &exited) && exited.Exited() && exited.ExitCode() == 1 &&
+		len(raw) == 0 && promptDeclinedText.MatchString(said)
 }
 
 // finishProvision retains bounded transport evidence even when it cannot be
@@ -228,7 +323,12 @@ func (c *Controller) finishProvision(req provisionRequest, raw []byte, readErr, 
 		c.mu.Lock()
 		c.provisionSettled = true
 		c.mu.Unlock()
-		return errors.New("NFS administrator helper refused exact directory change")
+		err := errors.New("NFS administrator helper refused exact directory change")
+		if foreign := foreignFolder(req.Path, req.UID); foreign != nil {
+			foreign.Refused = true
+			return fmt.Errorf("%w (%w)", foreign, err)
+		}
+		return err
 	}
 	c.mu.Lock()
 	c.provisionReceipt = &reply
@@ -255,7 +355,7 @@ func parseProvisionReply(raw []byte, req provisionRequest) (provisionReceipt, bo
 	if reply.State != "created" && reply.State != "migrated" {
 		return reply, false, errors.New("NFS administrator helper outcome uncertain")
 	}
-	if reply.State != map[string]string{"create": "created", "migrate": "migrated"}[req.Mode] || reply.NoEffects || reply.AfterUID != req.UID || reply.AfterGID != req.GID || reply.AfterMode&07777 != 0700 || reply.LeafDev == 0 || reply.LeafIno == 0 || reply.ParentDev != req.ExpectedParentDev || reply.ParentIno != req.ExpectedParentIno || req.Mode == "migrate" && (reply.LeafDev != req.ExpectedLeafDev || reply.LeafIno != req.ExpectedLeafIno) {
+	if reply.State != map[string]string{"create": "created", "migrate": "migrated"}[req.Mode] || reply.NoEffects || reply.AfterUID != req.UID || reply.AfterGID != req.GID || reply.AfterMode&07777 != closedFolder || reply.LeafDev == 0 || reply.LeafIno == 0 || reply.ParentDev != req.ExpectedParentDev || reply.ParentIno != req.ExpectedParentIno || req.Mode == "migrate" && (reply.LeafDev != req.ExpectedLeafDev || reply.LeafIno != req.ExpectedLeafIno) {
 		return reply, false, errors.New("NFS administrator helper receipt invalid")
 	}
 	return reply, false, nil

@@ -44,6 +44,7 @@ type JuiceMountHandler struct {
 	store          *metadata.Store
 	fusePath       string                 // path to hidden JuiceFS FUSE mount
 	mountPoint     atomic.Pointer[string] // user-facing NFS mount; published with pinStore
+	onUnmounted    atomic.Pointer[func()] // a client said that it unmounted the volume
 	cacheReader    atomic.Pointer[cache.Reader]
 	cacheBinding   atomic.Pointer[cacheBinding]
 	demandMu       sync.Mutex // handler-wide, including a replaced cache binding
@@ -2437,13 +2438,29 @@ func (h *JuiceMountHandler) evictStalePrefetched(ttl time.Duration) {
 // spool, and the spool's index/db are still needed during the drainer
 // drain-window. Old fdPool and verifierStop sweep after that.
 func (h *JuiceMountHandler) StopHandler() bool {
-	return h.stopHandlerWithDeadline(stopHandlerDeadline)
+	return h.StopHandlerWithin(stopHandlerDeadline)
 }
 
-// stopHandlerDeadline bounds each StopHandler join stage.
+// StopHandlerWithin gives all its stages together the time limit. False: something
+// still uses the handler, and a later call goes on from there.
+func (h *JuiceMountHandler) StopHandlerWithin(limit time.Duration) bool {
+	return h.stopHandlerWithDeadline(limit)
+}
+
 const stopHandlerDeadline = 30 * time.Second
 
-func (h *JuiceMountHandler) stopHandlerWithDeadline(deadline time.Duration) bool {
+// stopStageLeast: a stage that has nothing to wait for passes also when the
+// stages before it used up the time.
+const stopStageLeast = 50 * time.Millisecond
+
+// spoolFinalizeLeast: the last stage only closes files on this Mac, and an
+// interrupted one is not repeated. A save it did not get to is held at the next
+// start, so its time does not depend on the stages before it.
+const spoolFinalizeLeast = 10 * time.Second
+
+func (h *JuiceMountHandler) stopHandlerWithDeadline(limit time.Duration) bool {
+	end := time.Now().Add(limit)
+	left := func() time.Duration { return max(time.Until(end), stopStageLeast) }
 	h.stopMu.Lock()
 	defer h.stopMu.Unlock()
 	if h.stopDone {
@@ -2456,42 +2473,42 @@ func (h *JuiceMountHandler) stopHandlerWithDeadline(deadline time.Duration) bool
 	refreshDone := h.beginDirRefreshStop()
 	h.continuations.beginStop()
 	h.writeTurns.beginStop()
-	if !h.namespace.stop(deadline) {
+	if !h.namespace.stop(left()) {
 		return false
 	}
-	if !h.continuations.stop(deadline) || !h.writeTurns.stop(deadline) {
+	if !h.continuations.stop(left()) || !h.writeTurns.stop(left()) {
 		return false
 	}
 	select {
 	case <-h.laterDates.ended():
-	case <-time.After(deadline):
+	case <-time.After(left()):
 		return false
 	}
 	select {
 	case <-previewDone:
-	case <-time.After(deadline):
+	case <-time.After(left()):
 		// Retain spool, FD pool, session, and store while source/proof owns them.
 		return false
 	}
 	select {
 	case <-metadataDone:
-	case <-time.After(deadline):
+	case <-time.After(left()):
 		// The original descriptor/Reader call still owns handler dependencies.
 		return false
 	}
 	select {
 	case <-cacheDone:
-	case <-time.After(deadline):
+	case <-time.After(left()):
 		return false
 	}
 	select {
 	case <-demandDone:
-	case <-time.After(deadline):
+	case <-time.After(left()):
 		return false
 	}
 	select {
 	case <-refreshDone:
-	case <-time.After(deadline):
+	case <-time.After(left()):
 		// A refresh can still be publishing to the mirror. Keep every backing
 		// resource alive and retain closed admission until a later retry.
 		return false
@@ -2518,17 +2535,17 @@ func (h *JuiceMountHandler) stopHandlerWithDeadline(deadline time.Duration) bool
 			h.spoolSweeperStop = nil
 			h.spoolSweeperDone = nil
 			h.spoolLifecycleMu.Unlock()
-		case <-time.After(deadline):
+		case <-time.After(left()):
 			return false
 		}
 	}
 	if drainer != nil {
-		if !drainer.Stop(deadline) {
+		if !drainer.Stop(left()) {
 			return false
 		}
 	}
 	if spool != nil {
-		if !h.stopSpoolFinalization(spool, deadline) {
+		if !h.stopSpoolFinalization(spool, max(left(), spoolFinalizeLeast)) {
 			return false
 		}
 		spool.Stop()
@@ -2560,6 +2577,16 @@ func (h *JuiceMountHandler) Mount(ctx context.Context, conn net.Conn, req nfslib
 		return nfslib.MountStatusErrAcces, nil, nil
 	}
 	return nfslib.MountStatusOk, &juiceFS{handler: h}, []nfslib.AuthFlavor{nfslib.AuthFlavorNull}
+}
+
+// SetOnUnmounted names who hears that a client has unmounted the volume.
+func (h *JuiceMountHandler) SetOnUnmounted(fn func()) { h.onUnmounted.Store(&fn) }
+
+// Unmounted handles the NFS UMNT RPC (nfslib.UnmountNoter).
+func (h *JuiceMountHandler) Unmounted(net.Conn) {
+	if fn := h.onUnmounted.Load(); fn != nil && *fn != nil {
+		(*fn)()
+	}
 }
 
 // Change returns the change interface (for write ops).

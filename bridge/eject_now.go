@@ -27,6 +27,7 @@ import (
 	"github.com/lelanddutcher/juicemount/health"
 	"github.com/lelanddutcher/juicemount/internal/jmlog"
 	"github.com/lelanddutcher/juicemount/internal/nfscustody"
+	"github.com/lelanddutcher/juicemount/internal/serve"
 	"github.com/lelanddutcher/juicemount/internal/unmountd/client"
 )
 
@@ -353,6 +354,7 @@ func handleEjectNowHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	if err == nil {
 		jmlog.Info("eject-now: ordinary helper retire finished", "op", op)
+		noteVolumeEjected()
 		writeEjectNow(w, http.StatusOK, ejectNowReply{OK: true, State: out.State, OpID: op})
 		return
 	}
@@ -397,6 +399,7 @@ func handleEjectNowHTTP(w http.ResponseWriter, r *http.Request) {
 	if !out.LeftCleanly() {
 		tellVolumeLeft(false)
 	}
+	noteVolumeEjected()
 	writeEjectNow(w, http.StatusOK, ejectNowReply{OK: true, State: out.State, OpID: op})
 }
 
@@ -437,6 +440,7 @@ func handleEjectNowWithdraw(w http.ResponseWriter, r *http.Request) {
 	case out.State == "RETIRED":
 		// Nothing left to withdraw: the job had already ejected the volume.
 		jmlog.Info("eject-now: withdraw found the volume already ejected", "op", op)
+		noteVolumeEjected()
 		writeEjectNow(w, http.StatusOK, ejectNowReply{OK: true, State: out.State, OpID: op})
 	default:
 		jmlog.Info("eject-now: ordinary helper retirement withdrawn", "op", op, "state", out.State)
@@ -461,6 +465,10 @@ func (nfsStaleRetirer) RetireStaleNFSMount(ctx context.Context, liveness string)
 	if c == nil || rc == nil {
 		return errors.New("no owned NFS controller with a helper receipt")
 	}
+	return retireOwnedNFS(ctx, c, rc, liveness)
+}
+
+func retireOwnedNFS(ctx context.Context, c nfsMountController, rc helperRetiringNFS, liveness string) error {
 	wait := 15 * time.Second
 	if deadline, ok := ctx.Deadline(); ok {
 		wait = time.Until(deadline) - 2*time.Second
@@ -501,7 +509,14 @@ func exactJuiceFSLiveness() (alive, proven bool) {
 	}
 	fm := globalFUSE
 	owner := globalOwner
+	direct := globalDirectEngine
 	globalMu.Unlock()
+	if direct != nil {
+		// A ready helper is alive. One that is not ready may be starting
+		// again: that never proves a death.
+		ready := serve.DirectHelperEvidence(direct)().Ready
+		return ready, ready
+	}
 	if fm != nil {
 		return fm.ExactChildLiveness()
 	}

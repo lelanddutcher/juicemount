@@ -394,6 +394,7 @@ swift build -c "$SWIFT_CONFIG" --product JuiceMount \
     -Xlinker "-lnfsd" \
     -Xlinker "-lresolv" \
     -Xlinker "-framework" -Xlinker "CoreFoundation" \
+    -Xlinker "-framework" -Xlinker "DiskArbitration" \
     -Xlinker "-framework" -Xlinker "Security" \
     -Xlinker "-framework" -Xlinker "IOKit" \
     -Xlinker "-framework" -Xlinker "AppKit" \
@@ -453,7 +454,8 @@ CGO_ENABLED=1 go build "${GO_BUILD_VCS_ARGS[@]}" -trimpath \
     -ldflags "$GO_BUILD_LDFLAGS" \
     -o "$APP_BIN_DIR/juicemount-service" ./bridge
 mkdir -p "$APP_DIR/Contents/Library/LaunchAgents"
-cp "$PROJECT_ROOT/scripts/com.juicemount.serving.plist" "$APP_DIR/Contents/Library/LaunchAgents/"
+cp "$PROJECT_ROOT/scripts/com.juicemount.serving.plist" "$PROJECT_ROOT/scripts/com.juicemount.serving-in-place.plist" \
+    "$APP_DIR/Contents/Library/LaunchAgents/"
 
 # Privileged unmount helper (H-3): a root LaunchDaemon registered by the app
 # with SMAppService.daemon(plistName: "com.juicemount.unmountd.plist"). That

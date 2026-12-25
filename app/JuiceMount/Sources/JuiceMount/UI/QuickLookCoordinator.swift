@@ -21,8 +21,19 @@ final class QuickLookCoordinator: NSObject, QLPreviewPanelDataSource, QLPreviewP
 
     /// Show the QuickLook panel for the given URLs. Must be called on the main thread.
     @MainActor
-    func show(urls: [URL]) {
+    func show(urls: [URL], on mountPoint: String) {
         guard !urls.isEmpty else { return }
+        asked += 1
+        let mine = asked
+        VolumePath.whenAnswering(mountPoint) { [self] in
+            if mine == asked { show(urls) } // else a later choice, or hidden since
+        }
+    }
+
+    @MainActor private var asked = 0
+
+    @MainActor
+    private func show(_ urls: [URL]) {
         self.urls = urls
 
         guard let panel = QLPreviewPanel.shared() else { return }
@@ -44,6 +55,7 @@ final class QuickLookCoordinator: NSObject, QLPreviewPanelDataSource, QLPreviewP
 
     @MainActor
     func hide() {
+        asked += 1
         guard isVisible else { return }
         QLPreviewPanel.shared().orderOut(nil)
     }

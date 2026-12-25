@@ -67,7 +67,7 @@ func (f *fakeServiceHelper) Reclaim(_ context.Context, op string) (health.Unmoun
 	}
 	l := &fakeBridgeLease{op: op}
 	f.leases = append(f.leases, l)
-	return l, client.ReclaimResult{Reclaimed: f.reclaimed}, nil
+	return l, client.ReclaimResult{Reclaimed: f.reclaimed, Outcome: f.reclaimOut}, nil
 }
 func (f *fakeServiceHelper) Cancel(_ context.Context, op string) (client.Outcome, error) {
 	return client.Outcome{OpID: op, State: "CANCELLED"}, nil
@@ -469,6 +469,8 @@ func TestOrphanNFSReclaimedAndRetiredOnlyWithProof(t *testing.T) {
 		{"reclaimed then retired", &fakeServiceHelper{reclaimed: true}, true},
 		{"helper sweep already retired", &fakeServiceHelper{reclaimErr: client.ErrNoReceipt}, true},
 		{"live owner still bound", &fakeServiceHelper{reclaimed: false}, false},
+		{"live owner still bound, registered", &fakeServiceHelper{reclaimed: false, reclaimOut: client.Outcome{State: "REGISTERED"}}, false},
+		{"helper sweep under way", &fakeServiceHelper{reclaimed: false, reclaimOut: client.Outcome{State: "IN_KERNEL"}}, true},
 		{"retire pending", &fakeServiceHelper{reclaimed: true, retireErr: client.ErrPending}, false},
 	}
 	for _, tc := range cases {

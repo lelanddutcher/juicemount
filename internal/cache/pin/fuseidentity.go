@@ -60,7 +60,11 @@ var (
 	fuseIdentityMu    sync.Mutex
 	fuseIdentityPathV string
 	fuseIdentityCache fuseIdentityResult
+	// fuseIdentityEnding is set while the mount is being taken away for good.
+	fuseIdentityEnding bool
 )
+
+const fuseIdentityEndingReason = "the volume is ending"
 
 // SetFUSEIdentityPath arms the gate for the given FUSE mountpoint. Called
 // once at boot by the owners of the mount (bridge core, jm5). Passing ""
@@ -69,7 +73,26 @@ func SetFUSEIdentityPath(path string) {
 	fuseIdentityMu.Lock()
 	fuseIdentityPathV = path
 	fuseIdentityCache = fuseIdentityResult{} // invalidate
+	fuseIdentityEnding = false
 	fuseIdentityMu.Unlock()
+}
+
+// EndFUSEIdentity closes the gate because a stop takes the mount, or the engine
+// helper, away now. The cached answer would still say OK for up to
+// fuseIdentityTTL, and the path is a plain folder of this Mac as soon as the
+// mount is gone. SetFUSEIdentityPath opens the gate again.
+func EndFUSEIdentity() {
+	fuseIdentityMu.Lock()
+	fuseIdentityEnding = true
+	fuseIdentityMu.Unlock()
+}
+
+// FUSEIdentityEnding reports whether EndFUSEIdentity closed the gate. A failure
+// in that time says nothing about the file.
+func FUSEIdentityEnding() bool {
+	fuseIdentityMu.Lock()
+	defer fuseIdentityMu.Unlock()
+	return fuseIdentityEnding
 }
 
 // ResetFUSEIdentityForTest disarms the gate and clears the cache. Test-only.
@@ -92,7 +115,11 @@ func FUSEIdentityState() (bool, string) {
 	fuseIdentityMu.Lock()
 	path := fuseIdentityPathV
 	cached := fuseIdentityCache
+	ending := fuseIdentityEnding
 	fuseIdentityMu.Unlock()
+	if ending {
+		return false, fuseIdentityEndingReason
+	}
 	if path == "" {
 		return true, "gate unconfigured"
 	}
@@ -211,7 +238,11 @@ func FUSEIdentityFresh() (bool, string) {
 	}
 	fuseIdentityMu.Lock()
 	path := fuseIdentityPathV
+	ending := fuseIdentityEnding
 	fuseIdentityMu.Unlock()
+	if ending {
+		return false, fuseIdentityEndingReason
+	}
 	if path == "" {
 		return true, "gate unconfigured"
 	}

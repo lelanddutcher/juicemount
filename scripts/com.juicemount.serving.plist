@@ -4,8 +4,12 @@
 <dict>
     <key>Label</key>
     <string>com.juicemount.serving</string>
-    <key>BundleProgram</key>
-    <string>Contents/MacOS/juicemount-service</string>
+    <!-- Absolute, not BundleProgram: on a new Mac macOS can store the app's
+         registration without its app, and then it cannot find a relative
+         program (exit 78). A copy of the app in another folder registers
+         com.juicemount.serving-in-place.plist (ServingAgentPlist). -->
+    <key>Program</key>
+    <string>/Applications/JuiceMount.app/Contents/MacOS/juicemount-service</string>
     <key>ProgramArguments</key>
     <array>
         <string>juicemount-service</string>

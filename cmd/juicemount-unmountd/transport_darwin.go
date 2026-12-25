@@ -10,6 +10,7 @@ import (
 
 func init() {
 	serveTransport = unmountd.ServeXPC
+	systemLog = unmountd.SystemLog{}
 	checkPeer = func(role, path string) error {
 		service, status := unmountd.PeerRequirements()
 		switch role {

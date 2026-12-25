@@ -23,6 +23,7 @@ struct MenuPopoverView: View {
     @State private var diskFreeGB: Double = 0
     @State private var diskImportantGB: Double = 0
     @State private var diskTotalGB: Double = 0
+    @State private var diskSpaceInFlight = false
     @State private var reclaimBusy = false
     @State private var cacheClearBusy = false
     // Pin-progress rate readout (QA-1 perception fix). Tracks
@@ -80,11 +81,25 @@ struct MenuPopoverView: View {
     @State private var helperFetchInFlight = false
     @State private var helperSetUpInFlight = false
 
+    /// The tick comes every two seconds, whether the service answers or not.
+    private static let healthQuery = OneAtATime()
+    private static let leaseQuery = OneAtATime()
+
+    @State private var heightLimit = Self.roomForMenu()
+
+    /// The height of the screen with the menu bar that was clicked, less the edge and
+    /// the arrow of the popover.
+    private static func roomForMenu() -> CGFloat {
+        let screen = NSScreen.screens.first { $0.frame.contains(NSEvent.mouseLocation) } ?? NSScreen.main
+        return (screen?.visibleFrame.height ?? 768) - 24
+    }
+
     var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
+        MenuColumn(limit: heightLimit - 16) { // 16: the padding below
             warmupCard
             header
             Divider()
+        } lists: {
             volumeSection
             activitySection
             Divider()
@@ -103,6 +118,7 @@ struct MenuPopoverView: View {
                 Divider()
                 pendingUploadsSection
             }
+        } buttons: {
             Divider()
             actionsSection
         }
@@ -110,6 +126,7 @@ struct MenuPopoverView: View {
         .padding(.vertical, 8)
         .background(.ultraThinMaterial)
         .onAppear {
+            heightLimit = Self.roomForMenu()
             refreshCacheStatus()
             refreshDiskSpace()
             cacheTimer = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: true) { _ in
@@ -228,10 +245,10 @@ struct MenuPopoverView: View {
     /// the list so a stale "being edited" line never outlives the core.
     private func refreshProjectLeases() {
         let metricsAddr = server.preferences.metricsAddr
-        DispatchQueue.global(qos: .utility).async {
+        Self.leaseQuery.run {
             var items: [ProjectLeaseItem] = []
             if let url = URL(string: "http://\(metricsAddr)/project-leases"),
-               let data = try? Data(contentsOf: url),
+               let data = ControlFetch.data(url),
                let body = try? JSONDecoder().decode(ProjectLeaseStatusBody.self, from: data),
                body.enabled, body.supported {
                 items = (body.projects ?? []).filter { $0.state != "idle" }
@@ -389,10 +406,10 @@ struct MenuPopoverView: View {
         // BEFORE hopping to the global queue (preferences is MainActor-
         // isolated state).
         let metricsAddr = server.preferences.metricsAddr
-        DispatchQueue.global(qos: .utility).async {
+        Self.healthQuery.run {
             // /health — 4 components
             if let url = URL(string: "http://\(metricsAddr)/health"),
-               let data = try? Data(contentsOf: url),
+               let data = ControlFetch.data(url),
                let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                let comps = obj["components"] as? [String: String] {
                 let r = comps["redis"] ?? ""
@@ -409,7 +426,7 @@ struct MenuPopoverView: View {
             }
             // /metrics — bytes_read delta → MB/s
             if let url = URL(string: "http://\(metricsAddr)/metrics"),
-               let data = try? Data(contentsOf: url),
+               let data = ControlFetch.data(url),
                let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                let br = (obj["bytes_read"] as? Int64) ?? (obj["bytes_read"] as? Double).map({ Int64($0) }) {
                 let now = Date()
@@ -512,20 +529,30 @@ struct MenuPopoverView: View {
     /// (what the system would free for an important request, including
     /// purgeable Time Machine snapshots and system caches). The gap between
     /// these is what the "Reclaim" button can recover.
+    ///
+    /// Not on the main thread: a program of macOS answers this question, and the
+    /// menu opens only after it. That program can wait for a volume that hangs.
     private func refreshDiskSpace() {
-        let url = URL(fileURLWithPath: "/")
-        let keys: Set<URLResourceKey> = [
-            .volumeAvailableCapacityKey,
-            .volumeAvailableCapacityForImportantUsageKey,
-            .volumeTotalCapacityKey,
-        ]
-        guard let v = try? url.resourceValues(forKeys: keys) else { return }
-        let toGB: (Int?) -> Double = { ($0.map { Double($0) / 1e9 }) ?? 0 }
-        diskFreeGB = toGB(v.volumeAvailableCapacity)
-        diskTotalGB = toGB(v.volumeTotalCapacity)
-        diskImportantGB = (v.volumeAvailableCapacityForImportantUsage.map {
-            Double($0) / 1e9
-        }) ?? diskFreeGB
+        guard !diskSpaceInFlight else { return }
+        diskSpaceInFlight = true
+        DispatchQueue.global(qos: .utility).async {
+            let keys: Set<URLResourceKey> = [
+                .volumeAvailableCapacityKey,
+                .volumeAvailableCapacityForImportantUsageKey,
+                .volumeTotalCapacityKey,
+            ]
+            let v = try? URL(fileURLWithPath: "/", isDirectory: true).resourceValues(forKeys: keys)
+            DispatchQueue.main.async {
+                diskSpaceInFlight = false
+                guard let v else { return }
+                let toGB: (Int?) -> Double = { ($0.map { Double($0) / 1e9 }) ?? 0 }
+                diskFreeGB = toGB(v.volumeAvailableCapacity)
+                diskTotalGB = toGB(v.volumeTotalCapacity)
+                diskImportantGB = (v.volumeAvailableCapacityForImportantUsage.map {
+                    Double($0) / 1e9
+                }) ?? diskFreeGB
+            }
+        }
     }
 
     /// "Cache disk: 38 GB free · 283 GB reclaimable" with a Reclaim button.
@@ -854,7 +881,7 @@ struct MenuPopoverView: View {
                     alert.addButton(withTitle: "Reveal in Finder")
                     alert.addButton(withTitle: "OK")
                     if alert.runModal() == .alertFirstButtonReturn {
-                        NSWorkspace.shared.activateFileViewerSelecting([destination])
+                        VolumePath.reveal([destination])
                     }
                 }
             } catch {
@@ -1025,7 +1052,7 @@ struct MenuPopoverView: View {
                                 Image(systemName: entryIcon(e))
                                     .foregroundStyle(entryColor(e))
                                     .font(.caption2)
-                                Text(URL(fileURLWithPath: e.path).lastPathComponent)
+                                Text(VolumePath.name(e.path))
                                     .font(.caption2)
                                     .lineLimit(1)
                                     .truncationMode(.middle)
@@ -1392,11 +1419,20 @@ struct MenuPopoverView: View {
     /// .app, .bundle etc. behave like directories (some video assets
     /// arrive as packages from FCP / DaVinci).
     private func pickFolderToPin() {
+        let mountPoint = server.preferences.mountPoint
+        VolumePath.whenAnswering(mountPoint) {
+            pickFolderToPin(from: VolumePath.url(mountPoint, isDirectory: true))
+        } otherwise: {
+            pickFolderToPin(from: URL(fileURLWithPath: "/Volumes", isDirectory: true))
+        }
+    }
+
+    private func pickFolderToPin(from folder: URL) {
         let panel = NSOpenPanel()
         panel.canChooseFiles = false
         panel.canChooseDirectories = true
         panel.allowsMultipleSelection = true
-        panel.directoryURL = URL(fileURLWithPath: server.preferences.mountPoint)
+        panel.directoryURL = folder
         panel.message = "Select folder(s) to pre-cache for offline use."
         panel.prompt = "Pin"
         // treatsFilePackagesAsDirectories lets us descend into video-
@@ -1468,7 +1504,7 @@ struct MenuPopoverView: View {
             HStack(spacing: 8) {
                 healthDot(label: "R", reason: healthRedis, full: "Redis")
                 healthDot(label: "M", reason: healthMinIO, full: "MinIO")
-                healthDot(label: "F", reason: healthFUSE, full: "FUSE")
+                healthDot(label: server.preferences.needsMacFUSE ? "F" : "E", reason: healthFUSE, full: server.preferences.engineName)
                 healthDot(label: "N", reason: healthNFS, full: "NFS")
                 Spacer()
                 if readRateMBps >= 0.1 {
@@ -1621,7 +1657,7 @@ struct MenuPopoverView: View {
             Image(systemName: "arrow.down.circle.fill")
                 .foregroundStyle(.blue)
                 .frame(width: 12)
-            Text(URL(fileURLWithPath: cacheStatus.live.CurrentFile).lastPathComponent)
+            Text(VolumePath.name(cacheStatus.live.CurrentFile))
                 .font(.caption2.monospaced())
                 .lineLimit(1)
                 .truncationMode(.middle)
@@ -1643,7 +1679,7 @@ struct MenuPopoverView: View {
                     ProgressView()
                         .controlSize(.mini)
                         .frame(width: 12)
-                    Text(URL(fileURLWithPath: s.root).lastPathComponent)
+                    Text(VolumePath.name(s.root))
                         .font(.caption2.monospaced())
                         .lineLimit(1)
                     Spacer()
@@ -1664,7 +1700,7 @@ struct MenuPopoverView: View {
                     Image(systemName: "pin.fill")
                         .foregroundStyle(.orange)
                         .font(.caption2)
-                    Text(URL(fileURLWithPath: root.Root).lastPathComponent)
+                    Text(VolumePath.name(root.Root))
                         .font(.caption2.monospaced())
                         .lineLimit(1)
                     Spacer()
@@ -1685,7 +1721,7 @@ struct MenuPopoverView: View {
                     // tab-navigators can reach this control (vs .plain
                     // which suppresses the focus ring entirely).
                     .buttonStyle(.borderless)
-                    .help("Un-pin \(URL(fileURLWithPath: root.Root).lastPathComponent)")
+                    .help("Un-pin \(VolumePath.name(root.Root))")
                 }
             }
             if cacheStatus.roots.count > 3 {
@@ -1848,30 +1884,33 @@ struct MenuPopoverView: View {
     }
 
     /// LB-2 remedy row (review P1-A: the plumbing existed with no UI). Shown
-    /// only when the server runs but /Volumes/<name> is gone — the exact
-    /// state where every other indicator used to read "Connected".
+    /// while the service runs without /Volumes/<name>, in every state: after a
+    /// cancelled password window this is the only way on.
     @ViewBuilder
     private var mountRemedyRow: some View {
-        if !server.volumeMounted, isRunningLikeForMountRemedy {
-            HStack(spacing: 6) {
+        if let text = server.mountRowText {
+            HStack(alignment: .firstTextBaseline, spacing: 6) {
                 Image(systemName: "exclamationmark.triangle.fill")
                     .font(.caption)
                     .foregroundStyle(Self.glanceAmber)
-                Text("Volume not mounted — Finder can't see your files")
+                Text(text)
                     .font(.caption)
                     .foregroundStyle(Self.glanceAmber)
+                    .fixedSize(horizontal: false, vertical: true)
                 Spacer()
-                Button {
-                    server.mountNow()
-                } label: {
-                    if server.mountNowInFlight {
-                        ProgressView().controlSize(.small)
-                    } else {
-                        Text("Mount Now").font(.caption)
+                if MountRowDecision.offersMountNow(server.mountProblem, volumeMounted: server.volumeMounted) {
+                    Button {
+                        server.mountNow()
+                    } label: {
+                        if server.mountNowInFlight {
+                            ProgressView().controlSize(.small)
+                        } else {
+                            Text("Mount Now").font(.caption)
+                        }
                     }
+                    .disabled(server.mountNowInFlight)
+                    .help("Re-mounts the volume. macOS may ask for your administrator password to create the mount folder.")
                 }
-                .disabled(server.mountNowInFlight)
-                .help("Re-mounts the volume. macOS may ask for your administrator password to create the mount folder.")
             }
         }
     }
@@ -2065,8 +2104,8 @@ struct MenuPopoverView: View {
             // Running-but-unmounted is its own honest message (review B-gap:
             // this used to fall through to .running's "Connected" — amber dot
             // with a green word). The Mount Now remedy row sits right below.
-            if !server.volumeMounted, isRunningLikeForMountRemedy {
-                return "Volume not mounted"
+            if let trouble = server.volumeTrouble, isRunningLikeForMountRemedy {
+                return trouble
             }
             // Keep the reason visible ("Degraded — Redis unreachable …",
             // "Starting…").
@@ -2173,7 +2212,8 @@ struct MenuPopoverView: View {
             VStack(alignment: .leading, spacing: 4) {
                 healthRow(label: "Redis", healthy: server.stats.healthRedis)
                 healthRow(label: "MinIO", healthy: server.stats.healthMinIO)
-                healthRow(label: "FUSE",  healthy: server.stats.healthFUSE)
+                healthRow(label: server.preferences.engineName, healthy: server.stats.healthFUSE)
+                healthRow(label: "Volume", healthy: server.volumeDetail.ok, word: server.volumeDetail.word)
                 if let row = helperReadiness.map(UnmountHelperDecision.row(for:)), row.visible {
                     healthRow(label: row.title, healthy: row.tone == .ok)
                 }
@@ -2206,10 +2246,10 @@ struct MenuPopoverView: View {
     }
 
     private var allComponentsHealthy: Bool {
-        server.stats.healthRedis && server.stats.healthMinIO && server.stats.healthFUSE
+        server.stats.healthRedis && server.stats.healthMinIO && server.stats.healthFUSE && server.volumeDetail.ok
     }
 
-    private func healthRow(label: String, healthy: Bool) -> some View {
+    private func healthRow(label: String, healthy: Bool, word: String? = nil) -> some View {
         HStack {
             Image(systemName: healthy ? "checkmark.circle.fill" : "xmark.circle.fill")
                 .foregroundStyle(healthy ? .green : .red)
@@ -2217,7 +2257,7 @@ struct MenuPopoverView: View {
             Text(label)
                 .font(.caption)
             Spacer()
-            Text(healthy ? "OK" : "down")
+            Text(word ?? (healthy ? "OK" : "down"))
                 .font(.caption.monospaced())
                 .foregroundStyle(healthy ? Color.gray : Color.red)
         }
@@ -2247,8 +2287,7 @@ struct MenuPopoverView: View {
                 systemImage: "folder",
                 disabled: !isRunningLike,
                 action: {
-                    let url = URL(fileURLWithPath: server.preferences.mountPoint)
-                    NSWorkspace.shared.open(url)
+                    VolumePath.open(VolumePath.url(server.preferences.mountPoint, isDirectory: true))
                 }
             )
 
@@ -2339,6 +2378,13 @@ struct MenuPopoverView: View {
 
     @ViewBuilder
     private var primaryActionButton: some View {
+        ForEach([server.handOverStatus, server.stopRefusal].compactMap { $0 }, id: \.self) { text in
+            Text(text)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+                .padding(.horizontal, 8)
+        }
         switch server.state {
         case .idle:
             ActionButton(
@@ -2350,24 +2396,29 @@ struct MenuPopoverView: View {
                 action: { server.start() }
             )
         case .error, .disconnected:
-            // QA-11 fix (Loop C.3, 2026-05-17): in .error/.disconnected,
-            // ServerController.start() silently returns (guard case .idle).
-            // Previously the popover offered a Start button anyway → user
-            // clicked, nothing happened, no visible recovery path. Now we
-            // disable Start, surface the reason, and offer Stop everything
-            // as the explicit recovery action below.
+            // Never a dead end: Start works from here too, and the text names
+            // the button that helps (StoppedDecision).
             ActionButton(
-                title: "Start JuiceMount",
+                title: server.lifecycleOperationInFlight ? "Finishing stop…" : "Start JuiceMount",
                 systemImage: "play.fill",
                 tint: .accentColor,
-                disabled: true,
-                action: {}
+                disabled: server.linkTestInFlight || server.lifecycleOperationInFlight,
+                action: { server.start() }
             )
-            Text("Server is \(server.state == .disconnected ? "disconnected" : "in error") — use \"Stop everything\" to fully reset, then Start.")
+            Text(server.stoppedHelp)
                 .font(.caption)
                 .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
                 .padding(.horizontal, 8)
                 .padding(.bottom, 4)
+            if server.offersLoginItems {
+                ActionButton(
+                    title: "Open Login Items…",
+                    systemImage: "switch.2",
+                    tint: .accentColor,
+                    action: { SystemSettingsLinks.openLoginItems() }
+                )
+            }
             ActionButton(
                 title: "Stop everything",
                 systemImage: "stop.fill",
@@ -2384,7 +2435,7 @@ struct MenuPopoverView: View {
                 }
                 Button("Cancel", role: .cancel) {}
             } message: {
-                Text("Tears down FUSE and any partial state so the next Start can begin from a clean slate." + stopEverythingSpoolWarning)
+                Text("Disconnects the volume and ends its engine, so the next Start begins from a clean slate." + stopEverythingSpoolWarning)
             }
         case .starting:
             ActionButton(
@@ -2424,7 +2475,7 @@ struct MenuPopoverView: View {
                 }
                 Button("Cancel", role: .cancel) {}
             } message: {
-                Text("Unmounts the volume and kills the JuiceFS daemon. Next Start may prompt for your password to re-mount. Use \"Stop mount and finish sync\" if you'll restart soon." + stopEverythingSpoolWarning)
+                Text("Unmounts the volume and kills the JuiceFS daemon. The next Start asks for your password only if the volume has a new name. Use \"Stop mount and finish sync\" if you'll restart soon." + stopEverythingSpoolWarning)
             }
         }
     }

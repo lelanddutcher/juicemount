@@ -594,3 +594,32 @@ func TestPredicateTruthTable(t *testing.T) {
 		t.Errorf("case-folded descendant not reported: %+v", v)
 	}
 }
+
+// macOS leaves a mount out of its list while the unmount runs, and an NFS unmount
+// still needs its server then. "Retired" ends that server, so it must wait for the
+// end of the call. A macFUSE mount keeps the old rule.
+func TestAnUnmountThatHasNotReturnedIsNotRetired(t *testing.T) {
+	k := newFake(rootEntry(), ourEntry())
+	release := make(chan struct{})
+	k.block = release
+	svc, _ := newTestService(t, k, nil)
+	mustRegister(t, svc, nfsRegister("op1"))
+	go func() {
+		for len(k.recorded()) == 0 {
+			time.Sleep(time.Millisecond)
+		}
+		k.setEntries(rootEntry())
+	}()
+	out, err := retire(t, svc, "op1", RetireRequest{Liveness: LivenessAlive}, 600*time.Millisecond)
+	if !errors.Is(err, context.DeadlineExceeded) || out.State != StateInKernel {
+		t.Fatalf("the call is in the kernel, and the answer is %+v, %v", out, err)
+	}
+	close(release)
+	out, err = retire(t, svc, "op1", RetireRequest{Liveness: LivenessAlive}, 2*time.Second)
+	if err != nil || out.State != StateRetired {
+		t.Fatalf("after the call: %+v, %v", out, err)
+	}
+	if got := flagsOf(k.recorded()); got != "N" {
+		t.Fatalf("calls %q", got)
+	}
+}

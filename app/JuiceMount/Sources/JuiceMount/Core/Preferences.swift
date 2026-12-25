@@ -310,6 +310,8 @@ public final class Preferences {
     /// the app neither looks for macFUSE nor asks for it. Case is ignored, as
     /// the service does.
     public var needsMacFUSE: Bool { engineLevel?.lowercased() != "direct" }
+    /// What reads the storage, as the health lists name it.
+    var engineName: String { needsMacFUSE ? "FUSE" : "Engine" }
 
     // JuiceMount Link (Tier-2): remote access pairing.
     // Stored in UserDefaults directly (not save()) — these are set once

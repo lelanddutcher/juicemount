@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/lelanddutcher/juicemount/internal/mountbroker"
 	"github.com/lelanddutcher/juicemount/internal/mounttable"
@@ -22,6 +23,7 @@ func TestRecoveryWorkerReplacesAbandonedOwner(t *testing.T) {
 	t.Cleanup(func() {
 		observePriorServingNFS, inspectRecoveryOwner, startRecoveryEngine, selectedOwnerAbandoned = oldObserve, oldInspect, oldStart, oldAbandoned
 	})
+	recoveryPacing(t, 0, time.Millisecond)
 	observePriorServingNFS = func(context.Context, servingDesiredRecord) (bool, error) { return true, nil }
 	inspectRecoveryOwner = func(ServerConfig) (volumeOwnerIntent, error) {
 		return volumeOwnerIntent{}, errors.New("selected original owner unavailable; no replacement launch")
@@ -41,7 +43,13 @@ func TestRecoveryWorkerReplacesAbandonedOwner(t *testing.T) {
 			}
 			return nil
 		}
-		resumeConfirmedServingOnce(context.Background())
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		if !abandoned { // the service goes on looking until it ends
+			cancel()
+			ctx, cancel = context.WithTimeout(context.Background(), 50*time.Millisecond)
+		}
+		resumeConfirmedServingOnce(ctx)
+		cancel()
 		if !abandoned {
 			if starts != 0 || recoveryStatus() != "held-original-owner-unavailable" {
 				t.Fatalf("live-but-silent owner was replaced: starts=%d status=%s", starts, recoveryStatus())

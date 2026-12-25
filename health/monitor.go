@@ -4,6 +4,7 @@ package health
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -25,6 +26,7 @@ type Config struct {
 	RedisURL      string         // e.g. "127.0.0.1:6379"
 	RedisOptions  *redis.Options // full saved URL options; RedisURL stays address-only for diagnostics
 	MinIOURL      string         // e.g. "http://127.0.0.1:9000"
+	StoreOverride string         // JuiceFS's --bucket; "": the volume's own settings name the store
 	FUSEPath      string         // e.g. ~/.juicemount/fuse-internal
 	NFSMountPoint string         // e.g. /mnt/juice
 }
@@ -38,6 +40,8 @@ type ComponentStatus struct {
 	// mount or an absent one. Keep reporting unhealthy, but do not recover
 	// from this uncertainty. Unexported to preserve the public status shape.
 	nfsObserverUnavailable bool
+	nfsWentSilent          bool          // not mounted, and it had not answered this look
+	began                  time.Duration // awakeSoFar when an NFS look began
 }
 
 // NFSRecoveryState is the typed outcome of stale-NFS recovery. It is
@@ -54,12 +58,18 @@ const (
 	// unmounts by pathname, so it keeps serving and waits. The user remedy
 	// until the helper ships is to quit JuiceMount and restart the Mac.
 	NFSRecoveryHelperRequired NFSRecoveryState = "stale_mount_helper_required"
+	// NFSRecoveryGivenUp: macOS has given the mount up for good, and JuiceMount
+	// replaces it (dead_mount.go).
+	NFSRecoveryGivenUp NFSRecoveryState = "given_up_by_macos"
 )
 
 // NFSStaleHelperRequiredMessage is the NFS component message while
 // NFSRecoveryHelperRequired holds. It reaches the app through /health.
 // It must not contain "not mounted": the app reads that phrase as absence.
 const NFSStaleHelperRequiredMessage = "stale mount: recovery requires the JuiceMount unmount helper"
+
+// NFSGivenUpMessage is the same for NFSRecoveryGivenUp.
+const NFSGivenUpMessage = "stale mount: macOS has given the volume up; JuiceMount mounts it again"
 
 // StaleMountRetirer is the seam for the privileged JuiceMount unmount
 // helper (H-3 design §2, lanes L1/L4), implemented in the bridge.
@@ -180,7 +190,8 @@ type HealthMonitor struct {
 	cfg           Config
 	rdb           *redis.Client
 	http          *http.Client
-	netWatcher    *NetWatcher // optional: for grace period awareness
+	store         atomic.Value // string: the address of the store (store_address.go)
+	netWatcher    *NetWatcher  // optional: for grace period awareness
 	statsProvider func() MemoryStats
 	mu            sync.RWMutex
 	status        HealthStatus
@@ -213,6 +224,13 @@ type HealthMonitor struct {
 	absentRemountFn func() error
 	nfsServerAddr   string
 	absentTicks     int
+
+	// Whether somebody ejected the volume (eject.go). Guarded by mu.
+	ejection NFSEjection
+	presence nfsPresence
+	lookedAt time.Duration // awakeSoFar at the last NFS look or mount; guarded by mu
+	wake     wakeWatch
+	dead     deadWatch // dead_mount.go
 
 	// #106: per-component "local-network-permission suspected" latches, so
 	// the guidance WARN fires once per suspicion streak instead of every
@@ -369,8 +387,11 @@ func (m *HealthMonitor) Start() {
 	// Run an initial check immediately.
 	m.runChecks(ctx)
 
+	var watch sync.WaitGroup
+	watch.Go(func() { m.watchForUnmount(ctx) })
 	go func() {
 		defer close(m.done)
+		defer watch.Wait()
 		ticker := time.NewTicker(10 * time.Second)
 		defer ticker.Stop()
 		for {
@@ -473,6 +494,24 @@ func (m *HealthMonitor) EnableNFSAbsentRemount(fn func() error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.absentRemountFn = fn
+}
+
+// PauseNFSRemounts switches both remounts off for a deliberate unmount. The
+// returned function switches them on again, for a stop that macOS refused. It is
+// nil when both were off already.
+func (m *HealthMonitor) PauseNFSRemounts() (resume func()) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	remount, absent := m.remountFn, m.absentRemountFn
+	if remount == nil && absent == nil {
+		return nil
+	}
+	m.remountFn, m.absentRemountFn = nil, nil
+	return func() {
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		m.remountFn, m.absentRemountFn = remount, absent
+	}
 }
 
 // SetNFSServerAddr tells the monitor where the app's own NFS listener
@@ -584,7 +623,9 @@ func (m *HealthMonitor) runChecks(ctx context.Context) {
 	// up), the legacy handler is fed "healthy" so the two paths can never
 	// double-act on the same condition — no more per-tick "deferring to the
 	// fuse watchdog" spam, no 180s hard remount racing this path.
-	m.routeNFSRecovery(nfsStatus, rawFUSEHealthy)
+	if m.routeNFSRecovery(nfsStatus, rawFUSEHealthy) {
+		nfsStatus = m.checkNFS()
+	}
 	m.mu.RLock()
 	nfsRecovery := m.nfsRecovery
 	m.mu.RUnlock()
@@ -650,10 +691,19 @@ func (m *HealthMonitor) runChecks(ctx context.Context) {
 // Route one probe verdict through both recovery paths. An unreadable mount
 // table is still an unhealthy observation, but cannot authorize an unmount or
 // contribute to a stale-mount streak. The legacy bool handler stays unchanged.
-func (m *HealthMonitor) routeNFSRecovery(st ComponentStatus, rawFUSEHealthy bool) {
+// It reports whether the volume was replaced, so that st is out of date.
+func (m *HealthMonitor) routeNFSRecovery(st ComponentStatus, rawFUSEHealthy bool) (replaced bool) {
+	m.noteNFSLook(st)
 	claimed := m.handleNFSAbsentRecovery(st, rawFUSEHealthy)
+	if dead, back := m.handleDeadNFS(st); dead {
+		m.mu.Lock()
+		m.nfsStaleStreak = 0
+		m.mu.Unlock()
+		return back
+	}
 	m.handleNFSAutoRemount(st.Healthy || claimed || st.nfsObserverUnavailable,
 		st.Message == nfsMsgNotMounted)
+	return false
 }
 
 // overlayNFSRecovery makes the typed stale-recovery state user-visible: while
@@ -662,8 +712,14 @@ func (m *HealthMonitor) routeNFSRecovery(st ComponentStatus, rawFUSEHealthy bool
 // is never rewritten, and neither is a verified-absent one: the app decides
 // mounted-vs-absent by looking for "not mounted" in this message.
 func overlayNFSRecovery(st ComponentStatus, state NFSRecoveryState) ComponentStatus {
-	if !st.Healthy && st.Message != nfsMsgNotMounted && state == NFSRecoveryHelperRequired {
+	if st.Healthy || st.Message == nfsMsgNotMounted {
+		return st
+	}
+	switch state {
+	case NFSRecoveryHelperRequired:
 		st.Message = NFSStaleHelperRequiredMessage
+	case NFSRecoveryGivenUp:
+		st.Message = NFSGivenUpMessage
 	}
 	return st
 }
@@ -791,6 +847,9 @@ func (m *HealthMonitor) handleNFSAutoRemount(healthy, absent bool) {
 				"mount_point", mountPoint, "error", err.Error())
 			return
 		}
+		m.mu.Lock()
+		m.presence.ownDetach = true // until the next mount
+		m.mu.Unlock()
 	}
 
 	jmlog.Warn("nfs mount stale, attempting auto-remount",
@@ -830,6 +889,9 @@ func (m *HealthMonitor) handleNFSAbsentRecovery(st ComponentStatus, rawFUSEHealt
 	m.mu.Unlock()
 	if fn == nil || mountPoint == "" {
 		return false
+	}
+	if m.nfsStaysEjected(st) {
+		return true // claimed: the legacy handler must not mount it either
 	}
 	if threshold <= 0 {
 		threshold = absentRemountTicksFromEnv()
@@ -1002,7 +1064,24 @@ func (m *HealthMonitor) checkRedis(ctx context.Context) ComponentStatus {
 			ComponentStatus{Healthy: false, LastCheck: now, Message: fmt.Sprintf("ping failed: %v", err)})
 	}
 	m.clearLocalNetSuspect("redis")
+	m.learnStore(ctx)
 	return ComponentStatus{Healthy: true, LastCheck: now, Message: "ok"}
+}
+
+// ServerAway asks the metadata server and the object store now. True: at least
+// one of them did not answer within the limit, so nothing can be finished there.
+// An answer of any kind counts as an answer.
+func (m *HealthMonitor) ServerAway(limit time.Duration) bool {
+	ctx, cancel := context.WithTimeout(context.Background(), limit)
+	defer cancel()
+	silent := make(chan bool, 2)
+	go func() {
+		var reply redis.Error
+		err := m.rdb.Ping(ctx).Err()
+		silent <- err != nil && !errors.As(err, &reply)
+	}()
+	go func() { silent <- m.storeSilent(ctx) }()
+	return <-silent || <-silent
 }
 
 func (m *HealthMonitor) checkMinIO() ComponentStatus {
@@ -1093,7 +1172,11 @@ func (m *HealthMonitor) checkFUSEWith(deps healthMountDeps) ComponentStatus {
 		if evidence.Ready && evidence.ChildProven && evidence.ChildAlive {
 			return ComponentStatus{Healthy: true, LastCheck: now, Message: "ok"}
 		}
-		return ComponentStatus{Healthy: false, LastCheck: now, Message: "owned JuiceFS mount unproven or unavailable"}
+		problem := evidence.Problem
+		if problem == "" {
+			problem = "owned JuiceFS mount unproven or unavailable"
+		}
+		return ComponentStatus{Healthy: false, LastCheck: now, Message: problem}
 	}
 
 	// Check 1: a complete native snapshot proves exact macFUSE presence on
@@ -1163,11 +1246,13 @@ func (m *HealthMonitor) logWedgeDiagnostics(reason string) {
 	)
 }
 
-// checkNFS verifies both the mount-point stat and kernel mount-table entry.
+// checkNFS verifies the kernel mount-table entry, then the mount-point stat.
 // The combined probe is time-bounded; the last observed phase identifies
 // how far the worker progressed without changing the health decision.
 func (m *HealthMonitor) checkNFS() ComponentStatus {
+	began := awakeSoFar()
 	st, _ := m.checkNFSWithProbe(nfsProbeDeps{stat: os.Stat, mountTable: mountTableHas}, NFSStatTimeout)
+	st.began = began
 	return st
 }
 
@@ -1193,11 +1278,29 @@ func (m *HealthMonitor) checkNFSWithProbe(deps nfsProbeDeps, timeout time.Durati
 
 	done := make(chan ComponentStatus, 1)
 	var phase atomic.Uint32
+	phase.Store(nfsProbeMountTable)
 	go func() {
 		defer close(workerDone)
-		if _, err := deps.stat(m.cfg.NFSMountPoint); err != nil {
+		// The kernel's list first. A stat can hang for as long as an unmount runs,
+		// and macOS takes the mount out of its list when the unmount begins. A plain
+		// directory left behind after an unmount also stats fine (LB-2). On a
+		// table-read failure report stale rather than not-mounted so the UI doesn't
+		// offer a Mount Now that would fail against a busy mount point.
+		mounted, err := deps.mountTable(m.cfg.NFSMountPoint, timeout)
+		if err == nil && !mounted {
+			done <- ComponentStatus{Healthy: false, LastCheck: now, Message: nfsMsgNotMounted}
+			return
+		}
+		phase.Store(nfsProbeStat)
+		_, statErr := deps.stat(m.cfg.NFSMountPoint)
+		if err != nil && !os.IsNotExist(statErr) {
+			done <- ComponentStatus{Healthy: false, LastCheck: now, Message: fmt.Sprintf("stale: mount table unreadable: %v", err), nfsObserverUnavailable: true}
+			return
+		}
+		if err := statErr; err != nil {
 			if os.IsNotExist(err) {
-				// Mount-point directory gone — nothing is mounted there.
+				// Mount-point directory gone — nothing is mounted there, also when the
+				// list could not be read.
 				// Distinct from "stale" so the UI can offer "Mount Now"
 				// (LB-2 state honesty) instead of a generic fault, and so
 				// the absent-mount recovery (#93) can key on it.
@@ -1206,22 +1309,6 @@ func (m *HealthMonitor) checkNFSWithProbe(deps nfsProbeDeps, timeout time.Durati
 			}
 			jmlog.Debug("nfs stat failed", "mount_point", m.cfg.NFSMountPoint, "error", err.Error())
 			done <- ComponentStatus{Healthy: false, LastCheck: now, Message: fmt.Sprintf("stale: %v", err)}
-			return
-		}
-		// A successful stat is NOT enough: a plain directory left behind
-		// after an unmount stats fine too. Verify the kernel mount table
-		// actually lists the path (LB-2). Bounded — getfsstat can hang on
-		// a wedged entry; on table-read failure report stale rather than
-		// not-mounted so the UI doesn't offer a Mount Now that would fail
-		// against a busy mount point.
-		phase.Store(nfsProbeMountTable)
-		mounted, err := deps.mountTable(m.cfg.NFSMountPoint, timeout)
-		if err != nil {
-			done <- ComponentStatus{Healthy: false, LastCheck: now, Message: fmt.Sprintf("stale: mount table unreadable: %v", err), nfsObserverUnavailable: true}
-			return
-		}
-		if !mounted {
-			done <- ComponentStatus{Healthy: false, LastCheck: now, Message: nfsMsgNotMounted}
 			return
 		}
 		done <- ComponentStatus{Healthy: true, LastCheck: now, Message: "ok"}
@@ -1239,6 +1326,10 @@ func (m *HealthMonitor) checkNFSWithProbe(deps nfsProbeDeps, timeout time.Durati
 		if phase.Load() == nfsProbeMountTable {
 			observedPhase = "mount_table"
 			message = "unresponsive (mount table timeout)"
+		} else if mounted, err := deps.mountTable(m.cfg.NFSMountPoint, timeout); err == nil && !mounted {
+			// The mount left the list during a stat without an answer: an unmount
+			// began, and the stat waits for its end, or macOS has given it up.
+			return ComponentStatus{Healthy: false, LastCheck: now, Message: nfsMsgNotMounted, nfsWentSilent: true}, workerDone
 		}
 		// #89 online busy-suppression (same rationale as checkFUSE): an NFS stat
 		// that TIMES OUT while a heavy ingest is draining is the drain saturating

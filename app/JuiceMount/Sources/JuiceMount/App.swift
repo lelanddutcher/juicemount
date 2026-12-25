@@ -82,9 +82,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             NSUpdateDynamicServices()
         }
 
-        // Auto-start the server on launch — saves the user a click.
-        // If they want to manually control start/stop, they can quit and
-        // start it from the popover instead. Most-common case is auto-start.
+        // Start the volume on launch, unless the user's own Stop ended it.
+        // Quit, logout, restart, update, a crash and a power loss all bring it
+        // back (bridge/serving_lifecycle.go decides).
         //
         // LB-1 onboarding gate: instead of auto-starting into a dead-end
         // "Disconnected", first-run (hasCompletedOnboarding == false) or a
@@ -116,6 +116,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     self.startOnFirstLaunchIfEligible()
                 }
             }
+        } else {
+            Task.detached { NFSBridge.appLaunched() }
         }
     }
 
@@ -190,8 +192,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             return .terminateCancel
         }
         quitCheckInFlight = true
-        checkSpoolForQuit(metricsAddr: server?.preferences.metricsAddr ?? "127.0.0.1:11050")
+        decideQuit()
         return .terminateLater
+    }
+
+    /// Ask the service over its private socket whether anything is connected.
+    /// The control port is closed while the volume is stopped, so its silence
+    /// must not raise "Can't verify the upload queue" and block a Mac restart.
+    private func decideQuit() {
+        let metricsAddr = server?.preferences.metricsAddr ?? "127.0.0.1:11050"
+        let mountPoint = server?.preferences.mountPoint ?? ""
+        Task { @MainActor in
+            let step = await Task.detached {
+                QuitDecision.next(state: NFSBridge.quitState, volumeMounted: { MountTable.isMounted(mountPoint, within: 2) })
+            }.value
+            switch step {
+            case .quitNow:
+                self.quitCheckInFlight = false
+                NSApp.reply(toApplicationShouldTerminate: true)
+            case .disconnect:
+                self.runShutdownForQuit()
+            case .askAboutUploads:
+                self.checkSpoolForQuit(metricsAddr: metricsAddr)
+            }
+        }
     }
 
     private func checkSpoolForQuit(metricsAddr: String) {
@@ -584,7 +608,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         shutdownQuitPanel = panel
 
         Task { @MainActor in
-            let outcome = await Task.detached { NFSBridge.shutdown(allowPending: allowPending) }.value
+            let outcome = await Task.detached { NFSBridge.quit(allowPending: allowPending) }.value
             self.shutdownQuitPanel?.orderOut(nil)
             self.shutdownQuitPanel = nil
             self.quitShutdownInFlight = false
@@ -592,6 +616,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 NSApp.reply(toApplicationShouldTerminate: true)
             } else {
                 NFSBridge.appLog("quit: shutdown incomplete reason=\(outcome.reason) detail=\(outcome.detail)")
+                if outcome.reason == .uploadsPending {
+                    // Nothing was changed. Offer the usual choice with numbers.
+                    let metricsAddr = self.server?.preferences.metricsAddr ?? "127.0.0.1:11050"
+                    let sp = await Task.detached { NFSBridge.spoolStatus(metricsAddr: metricsAddr) }.value
+                    if let sp, sp.safetyState == .pending {
+                        self.quitCheckInFlight = true
+                        let failed = await Task.detached { NFSBridge.failedSaves(metricsAddr: metricsAddr) }.value
+                        self.presentQuitPendingAlert(sp, failed: failed, metricsAddr: metricsAddr)
+                        return
+                    }
+                }
                 self.presentIncompleteShutdownAlert(outcome, ejectNote: ejectNote)
             }
         }
@@ -603,7 +638,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         alert.messageText = message.title
         var info = message.body
         if let ejectNote { info = ejectNote + "\n\n" + info }
-        info += " Quit anyway may leave a stale volume in Finder that only a restart of the Mac clears, and unfinished uploads will wait until the next launch. Prefer Retry shutdown, or use \"Stop mount and finish sync\" and try again."
+        info += "\n\n" + ShutdownMessage.quitChoices(outcome)
         alert.informativeText = info
         alert.alertStyle = .warning
         alert.addButton(withTitle: "Retry shutdown")
@@ -619,7 +654,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             quitCheckInFlight = true
             checkSpoolForQuit(metricsAddr: server?.preferences.metricsAddr ?? "127.0.0.1:11050")
         case .alertSecondButtonReturn:
-            NSApp.reply(toApplicationShouldTerminate: true)
+            quitAnyway()
         case openSettings:
             SystemSettingsLinks.open(SystemSettingsLinks.filesAndFolders)
             quitCheckInFlight = false
@@ -628,6 +663,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             quitCheckInFlight = false
             NSApp.reply(toApplicationShouldTerminate: false)
         }
+    }
+
+    /// Ends the app after a Quit that failed. While the message was open the
+    /// service can have brought the volume back, so it hears of this Quit once
+    /// more. The app does not wait for the end of it.
+    private func quitAnyway() {
+        NFSBridge.appLog("quit: Quit anyway after an incomplete shutdown")
+        quitAnywayReplied = false
+        Task { @MainActor in
+            _ = await Task.detached { NFSBridge.quit(allowPending: true) }.value
+            self.endAfterQuitAnyway()
+        }
+        Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 3_000_000_000)
+            self.endAfterQuitAnyway()
+        }
+    }
+
+    private var quitAnywayReplied = false
+
+    private func endAfterQuitAnyway() {
+        guard !quitAnywayReplied else { return }
+        quitAnywayReplied = true
+        NSApp.reply(toApplicationShouldTerminate: true)
     }
 
     /// Repoints the app menu's "Settings…" item from SwiftUI's placeholder
@@ -682,6 +741,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // applicationShouldTerminate before AppKit accepts the quit. Never run
         // that blocking cgo bridge on the main thread during termination.
         HotkeyManager.shared.unregister()
+        NFSBridge.flushLog(within: 0.3)
     }
 
     /// Called by Preferences when the user toggles the hotkey on/off.

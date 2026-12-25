@@ -14,6 +14,10 @@
 #
 # What it removes:
 #   - LaunchAgent            ~/Library/LaunchAgents/com.juicemount.agent.plist
+#   - Background service     ended now (com.juicemount.serving)
+#   - Mount folder           /Volumes/<name>, only when JuiceMount made it, it is
+#                            yours, nothing is mounted there and it holds nothing
+#                            but JuiceMount's hidden empty file (needs sudo)
 #   - Legacy sudoers rule    /etc/sudoers.d/juicemount-mount   (needs sudo;
 #                            older versions offered it; it granted umount)
 #   - App state              ~/.juicemount        (incl. metadata.db — the
@@ -70,7 +74,7 @@ for arg in "$@"; do
         --yes|-y)                 ASSUME_YES=1 ;;
         --delete-pending-uploads) DELETE_PENDING_UPLOADS=1 ;;
         -h|--help)
-            sed -n '2,38p' "$0" | sed 's/^# \{0,1\}//'
+            sed -n '2,42p' "$0" | sed 's/^# \{0,1\}//'
             exit 0
             ;;
         *)
@@ -85,6 +89,7 @@ done
 
 LAUNCH_AGENT="$HOME/Library/LaunchAgents/com.juicemount.agent.plist"
 LAUNCH_AGENT_LABEL="com.juicemount.agent"
+SERVING_AGENT_LABEL="com.juicemount.serving"
 SUDOERS_FILE="/etc/sudoers.d/juicemount-mount"
 STATE_DIR="$HOME/.juicemount"
 APP_SUPPORT_DIR="$HOME/Library/Application Support/JuiceMount"
@@ -93,6 +98,8 @@ LOG_DIR="$HOME/Library/Logs/JuiceMount"
 JUICEFS_CACHE_DIR="$HOME/.juicefs/cache"
 DEFAULTS_DOMAIN="com.juicemount.app"
 FUSE_INTERNAL="$STATE_DIR/fuse-internal"
+VOLUMES_DIR="/Volumes"
+MOUNT_MARKER=".juicemount-mount-point"
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -120,6 +127,16 @@ du_h() {
     else
         echo "-"
     fi
+}
+
+our_mount_folder() {
+    # Only a folder that JuiceMount made for this user: the user's own, no link,
+    # with the user's own empty marker and nothing else in it, and not mounted.
+    local dir="$1" marker="$1/$MOUNT_MARKER"
+    if mount | grep -qF " on $dir "; then return 1; fi # first: a dead volume hangs
+    [ -d "$dir" ] && [ ! -L "$dir" ] && [ -O "$dir" ] || return 1
+    [ -f "$marker" ] && [ ! -L "$marker" ] && [ -O "$marker" ] && [ ! -s "$marker" ] || return 1
+    [ "$(ls -A "$dir")" = "$MOUNT_MARKER" ]
 }
 
 confirm() {
@@ -189,7 +206,7 @@ while read -r nfs_mp; do
     warn "still mounted: $nfs_mp"
     STILL_MOUNTED=1
 done <<EOF_MOUNTS
-$(mount | sed -nE 's|^127\.0\.0\.1:/ on (.*) \(nfs.*|\1|p')
+$(mount | sed -nE -e 's#^127\.0\.0\.1:/ on (.*) \(nfs.*#\1#p' -e 's#^[^ ]*:/jm-[0-9a-f]{32}[^ ]* on (.*) \(nfs.*#\1#p')
 EOF_MOUNTS
 if mount | grep -qF " on $FUSE_INTERNAL "; then
     warn "still mounted: $FUSE_INTERNAL"
@@ -223,6 +240,10 @@ echo ""
 note "Left alone: /Applications/JuiceMount.app (drag to Trash yourself),"
 note "the Homebrew juicefs binary, macFUSE, and everything server-side."
 echo ""
+
+for dir in "$VOLUMES_DIR"/*; do
+    if our_mount_folder "$dir"; then note "The empty mount folder $dir goes too (needs your admin password)."; fi
+done
 
 # Spool check — pending uploads are data that exists ONLY on this Mac.
 SPOOL_FILES=0
@@ -279,6 +300,35 @@ if [ -f "$LAUNCH_AGENT" ]; then
     note "removed $LAUNCH_AGENT"
 else
     note "not installed."
+fi
+
+# The background service lives on after the app quits. End it, but never under a
+# volume that is still mounted: that would leave a dead mount. macOS forgets it
+# when the app goes to the Trash.
+info "Background service"
+if [ "$STILL_MOUNTED" -eq 1 ]; then
+    note "left running because a volume is still mounted. Eject it, then run this again."
+else
+    run launchctl bootout "gui/$(id -u)/$SERVING_AGENT_LABEL" 2>/dev/null || true
+fi
+
+# The mount folder stays in /Volumes for the next start. rmdir refuses a folder
+# with anything in it.
+if [ "$STILL_MOUNTED" -eq 0 ]; then
+    for dir in "$VOLUMES_DIR"/*; do
+        our_mount_folder "$dir" || continue
+        info "Mount folder"
+        chmod 700 "$dir" && rm -f "$dir/$MOUNT_MARKER"
+        if sudo -n /bin/rmdir "$dir" 2>/dev/null; then
+            note "removed $dir"
+        elif [ -t 0 ] && [ "$ASSUME_YES" -ne 1 ] && note "removing $dir requires your admin password:" && sudo /bin/rmdir "$dir"; then
+            note "removed $dir"
+        else
+            # Still ours: a second run, or the next install, finds it as it was.
+            : > "$dir/$MOUNT_MARKER" && chmod 400 "$dir/$MOUNT_MARKER" && chmod 500 "$dir" || true
+            warn "could not remove the mount folder $dir — remove it manually: sudo rm \"$dir/$MOUNT_MARKER\" && sudo /bin/rmdir \"$dir\""
+        fi
+    done
 fi
 
 # ---------------------------------------------------------------------------
@@ -352,7 +402,8 @@ fi
 echo ""
 info "Uninstall complete."
 note "Still installed (by design):"
-note "  /Applications/JuiceMount.app — drag to Trash to finish removal"
+note "  /Applications/JuiceMount.app — drag to Trash to finish removal (macOS then also"
+note "                                 forgets its background service)"
 note "  juicefs binary               — brew uninstall juicefs"
 note "  macFUSE                      — remove via System Settings / its installer"
 note "Server-side data (Redis + MinIO) was not touched."

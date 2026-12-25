@@ -39,15 +39,18 @@ struct PermissionCheckProbe {
         // Local Network: the OS verdict and policy errnos deny; a refusal
         // proves egress; no-route alone is ambiguous unless the engine's
         // attached-subnet classifier agrees.
-        check(kind(C.localNetwork(.connected, privateTarget: true, serviceReportsPermission: false)) == "granted", "connected is granted")
-        check(kind(C.localNetwork(.refused, privateTarget: true, serviceReportsPermission: false)) == "granted", "ECONNREFUSED proves LAN egress")
-        check(kind(C.localNetwork(.pathLocalNetworkDenied, privateTarget: true, serviceReportsPermission: false)) == "denied", "localNetworkDenied path is denied")
-        check(kind(C.localNetwork(.failed(errno: EPERM), privateTarget: true, serviceReportsPermission: false)) == "denied", "EPERM to a LAN target is denied")
-        check(kind(C.localNetwork(.failed(errno: EHOSTUNREACH), privateTarget: true, serviceReportsPermission: false)) == "unknown", "bare EHOSTUNREACH (NAS may be off) must not claim denial")
-        check(kind(C.localNetwork(.failed(errno: EHOSTUNREACH), privateTarget: true, serviceReportsPermission: true)) == "denied", "engine permission verdict upgrades to denied")
-        check(kind(C.localNetwork(.failed(errno: EHOSTUNREACH), privateTarget: false, serviceReportsPermission: false)) == "notApplicable", "public target is not a Local Network matter")
-        check(kind(C.localNetwork(.timedOut, privateTarget: true, serviceReportsPermission: false)) == "unknown", "timeout is unknown")
-        check(kind(C.localNetwork(.noTarget("x"), privateTarget: false, serviceReportsPermission: false)) == "notYetRequested", "no Redis URL yet")
+        check(kind(C.localNetwork(.connected, privateTarget: true, serviceReportsPermission: false, serviceReachesBackend: true)) == "granted", "connected is granted")
+        check(kind(C.localNetwork(.refused, privateTarget: true, serviceReportsPermission: false, serviceReachesBackend: true)) == "granted", "ECONNREFUSED proves LAN egress")
+        for outcome in [C.DialOutcome.connected, .refused] {
+            check(kind(C.localNetwork(outcome, privateTarget: true, serviceReportsPermission: false, serviceReachesBackend: false)) == "notYetRequested", "a dial by the app alone is no answer from macOS")
+        }
+        check(kind(C.localNetwork(.pathLocalNetworkDenied, privateTarget: true, serviceReportsPermission: false, serviceReachesBackend: true)) == "denied", "localNetworkDenied path is denied")
+        check(kind(C.localNetwork(.failed(errno: EPERM), privateTarget: true, serviceReportsPermission: false, serviceReachesBackend: true)) == "denied", "EPERM to a LAN target is denied")
+        check(kind(C.localNetwork(.failed(errno: EHOSTUNREACH), privateTarget: true, serviceReportsPermission: false, serviceReachesBackend: true)) == "unknown", "bare EHOSTUNREACH (NAS may be off) must not claim denial")
+        check(kind(C.localNetwork(.failed(errno: EHOSTUNREACH), privateTarget: true, serviceReportsPermission: true, serviceReachesBackend: true)) == "denied", "engine permission verdict upgrades to denied")
+        check(kind(C.localNetwork(.failed(errno: EHOSTUNREACH), privateTarget: false, serviceReportsPermission: false, serviceReachesBackend: true)) == "notApplicable", "public target is not a Local Network matter")
+        check(kind(C.localNetwork(.timedOut, privateTarget: true, serviceReportsPermission: false, serviceReachesBackend: true)) == "unknown", "timeout is unknown")
+        check(kind(C.localNetwork(.noTarget("x"), privateTarget: false, serviceReportsPermission: false, serviceReachesBackend: true)) == "notYetRequested", "no Redis URL yet")
 
         check(C.isLocalNetworkAddress("192.168.0.197"), "192.168/16 private")
         check(C.isLocalNetworkAddress("10.1.2.3"), "10/8 private")
@@ -66,6 +69,7 @@ struct PermissionCheckProbe {
         check(C.serviceApproval(.requiresApproval, isolated: false).needsUserAction, "requiresApproval shows a fix button")
         check(kind(C.serviceApproval(.notRegistered, isolated: false)) == "notYetRequested", "unregistered before first start")
         check(kind(C.serviceApproval(.notFound, isolated: false)) == "notYetRequested", "never-registered (.notFound) before first start")
+        check(kind(C.serviceApproval(nil, isolated: false)) == "unknown", "no answer yet is not a failure")
         check(kind(C.serviceApproval(.requiresApproval, isolated: true)) == "notApplicable", "isolated install never asks for approval")
 
         if failures > 0 { exit(1) }

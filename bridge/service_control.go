@@ -13,6 +13,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -48,11 +49,13 @@ var pendingNetworkCost struct {
 
 func serviceDeadline(method string) time.Duration {
 	switch method {
+	case "quit-state":
+		return time.Second
 	case "is-running", "is-offline", "ready", "auto-start-eligible", "network-cost":
 		return 250 * time.Millisecond
 	case "log":
 		return 100 * time.Millisecond
-	case "start", "start-automatic", "link-test", "stop", "stop-mount", "shutdown", "shutdown-forced", "sync":
+	case "start", "start-automatic", "link-test", "stop", "stop-mount", "shutdown", "shutdown-forced", "quit", handOverMethod, "sync":
 		return 240 * time.Second
 	case "enroll-verify":
 		// The serving process's login check is bounded by principalAuthTimeout
@@ -68,6 +71,8 @@ func serviceDeadline(method string) time.Duration {
 	}
 }
 
+const serviceUnreachedPrefix = "serving service unavailable or operation outcome unknown: "
+
 func forwardServiceCall(method string, strings []string, ints []int) servicecontrol.Response {
 	result, _ := forwardServiceCallReached(method, strings, ints)
 	return result
@@ -80,14 +85,21 @@ func forwardServiceCall(method string, strings []string, ints []int) servicecont
 // serving process may have acted, and the caller must not replace the call
 // with an in-process one.
 func forwardServiceCallReached(method string, strings []string, ints []int) (result servicecontrol.Response, reached bool) {
+	return forwardServiceCallWithin(serviceDeadline(method), method, strings, ints)
+}
+
+// networkCostAtStart: on a Mac that has just started, an answer can take seconds.
+const networkCostAtStart = 20 * time.Second
+
+func forwardServiceCallWithin(limit time.Duration, method string, strings []string, ints []int) (result servicecontrol.Response, reached bool) {
 	failure := func(err error) servicecontrol.Response {
-		return servicecontrol.Response{Version: 1, Error: "serving service unavailable or operation outcome unknown: " + err.Error()}
+		return servicecontrol.Response{Version: 1, Error: serviceUnreachedPrefix + err.Error()}
 	}
 	path, err := servingSocketPath()
 	if err != nil {
 		return failure(err), false
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), serviceDeadline(method))
+	ctx, cancel := context.WithTimeout(context.Background(), limit)
 	defer cancel()
 	result, err = callServingProcess(ctx, path, servicecontrol.Request{Version: 1, Build: version.Commit, Method: method, Strings: strings, Ints: ints})
 	if err != nil {
@@ -113,7 +125,8 @@ func forwardServiceText(method string, values []string, ints []int) *C.char {
 		// are chosen, serializing with live signals so an older value cannot win.
 		pendingNetworkCost.Lock()
 		if pendingNetworkCost.valid {
-			result := forwardServiceCall("network-cost", nil, []int{pendingNetworkCost.expensive, pendingNetworkCost.constrained})
+			// With the time of a Start: this answer decides whether it goes on.
+			result, _ := forwardServiceCallWithin(networkCostAtStart, "network-cost", nil, []int{pendingNetworkCost.expensive, pendingNetworkCost.constrained})
 			if result.Error != "" {
 				pendingNetworkCost.Unlock()
 				return C.CString("error: " + result.Error)
@@ -135,6 +148,27 @@ func forwardServiceText(method string, values []string, ints []int) *C.char {
 var servingGUIEnvAllowed = map[string]bool{
 	"JM_SPOOL_DIR": true, "JM_SPOOL_SIZE_GB": true, "JM_SPOOL_ENABLE": true,
 	"JM_APP_ISOLATION": true, "JM_APP_ISOLATION_ROOT": true, "JM_APP_ISOLATION_FUSE_METRICS_ADDR": true,
+	// docs/mount-folder.md sets it with "launchctl setenv", which gives it to the
+	// service and to every app that opens later. Only the service reads it.
+	"JM_NFS_DEADTIMEOUT": true,
+}
+
+// unsupportedServingEnv names every JM_ variable that Start refuses. The app
+// shows the text as it is (StartRefusal in LifecycleDecisions.swift knows its
+// first words).
+func unsupportedServingEnv(environ []string) error {
+	var names []string
+	for _, item := range environ {
+		key, value, _ := strings.Cut(item, "=")
+		if strings.HasPrefix(key, "JM_") && value != "" && !servingGUIEnvAllowed[key] {
+			names = append(names, key)
+		}
+	}
+	if len(names) == 0 {
+		return nil
+	}
+	slices.Sort(names)
+	return fmt.Errorf("JuiceMount does not start with these environment variables: %s", strings.Join(names, ", "))
 }
 
 func servingConfiguration(raw string) (string, error) {
@@ -144,11 +178,8 @@ func servingConfiguration(raw string) (string, error) {
 	} // engine returns its ordinary parse error
 	// A launchd job does not inherit GUI overrides. Translate supported custody
 	// settings explicitly; never silently switch a custom spool to another dir.
-	for _, item := range os.Environ() {
-		key, value, _ := strings.Cut(item, "=")
-		if strings.HasPrefix(key, "JM_") && value != "" && !servingGUIEnvAllowed[key] {
-			return "", fmt.Errorf("GUI environment override %s is not supported by the serving service; use explicit service configuration", key)
-		}
+	if err := unsupportedServingEnv(os.Environ()); err != nil {
+		return "", err
 	}
 	if cfg.JuiceFSBin == "" {
 		cfg.JuiceFSBin = resolveServingJuiceFS()
@@ -271,18 +302,29 @@ func NFSServerServiceStatus() C.int {
 	return C.int(classifyServiceProbe(resp, err))
 }
 
+// mayAskForAutomaticStart: no answer in time is no "no". The automatic Start asks
+// the same question again inside the service, where the answer cannot get lost. A
+// service of another build has said no itself.
+func mayAskForAutomaticStart(r servicecontrol.Response) int {
+	if strings.HasPrefix(r.Error, serviceUnreachedPrefix) {
+		return 1
+	}
+	if r.Error != "" {
+		return 0
+	}
+	return r.Int
+}
+
 //export NFSServerAutoStartEligible
 func NFSServerAutoStartEligible() C.int {
 	if serviceClientBuild {
-		return forwardServiceInt("auto-start-eligible", nil, nil)
+		result := forwardServiceCall("auto-start-eligible", nil, nil)
+		return C.int(mayAskForAutomaticStart(result))
 	}
-	servingDesiredMu.Lock()
-	defer servingDesiredMu.Unlock()
-	_, err := readServingDesired()
-	if os.IsNotExist(err) {
+	if automaticStartEligible() {
 		return 1
 	}
-	return 0 // existing or uncertain intent belongs to the service or user
+	return 0 // the user stopped it, or the intent is unreadable
 }
 
 // The errors dispatchServingRequest returns before it runs anything. Their
@@ -297,22 +339,34 @@ const (
 // a GUI socket cannot revoke a mount already admitted to the serving runtime.
 func dispatchServingRequest(req servicecontrol.Request) servicecontrol.Response {
 	result := servicecontrol.Response{Version: 1}
+	if req.Version == 1 && req.Method == handOverMethod && len(req.Strings) == 0 && len(req.Ints) == 1 {
+		// The one request another build may make. Its answer is JSON text, so
+		// both sides may add fields later.
+		reply := handOverReply{State: handOverSameBuild}
+		if req.Build != version.Commit {
+			reply = handOver(req.Ints[0] != 0)
+		}
+		data, _ := json.Marshal(reply)
+		result.Text = string(data)
+		return result
+	}
 	if req.Version != 1 || req.Build != version.Commit {
 		result.Error = servingErrBuildDiffers
 		return result
 	}
 	shapes := map[string][2]int{
-		"ready": {}, "auto-start-eligible": {}, "recovery-status": {}, "start": {1, 0}, "start-automatic": {1, 0}, "link-test": {1, 0}, "stop": {}, "stop-mount": {},
-		"shutdown": {}, "shutdown-forced": {}, "is-running": {}, "stats": {}, "metrics": {},
+		"ready": {}, "app-launched": {}, "auto-start-eligible": {}, "recovery-status": {}, "start": {1, 0}, "start-automatic": {1, 0}, "link-test": {1, 0}, "stop": {}, "stop-mount": {},
+		"shutdown": {}, "shutdown-forced": {}, "quit": {0, 1}, "quit-state": {}, "is-running": {}, "stats": {}, "metrics": {},
 		"sync": {}, "search": {2, 1}, "pin": {1, 0}, "unpin": {1, 0}, "cache-status": {},
 		"set-offline": {0, 1}, "is-offline": {}, "network-cost": {0, 2}, "log": {1, 0},
-		"shutdown-outcome": {}, "enroll-verify": {3, 0}, enrollHTTPMethod: {3, 0},
+		"shutdown-outcome": {}, "mount-status": {}, "kept-files-seen": {1, 0}, "enroll-verify": {3, 0}, enrollHTTPMethod: {3, 0},
 	}
 	shape, ok := shapes[req.Method]
 	if !ok || len(req.Strings) != shape[0] || len(req.Ints) != shape[1] {
 		result.Error = servingErrBadOperation
 		return result
 	}
+	noteAppRequest(req.Method)
 	// Preserve the C ABI's integer range. JSON integers are host-width ints.
 	for _, v := range req.Ints {
 		if int64(v) < -2147483648 || int64(v) > 2147483647 {
@@ -346,6 +400,8 @@ func dispatchServingRequest(req servicecontrol.Request) servicecontrol.Response 
 		result.Int = int(NFSServerServiceReady())
 	case "auto-start-eligible":
 		result.Int = int(NFSServerAutoStartEligible())
+	case "app-launched":
+		NFSServerAppLaunched()
 	case "recovery-status":
 		result.Text = recoveryStatus()
 	case "start":
@@ -374,6 +430,10 @@ func dispatchServingRequest(req servicecontrol.Request) servicecontrol.Response 
 		result.Int = int(NFSServerShutdown())
 	case "shutdown-forced":
 		result.Int = int(NFSServerShutdownForced())
+	case "quit":
+		result.Int = int(NFSServerQuit(C.int(req.Ints[0])))
+	case "quit-state":
+		result.Int = int(NFSServerQuitState())
 	case "is-running":
 		result.Int = int(NFSServerIsRunning())
 	case "stats":
@@ -400,6 +460,10 @@ func dispatchServingRequest(req servicecontrol.Request) servicecontrol.Response 
 		NFSServerLog(args[0])
 	case "shutdown-outcome":
 		text(NFSServerLastShutdownOutcome())
+	case "mount-status":
+		text(NFSServerMountStatus())
+	case "kept-files-seen":
+		result.Int = int(NFSServerKeptFilesSeen(args[0]))
 	case "enroll-verify":
 		// The approved-step login check over this process's mount route
 		// (bridge/enrollment.go). The strings carry the enrollment secret,
@@ -457,14 +521,15 @@ func runServingProcess(args []string) error {
 	}
 	servingProcessMode.Store(true)
 	recoveryCtx, cancelRecovery := context.WithCancel(context.Background())
-	recoveryDone := make(chan struct{})
+	recoveryDone, firstRecovery := make(chan struct{}), make(chan struct{})
+	servingRecoveryDone.Store(&firstRecovery)
 	go func() {
 		defer close(recoveryDone)
-		resumeConfirmedServingOnce(recoveryCtx)
+		serveRecovery(recoveryCtx)
 	}()
 	// A recovered Start holds lifecycle custody through completion. Join this
 	// worker before Close releases the listener's process-lifetime fence.
-	serveErr := server.Serve(dispatchServingRequest)
+	serveErr := server.ServeWithReplyHook(dispatchServingRequest, leaveAfterHandOver)
 	cancelRecovery()
 	<-recoveryDone
 	closeErr := server.Close()

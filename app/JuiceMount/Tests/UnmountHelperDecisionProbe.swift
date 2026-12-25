@@ -268,6 +268,14 @@ struct UnmountHelperDecisionProbe {
         let ensure = body(of: "static func ensureAvailable(forMount: Bool = true) throws", in: serving)
         check(ensure.contains("runAvailabilitySequence(") && ensure.contains("forMount: forMount") && ensure.contains("helper: ensureHelperAllowsMount"), "ensureAvailable wires the helper gate")
         check(body(of: "static func ensureHelperAllowsMount() throws", in: serving).contains(".ensureAllowsMount("), "ensureHelperAllowsMount throws the typed gate error")
+        // On a new Mac the order of the two registrations decides whether the
+        // background service starts.
+        let helperSource = source("UnmountHelperService.swift")
+        check(before("Self.beforeRegistration()", "try service.register()", in: helperSource), "the service is registered before the helper")
+        check(source("../AppEntryPoint.swift").contains("beforeRegistration = ServingService.registerBeforeHelper"), "every launch sets the order")
+        check(before("otherAgent.unregister()", "try agent.register()", in: serving), "the registration of another place ends first")
+        check(before("throw Failure.unavailable(ServingAgentPlist.wrongPlaceMessage)", "try register()", in: body(of: "static func ensureServiceAvailable() throws {", in: serving)),
+              "a disk image registers nothing")
         let bridge = source("NFSBridge.swift")
         check(body(of: "public static func testLink(config: ServerConfig)", in: bridge).contains("ensureAvailable(forMount: false)"), "Link test is not gated")
         check(body(of: "private static func start(config: ServerConfig, automatic: Bool)", in: bridge).contains("ServingService.ensureAvailable()"), "Start is gated")

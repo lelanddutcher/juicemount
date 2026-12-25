@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/lelanddutcher/juicemount/internal/cache/pin"
 	"github.com/lelanddutcher/juicemount/metadata"
 )
 
@@ -657,5 +658,31 @@ func TestDrainerNewDrainerValidation(t *testing.T) {
 	}
 	if _, err := NewDrainer(spool, DrainerConfig{}); err == nil {
 		t.Errorf("expected missing-FuseRoot error")
+	}
+}
+
+// A stop ends JuiceFS under an upload. The error is ours: it must not cost the
+// save one of its attempts, or some quits in a row would give it up.
+func TestDrainerFailureWhileTheVolumeEndsCostsNoAttempt(t *testing.T) {
+	defer pin.ResetFUSEIdentityForTest()
+	for _, ending := range []bool{false, true} {
+		pin.ResetFUSEIdentityForTest()
+		spool, d := newTestDrainer(t, DrainerConfig{MaxAttempts: 3})
+		e := writeSpoolEntry(t, spool, "/ends.bin", []byte("frames"))
+		row, err := spool.Meta().Get(e.ID())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if ok, err := spool.Meta().MarkDraining(row.ID); err != nil || !ok {
+			t.Fatal(ok, err)
+		}
+		if ending {
+			pin.EndFUSEIdentity()
+		}
+		d.failTransient(row, fmt.Errorf("copy to fuse: %w", syscall.EIO))
+		got, err := spool.Meta().Get(e.ID())
+		if err != nil || got.DrainState != metadata.DrainReady || (got.DrainAttempts == 0) != ending {
+			t.Fatalf("ending=%v: %+v %v", ending, got, err)
+		}
 	}
 }

@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/lelanddutcher/juicemount/internal/mountbroker"
+	"github.com/lelanddutcher/juicemount/internal/mounttable"
 	"golang.org/x/sys/unix"
 )
 
@@ -87,7 +88,7 @@ func TestProvisionRunTerminalEvidence(t *testing.T) {
 				if got != r {
 					t.Fatalf("helper correlation lost: %+v", got)
 				}
-				return provisionReceipt{Request: got, State: "created", ParentDev: 1, ParentIno: 2, LeafDev: 1, LeafIno: 3, AfterUID: got.UID, AfterGID: got.GID, AfterMode: 0700}, tc.effect, tc.nativeErr
+				return provisionReceipt{Request: got, State: "created", ParentDev: 1, ParentIno: 2, LeafDev: 1, LeafIno: 3, AfterUID: got.UID, AfterGID: got.GID, AfterMode: closedFolder}, tc.effect, tc.nativeErr
 			})
 			if status != 0 || called != 1 {
 				t.Fatalf("status=%d called=%d diagnostic=%s", status, called, diagnostic.String())
@@ -116,7 +117,7 @@ func TestProvisionRunTerminalEvidence(t *testing.T) {
 func TestPersistProvisionReceiptSameOutcomeRetry(t *testing.T) {
 	dir := t.TempDir()
 	r := testProvisionRequest()
-	receipt := provisionReceipt{Request: r, State: "created", ParentDev: r.ExpectedParentDev, ParentIno: r.ExpectedParentIno, LeafDev: 1, LeafIno: 3, AfterUID: r.UID, AfterGID: r.GID, AfterMode: 0700}
+	receipt := provisionReceipt{Request: r, State: "created", ParentDev: r.ExpectedParentDev, ParentIno: r.ExpectedParentIno, LeafDev: 1, LeafIno: 3, AfterUID: r.UID, AfterGID: r.GID, AfterMode: closedFolder}
 	if err := persistProvisionReceipt(dir, receipt); err != nil {
 		t.Fatal(err)
 	}
@@ -227,7 +228,7 @@ func TestProvisionOrdinaryOwnedEmptyDirectoryNoACL(t *testing.T) {
 
 func TestParseProvisionReplyRefusesUnboundOrAmbiguousFrames(t *testing.T) {
 	r := testProvisionRequest()
-	good := provisionReceipt{Request: r, State: "created", ParentDev: r.ExpectedParentDev, ParentIno: r.ExpectedParentIno, LeafDev: 1, LeafIno: 3, AfterUID: r.UID, AfterGID: r.GID, AfterMode: 0700}
+	good := provisionReceipt{Request: r, State: "created", ParentDev: r.ExpectedParentDev, ParentIno: r.ExpectedParentIno, LeafDev: 1, LeafIno: 3, AfterUID: r.UID, AfterGID: r.GID, AfterMode: closedFolder}
 	encode := func(x provisionReceipt) []byte {
 		b, err := json.Marshal(x)
 		if err != nil {
@@ -247,6 +248,7 @@ func TestParseProvisionReplyRefusesUnboundOrAmbiguousFrames(t *testing.T) {
 		{"wrong-operation", func() []byte { x := good; x.Request.Operation = strings.Repeat("c", 32); return encode(x) }()},
 		{"wrong-gid", func() []byte { x := good; x.AfterGID++; return encode(x) }()},
 		{"wrong-mode", func() []byte { x := good; x.AfterMode = 0777; return encode(x) }()},
+		{"open-folder", func() []byte { x := good; x.AfterMode = openFolder; return encode(x) }()},
 		{"wrong-action", func() []byte { x := good; x.State = "migrated"; return encode(x) }()},
 		{"effectful-refusal", func() []byte { x := good; x.State = "refused"; x.NoEffects = false; return encode(x) }()},
 	} {
@@ -331,5 +333,77 @@ func TestProvisionAncestryACLAllowsOnlyOwnerMutation(t *testing.T) {
 	}
 	if err := provisionACL(fd, false); err == nil {
 		t.Fatal("foreign mutation ACL unexpectedly accepted")
+	}
+}
+
+// scriptExit runs an owned shell child, so waitErr is a real *exec.ExitError.
+func scriptExit(t *testing.T, body string) error {
+	t.Helper()
+	return exec.Command("/bin/sh", "-c", body).Run()
+}
+
+func TestPromptDeclinedNeedsTheWrappersOwnRefusal(t *testing.T) {
+	const canceled = "0:12: execution error: User canceled. (-128)\n"
+	for _, tc := range []struct {
+		name, said, exit string
+		raw              string
+		want             bool
+	}{
+		{"canceled", canceled, "exit 1", "", true},
+		{"wrong password", "execution error: The administrator user name or password was incorrect. (-60007)", "exit 1", "", true},
+		{"no user interaction", "execution error: No user interaction allowed. (-1713)", "exit 1", "", true},
+		{"helper spoke first", canceled, "exit 1", "{", false},
+		{"helper failed", "execution error: provision arguments invalid (64)", "exit 1", "", false},
+		{"number not at the end", "User canceled. (-128) then more", "exit 1", "", false},
+		{"success", canceled, "exit 0", "", false},
+		{"other exit code", canceled, "exit 2", "", false},
+		{"killed", canceled, "kill -9 $$", "", false},
+	} {
+		if got := promptDeclined([]byte(tc.raw), tc.said, scriptExit(t, tc.exit)); got != tc.want {
+			t.Errorf("%s: declined=%v want %v", tc.name, got, tc.want)
+		}
+	}
+}
+
+// After a failed attempt that mounted nothing, the same path can be tried
+// again at once. An attempt that may have mounted something stays retained.
+func TestSettleFailedStartFreesThePathOnlyWithoutAMount(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		settled bool
+		mounted bool
+		want    bool
+	}{
+		{"prompt canceled", true, false, true},
+		{"prompt outcome unknown", false, false, false},
+		{"something mounted at the path", true, true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, creator, spec := noMountController(t)
+			if c.SettleFailedStart(context.Background(), time.Second) == nil {
+				t.Fatal("an operation that has not started was discarded")
+			}
+			c.started = true
+			<-c.createOperation(context.Background(), func(rec mountbroker.Record) error {
+				c.mu.Lock()
+				c.record, c.provisionAttempted, c.provisionSettled = &rec, true, tc.settled
+				c.mu.Unlock()
+				return &PromptDeclinedError{Path: spec.MountPath, Mode: "create"}
+			})
+			if tc.mounted {
+				c.creator.Observe = func(context.Context) (mounttable.Snapshot, error) {
+					return mounttable.Snapshot{Version: 1, BootID: "boot", Entries: []mounttable.MountEntry{{Path: spec.MountPath, Source: spec.Source, Type: "nfs", FSID: [2]int32{1, 2}}}}, nil
+				}
+			}
+			err := c.SettleFailedStart(context.Background(), time.Second)
+			if (err == nil) != tc.want || c.Retired() != tc.want {
+				t.Fatalf("settled=%v retired=%v want %v: %v", err == nil, c.Retired(), tc.want, err)
+			}
+			ran := false
+			creator.CreateBound(context.Background(), spec, func(mountbroker.Record) error { ran = true; return nil })
+			if ran != tc.want {
+				t.Fatalf("next attempt admitted=%v want %v", ran, tc.want)
+			}
+		})
 	}
 }
