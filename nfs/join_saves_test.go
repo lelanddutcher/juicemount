@@ -560,7 +560,7 @@ func TestProgramThatWritesOnAfterItsSaveEnded(t *testing.T) {
 	if o.refuses(8, false, same) != nil || o.refuses(7, false, same) == nil {
 		t.Error("the wrong file is refused")
 	}
-	o.files[7] = endedOverFile{time.Now().Add(-time.Second), ErrSpoolFull}
+	o.files[7] = endedOverFile{until: time.Now().Add(-time.Second), err: ErrSpoolFull}
 	if o.refuses(7, false, same) != nil || o.some.Load() {
 		t.Error("it never ends")
 	}

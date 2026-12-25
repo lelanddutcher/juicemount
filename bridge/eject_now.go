@@ -316,7 +316,7 @@ func handleEjectNowHTTP(w http.ResponseWriter, r *http.Request) {
 		writeEjectNow(w, http.StatusBadRequest, ejectNowReply{Error: perr.Error(), State: "bad_request"})
 		return
 	}
-	_, rc := currentHelperNFS()
+	c, rc := currentHelperNFS()
 	if rc == nil {
 		writeEjectNow(w, http.StatusConflict, ejectNowReply{Error: "this service owns no mount registered with the unmount helper", State: "NO_RECEIPT"})
 		return
@@ -354,6 +354,9 @@ func handleEjectNowHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	if err == nil {
 		jmlog.Info("eject-now: ordinary helper retire finished", "op", op)
+		if c.LeftCleanly() {
+			tellVolumeLeft(true)
+		}
 		noteVolumeEjected()
 		writeEjectNow(w, http.StatusOK, ejectNowReply{OK: true, State: out.State, OpID: op})
 		return

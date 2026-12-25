@@ -61,12 +61,13 @@ type simController struct {
 	spec    mountbroker.Spec
 	record  *mountbroker.Record
 	asks    bool
+	clean   bool // our own unmount took the mount away
 }
 
 func (c *simController) Path() string                { return c.spec.MountPath }
 func (c *simController) Record() *mountbroker.Record { return c.record }
 func (c *simController) Active() bool                { return c.record != nil }
-func (c *simController) LeftCleanly() bool           { return len(c.mac.mounts) == 0 }
+func (c *simController) LeftCleanly() bool           { return c.clean }
 func (c *simController) Start(ctx context.Context) error {
 	result := c.creator.CreateBound(ctx, c.spec, func(r mountbroker.Record) error {
 		c.record = &r
@@ -104,6 +105,7 @@ func (c *simController) Stop(ctx context.Context, _ time.Duration) error {
 	if c.mac.fileOpen && len(c.mac.mounts) != 0 {
 		return errors.New("NFS detach refused: resource busy")
 	}
+	c.clean = c.clean || len(c.mac.mounts) != 0
 	c.mac.unmount()
 	return c.creator.Retire(ctx, *c.record, func() error { return nil })
 }

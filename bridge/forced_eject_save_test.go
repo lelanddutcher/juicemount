@@ -6,15 +6,19 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"errors"
 	"io"
 	"os"
 	"path/filepath"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	nfsc "github.com/willscott/go-nfs-client/nfs"
 	"github.com/willscott/go-nfs-client/nfs/rpc"
 
+	"github.com/lelanddutcher/juicemount/internal/mounttable"
 	"github.com/lelanddutcher/juicemount/metadata"
 	jmnfs "github.com/lelanddutcher/juicemount/nfs"
 )
@@ -23,19 +27,54 @@ import (
 // NFS server, the real local copies and the real uploads into a folder (the server).
 type saveMac struct {
 	*deadMac
-	nas   string
-	spool *jmnfs.SpoolStore
-	v     *nfsc.Target
-	auth  rpc.Auth
+	nas     string
+	spool   *jmnfs.SpoolStore
+	v       *nfsc.Target
+	auth    rpc.Auth
+	mu      sync.Mutex  // macOS: the question comes from the file service's own goroutine
+	goodbye atomic.Bool // the client has sent it
+	waiting atomic.Bool // the kernel: the server does not answer
+	leaving atomic.Bool // the kernel: the unmount runs
+	asked   atomic.Int32
+	gone    []mounttable.MountEntry
 }
+
+// macOS runs a step of the simulated Mac.
+func (m *saveMac) macOS(step func()) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	step()
+}
+
+// byForce is Force Eject in Finder, or umount -f: no goodbye.
+func (m *saveMac) byForce() { m.macOS(m.unmount) }
 
 // wholeOld is the file that the server has.
 var wholeOld, halfNew = bytes.Repeat([]byte("old take "), 300_000), bytes.Repeat([]byte("new take "), 100_000)
 
-func newSaveMac(t *testing.T) *saveMac {
+func newSaveMac(t *testing.T) *saveMac { t.Helper(); return newSaveMacIdle(t, "1") }
+
+// idle: the seconds of silence that end a save.
+func newSaveMacIdle(t *testing.T, idle string) *saveMac {
 	t.Helper()
-	t.Setenv("JM_SPOOL_SWEEP_IDLE_SEC", "1")
+	t.Setenv("JM_SPOOL_SWEEP_IDLE_SEC", idle)
 	m := &saveMac{deadMac: newDeadMac(t)}
+	bye, grace, look := volumeSaidGoodbye, goodbyeGrace, goodbyeLook
+	volumeSaidGoodbye, goodbyeGrace, goodbyeLook = m.goodbye.Load, 300*time.Millisecond, 20*time.Millisecond
+	t.Cleanup(func() { volumeSaidGoodbye, goodbyeGrace, goodbyeLook = bye, grace, look })
+	// The kernel knows a mount by its number until the unmount has ended.
+	askNFSState = func(_ context.Context, fsid [2]int32) (mounttable.NFSState, error) {
+		list, _ := observeOwnedNFS(context.Background())
+		for _, e := range list.Entries {
+			if e.FSID == fsid {
+				return mounttable.NFSState{Version: 1, BootID: list.BootID, FSID: fsid, Dead: m.dead[fsid], Waiting: m.waiting.Load()}, nil
+			}
+		}
+		if m.leaving.Load() {
+			return mounttable.NFSState{Version: 1, BootID: list.BootID, FSID: fsid}, nil
+		}
+		return mounttable.NFSState{}, errors.New("no such file or directory")
+	}
 	m.nas = filepath.Join(m.base, "unused")
 	if err := os.MkdirAll(m.nas, 0o755); err != nil {
 		t.Fatal(err)
@@ -53,6 +92,12 @@ func newSaveMac(t *testing.T) *saveMac {
 	if err != nil {
 		t.Fatal(err)
 	}
+	srv.Handler().SetVolumeAsk(func() jmnfs.VolumeState { // as Start does
+		m.asked.Add(1)
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		return volumeState()
+	})
 	srv.Handler().SetSpool(spool, drainer)
 	drainer.Start()
 	m.spool = spool
@@ -206,7 +251,7 @@ func (m *saveMac) oldStays(name string) {
 func TestAForcedEjectLeavesNoHalfFile(t *testing.T) {
 	m := newSaveMac(t)
 	m.over("clip.mov")
-	m.unmount()
+	m.byForce()
 	m.oldStays("clip.mov")
 }
 
@@ -214,8 +259,191 @@ func TestAForcedEjectLeavesNoHalfFile(t *testing.T) {
 func TestADeadVolumeLeavesNoHalfFile(t *testing.T) {
 	m := newSaveMac(t)
 	m.over("clip.mov")
-	if err := m.recover.Replace(context.Background(), m.giveUp()); err != nil {
+	m.macOS(func() {
+		if err := m.recover.Replace(context.Background(), m.giveUp()); err != nil {
+			t.Error(err)
+		}
+	})
+	m.oldStays("clip.mov")
+}
+
+// It is dead, and nobody has replaced it yet: the silence of five minutes is older than
+// anything the service has seen since. Its file is closed by now, with an error, so the
+// ordinary unmount of a Stop finds nothing open, and proves nothing.
+func TestAStopOfADeadVolumeLeavesNoHalfFile(t *testing.T) {
+	for name, stop := range map[string]bool{"the silence": false, "a Stop first": true} {
+		t.Run(name, func(t *testing.T) {
+			m := newSaveMac(t)
+			m.over("clip.mov")
+			m.macOS(func() {
+				m.giveUp()
+				if stop && !stopOwnedNFSMount(m.cfg.MountPoint) {
+					t.Error("not stopped")
+				}
+			})
+			m.oldStays("clip.mov")
+		})
+	}
+}
+
+// Each way in which a volume leaves in the middle of a save, or right after one, and what
+// follows before the silence has lasted long enough.
+func TestHowTheVolumeLeftDecidesAboutASave(t *testing.T) {
+	mountAgain := func(m *saveMac) {
+		m.macOS(func() {
+			if err := m.mountNow(); err != nil {
+				m.t.Error(err)
+			}
+		})
+	}
+	for name, c := range map[string]struct {
+		after func(*saveMac)
+		whole bool // the save goes up
+	}{
+		"an ordinary eject": {func(m *saveMac) { m.macOS(func() { m.unmount(); m.goodbye.Store(true) }) }, true},
+		"its goodbye comes late": {func(m *saveMac) {
+			m.byForce()
+			time.AfterFunc(1200*time.Millisecond, func() { m.goodbye.Store(true) }) // the question comes after 1 s
+		}, true},
+		"an ordinary eject, then Mount Now": {func(m *saveMac) {
+			m.macOS(func() { m.unmount(); m.goodbye.Store(true) })
+			mountAgain(m)
+		}, true},
+		"an ordinary eject, then Stop": {func(m *saveMac) {
+			m.macOS(func() { m.unmount(); m.goodbye.Store(true); stopOwnedNFSMount(m.cfg.MountPoint) })
+		}, true},
+		"an ordinary eject, then Stop before the goodbye is read": {func(m *saveMac) {
+			time.AfterFunc(100*time.Millisecond, func() { m.goodbye.Store(true) })
+			m.macOS(func() { m.unmount(); stopOwnedNFSMount(m.cfg.MountPoint) })
+		}, true},
+		"the volume stays": {func(*saveMac) {}, true},
+		"Stop": {func(m *saveMac) {
+			m.macOS(func() { stopOwnedNFSMount(m.cfg.MountPoint) })
+		}, true},
+		"force, then Mount Now": {func(m *saveMac) { m.byForce(); mountAgain(m) }, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			m := newSaveMac(t)
+			m.over("clip.mov")
+			c.after(m)
+			if !c.whole {
+				m.oldStays("clip.mov")
+				return
+			}
+			m.until("the save is on the server", func() bool { return m.open() == 0 && bytes.Equal(m.server("clip.mov"), halfNew) })
+			if saves, err := m.spool.FailedSaves(); err != nil || len(saves) != 0 {
+				t.Errorf("the list has %+v, %v", saves, err)
+			}
+		})
+	}
+}
+
+// While nobody can say it, the save waits, and it goes on when somebody can.
+func TestASaveWaitsUntilMacOSSays(t *testing.T) {
+	for name, c := range map[string]struct{ from, to func(*saveMac) }{
+		"the server seems silent": {func(m *saveMac) { m.waiting.Store(true) }, func(m *saveMac) { m.waiting.Store(false) }},
+		"the list cannot be read": {func(m *saveMac) { m.macOS(func() { m.boot++ }) }, func(m *saveMac) { m.macOS(func() { m.boot-- }) }},
+		"an unmount that macOS refuses at last": {
+			func(m *saveMac) { m.leaving.Store(true); m.macOS(func() { m.gone, m.mounts = m.mounts, nil }) },
+			func(m *saveMac) { m.macOS(func() { m.mounts = m.gone }); m.leaving.Store(false) }},
+	} {
+		t.Run(name, func(t *testing.T) {
+			m := newSaveMac(t)
+			m.over("clip.mov")
+			c.from(m)
+			before := m.asked.Load()
+			m.until("it is asked twice", func() bool { return m.asked.Load() >= before+2 })
+			if m.open() != 1 || !bytes.Equal(m.server("clip.mov"), wholeOld) {
+				t.Fatal("the save did not wait")
+			}
+			c.to(m)
+			m.until("the save is on the server", func() bool { return m.open() == 0 && bytes.Equal(m.server("clip.mov"), halfNew) })
+		})
+	}
+}
+
+// A new file has nothing to spoil: it goes up as its program left it, and costs no question.
+func TestANewFileGoesUpWithoutAQuestion(t *testing.T) {
+	m := newSaveMac(t)
+	m.file("new.mov", halfNew, false)
+	m.byForce()
+	m.until("it is on the server", func() bool { return m.open() == 0 && bytes.Equal(m.server("new.mov"), halfNew) })
+	if n := m.asked.Load(); n != 0 {
+		t.Errorf("%d questions", n)
+	}
+}
+
+// WRITEs of the mount before can still wait in the socket when its save is set aside. They
+// must not go into the server's file. On the next mount the file is free again.
+func TestALateWriteOfACutSaveGoesNowhere(t *testing.T) {
+	m := newSaveMac(t)
+	fh := m.over("clip.mov")
+	m.byForce()
+	m.oldStays("clip.mov")
+	if st := m.write(fh, []byte("late"), len(halfNew)); st != 70 { // NFS3ERR_STALE
+		t.Errorf("the late WRITE: %d", st)
+	}
+	time.Sleep(300 * time.Millisecond)
+	m.oldStays("clip.mov")
+	m.macOS(func() {
+		if err := m.mountNow(); err != nil {
+			t.Fatal(err)
+		}
+	})
+	m.dial()
+	_, fh, err := m.v.Lookup("/clip.mov")
+	if err != nil {
 		t.Fatal(err)
 	}
+	if st := m.write(fh, []byte("OLD"), 0); st != 0 {
+		t.Errorf("a change of a part of the file after Mount Now: %d", st)
+	}
+	m.again("clip.mov", wholeOld[:len(halfNew)])
+	m.until("the next save is on the server", func() bool { return m.open() == 0 && bytes.Equal(m.server("clip.mov"), wholeOld[:len(halfNew)]) })
+}
+
+// The monitor has seen that the volume is gone. A save is judged then, also one that the
+// silence would end later, or never.
+func TestTheMonitorsEjectJudgesTheSaves(t *testing.T) {
+	m := newSaveMacIdle(t, "3")
+	m.over("clip.mov")
+	began := time.Now()
+	m.byForce()
+	volumeEjection{globalMountFlights}.Eject("")
 	m.oldStays("clip.mov")
+	if took := time.Since(began); took > 2500*time.Millisecond {
+		t.Errorf("after %v", took)
+	}
+}
+
+// What one look says.
+func TestOneLookAtTheVolume(t *testing.T) {
+	m := newSaveMac(t)
+	there := m.mounts
+	set := func(change func()) { globalMu.Lock(); defer globalMu.Unlock(); change() }
+	c, flights := globalNFSController, globalMountFlights
+	for _, tc := range []struct {
+		name string
+		do   func()
+		want jmnfs.VolumeState
+		gone bool
+	}{
+		{"mounted", func() {}, jmnfs.VolumeThere, false},
+		{"gone", func() { m.mounts = nil }, jmnfs.VolumeUnknown, true},
+		{"gone in a Stop", func() { m.mounts = nil; set(func() { globalStopPending = true }) }, jmnfs.VolumeUnknown, false},
+		{"gone in a mount attempt", func() { m.mounts = nil; flights.begin() }, jmnfs.VolumeUnknown, false},
+		{"another boot", func() { m.boot++ }, jmnfs.VolumeUnknown, false},
+		{"mounted by hand", func() { set(func() { globalNFSController = nil }) }, jmnfs.VolumeThere, false},
+		{"by hand, and gone", func() { m.mounts = nil; set(func() { globalNFSController = nil }) }, jmnfs.VolumeUnknown, true},
+	} {
+		tc.do()
+		if state, gone := lookAtVolume(); state != tc.want || gone != tc.gone {
+			t.Errorf("%s: %v, gone %v", tc.name, state, gone)
+		}
+		m.mounts, m.boot = there, 1
+		set(func() { globalStopPending, globalNFSController = false, c })
+		if flights.busy() {
+			flights.end()
+		}
+	}
 }

@@ -429,3 +429,20 @@ func (f tellingEjection) Listed(there bool) {
 	default:
 	}
 }
+
+// The goodbye is of the mount that is there, or was last.
+func TestTheGoodbyeEndsWithTheNextMount(t *testing.T) {
+	m := newEjectMonitor(t)
+	if m.NFSSaidGoodbye() {
+		t.Error("before any")
+	}
+	m.well()
+	m.NoteNFSGoodbye()
+	if !m.NFSSaidGoodbye() {
+		t.Error("not heard")
+	}
+	m.NoteNFSMounted()
+	if m.NFSSaidGoodbye() {
+		t.Error("it outlives the next mount")
+	}
+}

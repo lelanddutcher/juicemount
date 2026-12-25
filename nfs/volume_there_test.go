@@ -1,0 +1,216 @@
+package nfs
+
+import (
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/lelanddutcher/juicemount/internal/cache/pin"
+)
+
+// volumeApp is an app whose Mac answers "is the volume there?" as the test says.
+type volumeApp struct {
+	*offlineApp
+	says  atomic.Int32
+	asked atomic.Int32
+	old   []byte
+	part  []byte
+}
+
+func startVolumeApp(t *testing.T) *volumeApp {
+	a := &volumeApp{offlineApp: startStoppableApp(t, false), old: patternedPayload(3<<20, 2), part: patternedPayload(1<<20, 3)}
+	a.answers()
+	return a
+}
+
+func (a *volumeApp) answers() {
+	a.srv.Handler().SetVolumeAsk(func() VolumeState { a.asked.Add(1); return VolumeState(a.says.Load()) })
+}
+
+func (a *volumeApp) mac(s VolumeState) { a.says.Store(int32(s)) }
+
+// half leaves a half save of name open over the whole file of the server.
+func (a *volumeApp) half(name string) []byte {
+	a.t.Helper()
+	was := a.says.Swap(int32(VolumeThere))
+	a.onServer("/"+name, a.old)
+	a.says.Store(was)
+	fh := a.emptied(name)
+	a.write(fh, 0, a.part, stOK)
+	return fh
+}
+
+func (a *volumeApp) askedAgain() {
+	a.t.Helper()
+	n := a.asked.Load()
+	untilTrue(a.t, "two more questions", func() bool { return a.asked.Load() >= n+2 })
+}
+
+// Offline a save stays open, but its record can say that it ended. Not before macOS has
+// said that the volume is there: after a kill that record would count.
+func TestOfflineSilenceIsNoEndWithoutTheVolume(t *testing.T) {
+	a := startVolumeApp(t)
+	fh := a.half("x")
+	if st := a.c.commit(fh); st != stOK {
+		t.Fatal(st)
+	}
+	a.offline()
+	a.mac(VolumeUnknown)
+	a.askedAgain()
+	save, _ := a.spool.LookupActive("x")
+	save.mu.RLock()
+	said := save.rec.idleSaid
+	save.mu.RUnlock()
+	if said {
+		t.Error("its record says that it ended")
+	}
+	a.mac(VolumeCut)
+	untilTrue(t, "it is set aside", func() bool { _, open := a.spool.LookupActive("x"); return !open })
+	a.link(true)
+	pin.SetOffline(false)
+	a.kept("x", savedMaybeHalf, len(a.part), a.old)
+}
+
+// A WRITE that never came back must not end the save either, after a long standstill.
+func TestAStuckWriteIsNoEndWithoutTheVolume(t *testing.T) {
+	a := startVolumeApp(t)
+	a.half("x")
+	a.mac(VolumeCut)
+	save, _ := a.spool.LookupActive("x")
+	save.mu.Lock()
+	save.refcount = 1
+	save.lastWrite.Store(time.Now().Add(-time.Hour))
+	save.mu.Unlock()
+	a.kept("x", savedNotFinished, len(a.part), a.old)
+}
+
+// An answer counts for the silence before the question, and not for later bytes.
+func TestAnAnswerCountsOnlyForTheSilenceBefore(t *testing.T) {
+	t.Run("the volume was there for the save before", func(t *testing.T) {
+		a := startVolumeApp(t)
+		a.mac(VolumeThere)
+		a.half("x")
+		untilTrue(t, "the first save ends", func() bool { return a.waiting() == 0 })
+		a.mac(VolumeCut)
+		a.half("y")
+		untilTrue(t, "the second is set aside", func() bool { return a.waiting() == 0 })
+		if got := a.volume("x"); len(got) != len(a.part) {
+			t.Errorf("x has %d bytes", len(got))
+		}
+		if got := a.volume("y"); len(got) != len(a.old) {
+			t.Errorf("y has %d bytes", len(got))
+		}
+	})
+	for state, whole := range map[VolumeState]bool{VolumeCut: true, VolumeLeftCleanly: false} {
+		// The question is about the mount before; bytes that come meanwhile are of the next.
+		a := startVolumeApp(t)
+		fh := a.half("x")
+		begun, goOn := make(chan struct{}), make(chan struct{})
+		var n atomic.Int32
+		then := VolumeThere
+		if !whole {
+			then = VolumeCut
+		}
+		a.srv.Handler().SetVolumeAsk(func() VolumeState {
+			if n.Add(1) == 1 {
+				close(begun)
+				<-goOn
+				return state
+			}
+			return then
+		})
+		<-begun
+		a.write(fh, len(a.part), a.part, stOK)
+		close(goOn)
+		if whole {
+			a.ends(map[string][]byte{"x": append(append([]byte{}, a.part...), a.part...)})
+			continue
+		}
+		a.kept("x", savedNotFinished, 2*len(a.part), a.old)
+	}
+}
+
+// A clean end is over when the program of a new mount goes on.
+func TestAWriteTakesTheEndBack(t *testing.T) {
+	a := startVolumeApp(t)
+	fh := a.half("x")
+	a.srv.Handler().VolumeLeft(true)
+	a.write(fh, len(a.part), a.part, stOK)
+	a.mac(VolumeCut)
+	a.kept("x", savedNotFinished, 2*len(a.part), a.old)
+}
+
+// The database refuses the list for a moment. The save is not uploaded meanwhile, also not
+// when somebody says later that the volume has left cleanly, and it is listed after all.
+func TestACutSaveIsNeverUploaded(t *testing.T) {
+	a := startVolumeApp(t)
+	a.half("x")
+	db := a.store.DB()
+	if _, err := db.Exec(`CREATE TRIGGER no_list BEFORE UPDATE ON spool_entries WHEN NEW.drain_state='failed' BEGIN SELECT RAISE(ABORT, 'no'); END`); err != nil {
+		t.Fatal(err)
+	}
+	a.srv.Handler().VolumeLeft(false)
+	if _, open := a.spool.LookupActive("x"); !open {
+		t.Fatal("the test does not reach its case")
+	}
+	a.mac(VolumeThere)
+	a.srv.Handler().VolumeLeft(true)
+	for end := time.Now().Add(1500 * time.Millisecond); time.Now().Before(end); time.Sleep(50 * time.Millisecond) {
+		a.send()
+	}
+	if got := a.volume("x"); len(got) != len(a.old) {
+		t.Errorf("the server has %d bytes", len(got))
+	}
+	if _, err := db.Exec(`DROP TRIGGER no_list`); err != nil {
+		t.Fatal(err)
+	}
+	a.kept("x", savedNotFinished, len(a.part), a.old)
+}
+
+// A program that starts the file again makes it whole again.
+func TestACutSaveThatStartsAnewIsUploaded(t *testing.T) {
+	a := startVolumeApp(t)
+	fh := a.half("x")
+	save, _ := a.spool.LookupActive("x")
+	save.mu.Lock()
+	save.cut = true // the list was refused
+	save.mu.Unlock()
+	a.mac(VolumeThere)
+	if !a.c.cut(fh) {
+		t.Fatal(a.c.log)
+	}
+	a.write(fh, 0, a.old[:5000], stOK)
+	a.ends(map[string][]byte{"x": a.old[:5000]})
+}
+
+// The Mac is full, and an eject ends the wait for room: the program gets an error and
+// closes its file, so the unmount is an ordinary one. The save misses a part all the same.
+func TestAnEjectWithAFullBufferLeavesNoHalfFile(t *testing.T) {
+	a := startVolumeApp(t)
+	fh := a.half("x")
+	a.full(func() {
+		a.spool.EndWaits(WaitsEndedByEject)
+		if st, _ := a.c.call("WRITE", writeCallAt(fh, uint64(len(a.part)), a.part)); st == stOK {
+			t.Error("the WRITE found room")
+		}
+	})
+	a.srv.Handler().VolumeLeft(true)
+	a.serverHas(map[string][]byte{"x": a.old})
+}
+
+// A save that had ended before a stop needs no answer: its volume is gone for good.
+func TestAnEndedSaveOfAnEarlierStartNeedsNoAnswer(t *testing.T) {
+	a := startVolumeApp(t)
+	fh := a.half("x")
+	if st := a.c.commit(fh); st != stOK {
+		t.Fatal(st)
+	}
+	save, _ := a.spool.LookupActive("x")
+	if done, err := save.setDate(time.Unix(1700000000, 0), true); !done || err != nil {
+		t.Fatal(done, err)
+	}
+	a.spool.ended.flush()
+	a.stopAndStart(theStop{})
+	a.answers()
+	a.serverHas(map[string][]byte{"x": a.part})
+}

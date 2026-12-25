@@ -71,9 +71,14 @@ func startOwnedNFSMount(addr, export, path string, interactive bool) (result err
 	existing, metadata := globalNFSController, globalDBPath
 	globalMu.Unlock()
 	// An earlier attempt may have failed after its Start had stopped waiting,
-	// for example when the user cancelled the prompt after some minutes.
-	if existing != nil && !releaseFailedNFSStart(existing, boundServingNFSRevision()) {
-		return errors.New("previous NFS operation retained; complete Stop Mount before starting again")
+	// for example when the user cancelled the prompt after some minutes. Or its
+	// mount is gone (an eject, a mount that macOS dropped).
+	if existing != nil {
+		clean := leftCleanly(existing)
+		if !releaseFailedNFSStart(existing, boundServingNFSRevision()) {
+			return errors.New("previous NFS operation retained; complete Stop Mount before starting again")
+		}
+		tellVolumeLeft(clean) // before the next mount, whose saves are others
 	}
 	settleEarlierNFS(context.Background(), path)
 	creator, err := newNFSMountCreator()
@@ -106,6 +111,7 @@ func startOwnedNFSMount(addr, export, path string, interactive bool) (result err
 		return err
 	}
 	clearVolumeEjected()
+	tellVolumeMounted()
 	return markServingNFSBound(revision, controller.Record())
 }
 
@@ -191,6 +197,7 @@ func stopOwnedNFSMount(path string) bool {
 	if path == "" || c.Path() != path {
 		return false
 	}
+	dead := saveInPlaceOpen() && volumeDead(c) // then its programs have errors, and nothing opens a file
 	if err := c.Stop(context.Background(), 30*time.Second); err != nil {
 		lastNFSStopError.Store(err.Error())
 		jmlog.Warn("the volume was not unmounted", "mount_point", path, "error", err.Error())
@@ -220,21 +227,9 @@ func stopOwnedNFSMount(path string) bool {
 		return false
 	}
 	globalNFSController = nil
-	clean := c.LeftCleanly()
 	globalMu.Unlock()
-	tellVolumeLeft(clean)
+	tellVolumeLeft(!dead && leftCleanly(c))
 	return true
-}
-
-// tellVolumeLeft tells the file service that its volume is gone, and how. The saves that
-// are still open are judged by that.
-var tellVolumeLeft = func(clean bool) {
-	globalMu.Lock()
-	server := globalServer
-	globalMu.Unlock()
-	if server != nil {
-		server.Handler().VolumeLeft(clean)
-	}
 }
 
 // settleEarlierNFS ends the record of a mount whose service has died: by the

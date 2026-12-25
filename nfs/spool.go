@@ -108,7 +108,7 @@ type SpoolStore struct {
 	halfWritten sync.Map                          // numbers of the server's files that do not open (half_written.go)
 	takeoutMu   sync.Mutex                        // one TakeOutKept at a time
 	endedOver   endedOver                         // saves in place that ended without their bytes (save_in_place.go)
-	leftCleanly atomic.Bool                       // see VolumeLeft
+	volume      volumeWatch                       // is the volume there? (volume_there.go)
 	handler     atomic.Pointer[JuiceMountHandler] // set before NFS serving
 	closed      atomic.Bool
 	// Prepared births retain their reservation even after their FDs close.
@@ -381,6 +381,7 @@ func NewSpoolStore(root string, capacity int64, meta *metadata.SpoolStore) (*Spo
 	}
 	s.hashFileOnRecovery = s.hashSpoolFileWatched
 	s.ended = newEndedLog(root, s.liveSaves)
+	s.volume.answered = make(chan struct{}, 1)
 	// Seed the live ceiling synchronously, before anyone can admit a byte.
 	// cachedCeiling's single-flight is non-blocking, so a caller that loses the
 	// TryLock race falls through to whatever capCeiling holds — and the zero
@@ -1120,6 +1121,7 @@ func (s *SpoolStore) OpenWriteSeeded(nfsPath string, seed []byte) (*SpoolEntry, 
 // active long writes are immune: continuous writes keep lastWrite fresh, so
 // the entry is never quiescent for the full window.
 func (s *SpoolStore) sweepOnce(idle time.Duration) int {
+	defer s.askVolume() // for the saves that wait to know whether the volume is there
 	// v0.2.1 offline-transition resilience: never finalize/escalate while
 	// offline. finalizeIfIdle would CLOSE an in-flight entry whose Finder copy
 	// merely PAUSED across the offline toggle (refcount briefly drops to 0
@@ -1198,6 +1200,8 @@ func (s *SpoolStore) StartSweeper(idle, tick time.Duration) (stop func()) {
 			case <-done:
 				return
 			case <-t.C:
+				s.sweepOnce(idle)
+			case <-s.volume.answered:
 				s.sweepOnce(idle)
 			case <-gcTick.C:
 				runGC()
@@ -3312,6 +3316,8 @@ type SpoolEntry struct {
 	shutdownSealed bool        // no further writes after shutdown proof begins
 	coverageLost   bool        // legacy finalization once advanced across unwritten gaps
 	over           bool        // it replaces a file of the server (save_in_place.go); never changes
+	programDone    bool        // the volume left, and the save had ended (volume_there.go); a WRITE takes it back
+	cut            bool        // the volume left in its middle: never uploaded (volume_there.go)
 	lost           lostWrites  // what found no room (save_in_place.go)
 	lostSigned     atomic.Bool // the local copy says so (signLostLocked)
 	parked         int         // WRITEs that wait here for room; guarded by mu
@@ -3929,7 +3935,11 @@ func (e *SpoolEntry) WriteAt(p []byte, off int64) (n int, err error) {
 	defer func() {
 		if err != nil || n != len(p) {
 			e.writeFailed.Store(true)
-			e.lost.add(off+int64(n), off+int64(len(p)), err)
+			why := err
+			if e.over && errors.Is(err, ErrVolumeEnds) {
+				why = syscall.ENOSPC // no room, and an eject ended the wait for it: the same hole
+			}
+			e.lost.add(off+int64(n), off+int64(len(p)), why)
 		} else {
 			e.lost.came(off, off+int64(n))
 		}
@@ -4028,7 +4038,7 @@ func (e *SpoolEntry) WriteAt(p []byte, off int64) (n int, err error) {
 		e.mu.Unlock()
 		return 0, err
 	}
-	e.committed = false // that COMMIT was not the end
+	e.committed, e.programDone = false, false // that COMMIT was not the end
 	e.rec.resent, e.rec.reserved = true, e.rec.grown
 	e.noteReopenedBusy()
 	n, err = e.file.WriteAt(p, off)
@@ -4099,6 +4109,10 @@ func (e *SpoolEntry) Truncate(size int64) (retErr error) {
 	defer e.mu.Unlock()
 	if e.closed || e.shutdownSealed || e.file == nil {
 		return fmt.Errorf("spool: truncate on closed entry")
+	}
+	e.programDone = false
+	if size == 0 {
+		e.cut = false // a program starts the file again
 	}
 	e.lost.came(size, math.MaxInt64)
 	if err := e.signLostLocked(); err != nil {
@@ -4258,7 +4272,12 @@ func (e *SpoolEntry) MarkCommitted() {
 
 func (e *SpoolEntry) finalizeIfIdle(idle time.Duration) bool {
 	e.mu.Lock()
-	if !e.idleLocked(idle) {
+	if e.cut && !e.closed {
+		e.mu.Unlock()
+		e.store.setAsideCut(e, time.Now()) // it did not work at the first try
+		return false
+	}
+	if !e.idleLocked(idle) || e.unsureLocked(e.quietLocked(idle)) {
 		e.mu.Unlock()
 		return false
 	}
@@ -4286,6 +4305,9 @@ func (e *SpoolEntry) endIfIdle(idle time.Duration) {
 	if !e.rec.ends && time.Since(e.lastWrite.Load()) < idle {
 		return // only silence says that it ended: the whole idle time, not the short one
 	}
+	if e.cut || e.unsureLocked(e.quietLocked(idle)) {
+		return
+	}
 	if err := e.commitLocked(true); err != nil {
 		jmlog.Warn("spool: the record of a save that ended offline could not be written", "path", e.nfsPath, "error", err.Error())
 		return
@@ -4298,18 +4320,24 @@ func (e *SpoolEntry) idleLocked(idle time.Duration) bool {
 	if e.closed || e.refcount != 0 || e.awaitsWrite() || e.rec.openEnded || !e.gapsOverLocked() {
 		return false
 	}
+	quiet := e.quietLocked(idle)
+	return time.Since(e.lastWrite.Load()) >= quiet && !e.waitsForClientLocked(quiet)
+}
+
+// quietLocked is how long nothing may come for the save before it has ended. The caller
+// holds e.mu.
+func (e *SpoolEntry) quietLocked(idle time.Duration) time.Duration {
 	// #105 fast finalize: a COMMITted entry (the client explicitly asked for
 	// durability — a Premiere save/export close) OR a SMALL file (written in one
 	// burst) finalizes on the SHORT idle. This cuts a large export's close from
 	// the full window to ~the short idle after its close-COMMIT. It is a guess: a
 	// WRITE that comes later stops the upload, and the save goes on
 	// (take_back.go). Large UNcommitted files keep the full window.
-	effIdle := idle
 	small := e.writtenEnd > 0 && e.writtenEnd <= smallSpoolFinalizeBytes
 	if e.committed || small {
-		effIdle = quietTime(smallSpoolFinalizeIdle, idle, e.wrongEnds)
+		return quietTime(smallSpoolFinalizeIdle, idle, e.wrongEnds)
 	}
-	return time.Since(e.lastWrite.Load()) >= effIdle && !e.waitsForClientLocked(effIdle)
+	return idle
 }
 
 // escalateIfStuck force-finalizes an entry whose write handles leaked: it
@@ -4327,7 +4355,7 @@ func (e *SpoolEntry) escalateIfStuck(window time.Duration) bool {
 		return false
 	}
 	idleFor := time.Since(e.lastWrite.Load())
-	if idleFor < window {
+	if idleFor < window || e.cut || e.unsureLocked(window) {
 		e.mu.Unlock()
 		return false
 	}

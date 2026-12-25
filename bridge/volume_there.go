@@ -1,0 +1,155 @@
+package main
+
+import (
+	"context"
+	"strings"
+	"time"
+
+	jmnfs "github.com/lelanddutcher/juicemount/nfs"
+)
+
+// What the file service asks before the silence of a save counts as its end, and what it
+// is told (nfs/volume_there.go). The kernel's list of mounts and its word about our own
+// mount decide, never a path: macOS answers a path from its cache, or not at all.
+//
+// Only the goodbye of the NFS client (the UMNT request) says that the volume left by an
+// ordinary unmount. macOS asks before an eject of Finder too, but a forced one also, so
+// that question proves nothing about a file that was open. An ordinary eject whose goodbye
+// does not come puts a whole save into the list instead of on the server. That is a
+// nuisance; half a file on the server is damage.
+
+// goodbyeGrace is how long the goodbye may take after the volume has gone. It has a
+// connection of its own, and after a standstill it still waits in the socket. goodbyeLook
+// lies between two looks meanwhile.
+var goodbyeGrace, goodbyeLook = 2 * time.Second, 500 * time.Millisecond
+
+// volumeSaidGoodbye is a test seam.
+var volumeSaidGoodbye = func() bool {
+	globalMu.Lock()
+	mon := globalMonitor
+	globalMu.Unlock()
+	return mon != nil && mon.NFSSaidGoodbye()
+}
+
+// volumeState answers for the mount of this service. It can take some seconds.
+func volumeState() jmnfs.VolumeState {
+	for began := time.Now(); ; time.Sleep(goodbyeLook) {
+		state, gone := lookAtVolume()
+		switch {
+		case !gone:
+			return state
+		case volumeSaidGoodbye():
+			return jmnfs.VolumeLeftCleanly
+		case time.Since(began) >= goodbyeGrace:
+			return jmnfs.VolumeCut
+		}
+	}
+}
+
+// lookAtVolume looks once. gone: it is not mounted, and it is not said yet how it left.
+func lookAtVolume() (state jmnfs.VolumeState, gone bool) {
+	globalMu.Lock()
+	c, server, flights, stopping := globalNFSController, globalServer, globalMountFlights, globalStopPending
+	globalMu.Unlock()
+	if stopping || flights != nil && (flights.isRetired() || flights.busy()) {
+		return jmnfs.VolumeUnknown, false // our own step takes the volume away, or mounts it, and tells
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	list, err := observeOwnedNFS(ctx)
+	if err != nil || list.Version != 1 || list.BootID == "" {
+		return jmnfs.VolumeUnknown, false
+	}
+	if c == nil { // nothing of ours, but somebody can have mounted the export by hand
+		for _, e := range list.Entries {
+			if server != nil && e.Type == "nfs" && strings.HasSuffix(e.Source, ":"+server.ExportPath()) {
+				return jmnfs.VolumeThere, false
+			}
+		}
+		return jmnfs.VolumeUnknown, true
+	}
+	r := c.Record()
+	if r == nil || r.Mount == nil || list.BootID != r.BootID {
+		return jmnfs.VolumeUnknown, false
+	}
+	listed := false
+	for _, e := range list.Entries {
+		listed = listed || e == *r.Mount
+	}
+	now, err := askNFSState(ctx, r.Mount.FSID)
+	knows := err == nil && now.BootID == r.BootID && now.FSID == r.Mount.FSID
+	switch {
+	case knows && now.Dead:
+		return jmnfs.VolumeCut, false // for good
+	case !listed && !knows:
+		return jmnfs.VolumeUnknown, true
+	case !listed: // the unmount still runs, and macOS can refuse it at the end
+		return jmnfs.VolumeUnknown, false
+	case !knows, now.Waiting: // the client still has something to send, or is about to be given up
+		return jmnfs.VolumeUnknown, false
+	}
+	return jmnfs.VolumeThere, false
+}
+
+// volumeDead reports that macOS has given the mount of c up.
+func volumeDead(c nfsMountController) bool {
+	r := c.Record()
+	if r == nil || r.Mount == nil {
+		return false
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	s, err := askNFSState(ctx, r.Mount.FSID)
+	return err == nil && s.BootID == r.BootID && s.FSID == r.Mount.FSID && s.Dead
+}
+
+// leftCleanly says how the mount of c left. A Stop after an eject in Finder finds no mount,
+// and then only the goodbye tells. It waits for it only when a save depends on it.
+func leftCleanly(c nfsMountController) bool {
+	if r := c.Record(); r == nil || r.Mount == nil {
+		return true // nothing was mounted
+	}
+	for began := time.Now(); ; time.Sleep(50 * time.Millisecond) {
+		if c.LeftCleanly() || volumeSaidGoodbye() {
+			return true
+		}
+		if time.Since(began) >= goodbyeGrace || !saveInPlaceOpen() {
+			return false
+		}
+	}
+}
+
+func fileService() *jmnfs.JuiceMountHandler {
+	globalMu.Lock()
+	defer globalMu.Unlock()
+	if globalServer == nil {
+		return nil
+	}
+	return globalServer.Handler()
+}
+
+func saveInPlaceOpen() bool {
+	h := fileService()
+	return h != nil && h.SavesInPlaceOpen()
+}
+
+// tellVolumeLeft tells the file service that its volume is gone, and how. The saves that
+// are still open are judged by that.
+var tellVolumeLeft = func(clean bool) {
+	if h := fileService(); h != nil {
+		h.VolumeLeft(clean)
+	}
+}
+
+func tellVolumeMounted() {
+	if h := fileService(); h != nil {
+		h.VolumeMounted()
+	}
+}
+
+// checkSaves: the volume is gone, and saves can be open that the silence never ends.
+func checkSaves() {
+	if h := fileService(); h != nil {
+		h.CheckVolume()
+	}
+}
