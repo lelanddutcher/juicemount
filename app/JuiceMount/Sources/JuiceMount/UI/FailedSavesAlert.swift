@@ -23,7 +23,7 @@ enum FailedSavesAlert {
         let done = result?.ok == true && result?.left?.isEmpty != false
         let choice = ask(FailedSaves.savedWindow(result), style: done ? .informational : .warning)
         if choice == .show, let folder = result?.folder {
-            NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: folder)])
+            VolumePath.reveal([URL(fileURLWithPath: folder, isDirectory: true)])
         }
     }
 
