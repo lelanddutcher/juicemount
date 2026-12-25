@@ -719,14 +719,24 @@ func (d *Drainer) materializePendingDirs() bool {
 	}
 	ends := make(chan end, foldersAtOnce)
 	var queue []metadata.PendingDir
-	for look, created := true, false; ; {
+	created, woken := false, time.Time{} // folders that nobody was told of, and when that was
+	defer func() {
+		if created {
+			d.symlinkWake.Store(true)
+			d.wakeNonBlocking()
+		}
+	}()
+	for look := true; ; {
 		if len(queue) == 0 && look {
-			if created {
-				// Links made inside a folder that was pending wait for it, and saves.
+			// Links made inside a folder that was pending wait for it, and saves. Not after
+			// each folder: the uploader reads the database then, beside the program that
+			// makes the next folder.
+			if created && time.Since(woken) > 100*time.Millisecond {
+				created, woken = false, time.Now()
 				d.symlinkWake.Store(true)
 				d.wakeNonBlocking()
 			}
-			queue, look, created = d.nextFolders(failed, running), false, false
+			queue, look = d.nextFolders(failed, running), false
 			if err := d.spool.noteAsked(queue...); err != nil {
 				jmlog.Info("the list of new folders was not changed", "error", err.Error()) // each one tries again
 			}
@@ -763,9 +773,12 @@ func (d *Drainer) nextFolders(failed map[int64]bool, running map[int64]metadata.
 		byPath[p.Path], byID[p.ID] = true, p.Path
 	}
 	needed := map[string]bool{}
-	ids, err := d.spool.meta.FoldersWaitedFor()
-	if err != nil {
-		jmlog.Debug("the folders that saves wait for were not read", "error", err.Error())
+	var ids []int64
+	if len(dirs) > foldersAtOnce { // else they are all soon next, and a new folder needs no look
+		var err error
+		if ids, err = d.spool.meta.FoldersWaitedFor(); err != nil {
+			jmlog.Debug("the folders that saves wait for were not read", "error", err.Error())
+		}
 	}
 	for _, id := range ids {
 		for p := byID[id]; p != "" && p != "." && p != "/" && !needed[p]; p = path.Dir(p) {
