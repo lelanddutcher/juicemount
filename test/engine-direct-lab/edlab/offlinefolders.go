@@ -12,6 +12,8 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
+	"syscall"
 	"time"
 )
 
@@ -66,25 +68,63 @@ func (d differ) String() string {
 	return strings.Join(out, "; ")
 }
 
-func (l *lab) compareThings(want things) (d differ) {
-	root := filepath.Join(mate, l.dir)
-	seen := map[string]bool{}
-	_ = filepath.WalkDir(root, func(p string, e os.DirEntry, err error) error {
-		name, _ := filepath.Rel(root, p)
-		if err != nil || name == "." {
-			return nil // the next look tells more
+// tree lists the server's folder. Many looks run side by side: each one crosses the
+// link, and a distant one takes a round trip for each name.
+func (l *lab) tree() map[string]os.FileInfo {
+	var mu sync.Mutex
+	var all sync.WaitGroup
+	seen, slots := map[string]os.FileInfo{}, make(chan struct{}, 48)
+	var look func(dir string)
+	look = func(dir string) {
+		slots <- struct{}{}
+		entries, _ := os.ReadDir(filepath.Join(mate, l.dir, dir)) // the next look tells more
+		<-slots
+		for _, e := range entries {
+			name := path.Join(dir, e.Name())
+			if e.IsDir() {
+				all.Go(func() { look(name) })
+			}
+			all.Go(func() {
+				slots <- struct{}{}
+				fi, err := os.Lstat(filepath.Join(mate, l.dir, name))
+				<-slots
+				if err == nil {
+					mu.Lock()
+					seen[name] = fi
+					mu.Unlock()
+				}
+			})
 		}
-		seen[name] = true
+	}
+	look("")
+	all.Wait()
+	return seen
+}
+
+// lastChange is when the server last changed anything of seen.
+func lastChange(seen map[string]os.FileInfo) (last time.Time) {
+	for _, fi := range seen {
+		if st, ok := fi.Sys().(*syscall.Stat_t); ok {
+			if at := time.Unix(st.Ctim.Unix()); at.After(last) {
+				last = at
+			}
+		}
+	}
+	return last
+}
+
+func (l *lab) compareThings(want things) (d differ, seen map[string]os.FileInfo) {
+	seen = l.tree()
+	var bodies []string
+	for name, fi := range seen {
 		w := want[name]
-		if w == nil {
-			d.other = append(d.other, name)
-			return nil
-		}
-		fi, err := e.Info()
 		switch {
-		case err != nil || fi.IsDir() != w.dir:
+		case w == nil:
+			d.other = append(d.other, name)
+			continue
+		case fi.IsDir() != w.dir:
 			d.missing = append(d.missing, name)
-			return nil
+			continue
 		case w.mode != 0 && fi.Mode().Perm() != w.mode:
 			d.modes = append(d.modes, fmt.Sprintf("%s has %o, not %o", name, fi.Mode().Perm(), w.mode))
 		}
@@ -92,26 +132,43 @@ func (l *lab) compareThings(want things) (d differ) {
 			d.dates = append(d.dates, fmt.Sprintf("%s has %s, not %s", name, fi.ModTime().UTC().Format("2006-01-02T15:04:05.999"), w.date.UTC().Format("2006-01-02T15:04:05.999")))
 		}
 		if !w.dir {
-			if got, _, err := sumFile(p); err != nil || got != sum(w.body) {
-				d.bytes = append(d.bytes, name)
-			}
+			bodies = append(bodies, name)
 		}
-		return nil
-	})
+	}
 	for name := range want {
-		if !seen[name] {
+		if seen[name] == nil {
 			d.missing = append(d.missing, name)
 		}
 	}
-	return d
+	if d.n() > 0 {
+		return d, seen // the bytes last: they are the slow part
+	}
+	var mu sync.Mutex
+	var all sync.WaitGroup
+	slots := make(chan struct{}, 16)
+	for _, name := range bodies {
+		all.Go(func() {
+			slots <- struct{}{}
+			defer func() { <-slots }()
+			if got, _, err := sumFile(filepath.Join(mate, l.dir, name)); err != nil || got != sum(want[name].body) {
+				mu.Lock()
+				d.bytes = append(d.bytes, name)
+				mu.Unlock()
+			}
+		})
+	}
+	all.Wait()
+	return d, seen
 }
 
-// right waits until the server has want, for limit at most.
-func (l *lab) right(want things, limit time.Duration) (took time.Duration, left differ) {
-	begin := time.Now()
-	for {
-		if left = l.compareThings(want); left.n() == 0 || time.Since(begin) > limit {
-			return time.Since(begin), left
+// right waits until the server has want, for limit at most. last is when the server
+// changed last: the look itself can take seconds.
+func (l *lab) right(want things, limit time.Duration) (last time.Time, left differ) {
+	for begin := time.Now(); ; {
+		looked := time.Since(begin)
+		var seen map[string]os.FileInfo
+		if left, seen = l.compareThings(want); left.n() == 0 || looked > limit {
+			return lastChange(seen), left
 		}
 		time.Sleep(300 * time.Millisecond)
 	}
@@ -345,33 +402,18 @@ func caseOfflineFolders(l *lab, r *result) {
 			}
 			time.Sleep(100 * time.Millisecond)
 		}
-		saved <- time.Since(back)
+		at := time.Now()
+		if fi, err := os.Lstat(filepath.Join(there, "old/today.prproj")); err == nil {
+			at = lastChange(map[string]os.FileInfo{"": fi})
+		}
+		saved <- at.Sub(back)
 	}()
 	file("old/today.prproj", content(99, 300_000))
-	folders := func() (missing int) {
-		for name, w := range want {
-			if w.dir {
-				if _, err := os.Lstat(filepath.Join(there, name)); err != nil {
-					missing++
-				}
-			}
-		}
-		return missing
-	}
 	limit := 60 * time.Second
 	if count > 1000 {
 		limit = 15 * time.Minute
 	}
-	allFolders := time.Duration(0)
-	for ; time.Since(back) < limit; time.Sleep(300 * time.Millisecond) {
-		if folders() == 0 {
-			allFolders = time.Since(back)
-			break
-		}
-	}
 	r.set("folders", len(want))
-	r.set("folders_missing", folders())
-	r.set("folders_there_after_s", round(allFolders.Seconds()))
 	r.set("mkdirs_took_s", round(made.Seconds()))
 	r.set("slowest_call_offline_s", round(slowest.Seconds()))
 	first := <-saved
@@ -391,12 +433,12 @@ func caseOfflineFolders(l *lab, r *result) {
 		must(peerRead(0, "done", &errs, time.Minute), "the teammate")
 		r.check("the teammate's changes worked", len(errs) == 0, "%v", errs)
 	}
-	_, left := l.right(want, time.Until(back.Add(limit)))
-	r.set("right_after_s", round(time.Since(back).Seconds()))
+	last, left := l.right(want, time.Until(back.Add(limit)))
+	r.set("right_after_s", round(last.Sub(back).Seconds()))
 	r.set("wrong_rights", len(left.modes))
 	r.set("wrong_dates", len(left.dates))
 	r.set("missing", len(left.missing))
-	r.check(fmt.Sprintf("the server is right %.0f s after the link is back", limit.Seconds()), left.n() == 0, "%s", left)
+	r.check(fmt.Sprintf("the server is right %.0f s after the link is back", limit.Seconds()), left.n() == 0 && last.Sub(back) <= limit, "%.1f s; %s", last.Sub(back).Seconds(), left)
 	err := l.drained(l.drainLimit())
 	r.check("nothing waits", err == nil, "%s", errText(err))
 	bad := []string{} // what this Mac shows
@@ -551,8 +593,9 @@ func caseOfflineRandom(l *lab, r *result) {
 		if rnd.IntN(2) == 0 {
 			steps(10) // while everything is on its way
 		}
-		took, left := l.right(want, time.Minute)
-		worst = max(worst, took)
+		back := time.Now()
+		last, left := l.right(want, time.Minute)
+		worst = max(worst, last.Sub(back))
 		if left.n() > 0 {
 			wrong = append(wrong, fmt.Sprintf("round %d: %s", round, left))
 			logf("%s", wrong[len(wrong)-1])

@@ -391,31 +391,26 @@ func TestSpooledMkdirRecreatesParentRemovedRemotely(t *testing.T) {
 	}
 }
 
-func TestSpooledMkdirTakesANewNumberWhenItsOwnIsVoid(t *testing.T) {
+func TestSpooledMkdirFallsBackToPlainMkdirWhenNumberUnknown(t *testing.T) {
 	jfs, fuseRoot, _, drainer, fake := newSpooledMkdirFixture(t)
 	if err := jfs.MkdirAll("w/restart", 0o755); err != nil {
 		t.Fatal(err)
 	}
 	fake.mu.Lock()
 	fake.reserved = map[uint64]bool{} // juicefs restarted and forgot its numbers
-	old := fake.next
 	fake.mu.Unlock()
 	if drainer.materializePendingDirs() {
 		t.Fatal("folder not created")
 	}
 	if _, err := os.Stat(filepath.Join(fuseRoot, "w/restart")); err != nil {
-		t.Fatal(err)
-	}
-	if e := jfs.handler.store.LookupByPath("w/restart"); e == nil || e.Inode < old || e.LocalOnly {
-		t.Fatalf("the folder is %+v, want a number from %d on", e, old)
+		t.Fatalf("plain mkdir fallback: %v", err)
 	}
 	drainer.dirInodes.mu.Lock()
-	for _, r := range drainer.dirInodes.ranges {
-		if r.next < old {
-			t.Errorf("the pool kept numbers of a restarted juicefs: %+v", r)
-		}
-	}
+	n := drainer.dirInodes.availableLocked()
 	drainer.dirInodes.mu.Unlock()
+	if n != 0 {
+		t.Fatalf("pool kept %d numbers of a restarted juicefs", n)
+	}
 	// L1: the unused numbers went back to juicefs, so a juicefs that did not
 	// in fact restart does not keep them reserved.
 	fake.mu.Lock()
@@ -1077,7 +1072,7 @@ func TestSpooledMkdirESRCHForOneNumberKeepsThePool(t *testing.T) {
 	fake.mu.Unlock()
 	drainer.materializePendingDirs()
 	if _, err := os.Stat(filepath.Join(fuseRoot, "w/odd")); err != nil {
-		t.Fatalf("folder not created: %v", err)
+		t.Fatalf("folder not created plainly: %v", err)
 	}
 	drainer.dirInodes.mu.Lock()
 	after := drainer.dirInodes.availableLocked()
@@ -1085,7 +1080,7 @@ func TestSpooledMkdirESRCHForOneNumberKeepsThePool(t *testing.T) {
 	fake.mu.Lock()
 	releases := fake.releaseSeen - releasesBefore
 	fake.mu.Unlock()
-	if after != before-2 || releases != 1 {
-		t.Fatalf("pool %d -> %d numbers with %d release messages; want one number given back as the probe, and one used", before, after, releases)
+	if after != before-1 || releases != 1 {
+		t.Fatalf("pool %d -> %d numbers with %d release messages; want one number given back as the probe", before, after, releases)
 	}
 }

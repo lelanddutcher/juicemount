@@ -41,9 +41,9 @@ package nfs
 //   - Renamed or removed before it drains: rename moves the pending rows,
 //     rmdir drops the row; neither touches the volume.
 //   - Offline: rows wait; the drainer is parked until the link is back. A folder
-//     that is made offline is recorded the same way. When no reserved number is
-//     left for it, it has a local one until it is on the volume, and its file id
-//     changes once.
+//     that is made offline is recorded the same way. It has a local number when no
+//     reserved one is left, or when many wait (offlineReserved), and then its file
+//     id changes once, when it is on the volume.
 
 import (
 	"errors"
@@ -534,6 +534,16 @@ func definiteMkdirRefusal(err error) bool {
 // dirInodeReleaseMax bounds one release message.
 const dirInodeReleaseMax = 4096
 
+// offlineReserved is how many folders that wait offline get a reserved number, with
+// the mount. Such a folder is made with a message, and the mount takes one message
+// after the other, those of small saves too: a tree of 200 folders took minutes on a
+// distant link, and plain mkdirs run side by side. A copy that goes on over a short cut
+// keeps the file ids of its folders with these.
+const offlineReserved = 16
+
+// manyAtOnce reports that folders with a reserved number can be made side by side.
+func (p *dirInodePool) manyAtOnce() bool { return p != nil && p.ctl.engineWrites() }
+
 // ---------------------------------------------------------------------------
 // MKDIR (handler)
 
@@ -567,7 +577,9 @@ func (jfs *juiceFS) spoolMkdir(dirname string, perm os.FileMode, op *namespaceOp
 	} else {
 		// Half the mutation deadline: a refill is one round trip; if it takes
 		// longer, the synchronous create would not be faster.
-		if ino, ok = drainer.dirInodes.take(mutationOpTimeout() / 2); !ok && !offline {
+		if offline && !drainer.dirInodes.manyAtOnce() && spool.pendingDirCount() >= offlineReserved {
+			ino = h.nextSyntheticInode()
+		} else if ino, ok = drainer.dirInodes.take(mutationOpTimeout() / 2); !ok && !offline {
 			return false, nil
 		} else if !ok {
 			ino = h.nextSyntheticInode()
@@ -615,11 +627,12 @@ func (h *JuiceMountHandler) onDirMaterialized(dirPath string, inode uint64) {
 // ---------------------------------------------------------------------------
 // Creating pending folders on the volume (Drainer)
 
-// foldersAtOnce is how many folders are made side by side, and foldersPerRound how
-// many before the next look at what is wanted most.
+// foldersAtOnce is how many folders are made side by side, and siblingsAtOnce how many
+// of them in one folder: juicefs and the kernel make those one after the other, so more
+// of them would only keep the other folders waiting.
 const (
-	foldersAtOnce   = 8
-	foldersPerRound = 2 * foldersAtOnce
+	foldersAtOnce  = 8
+	siblingsAtOnce = 2
 )
 
 // makeFolders creates the pending folders beside the uploads. It returns true while
@@ -652,41 +665,46 @@ func (d *Drainer) materializePendingDirs() bool {
 	if d.spool.loadPendingDirs() != nil {
 		return true
 	}
-	failed := map[int64]bool{} // in this pass
-	for !pin.IsOffline() && !d.stopAsked() {
-		round := d.nextFolders(failed)
-		if len(round) == 0 {
+	failed := map[int64]bool{}    // in this pass
+	running := map[int64]string{} // the folders that are being made
+	type end struct {
+		id int64
+		ok bool
+	}
+	ends := make(chan end, foldersAtOnce)
+	var queue []metadata.PendingDir
+	for look, created := true, false; ; {
+		if len(queue) == 0 && look {
+			if created {
+				// Links made inside a folder that was pending wait for it, and saves.
+				d.symlinkWake.Store(true)
+				d.wakeNonBlocking()
+			}
+			queue, look, created = d.nextFolders(failed, running), false, false
+		}
+		if pin.IsOffline() || d.stopAsked() {
+			queue, look = nil, false
+		}
+		if len(queue) > 0 && len(running) < foldersAtOnce {
+			p := queue[0]
+			queue, running[p.ID] = queue[1:], p.Path
+			go func() { ends <- end{p.ID, d.materializeDir(p)} }()
+			continue
+		}
+		if len(running) == 0 {
 			break
 		}
-		ok := make([]bool, len(round))
-		var wg sync.WaitGroup
-		slots := make(chan struct{}, foldersAtOnce)
-		for i, p := range round {
-			slots <- struct{}{}
-			wg.Go(func() {
-				defer func() { <-slots }()
-				ok[i] = d.materializeDir(p)
-			})
-		}
-		wg.Wait()
-		created := false
-		for i, p := range round {
-			created = created || ok[i]
-			failed[p.ID] = !ok[i]
-		}
-		if created {
-			// Links made inside a folder that was pending wait for it, and saves.
-			d.symlinkWake.Store(true)
-			d.wakeNonBlocking()
-		}
+		e := <-ends
+		delete(running, e.id)
+		failed[e.id], created, look = !e.ok, created || e.ok, true
 	}
 	return d.spool.pendingDirCount() > 0
 }
 
-// nextFolders returns the folders of the next round: their own folder is there, they
-// did not fail in this pass, and they are not backing off. Without a waiting save, the
-// oldest ones.
-func (d *Drainer) nextFolders(failed map[int64]bool) (round []metadata.PendingDir) {
+// nextFolders returns folders to make now: their own folder is there, they did not fail
+// in this pass, and they are not backing off. The ones that a waiting save needs come
+// first, then the oldest ones.
+func (d *Drainer) nextFolders(failed map[int64]bool, running map[int64]string) (next []metadata.PendingDir) {
 	dirs := d.spool.listPendingDirs()
 	if len(dirs) == 0 {
 		return nil
@@ -705,20 +723,25 @@ func (d *Drainer) nextFolders(failed map[int64]bool) (round []metadata.PendingDi
 			needed[p] = true
 		}
 	}
+	inOne := map[string]int{} // folders on their way, by the folder they are in
+	for _, p := range running {
+		inOne[path.Dir(p)]++
+	}
 	for _, first := range []bool{true, false} {
-		if !first && len(round) >= foldersAtOnce {
-			break // the others can wait for one round trip
-		}
 		for _, p := range dirs {
-			if len(round) >= foldersPerRound {
-				return round
+			if len(next) >= foldersAtOnce {
+				return next
 			}
-			if needed[p.Path] == first && !failed[p.ID] && !hasAncestorIn(byPath, p.Path) && d.dirRetry.due(p.ID) {
-				round = append(round, p)
+			_, runs := running[p.ID]
+			if runs || needed[p.Path] != first || failed[p.ID] || inOne[path.Dir(p.Path)] >= siblingsAtOnce ||
+				hasAncestorIn(byPath, p.Path) || !d.dirRetry.due(p.ID) {
+				continue
 			}
+			inOne[path.Dir(p.Path)]++
+			next = append(next, p)
 		}
 	}
-	return round
+	return next
 }
 
 // dirRetryBackoff spaces out attempts at a folder that keeps failing (a
@@ -896,9 +919,13 @@ func (d *Drainer) materializeDirOwned(rt drainRoute, p metadata.PendingDir, op *
 	err := error(syscall.ESRCH)
 	for try := 0; d.dirInodes != nil && try < 2; try++ {
 		if syntheticInode(p.Inode) {
-			// Made without a link, or its number is void: it takes a new one here.
-			n, ok := d.dirInodes.take(mutationOpTimeout() / 2)
+			// Made without a link, or its number is void. The engine gives it a new one.
+			n, ok := uint64(0), false
+			if d.dirInodes.manyAtOnce() {
+				n, ok = d.dirInodes.take(mutationOpTimeout() / 2)
+			}
 			if !ok {
+				err = syscall.ESRCH
 				break
 			}
 			p.Inode = n
@@ -913,10 +940,10 @@ func (d *Drainer) materializeDirOwned(rt drainRoute, p metadata.PendingDir, op *
 		}
 		if cause, ok := d.dirAmbiguous.Load(p.ID); ok {
 			// Used up by that failed attempt; the pool is fine.
-			jmlog.Info("folder's reserved inode was used up by an earlier failed create; taking another one",
+			jmlog.Info("folder's reserved inode was used up by an earlier failed create; making it without",
 				"path", p.Path, "earlier_error", cause)
 		} else if d.dirInodes.stillHeld() {
-			jmlog.Info("juicefs refused this folder's reserved inode but still holds the others; taking another one",
+			jmlog.Info("juicefs refused this folder's reserved inode but still holds the others; making it without",
 				"path", p.Path)
 		} else {
 			// The juicefs that reserved the numbers restarted: they are
@@ -984,7 +1011,9 @@ func (d *Drainer) materializeDirOwned(rt drainRoute, p metadata.PendingDir, op *
 	}
 	if store != nil && store.CountWaitingAttrs() > 0 { // one can have come since the look above
 		err := store.ChangeWaitingAttrs(row, func(w *metadata.WaitingAttrs) {
-			w.Inode = realIno
+			// With the name that is held here: until the row has this number too, the
+			// one from before a rename would lead to nothing.
+			w.Inode, w.Path = realIno, p.Path
 			if ours { // nothing there is of anybody else
 				w.Ours, w.Open, w.ModeAt = w.SetsDate, mode, 0
 				w.SetsMode = w.SetsMode && w.Mode != mode.Perm()
@@ -1013,6 +1042,10 @@ func (d *Drainer) mkdirReserved(rt drainRoute, store *metadata.Store, p metadata
 	parentIno, err := d.parentInode(rt, store, path.Dir(p.Path))
 	if err != nil {
 		return err
+	}
+	if !d.dirInodes.manyAtOnce() { // a save's message then waits for one folder at most
+		d.oneFolder.Lock()
+		defer d.oneFolder.Unlock()
 	}
 	err = d.dirInodes.ctl.mkdirInode(parentIno, name, mode, p.Inode)
 	if errors.Is(err, syscall.ENOENT) {

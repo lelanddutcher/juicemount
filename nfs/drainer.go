@@ -205,6 +205,7 @@ type Drainer struct {
 	attrsNotBefore atomic.Int64
 	attrsRetry     dirRetryBackoff
 	makingFolders  atomic.Bool // spooled_mkdir.go
+	oneFolder      sync.Mutex  // see mkdirReserved
 
 	// onSidecarSkip is retained for compatibility with diagnostic fixtures.
 	// Completion never invokes the former unqualified elision hook.

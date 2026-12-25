@@ -406,7 +406,14 @@ func TestMkdirCutInTwo(t *testing.T) {
 	a = startKept(t, dir)
 	defer a.stop(t)
 	a.drainer.dirInodes = &dirInodePool{ctl: newJFSControl(a.nas), ranges: []inodeRange{{next: 2 * number, end: 2*number + 100}}}
-	if status := wireMkdir(t, a.dial(t), "d"); status != wireDone {
+	v := a.dial(t)
+	status := wireMkdir(t, v, "d")
+	// The drainer can have the name just then: the client asks again.
+	for i := 0; status == wireLater && i < 100; i++ {
+		time.Sleep(20 * time.Millisecond)
+		status = wireMkdir(t, v, "d")
+	}
+	if status != wireDone {
 		t.Errorf("MKDIR again: status %d", status)
 	}
 	if e := a.store.LookupByPath("d"); e == nil || !e.IsDir {
