@@ -433,3 +433,8 @@ In the pinned `github.com/juicedata/go-fuse/v2` fork, `Server.Shutdown` does not
 - **What stays.** A link that is gone ends both. A PUT that fails at once counts as a sign of life for the flush, so a flush then ends when its own blocks have used their tries (`--io-retries`), or at once when the app says that the server is gone (patch 0051). A large upload waits for the link then, and has the whole five minutes again when the link is back. Patch 0029 ends a connection whose bytes nobody confirms.
 - **Gates.** `pkg/chunk/jm_upload_moves_test.go`: `TestJMSlowPutThatMovesIsNoError`, `TestJMPutThatStandsStillEnds`. `pkg/vfs/jm_flush_moves_test.go`: `TestJMFlushWaitsWhileBytesLeave`, `TestJMFlushThatMovesAndTheLink`.
 - **Version.** The build suffix moved to `-jm38`. Nothing asks for it.
+
+## Patch 0054
+
+`patches/0054-checksum-test-by-chance.patch` changes a test only. `TestChecksumRead` damages random bytes by writing an `a` over the first one. One time in 256 that byte is an `a`, nothing is damaged, and the test fails. Now one bit of that byte changes.
+- **Version.** The build suffix does not move: the program is the same.
