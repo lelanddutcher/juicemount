@@ -75,7 +75,6 @@ func onReadDir(ctx context.Context, w *response, userHandle Handler) error {
 		maxBytes += readDirEntryMaxBytes(c.Name())
 		if maxBytes > obj.Count || len(entities) > maxEntities {
 			eof = false
-			list.stop(i)
 			break
 		}
 
@@ -83,7 +82,7 @@ func onReadDir(ctx context.Context, w *response, userHandle Handler) error {
 		entities = append(entities, readDirEntity{
 			FileID: attrs.Fileid,
 			Name:   []byte(c.Name()),
-			Cookie: nameCookie(c.Name()),
+			Cookie: list.cookies[i],
 			Next:   true,
 		})
 	}
@@ -136,21 +135,21 @@ func parentFileID(fs billy.Filesystem, p []string) uint64 {
 
 // dirEntries returns the entries of a folder in the order of a list: the newest
 // list that is known, or, for a list that starts, the folder of now.
-func dirEntries(userHandle Handler, lists *DirLists, fsHandle []byte, start bool) ([]fs.FileInfo, uint64, error) {
+func dirEntries(userHandle Handler, lists *DirLists, fsHandle []byte, start bool) (listed, uint64, error) {
 	// figure out what directory it is.
 	fs, p, err := userHandle.FromHandle(fsHandle)
 	if err != nil {
-		return nil, 0, &NFSStatusError{NFSStatusStale, err}
+		return listed{}, 0, &NFSStatusError{NFSStatusStale, err}
 	}
 
 	path := fs.Join(p...)
 	if !start {
-		if entries, verifier := lists.newest(fsHandle, path); entries != nil {
+		if kept, verifier := lists.newest(fsHandle, path); kept.entries != nil {
 			// S6 grader: this paged READDIR(PLUS) was served from the list that
 			// is kept — no fs.ReadDir ran. During a scroll, a high share of
 			// these is the goal.
 			metrics.Default().IncReaddirVerifierHit()
-			return entries, verifier, nil
+			return kept, verifier, nil
 		}
 	}
 	taken := lists.begin()
@@ -162,9 +161,9 @@ func dirEntries(userHandle Handler, lists *DirLists, fsHandle []byte, start bool
 	contents, err := fs.ReadDir(path)
 	if err != nil {
 		if os.IsPermission(err) {
-			return nil, 0, &NFSStatusError{NFSStatusAccess, err}
+			return listed{}, 0, &NFSStatusError{NFSStatusAccess, err}
 		}
-		return nil, 0, &NFSStatusError{NFSStatusNotDir, err}
+		return listed{}, 0, &NFSStatusError{NFSStatusNotDir, err}
 	}
 
 	orderReadDirEntries(contents)
@@ -178,8 +177,9 @@ func dirEntries(userHandle Handler, lists *DirLists, fsHandle []byte, start bool
 	} else {
 		id = hashPathAndContents(path, contents)
 	}
-	lists.add(fsHandle, path, contents, id, taken)
-	return contents, id, nil
+	read := newListed(contents)
+	lists.add(fsHandle, path, read, id, taken)
+	return read, id, nil
 }
 
 // readdirEntryLess keeps each macOS AppleDouble sidecar immediately after its

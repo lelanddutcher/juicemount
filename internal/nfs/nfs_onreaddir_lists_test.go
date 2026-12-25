@@ -380,8 +380,8 @@ func TestFolderListsForgetTheOldestFolder(t *testing.T) {
 		}
 		return e
 	}
-	add := func(folder string, n int) { d.add([]byte(folder), folder, entries(n), uint64(n), d.begin()) }
-	known := func(folder string) bool { e, _ := d.newest([]byte(folder), folder); return e != nil }
+	add := func(folder string, n int) { d.add([]byte(folder), folder, newListed(entries(n)), uint64(n), d.begin()) }
+	known := func(folder string) bool { e, _ := d.newest([]byte(folder), folder); return e.entries != nil }
 	add("a", 300)
 	add("b", 300)
 	add("c", 300)
@@ -426,7 +426,7 @@ func TestFolderListsLimitTheNamesThatWent(t *testing.T) {
 		t.Fatalf("%d names that went are kept", n)
 	}
 	for i := 899; i < 999; i++ {
-		if _, ok := h.lists.after([]byte{1}, l.entries, nameCookie(fmt.Sprintf("tmp-%04d", i))); !ok {
+		if _, ok := h.lists.after([]byte{1}, l.listed, nameCookie(fmt.Sprintf("tmp-%04d", i))); !ok {
 			t.Fatalf("tmp-%04d is forgotten, and only %d went after it", i, 998-i)
 		}
 	}
@@ -440,13 +440,13 @@ func TestFolderListsAreSwept(t *testing.T) {
 	}
 	l := h.lists.folder([]byte{1})
 	h.lists.Sweep(time.Minute)
-	if l.entries == nil {
+	if l.listed.entries == nil {
 		t.Fatal("a list in use was dropped")
 	}
 	l.used = time.Now().Add(-time.Hour)
 	h.lists.Sweep(time.Minute)
-	if l.entries != nil || l.length() != 60 {
-		t.Fatalf("after an hour: %d entries, %d names", len(l.entries), l.length())
+	if l.listed.entries != nil || l.length() != 60 {
+		t.Fatalf("after an hour: %d entries, %d names", len(l.listed.entries), l.length())
 	}
 	l.used = time.Now().Add(-25 * time.Hour)
 	h.lists.Sweep(time.Minute)

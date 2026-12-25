@@ -3,6 +3,7 @@ package nfs
 import (
 	"container/list"
 	"io/fs"
+	"slices"
 	"sort"
 	"sync"
 	"time"
@@ -65,30 +66,43 @@ type DirLists struct {
 	byUse   list.List                // the folder used last is in front
 }
 
+// listed is a folder list in its order, and the cookie of each name. Linux goes
+// on at any name after a change, and hashing a large folder for each page would
+// cost more than the page.
+type listed struct {
+	entries []fs.FileInfo
+	cookies []uint64
+}
+
+func newListed(entries []fs.FileInfo) listed {
+	cookies := make([]uint64, len(entries))
+	for i, e := range entries {
+		cookies[i] = nameCookie(e.Name())
+	}
+	return listed{entries, cookies}
+}
+
 type dirList struct {
 	handle string
-	// entries is the newest list, in order; nil when it was dropped, and then
-	// names holds its names. Neither slice is changed once it is here.
-	entries  []fs.FileInfo
+	// listed is the newest list. When it was dropped, names holds its names.
+	// Neither is changed once it is here.
+	listed   listed
 	names    []string
 	path     string
 	verifier uint64
 	taken    uint64
 	used     time.Time
-	// ends is the place after the last name of each page sent from entries, so
-	// that the next page needs no search.
-	ends map[uint64]int
 	// gone are the names that were in a list and no longer are, by cookie.
 	// When gone is full it becomes goneBefore.
 	gone, goneBefore map[uint64]string
 	weight           int // what DirLists.names counts for this folder
 }
 
-func (l *dirList) length() int { return max(len(l.entries), len(l.names)) }
+func (l *dirList) length() int { return max(len(l.listed.entries), len(l.names)) }
 
 func (l *dirList) name(i int) string {
-	if l.entries != nil {
-		return l.entries[i].Name()
+	if l.listed.entries != nil {
+		return l.listed.entries[i].Name()
 	}
 	return l.names[i]
 }
@@ -131,19 +145,19 @@ func (d *DirLists) begin() uint64 {
 
 // newest returns the newest list of the folder. It was read after every list
 // began that a client can be in the middle of.
-func (d *DirLists) newest(handle []byte, path string) (entries []fs.FileInfo, verifier uint64) {
+func (d *DirLists) newest(handle []byte, path string) (listed, uint64) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	l := d.use(handle)
 	if l == nil || l.path != path { // renamed: the entries hold the old path
-		return nil, 0
+		return listed{}, 0
 	}
-	return l.entries, l.verifier
+	return l.listed, l.verifier
 }
 
 // add stores a list that was just read, and remembers the names that the former
 // one had and this one does not.
-func (d *DirLists) add(handle []byte, path string, entries []fs.FileInfo, verifier, taken uint64) {
+func (d *DirLists) add(handle []byte, path string, read listed, verifier, taken uint64) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	l := d.use(handle)
@@ -154,14 +168,14 @@ func (d *DirLists) add(handle []byte, path string, entries []fs.FileInfo, verifi
 		}
 		d.folders[l.handle] = d.byUse.PushFront(l)
 	}
-	fresh := &dirList{entries: entries}
+	fresh := &dirList{listed: read}
 	if taken < l.taken { // another program's list is newer
 		l.noteGone(fresh, l)
 	} else {
 		if verifier != l.verifier || l.path != path {
 			l.noteGone(l, fresh)
 		}
-		l.entries, l.names, l.ends = entries, nil, nil
+		l.listed, l.names = read, nil
 		l.path, l.verifier, l.taken = path, verifier, taken
 	}
 	d.names -= l.weight
@@ -209,71 +223,50 @@ func (d *DirLists) Sweep(ttl time.Duration) {
 		switch idle := now.Sub(l.used); {
 		case idle > dirListsForget:
 			d.forget(l)
-		case idle > ttl && l.entries != nil:
-			names := make([]string, len(l.entries))
-			for i, e := range l.entries {
+		case idle > ttl && l.listed.entries != nil:
+			names := make([]string, len(l.listed.entries))
+			for i, e := range l.listed.entries {
 				names[i] = e.Name()
 			}
-			l.entries, l.names, l.ends = nil, names, nil
+			l.listed, l.names = listed{}, names
 		}
 	}
 }
 
-// ended notes that a page of the list ended before entries[next].
-func (d *DirLists) ended(handle []byte, entries []fs.FileInfo, cookie uint64, next int) {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	l := d.folder(handle)
-	if l == nil || !sameList(l.entries, entries) {
-		return
-	}
-	if l.ends == nil {
-		l.ends = map[uint64]int{}
-	}
-	l.ends[cookie] = next
-}
-
-func sameList(a, b []fs.FileInfo) bool {
-	return len(a) == len(b) && len(a) > 0 && &a[0] == &b[0]
-}
-
-// after returns the place in entries of the first name after the one that the
+// after returns the place in the list of the first name after the one that the
 // cookie stands for. ok is false when the server does not know the cookie: the
 // name has gone and was forgotten, or another version of the app gave it.
-func (d *DirLists) after(handle []byte, entries []fs.FileInfo, cookie uint64) (next int, ok bool) {
-	if cookie == 0 || cookie == dotCookie || cookie == dotdotCookie || len(entries) == 0 {
+func (d *DirLists) after(handle []byte, in listed, cookie uint64) (next int, ok bool) {
+	if cookie == 0 || cookie == dotCookie || cookie == dotdotCookie || len(in.entries) == 0 {
 		return 0, true
 	}
-	d.mu.Lock()
-	var gone string
-	if l := d.folder(handle); l != nil {
-		if sameList(l.entries, entries) {
-			next, ok = l.ends[cookie]
-		}
-		if gone = l.gone[cookie]; gone == "" {
-			gone = l.goneBefore[cookie]
-		}
+	if i := slices.Index(in.cookies, cookie); i >= 0 {
+		return i + 1, true
 	}
-	d.mu.Unlock()
-	if ok {
-		return next, true
-	}
-	for i, e := range entries {
-		if nameCookie(e.Name()) == cookie {
-			return i + 1, true
-		}
-	}
+	gone := d.goneName(handle, cookie)
 	if gone == "" {
 		return 0, false
 	}
-	return sort.Search(len(entries), func(i int) bool { return readdirEntryLess(gone, entries[i].Name()) }), true
+	return sort.Search(len(in.entries), func(i int) bool { return readdirEntryLess(gone, in.entries[i].Name()) }), true
+}
+
+// goneName is the name of a cookie that was in a list and no longer is, or "".
+func (d *DirLists) goneName(handle []byte, cookie uint64) string {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	l := d.folder(handle)
+	if l == nil {
+		return ""
+	}
+	if name := l.gone[cookie]; name != "" {
+		return name
+	}
+	return l.goneBefore[cookie]
 }
 
 // listPage is where a READDIR or READDIRPLUS goes on.
 type listPage struct {
-	lists    *DirLists
-	handle   []byte
-	entries  []fs.FileInfo
+	listed
 	verifier uint64
 	next     int
 	dot      bool // the page starts with "."
@@ -289,11 +282,11 @@ func listFrom(userHandle Handler, handle []byte, cookie uint64) (*listPage, erro
 	if vh, ok := userHandle.(CachingHandler); ok {
 		lists = vh.DirLists()
 	}
-	entries, verifier, err := dirEntries(userHandle, lists, handle, cookie == 0)
+	in, verifier, err := dirEntries(userHandle, lists, handle, cookie == 0)
 	if err != nil {
 		return nil, err
 	}
-	next, ok := lists.after(handle, entries, cookie)
+	next, ok := lists.after(handle, in, cookie)
 	if !ok {
 		// Not BAD_COOKIE: for that, macOS and Linux tell the program that the
 		// list is whole, and it takes the rest of the files for deleted. This
@@ -301,12 +294,5 @@ func listFrom(userHandle Handler, handle []byte, cookie uint64) (*listPage, erro
 		Log.Warnf("folder list: a program goes on after a name that the server no longer knows, answering an I/O error")
 		return nil, &NFSStatusError{NFSStatusIO, nil}
 	}
-	return &listPage{lists, handle, entries, verifier, next, cookie == 0, cookie == 0 || cookie == dotCookie}, nil
-}
-
-// stop notes that the page ended before entries[next].
-func (p *listPage) stop(next int) {
-	if next > 0 {
-		p.lists.ended(p.handle, p.entries, nameCookie(p.entries[next-1].Name()), next)
-	}
+	return &listPage{in, verifier, next, cookie == 0, cookie == 0 || cookie == dotCookie}, nil
 }

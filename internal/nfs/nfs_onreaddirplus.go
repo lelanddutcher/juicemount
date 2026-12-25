@@ -95,7 +95,6 @@ func onReadDirPlus(ctx context.Context, w *response, userHandle Handler) error {
 		maxBytes += entryMaxBytes
 		if dirBytes > obj.DirCount || maxBytes > obj.MaxCount || len(entities) > maxEntities {
 			eof = false
-			list.stop(i)
 			break
 		}
 
@@ -105,7 +104,7 @@ func onReadDirPlus(ctx context.Context, w *response, userHandle Handler) error {
 		entities = append(entities, readDirPlusEntity{
 			FileID:     attrs.Fileid,
 			Name:       []byte(c.Name()),
-			Cookie:     nameCookie(c.Name()),
+			Cookie:     list.cookies[i],
 			Attributes: attrs,
 			Handle:     &handle,
 			Next:       true,
