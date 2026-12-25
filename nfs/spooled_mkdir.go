@@ -846,7 +846,10 @@ func (d *Drainer) materializeDir(p metadata.PendingDir) bool {
 			}
 		}
 	}
-	d.foldersReady(rt, p.Path)
+	if d.foldersReady(rt, p.Path); len(d.unreadyAbove(p.Path)) > 0 {
+		d.scheduleDelayedWake(200 * time.Millisecond)
+		return false // the new folder moves the date of its own one, as an upload does
+	}
 	var op *namespaceOperation
 	// Shallow: a client may keep creating entries inside the folder (local
 	// while it is pending) during the server round trip.

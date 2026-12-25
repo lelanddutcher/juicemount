@@ -564,6 +564,7 @@ func caseOfflineRandom(l *lab, r *result) {
 					}
 					w.gone = !w.was && ends
 					w.body, w.date = body, time.Time{}
+					touched(name) // the upload replaces the file, also on the server
 				} else {
 					want[name] = &thing{body: body, mode: 0o644}
 					touched(name)

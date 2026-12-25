@@ -4,12 +4,14 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"path"
 	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -542,6 +544,35 @@ func TestFolderThatTheServerMayHave(t *testing.T) {
 	}
 	if fi, err := os.Lstat(filepath.Join(root, "w/other")); err != nil || fi.Mode().Perm() != 0o775 {
 		t.Errorf("the renamed folder on the server: %v, %v", fi, err)
+	}
+}
+
+// The name of the folder is in use when the link is back, so nobody can look at its date yet.
+// A new folder in it waits for the look, as an upload does.
+func TestDateOfAFolderThatIsInUse(t *testing.T) {
+	a := startOfflineApp(t)
+	a.hasFolder("d")
+	nextSecond()
+	a.offline()
+	a.mkdir("d/new", 0o755)
+	a.setDate("d", chosenDate)
+	var free atomic.Int64
+	free.Store(math.MaxInt64)
+	a.admission(func(admit func(string) *namespaceOperation, name string) *namespaceOperation {
+		if name == "d" && time.Now().UnixNano() < free.Load() {
+			return nil
+		}
+		return admit(name)
+	})
+	nextSecond()
+	a.online()
+	free.Store(time.Now().Add(700 * time.Millisecond).UnixNano())
+	a.arrives()
+	if _, date, _ := a.has("d"); !date.Equal(chosenDate) {
+		t.Errorf("the server has the folder with %v, want %v", date, chosenDate)
+	}
+	if _, _, there := a.has("d/new"); !there {
+		t.Error("the new folder is not there")
 	}
 }
 
