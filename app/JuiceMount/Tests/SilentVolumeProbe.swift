@@ -27,6 +27,15 @@ struct SilentVolumeProbe {
         while Date() < end, !until() { _ = RunLoop.main.run(mode: .default, before: Date() + 0.02) }
     }
 
+    @MainActor static func row(_ name: String, _ help: String) {
+        let host = NSHostingView(rootView: HStack {
+            Text(name).lineLimit(1)
+            Button("x") {}.help(help)
+        })
+        host.frame = NSRect(x: 0, y: 0, width: 340, height: 40)
+        host.layoutSubtreeIfNeeded()
+    }
+
     @MainActor
     static func main() {
         setbuf(stdout, nil)
@@ -49,14 +58,12 @@ struct SilentVolumeProbe {
                 check(url.hasDirectoryPath == folder && url.path.hasPrefix(mount), "a url")
             }
         }
+        // SwiftUI takes most of a second to start on a busy Mac, so a row without a
+        // path comes first.
+        row("start", "start")
         fast("a row of the menu") {
             let p = fresh()
-            let host = NSHostingView(rootView: HStack {
-                Text(VolumePath.name(p)).lineLimit(1)
-                Button("x") {}.help("Un-pin \(VolumePath.name(p))")
-            })
-            host.frame = NSRect(x: 0, y: 0, width: 340, height: 40)
-            host.layoutSubtreeIfNeeded()
+            row(VolumePath.name(p), "Un-pin \(VolumePath.name(p))")
         }
 
         let ticks = MainLoop.every(0.02) {

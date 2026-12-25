@@ -44,9 +44,11 @@ type NFSEjection interface {
 	// Listed: whether the mount is in the kernel's list. macOS takes it out when an
 	// unmount begins, and the unmount may still wait for an answer of ours.
 	Listed(bool)
-	// Leaving: the mount has left the list, but its unmount still runs. macOS can
-	// refuse it at the end, and then the mount is back in the list.
-	Leaving() bool
+	// Kernel is the kernel's own word about our mount. known: it has the mount and
+	// has not given it up. For a mount that has left the list this means that its
+	// unmount still runs; macOS can refuse it at the end, and then the mount is back.
+	// silent: the server has stopped answering.
+	Kernel() (known, silent bool)
 	// Waits: a WRITE waits for room in the local buffer. An unmount waits for it.
 	Waits() bool
 }
@@ -222,12 +224,21 @@ func (m *HealthMonitor) nfsStaysEjected(st ComponentStatus) bool {
 	now, slept := time.Now(), sleptSoFar()
 	absent := !st.Healthy && st.Message == nfsMsgNotMounted
 	m.mu.Lock()
-	m.wake.look(now, slept)
 	e := m.ejection
+	m.mu.Unlock()
+	answered := st.Healthy
+	if answered && e != nil && e.Held() {
+		// macOS answers a stat of the mount point from its cache while the server is
+		// silent. The kernel knows better.
+		_, silent := e.Kernel()
+		answered = !silent
+	}
+	m.mu.Lock()
+	m.wake.look(now, slept)
 	if !absent {
 		soon := false                   // the unmount can still begin
 		if !st.nfsObserverUnavailable { // else: not known whether it is there
-			p := nfsPresence{answered: st.Healthy, slept: slept}
+			p := nfsPresence{answered: answered, slept: slept}
 			if now.Sub(m.presence.goodbye) < ejectNoticeAge {
 				p.goodbye = m.presence.goodbye
 			}
@@ -255,7 +266,7 @@ func (m *HealthMonitor) nfsStaysEjected(st ComponentStatus) bool {
 		return false
 	}
 	e.Listed(false)
-	if e.Leaving() {
+	if known, _ := e.Kernel(); known {
 		return true // no decision yet, and no mount over it
 	}
 	if st.nfsWentSilent {
