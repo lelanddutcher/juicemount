@@ -173,6 +173,10 @@
 - `ln a b` on the volume says "Operation not supported", as on other volumes without
   hard links. Before, it said "RPC struct is bad", and the volume told programs that
   it has hard links.
+- Programs can lock files on the volume. Before, each lock was refused, and a program
+  that uses the SQLite of macOS could not make a database there ("disk I/O error"). A
+  lock holds between the programs of one Mac. Other Macs do not see it: open a database
+  on the volume on one Mac at a time.
 
 ### Server
 

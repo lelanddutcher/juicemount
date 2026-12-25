@@ -130,7 +130,7 @@ verify(){ # verify <budget-seconds> → 0 ok / 1 fail
           mount | grep -q "$ALT_MOUNT" || {
             LOG "mounting ALT $ALT_MOUNT"
             sudo -n mkdir -p "$ALT_MOUNT" 2>/dev/null
-            bounded 25 sudo -n mount_nfs -o "port=11049,mountport=11049,hard,intr,timeo=400,retrans=2,nolocks,locallocks,rsize=1048576,wsize=1048576,readahead=16,acregmin=3600,acregmax=3600,acdirmin=3,acdirmax=15,vers=3,tcp" 127.0.0.1:/ "$ALT_MOUNT" 2>/dev/null
+            bounded 25 sudo -n mount_nfs -o "port=11049,mountport=11049,hard,intr,timeo=400,retrans=2,locallocks,rsize=1048576,wsize=1048576,readahead=16,acregmin=3600,acregmax=3600,acdirmin=3,acdirmax=15,vers=3,tcp" 127.0.0.1:/ "$ALT_MOUNT" 2>/dev/null
           }
           local lists=$(bounded 8 ls "$ALT_MOUNT" 2>/dev/null | head -1 | grep -c .)
           LOG "verify(ALT): health=$code fuseid=$fuseid alt_lists=$lists"

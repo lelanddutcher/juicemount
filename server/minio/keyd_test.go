@@ -1547,30 +1547,8 @@ func TestKeydSeqGateAloneBlocksSameSeq(t *testing.T) {
 func TestKeydRecreatesMissingResultsDir(t *testing.T) {
 	r := newKeydRig(t)
 	r.desired(desiredJSON(1, ""))
-	cmd := exec.Command(keydBash(t), "keyd.sh")
-	var out keydOutput
-	cmd.Stdout, cmd.Stderr = &out, &out
-	cmd.Env = []string{
-		"PATH=/usr/bin:/bin", "TMPDIR=" + r.state, "MC=" + filepath.Join(r.state, "mc"),
-		"FAKE_MC_STATE=" + r.state, "JM_OBJ_PER_MAC_SERVER=1", "JM_KEYD_INTERVAL=1",
-		"JM_OBJKEYS_DIR=" + r.dir, "JM_MINIO_ENDPOINT=http://minio:9000",
-		"JM_OBJ_KEYADMIN_SECRET_KEY=" + keyadminSecret,
-	}
-	if err := cmd.Start(); err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = cmd.Process.Kill(); _ = cmd.Wait() }()
-	waitFor := func(what string, ok func() bool) {
-		t.Helper()
-		deadline := time.Now().Add(10 * time.Second)
-		for !ok() {
-			if time.Now().After(deadline) {
-				t.Fatalf("%s: not within 10 s\n%s", what, out.String())
-			}
-			time.Sleep(20 * time.Millisecond)
-		}
-	}
-	waitFor("first applied.json", func() bool { _, err := os.Stat(filepath.Join(r.dir, "applied.json")); return err == nil })
+	keyd := r.startLoop() // its clean-up also waits for the programs that keyd started
+	keyd.waitFor("the first applied.json", 10*time.Second, func() bool { _, err := os.Stat(filepath.Join(r.dir, "applied.json")); return err == nil })
 	entries, err := os.ReadDir(r.dir)
 	if err != nil {
 		t.Fatal(err)
@@ -1583,15 +1561,15 @@ func TestKeydRecreatesMissingResultsDir(t *testing.T) {
 	name := macName(1, 1)
 	r.desired(desiredJSON(2, "", name))
 	res := filepath.Join(r.dir, "results", name+".json")
-	waitFor("result of a key created after the wipe", func() bool { _, err := os.Stat(res); return err == nil })
+	keyd.waitFor("the result of a key created after the wipe", 10*time.Second, func() bool { _, err := os.Stat(res); return err == nil })
 	if !r.exists(name) {
-		t.Fatalf("the key was removed again:\n%s", out.String())
+		t.Fatalf("the key was removed again:\n%s", keyd.out.String())
 	}
 	if fi, err := os.Stat(filepath.Join(r.dir, "results")); err != nil || fi.Mode().Perm() != 0o700 {
 		t.Fatalf("results/ mode: %v %v", fi.Mode(), err)
 	}
-	if !strings.Contains(out.String(), "recreated") {
-		t.Fatalf("no log line for the recreated folder:\n%s", out.String())
+	if !strings.Contains(keyd.out.String(), "recreated") {
+		t.Fatalf("no log line for the recreated folder:\n%s", keyd.out.String())
 	}
 }
 
