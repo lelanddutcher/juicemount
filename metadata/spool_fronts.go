@@ -16,7 +16,8 @@ import (
 // hidden file is ever unknown to the Mac that made it.
 //
 // The same transaction sets punched_end of the save. An older version of the app reads
-// only that column: it neither uploads such a local copy nor takes it for whole.
+// only that column: it neither uploads such a local copy nor takes it for whole. Release
+// 0.5.2 does not start the volume while there is such a save.
 
 // selfContained is the condition for a row whose bytes can all be found: the local copy
 // has them, or a hidden file of this Mac has the rest.

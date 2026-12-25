@@ -23,6 +23,27 @@ const (
 	fits     = 34 << 20 // it fits in fitsRoom, and leaves the room short
 )
 
+// room changes the room while the app runs. It is at most 1 GiB.
+func (a *offlineApp) room(bytes int64) { a.spool.capCeiling.Store(bytes) }
+
+func roomApp(t *testing.T, direct bool, bytes int64) *offlineApp {
+	t.Helper()
+	was := roomPatience
+	t.Cleanup(func() { roomPatience = was })
+	roomPatience = 500 * time.Millisecond
+	noFrontSteps(t)
+	a := startStoppableApp(t, direct)
+	capacityWaitDeadline = time.Minute // startStoppableApp puts it back
+	a.room(bytes)
+	return a
+}
+
+func eachRoom(t *testing.T, bytes int64, run func(t *testing.T, a *offlineApp)) {
+	for what, direct := range map[string]bool{"fuse": false, "direct": true} {
+		t.Run(what, func(t *testing.T) { run(t, roomApp(t, direct, bytes)) })
+	}
+}
+
 // allSentSoon is allSent for a save that must not wait for anything but its upload.
 func (a *offlineApp) allSentSoon(want map[string][]byte) {
 	a.t.Helper()
@@ -63,8 +84,7 @@ func TestSaveEndsWhileItsMoverWaits(t *testing.T) {
 	for _, step := range []string{"chosen", "announced", "made"} {
 		t.Run(step, func(t *testing.T) {
 			noUploadSteps(t)
-			eachSmallRoom(t, func(t *testing.T, a *offlineApp) {
-				a.spool.capacity = fitsRoom
+			eachRoom(t, fitsRoom, func(t *testing.T, a *offlineApp) {
 				came, release := a.moverStopsAt(step)
 				fh := a.created("x.mov")
 				a.uploads(false)
@@ -94,8 +114,7 @@ func TestSaveEndsBesideABacklog(t *testing.T) {
 	const others, each, late = 5, 18 << 20, 2 << 20
 	t.Setenv("JM_FUSE_DATA_GATE", "4") // two places for uploads, and the mover needs one
 	body, other := patternedPayload(fits, 1), patternedPayload(each, 2)
-	eachSmallRoom(t, func(t *testing.T, a *offlineApp) {
-		a.spool.capacity = fits + others*each + 8<<20
+	eachRoom(t, fits+others*each+8<<20, func(t *testing.T, a *offlineApp) {
 		want := map[string][]byte{"x.mov": body}
 		a.uploads(false)
 		for i := range others {
@@ -107,12 +126,12 @@ func TestSaveEndsBesideABacklog(t *testing.T) {
 		}
 		a.spool.sweepOnce(0)
 		fh := a.created("x.mov")
-		a.spool.capacity = 1 << 30 // the room is short from the last WRITEs on
+		a.room(1 << 30) // the room is short from the last WRITEs on
 		a.put(fh, 0, body[:fits-late])
 		a.uploads(true)
 		a.drainer.wakeNonBlocking()
 		time.Sleep(20 * time.Millisecond) // the uploads have their places
-		a.spool.capacity = fits + others*each + 8<<20
+		a.room(fits + others*each + 8<<20)
 		a.spool.wakeFronts()
 		a.put(fh, fits-late, body[fits-late:])
 		if a.c.commit(fh) != stOK {
@@ -129,8 +148,7 @@ func TestHiddenFileIsNotMadeAtOnce(t *testing.T) {
 	for _, how := range []string{"no link", "the number is not noted"} {
 		for _, order := range []string{"in order", "a block again"} { // the second has no running checksum
 			t.Run(how+"/"+order, func(t *testing.T) {
-				eachSmallRoom(t, func(t *testing.T, a *offlineApp) {
-					a.spool.capacity = fitsRoom
+				eachRoom(t, fitsRoom, func(t *testing.T, a *offlineApp) {
 					var failed, back atomic.Bool
 					sql := func(q string) {
 						if _, err := a.store.DB().Exec(q); err != nil {
@@ -221,8 +239,7 @@ func TestHiddenFileIsMadeAtTheNextTry(t *testing.T) {
 // Everything that can happen to a save while the mover waits for the server is looked at
 // again in the step that gives it its hidden file.
 func TestWhoGetsAHiddenFile(t *testing.T) {
-	a := smallRoomApp(t, false)
-	a.spool.capacity = 1 << 30
+	a := roomApp(t, false, 1<<30)
 	a.uploads(false)
 	fh := a.created("x.mov")
 	a.put(fh, 0, patternedPayload(20<<20, 1))
@@ -283,8 +300,7 @@ func TestWhoGetsAHiddenFile(t *testing.T) {
 // there is no record of the local copy. The save goes on, and its upload ends.
 func TestEmptiedSaveKeepsItsNote(t *testing.T) {
 	body := patternedPayload(1<<20, 1)
-	eachSmallRoom(t, func(t *testing.T, a *offlineApp) {
-		a.spool.capacity = fitsRoom
+	eachRoom(t, fitsRoom, func(t *testing.T, a *offlineApp) {
 		dead := a.diesAt("announced 1")
 		fh := a.created("x.mov")
 		a.uploads(false)
@@ -388,8 +404,7 @@ func TestNoBlockGoesUnderAnUpload(t *testing.T) {
 	body := patternedPayload(fits, 1)
 	final := append(bytes.Clone(body), patternedPayload(1<<20, 3)...)
 	noUploadSteps(t)
-	eachSmallRoom(t, func(t *testing.T, a *offlineApp) {
-		a.spool.capacity = 1 << 30
+	eachRoom(t, 1<<30, func(t *testing.T, a *offlineApp) {
 		fh := a.created("x.mov")
 		a.uploads(false)
 		a.put(fh, 0, body)
@@ -405,7 +420,7 @@ func TestNoBlockGoesUnderAnUpload(t *testing.T) {
 			if _, _, ok := c.writeAt(fh, fits, final[fits:]); !ok {
 				t.Errorf("WRITE: %v", c.log)
 			}
-			a.spool.capacity = fitsRoom
+			a.room(fitsRoom)
 			if e, ok := a.spool.LookupActive("y.mov"); ok && !e.IsClosed() {
 				time.Sleep(4 * frontPoll)
 				under.Store(e.MovedBytes())
@@ -427,8 +442,7 @@ func TestNoBlockGoesUnderAnUpload(t *testing.T) {
 
 // A save gets its hidden file only while it is written, for the database too.
 func TestEndedSaveGetsNoHiddenFile(t *testing.T) {
-	a := smallRoomApp(t, false)
-	a.spool.capacity = 1 << 30
+	a := roomApp(t, false, 1<<30)
 	fh := a.created("x.mov")
 	a.uploads(false)
 	a.put(fh, 0, patternedPayload(1<<20, 1))
