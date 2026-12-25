@@ -35,8 +35,11 @@ func ownerStopContext() (context.Context, context.CancelFunc, error) {
 	return ctx, cancel, nil
 }
 
+// The connection has the same limit as ctx and can end a moment before it, so the time
+// counts and not ctx alone. Else the next question waits again.
 func noteOwnerSilent(ctx context.Context, err error) {
-	if err != nil && ctx.Err() != nil {
+	until, limited := ctx.Deadline()
+	if err != nil && (ctx.Err() != nil || limited && !time.Now().Before(until)) {
 		ownerStop.silent = err
 	}
 }
