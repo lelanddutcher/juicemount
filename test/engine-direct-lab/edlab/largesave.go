@@ -24,7 +24,8 @@ import (
 // (largeRoomMB), and the files have -mb MB: 200 or more.
 //
 // largesave: each round saves one file in one of largeWays, while a teammate looks at its
-// name every 100 ms and another program saves a small file every second.
+// name every 100 ms and another program saves a small file every second. With -seconds N
+// the old file is new too: its bytes came N/10 s after its name, just before the save.
 // largekill: the server is killed at a random moment of such a save.
 // largecut: the link is dead for -seconds in the middle of such a save.
 
@@ -339,6 +340,17 @@ func (b *besideLarge) end(r *result, limit float64) {
 	r.check("the local copies stay in the room", b.total == 0 || b.mostUsed <= b.total, "%d of %d MB", b.mostUsed/mib, b.total/mib)
 }
 
+// writeWithGap makes a file as a teammate on a slow link does: its bytes come after gap.
+func writeWithGap(to string, body []byte, gap time.Duration) error {
+	f, err := os.Create(to)
+	if err != nil {
+		return err
+	}
+	time.Sleep(gap)
+	_, err = f.Write(body)
+	return errors.Join(err, f.Close())
+}
+
 func caseLargeSave(l *lab, r *result) {
 	l.env = append([]string{fmt.Sprintf("JM_SPOOL_SIZE_MB=%d", largeRoomMB)}, l.env...) // -env goes before it
 	mountWatch("--read-only")
@@ -381,8 +393,14 @@ func caseLargeSave(l *lab, r *result) {
 		}
 		if way == "over" || way == "rename" || way == "teammate" {
 			w.old = content(uint64(i), 5*mib+i)
-			must(os.WriteFile(filepath.Join(mate, l.dir, w.name), w.old, 0o644), "a file of the server")
+			gap := time.Duration(l.seconds) * time.Second / 10
+			must(writeWithGap(filepath.Join(mate, l.dir, w.name), w.old, gap), "a file of the server")
 			l.visible(l.dir+"/"+w.name, int64(len(w.old)))
+			if gap == 0 {
+				// This machine's mount can still have the file as empty, from the moment
+				// before its bytes came. A save over it then goes beside it (baseNow).
+				time.Sleep(11 * time.Second) // --attr-cache is 10
+			}
 		}
 		k := look(l.dir+"/"+w.name, false)
 		k.mu.Lock()
