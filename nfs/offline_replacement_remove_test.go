@@ -16,6 +16,28 @@ import (
 	"github.com/lelanddutcher/juicemount/metadata"
 )
 
+// Rights that wait for the file which is replaced end with it: they must not reach the save.
+func TestOfflineReplacementEndsWhatWaitsForTheFile(t *testing.T) {
+	x, spool, _ := newOfflineReplacementFixture(t, true)
+	body := []byte("a save over a file whose rights still wait")
+	simulateNFSCreateThenWrite(t, x.jfs, "media/clip.new", body, len(body))
+	x.session.SetOnline(false)
+	pin.SetOffline(true)
+	const target = "media/clip.mov"
+	if err := x.store.ChangeWaitingAttrs(x.store.LookupByPath(target).Inode, func(w *metadata.WaitingAttrs) {
+		w.Path, w.SetsMode, w.Mode, w.Open = target, true, 0o600, 0o644
+	}); err != nil || x.store.CountWaitingAttrs() != 1 {
+		t.Fatal(x.store.CountWaitingAttrs(), err)
+	}
+	if err := x.jfs.Rename("media/clip.new", target); err != nil {
+		t.Fatal(err)
+	}
+	assertOfflineReplacementRow(t, spool, body)
+	if n := x.store.CountWaitingAttrs(); n != 0 {
+		t.Errorf("something waits still for the file that was replaced: %+v", x.store.ListWaitingAttrs())
+	}
+}
+
 func TestOfflineReplacementRemoveRetainsAcceptedSave(t *testing.T) {
 	x, spool, _ := newOfflineReplacementFixture(t, true)
 	const target = "media/clip.mov"

@@ -75,6 +75,44 @@ func TestRightsAndDatesEndWithWhatTheyWereFor(t *testing.T) {
 			t.Errorf("the file that came from a has %o and %v: these were for the file before it", mode, date)
 		}
 	})
+	t.Run("a file under a new save", func(t *testing.T) {
+		a := startOfflineApp(t)
+		a.onServer("/b", moveOld)
+		a.known("b")
+		a.offline()
+		a.setMode("b", 0o600)
+		a.setDate("b", chosenDate)
+		if n := a.store.CountWaitingAttrs(); n != 1 {
+			t.Fatalf("%d files wait for rights and a date", n)
+		}
+		a.steps(stepSave("b.new", moveSaves[0]), stepMove("b.new", "b"))
+		if n := a.store.CountWaitingAttrs(); n != 0 {
+			t.Errorf("something waits still for the file that was replaced: %+v", a.store.ListWaitingAttrs())
+		}
+		a.online()
+		a.arrives()
+		if mode, date, there := a.has("b"); !there || mode != 0o644 || date.Equal(chosenDate) {
+			t.Errorf("the new save has %o and %v: these were for the file before it", mode, date)
+		}
+	})
+	t.Run("an empty folder under a renamed one", func(t *testing.T) {
+		a := startOfflineApp(t)
+		a.hasFolder("trip")
+		a.offline()
+		a.mkdir("trip/day1", 0o755)
+		a.setMode("trip/day1", 0o500)
+		a.setDate("trip/day1", chosenDate)
+		a.mkdir("trip/new", 0o755)
+		a.steps(stepMove("trip/new", "trip/day1"))
+		if n := a.store.CountWaitingAttrs(); n != 0 {
+			t.Errorf("something waits still for the folder that was replaced: %+v", a.store.ListWaitingAttrs())
+		}
+		a.online()
+		a.arrives()
+		if mode, date, there := a.has("trip/day1"); !there || mode != 0o755 || date.Equal(chosenDate) {
+			t.Errorf("the renamed folder has %o and %v: these were for the folder before it", mode, date)
+		}
+	})
 }
 
 // A teammate changes a file. Later the person changes the same things, and one more: that

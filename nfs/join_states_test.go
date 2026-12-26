@@ -1,9 +1,14 @@
 package nfs
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
+	"time"
+
+	"github.com/lelanddutcher/juicemount/metadata"
 )
 
 // The states that the rules of two changes make together, and everything that can happen
@@ -187,6 +192,65 @@ func TestEachStateAndWhatHappensInIt(t *testing.T) {
 				})
 			}
 		}
+	}
+}
+
+// The link goes directly after the upload of a conflict copy, before this Mac has looked
+// at it again. The next save still takes its place, but not when somebody changed it.
+func TestLinkGoesWhenAConflictCopyIsSent(t *testing.T) {
+	for _, changed := range []bool{false, true} {
+		t.Run(fmt.Sprintf("a teammate changes the copy: %v", changed), func(t *testing.T) {
+			a := startStoppableApp(t, false)
+			a.folder("d")
+			a.onServer("/d/x", teamOld)
+			a.known("d/x")
+			a.uploads(false)
+			a.steps(cpOver("d/x", teamMine))
+			a.teammate("d/x", teamTheirs)
+			a.uploads(true)
+			conflict := func() (c metadata.FileConflict) {
+				if open, err := a.spool.Meta().UnseenFileConflicts(); err != nil {
+					t.Fatal(err)
+				} else if len(open) == 1 {
+					c = open[0]
+				}
+				return c
+			}
+			untilTrue(t, "the first copy is there", func() bool { a.send(); return a.waiting() == 0 && conflict().Ino != 0 })
+			a.uploads(false)
+			sent := conflict()
+			if err := a.spool.Meta().FileConflictSent(sent.RowID, 0, 0, 0); err != nil {
+				t.Fatal(err)
+			}
+			a.spool.conflicts.mu.Lock()
+			a.spool.conflicts.open[0].Ino = 0
+			a.spool.conflicts.mu.Unlock()
+			a.offline()
+			copied := filepath.Join(a.nas, sent.Copy)
+			a.drainer.noteConflictCopySent(&pendingDrain{row: &metadata.SpoolRow{ID: sent.RowID, NFSPath: sent.Copy, Size: sent.Len}, dest: copied,
+				mtime: time.Unix(0, sent.MtimeNs), backingIdentity: fmt.Sprintf("0:%d", sent.Ino)})
+			if changed {
+				a.behindTheLink(func() error { return os.WriteFile(copied, newerTheirs, 0o644) })
+			}
+			a.steps(cpOver("d/x", teamAgain))
+			a.uploads(true)
+			a.online()
+			untilTrue(t, "the saves end", func() bool { a.send(); return a.waiting() == 0 })
+			var have, want []int
+			for _, name := range a.conflictCopies("d/x") {
+				body, err := os.ReadFile(name)
+				if err != nil {
+					t.Fatal(err)
+				}
+				have = append(have, len(body))
+			}
+			if want = []int{len(teamAgain)}; changed {
+				want = append(want, len(newerTheirs))
+			}
+			if slices.Sort(have); !slices.Equal(have, want) {
+				t.Errorf("the conflict copies have %v bytes, want %v", have, want)
+			}
+		})
 	}
 }
 
