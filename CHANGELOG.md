@@ -4,6 +4,15 @@
 
 ### App
 
+- A file that is larger than the free space of the Mac can be saved, exported and
+  copied. It ended with "no space left" after hours. Now the first part of a large
+  file goes up to the server while the program still writes, into a hidden file, and
+  its space on the Mac is free again. The file gets its name when all of it is there:
+  until then every Mac shows the old version, or none. The program can go back and
+  change what it wrote before, as `ffmpeg -movflags +faststart` does. After a crash
+  of the app the program goes on; after a power cut the part that came is in the list
+  of failed saves, and "Save to this Mac" puts it together. A file that fits is saved
+  as before.
 - A program that pauses in the middle of a large new file no longer shows teammates
   half of it. NFS has no "close": a flush and five seconds of silence counted as the
   end of a save, so the half file got its name on the server, and teammates watched it
@@ -14,15 +23,6 @@
   a last block that is not full, and an ordinary unmount; a file with one of them gets
   its name as fast as before. The Mac itself shows the file all the time and reads it
   from its own disk. Smaller files are saved as before.
-- A file that is larger than the free space of the Mac can be saved, exported and
-  copied. It ended with "no space left" after hours. Now the first part of a large
-  file goes up to the server while the program still writes, into a hidden file, and
-  its space on the Mac is free again. The file gets its name when all of it is there:
-  until then every Mac shows the old version, or none. The program can go back and
-  change what it wrote before, as `ffmpeg -movflags +faststart` does. After a crash
-  of the app the program goes on; after a power cut the part that came is in the list
-  of failed saves, and "Save to this Mac" puts it together. A file that fits is saved
-  as before.
 - A copy that waits for space on the Mac no longer blocks everything else. Small saves
   keep a part of the space, and a request waits for 8 s at most before the Mac is told
   to try again. A Mac sends only 128 writes of a volume at once, and a large file that
