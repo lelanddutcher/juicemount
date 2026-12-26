@@ -386,11 +386,14 @@ func TestARequestAfterAChangeDuringARead(t *testing.T) {
 	time.Sleep(50 * time.Millisecond)
 	hold <- struct{}{} // the first read ends
 	select {
-	case <-got:
-		t.Fatal("the request took a read that began before the change")
 	case <-r.reads: // the second read began
 	case <-time.After(5 * time.Second):
 		t.Fatal("the folder was not read again for the request")
+	}
+	select {
+	case <-got:
+		t.Fatal("the request took a read that began before the change")
+	case <-time.After(200 * time.Millisecond):
 	}
 	hold <- struct{}{}
 	if !<-got {

@@ -559,11 +559,15 @@ class Run:
         done.set()
         for t in readers:
             t.join()
-        wrong, shown, oldest, missing, slowest = collections.Counter(), {}, 0.0, 0, 0.0
-        examples = []
+        wrong, shown, oldest, missing, slowest, times = collections.Counter(), {}, 0.0, 0, 0.0, []
+        examples, when = [], time.time() - now()  # when: a read's time on the clock of the servers' logs
 
         def note(kind, mac, path, got):
             wrong[kind] += 1
+            if len(times) < 40:
+                times.append({"kind": kind, "mac": mac, "file": os.path.basename(path), "way": way[path],
+                              "from": time.strftime("%H:%M:%S", time.gmtime(got["t0"] + when)) + ("%.3f" % ((got["t0"] + when) % 1))[1:],
+                              "s": round(got["t1"] - got["t0"], 3), "said": got.get("err") or got.get("bad")})
             if len(examples) < 6:
                 examples.append("%s on %s, %s: %s" % (kind, mac, os.path.basename(path), str({k: got.get(k) for k in ("id", "bad", "err", "ids", "size")})[:160]))
 
@@ -592,7 +596,7 @@ class Run:
                 oldest = max(oldest, got["t0"] - versions[path][n + 1]["t1"])
         saves = sum(len(v) - 1 for v in versions.values())
         refused = [v["err"] for vs in versions.values() for v in vs if v.get("err")]
-        self.note("reads", wrong=dict(wrong), examples=examples, refused=refused[:10])
+        self.note("reads", wrong=dict(wrong), examples=examples, refused=refused[:10], wrong_reads=times)
         self.row("reads: two writers, two readers", not wrong and not crashed and not refused, saves=saves, reads=len(reads), seed=self.o.seed,
                  missing_during_a_swap=missing, oldest_answer_s=round(oldest, 1), slowest_read_s=round(slowest, 1),
                  **({"wrong": dict(wrong), "examples": examples} if wrong else {}), **({"refused_saves": refused[:3]} if refused else {}),
