@@ -179,6 +179,20 @@ func (m *saveMac) write(fh, body []byte, off int) uint32 {
 	})
 }
 
+func (m *saveMac) commit(fh []byte) {
+	m.t.Helper()
+	if st := m.send(nfsc.NFSProc3Commit, func(h rpc.Header) any {
+		return &struct {
+			rpc.Header
+			FH     []byte
+			Offset uint64
+			Count  uint32
+		}{h, fh, 0, 0}
+	}); st != 0 {
+		m.t.Fatalf("COMMIT: %d", st)
+	}
+}
+
 // tryLater sends a call again while the server answers "try later", as macOS does. This
 // client reports that answer as os.ErrInvalid.
 func (m *saveMac) tryLater(call func() error) {
@@ -469,14 +483,29 @@ func TestASaveWaitsUntilMacOSSays(t *testing.T) {
 	}
 }
 
-// A new file has nothing to spoil: it goes up as its program left it, and costs no question.
+// A small new file that its program closed goes up, and costs no question: there can be
+// thousands. macOS sends a COMMIT at the close.
 func TestANewFileGoesUpWithoutAQuestion(t *testing.T) {
 	m := newSaveMac(t)
-	m.file("new.mov", halfNew, false)
+	m.commit(m.file("new.mov", halfNew, false))
 	m.byForce()
 	m.until("it is on the server", func() bool { return m.open() == 0 && bytes.Equal(m.server("new.mov"), halfNew) })
 	if n := m.asked.Load(); n != 0 {
 		t.Errorf("%d questions", n)
+	}
+}
+
+// One that its program had open is a part: it is in the list, and nobody else sees it.
+func TestANewFileThatWasOpenIsSetAside(t *testing.T) {
+	m := newSaveMac(t)
+	m.file("new.mov", halfNew, false)
+	m.byForce()
+	m.until("the save is over", func() bool { return m.open() == 0 })
+	if got := m.server("new.mov"); got != nil {
+		t.Errorf("the server has %d bytes", len(got))
+	}
+	if saves, err := m.spool.FailedSaves(); err != nil || len(saves) != 1 || saves[0].Kind != jmnfs.FailedKept || saves[0].Path != "new.mov" || saves[0].Size != int64(len(halfNew)) {
+		t.Errorf("the list has %+v, %v", saves, err)
 	}
 }
 
