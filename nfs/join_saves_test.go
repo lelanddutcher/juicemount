@@ -820,7 +820,10 @@ func TestAProgramWaitsForTheNameOfASetAsideSave(t *testing.T) {
 			a.c.end = time.Now()
 			return map[bool]uint32{true: stOK, false: stJukebox}[a.c.save("/x", part)]
 		}, false, true, stJukebox},
-		"a write into it":               {func(a *offlineApp, fh []byte) uint32 { return a.c.writeOnceAt(fh, 0, []byte("NEW")) }, false, false, stOK},
+		"a write into it": {func(a *offlineApp, fh []byte) uint32 {
+			st, _ := a.c.call("WRITE", writeCallAt(fh, 0, []byte("NEW")))
+			return st
+		}, false, false, stOK},
 		"a write, and nobody has asked": {func(a *offlineApp, fh []byte) uint32 { return a.c.writeOnceAt(fh, 0, []byte("NEW")) }, false, true, stJukebox},
 		"a read offline": {func(a *offlineApp, fh []byte) uint32 {
 			a.offline()
