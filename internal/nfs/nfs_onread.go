@@ -512,7 +512,7 @@ func readOnce(ctx context.Context, w *response, userHandle Handler, obj nfsReadA
 		if pin.IsSpoolDrained(ioErr) {
 			return ioErr
 		}
-		if errors.Is(ioErr, syscall.EAGAIN) {
+		if errors.Is(ioErr, syscall.EAGAIN) || errors.Is(ioErr, context.DeadlineExceeded) {
 			return readAdmissionStatusError(w, ioErr)
 		}
 		return &NFSStatusError{NFSStatusIO, ioErr}
@@ -607,7 +607,7 @@ func readAdmissionStatusError(w *response, err error) error {
 // A metadata timeout is retryable for READ alone. Other procedures retain the
 // generic errno conversion, and non-transient READ errors keep their status.
 func readTransientStatusError(w *response, err error) error {
-	if errors.Is(err, syscall.EAGAIN) {
+	if errors.Is(err, syscall.EAGAIN) || errors.Is(err, context.DeadlineExceeded) {
 		recordJukebox(inflightOpName(w.req))
 		return &NFSStatusError{NFSStatusJukebox, err}
 	}

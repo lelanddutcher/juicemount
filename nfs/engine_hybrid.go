@@ -330,6 +330,8 @@ func (e *HybridEngine) Close() error {
 
 // hybridErr maps a helper answer to an errno; posix reports that the helper
 // answered (no FUSE fallback). ENOSYS (a peer without reads) does not count.
+// ETIMEDOUT is the helper's word for the end of the caller's time. Its clock can be a
+// moment before the caller's, so the end of ctx does not have to show yet.
 func hybridErr(err error) (out error, posix bool) {
 	var se *enginehost.StatusError
 	en, ok := err.(syscall.Errno) // only a bare one: a wrapped errno is a socket error
@@ -338,6 +340,9 @@ func hybridErr(err error) (out error, posix bool) {
 			return err, false
 		}
 		en, ok = se.Status, true
+	}
+	if ok && en == syscall.ETIMEDOUT {
+		return context.DeadlineExceeded, true
 	}
 	if ok {
 		return en, en != syscall.ENOSYS

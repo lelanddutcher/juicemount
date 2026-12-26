@@ -7228,7 +7228,7 @@ func leaseStat(src metrics.FUSESource, l *readHandleLease, bound time.Duration) 
 	defer cancel()
 	a, err := h.Stat(ctx)
 	if err != nil {
-		if ctx.Err() != nil && errors.Is(err, ctx.Err()) {
+		if errors.Is(err, context.DeadlineExceeded) {
 			return nil, errFUSETimeout // JUKEBOX, not EIO
 		}
 		return nil, err
