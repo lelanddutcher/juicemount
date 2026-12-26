@@ -4,33 +4,44 @@ import (
 	"cmp"
 	"context"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/redis/go-redis/v9"
 )
 
-// lateSide changes the record after the proxy has read it.
+// lateSide changes the record after the proxy has read it. looks counts the
+// reads: the engine makes one of its own when it starts.
 type lateSide struct {
 	sideDoer
 	after func()
+	looks atomic.Int32
 }
 
 func (s *lateSide) Do(db int, args ...[]byte) (Value, error) {
 	v, err := s.sideDoer.Do(db, args...)
-	if s.after != nil && string(args[0]) == "HGET" && string(args[1]) == "x1" {
-		s.after()
+	if string(args[0]) == "HGET" && string(args[1]) == "x1" {
+		if s.after != nil {
+			s.after()
+		}
+		s.looks.Add(1)
 	}
 	return v, err
 }
 
 func TestFutureBackupRecordIsRemoved(t *testing.T) {
-	r := startLeaseRig(t, ModePassthrough)
+	side := &lateSide{}
+	r := startLeaseRig(t, ModePassthrough, func(lc *LeaseConfig) { side.sideDoer, lc.Side = lc.Side, side })
 	ctx := context.Background()
 	rdb := redis.NewClient(&redis.Options{Addr: redisAddr(t, false), DB: testDB})
 	defer rdb.Close()
-	side := &lateSide{sideDoer: r.tp.Side()}
-	r.eng.cfg.Side = side
+	// The engine's own look is over: every later one in this test is ours.
+	for end := time.Now().Add(10 * time.Second); side.looks.Load() == 0; time.Sleep(time.Millisecond) {
+		if time.Now().After(end) {
+			t.Fatal("the engine did not look at the record when it started")
+		}
+	}
 	at := func(d time.Duration) string { return r.clk.Now().Add(d).Format(time.RFC3339) }
 	record := func() string { return rdb.HGet(ctx, "x1", lastBackupField).Val() }
 	lines := func() (n int) {
