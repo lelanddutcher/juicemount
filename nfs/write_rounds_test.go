@@ -12,8 +12,7 @@ import (
 )
 
 // roundsApp is an app on the engine without a mount, with a file of 256 KiB on the
-// server, and a bound of eight small WRITEs for one round. The first round of a turn
-// is half a round: four.
+// server, and a bound of eight small WRITEs for one round.
 type roundsApp struct {
 	*timeoutApp
 	t    *testing.T
@@ -85,15 +84,14 @@ func haveAnswer(answers []chan uint32) (n int) {
 	return n
 }
 
-// holdRound makes the helper wait before it says that the server has the nth round:
-// four WRITEs in the first one, eight in each one after it. held is closed when it
-// waits, and let lets it go on.
+// holdRound makes the helper wait before it says that the server has the nth round
+// of eight WRITEs. held is closed when it waits, and let lets it go on.
 func (r *roundsApp) holdRound(nth uint64) (held chan struct{}, let func()) {
 	held = make(chan struct{})
 	hold := make(chan struct{})
 	var once atomic.Bool
 	f := func(mark uint64) error {
-		if mark == 8*nth-4 && once.CompareAndSwap(false, true) {
+		if mark == 8*nth && once.CompareAndSwap(false, true) {
 			close(held)
 			<-hold
 		}
@@ -114,7 +112,7 @@ func TestTheNextRoundGoesWhileTheServerCommits(t *testing.T) {
 	free()
 	<-held
 	untilTrue(t, "the bytes of the second round wait for the commit of the first", func() bool {
-		return r.helper().count("write")-writes >= 12
+		return r.helper().count("write")-writes >= 16
 	})
 	time.Sleep(50 * time.Millisecond)
 	if n := haveAnswer(answers); n != 0 {
@@ -145,7 +143,7 @@ func TestTheNextRoundWaitsForTheUpload(t *testing.T) {
 	held, hold := make(chan struct{}), make(chan struct{})
 	var once atomic.Bool
 	upload := func(mark uint64) {
-		if mark == 4 && once.CompareAndSwap(false, true) {
+		if mark == 8 && once.CompareAndSwap(false, true) {
 			close(held)
 			<-hold
 		}
@@ -157,14 +155,14 @@ func TestTheNextRoundWaitsForTheUpload(t *testing.T) {
 	free()
 	<-held
 	untilTrue(t, "the second round is not loaded while the first one is uploaded", func() bool {
-		return r.helper().count("write")-writes == 12
+		return r.helper().count("write")-writes == 16
 	})
 	time.Sleep(100 * time.Millisecond)
 	if n := r.helper().count("marksofar"); n != 1 {
 		t.Errorf("%d uploads began while the first round is uploaded, want that one", n)
 	}
-	if n := r.helper().count("write") - writes; n != 12 {
-		t.Errorf("the helper has %d pieces while the first round is uploaded, want its 4 and the 8 of the next", n)
+	if n := r.helper().count("write") - writes; n != 16 {
+		t.Errorf("the helper has %d pieces while the first round is uploaded, want its 8 and the 8 of the next", n)
 	}
 	close(hold)
 	r.done(answers, inFileOrder)
@@ -185,10 +183,10 @@ func TestARoundIsAnsweredBeforeTheTurnEnds(t *testing.T) {
 	free()
 	<-held
 	untilTrue(t, "the WRITEs of the first round have no answer while the second round is on its way", func() bool {
-		return haveAnswer(answers[:4]) == 4
+		return haveAnswer(answers[:8]) == 8
 	})
 	time.Sleep(50 * time.Millisecond)
-	if n := haveAnswer(answers[4:]); n != 0 {
+	if n := haveAnswer(answers[8:]); n != 0 {
 		t.Errorf("%d WRITEs of later rounds are answered before the server has their bytes", n)
 	}
 	if got := r.ops.Load(); got != 1 {
@@ -223,7 +221,7 @@ func TestADurableWriteIsAnsweredAtTheEndOfItsTurn(t *testing.T) {
 	free()
 	<-held
 	untilTrue(t, "the WRITEs of the first round have no answer while the second round is on its way", func() bool {
-		return haveAnswer(answers[:3]) == 3
+		return haveAnswer(answers[:7]) == 7
 	})
 	time.Sleep(50 * time.Millisecond)
 	if len(first) != 0 {
@@ -261,7 +259,7 @@ func TestARoundThatFailsIsNotAnswered(t *testing.T) {
 			hp := r.helper()
 			var once atomic.Bool
 			refuse := func(mark uint64) error {
-				if mark != 12 || !once.CompareAndSwap(false, true) {
+				if mark != 16 || !once.CompareAndSwap(false, true) {
 					return nil
 				}
 				hp.lose(no) // the second round
@@ -468,7 +466,7 @@ func TestARoundBehindAFailedOneIsNotAnswered(t *testing.T) {
 	hp := r.helper()
 	var once atomic.Bool
 	refuse := func(mark uint64) error {
-		if mark != 12 || !once.CompareAndSwap(false, true) {
+		if mark != 16 || !once.CompareAndSwap(false, true) {
 			return nil
 		}
 		for n := 0; n < 400 && hp.count("marksofar") < 3; n++ { // the third round is on its way
@@ -478,60 +476,17 @@ func TestARoundBehindAFailedOneIsNotAnswered(t *testing.T) {
 	}
 	hp.onKept.Store(&refuse)
 	place := func(i int) int { // the third round writes over the second
-		if i < 4 {
+		if i < 8 {
 			return i
 		}
-		return 4 + (i-4)%8
+		return 8 + i%8
 	}
 	free := r.holdLine("x")
-	answers := r.send(20, place)
+	answers := r.send(24, place)
 	free()
 	r.done(answers, place)
 	if marks := hp.count("marksofar"); marks < 3 {
 		t.Fatalf("%d rounds: the round behind the failed one was not on its way", marks)
-	}
-	r.same()
-}
-
-// The first round of a turn is half a round, so that the first answers of a turn come
-// soon after the last ones of the turn before. A file that grows is one round, and
-// that one is whole.
-func TestTheFirstRoundIsHalfARound(t *testing.T) {
-	r := rounds(t)
-	held, hold := make(chan struct{}), make(chan struct{})
-	var first atomic.Uint64
-	kept := func(mark uint64) error {
-		if first.CompareAndSwap(0, mark) {
-			close(held)
-			<-hold
-		}
-		return nil
-	}
-	r.helper().onKept.Store(&kept)
-	free := r.holdLine("x")
-	answers := r.send(48, inFileOrder)
-	free()
-	<-held
-	if got := first.Load(); got != 4 {
-		t.Errorf("the first round has %d WRITEs, want 4 of the 8 that fit", got)
-	}
-	close(hold)
-	r.done(answers, inFileOrder)
-	r.same()
-
-	r.helper().onKept.Store(nil)
-	r.bound(8 * roundPiece) // the operation before was fast, and made it larger
-	end := len(r.want) / roundPiece
-	r.want = append(r.want, make([]byte, 8*roundPiece)...)
-	place := func(i int) int { return end + i }
-	ops, writes := r.ops.Load(), r.helper().count("write")
-	free = r.holdLine("x")
-	answers = r.send(8, place)
-	free()
-	r.done(answers, place)
-	if got := r.ops.Load() - ops; got != 1 {
-		t.Errorf("%d operations for 8 WRITEs that make the file longer, want 1: a whole round (the helper got %d pieces)",
-			got, r.helper().count("write")-writes)
 	}
 	r.same()
 }

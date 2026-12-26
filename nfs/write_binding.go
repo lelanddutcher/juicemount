@@ -645,27 +645,11 @@ func (f *writeFile) writeBound(p []byte, off int64, positioned bool) (n int, err
 	var with []*continuationWaiter
 	lead, alone := f.lead, false
 	if lead != nil && positioned && !lead.alone && f.file != 0 {
-		fits := func(other *gatherPart) bool { return other.file == f.file }
-		take := func(more []*continuationWaiter) {
-			for _, w := range more {
-				parts = append(parts, w.part)
-				first, end, bytes = min(first, w.part.off), max(end, w.part.end()), bytes+int64(len(w.part.data))
-			}
-			with = append(with, more...)
-		}
-		room := f.handler.gatherPace.most()
-		// The first round of several is half a round (write_rounds.go).
-		half := f.goesInRounds(lead, positioned, false, true)
-		if half {
-			room /= 2
-		}
-		var claimed []*continuationWaiter
-		claimed, full, alone = f.handler.writeTurns.claim(lead.name, fits, room-bytes, gatherMostParts-1, false)
-		take(claimed)
-		if half && full && end > oldEOF {
-			// The file grows, so this is one round after all: the other half.
-			claimed, full, _ = f.handler.writeTurns.claim(lead.name, fits, room, gatherMostParts-1-len(with), true)
-			take(claimed)
+		with, full, alone = f.handler.writeTurns.claim(lead.name, func(other *gatherPart) bool { return other.file == f.file },
+			f.handler.gatherPace.most()-bytes, gatherMostParts-1, false)
+		for _, w := range with {
+			parts = append(parts, w.part)
+			first, end, bytes = min(first, w.part.off), max(end, w.part.end()), bytes+int64(len(w.part.data))
 		}
 	}
 	// settled: the claim of with has its end (lead.took, or the rounds).
