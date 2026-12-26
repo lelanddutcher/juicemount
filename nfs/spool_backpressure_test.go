@@ -1,6 +1,7 @@
 package nfs
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"testing"
@@ -24,6 +25,12 @@ func TestMain(m *testing.M) {
 		}
 	}
 	os.Exit(code)
+}
+
+func withRoomLimit(t *testing.T, d time.Duration) {
+	old := capacityWaitDeadline
+	capacityWaitDeadline = d
+	t.Cleanup(func() { capacityWaitDeadline = old })
 }
 
 // TestSpoolBackpressureWaitsThenSucceeds proves the core flow-control contract:
@@ -60,19 +67,11 @@ func TestSpoolBackpressureWaitsThenSucceeds(t *testing.T) {
 	}
 }
 
-// TestSpoolBackpressureOfflineStallsThenResumes proves the offline-ingest
-// contract (2026-06-15): while OFFLINE, a full spool must STALL the write to zero
-// speed — never failing with ErrSpoolFull even long past the online wedge
-// backstop, because the paused drain can't free space until the user reconnects —
-// and the write must RESUME and succeed once the user reconnects and the drain
-// frees headroom. (Pre-fix, offline + full hit "disk is full": the fixed 30s
-// deadline expired with the drain paused, aborting the whole copy.)
-func TestSpoolBackpressureOfflineStallsThenResumes(t *testing.T) {
-	old := capacityWaitDeadline
-	capacityWaitDeadline = 50 * time.Millisecond // short ONLINE backstop...
-	t.Cleanup(func() { capacityWaitDeadline = old })
-
-	pin.SetOffline(true) // ...which OFFLINE must ignore entirely
+// Offline a write waits for room too, and goes on when the link is back and an upload
+// has made some.
+func TestWriteWaitsForRoomOffline(t *testing.T) {
+	withRoomLimit(t, 5*time.Second)
+	pin.SetOffline(true)
 	t.Cleanup(func() { pin.SetOffline(false) })
 
 	s := newTestSpoolStore(t, 100)
@@ -80,39 +79,31 @@ func TestSpoolBackpressureOfflineStallsThenResumes(t *testing.T) {
 	if _, err := e.WriteAt(make([]byte, 100), 0); err != nil { // fill to cap
 		t.Fatalf("fill to cap: %v", err)
 	}
-
 	done := make(chan error, 1)
 	go func() {
 		_, err := e.WriteAt(make([]byte, 50), 100)
 		done <- err
 	}()
-
-	// Far past the online backstop, the offline write must still be STALLED —
-	// not returned (and certainly not failed with ErrSpoolFull).
 	select {
 	case err := <-done:
-		t.Fatalf("offline full-spool write must stall, but it returned early: %v", err)
+		t.Fatalf("the write did not wait: %v", err)
 	case <-time.After(250 * time.Millisecond):
-		// still blocked — correct
 	}
-	if got := s.stallWaiters.Load(); got != 1 {
-		t.Errorf("stallWaiters = %d while one write is parked, want 1", got)
+	if got := s.StallWaiters(); got != 1 {
+		t.Errorf("%d calls wait, want 1", got)
 	}
-
-	// Reconnect and free space; the stalled write must now resume and succeed,
-	// not fail on the (now stale) offline duration vs the short backstop.
 	pin.SetOffline(false)
 	s.releaseCapacity(50)
 	select {
 	case err := <-done:
 		if err != nil {
-			t.Fatalf("after reconnect + drain, stalled write must succeed, got %v", err)
+			t.Fatalf("after an upload made room: %v", err)
 		}
 	case <-time.After(2 * time.Second):
-		t.Fatal("stalled write did not resume after reconnect + capacity free")
+		t.Fatal("the write did not go on when there was room")
 	}
-	if got := s.stallWaiters.Load(); got != 0 {
-		t.Errorf("stallWaiters = %d after the write resumed, want 0", got)
+	if got := s.StallWaiters(); got != 0 {
+		t.Errorf("%d calls wait after that, want 0", got)
 	}
 }
 
@@ -135,9 +126,7 @@ func TestSpoolBackpressureOfflineStallsThenResumes(t *testing.T) {
 // the touch mechanic itself is now exercised ONLINE by the sibling test
 // TestCapacityStallParkedWriterNotEscalatedOnline.
 func TestCapacityStallParkedWriterNotEscalated(t *testing.T) {
-	old := capacityWaitDeadline
-	capacityWaitDeadline = 50 * time.Millisecond
-	t.Cleanup(func() { capacityWaitDeadline = old })
+	withRoomLimit(t, 5*time.Second)
 	pin.SetOffline(true)
 	t.Cleanup(func() { pin.SetOffline(false) })
 
@@ -152,7 +141,7 @@ func TestCapacityStallParkedWriterNotEscalated(t *testing.T) {
 		t.Fatalf("fill: %v", err)
 	}
 
-	// A second write that needs more capacity → parks indefinitely (offline + full).
+	// A second write that needs more capacity waits.
 	done := make(chan error, 1)
 	go func() { _, werr := e.WriteAt(make([]byte, 60), 100); done <- werr }()
 
@@ -287,5 +276,80 @@ func TestSpoolBackpressureTimesOut(t *testing.T) {
 	}
 	if waited := time.Since(start); waited < 100*time.Millisecond {
 		t.Errorf("expected to wait ~the deadline before failing, waited %v", waited)
+	}
+}
+
+// A write never waits longer than roomPatience: its client is told to come later. The
+// limit goes over all these calls together, and begins anew with each byte that goes up.
+func TestWriteIsToldToComeLater(t *testing.T) {
+	for _, offline := range []bool{false, true} {
+		t.Run(fmt.Sprintf("offline=%v", offline), func(t *testing.T) {
+			withRoomLimit(t, 400*time.Millisecond)
+			was := roomPatience
+			roomPatience = 60 * time.Millisecond
+			t.Cleanup(func() { roomPatience = was; pin.SetOffline(false) })
+			s := newTestSpoolStore(t, 100)
+			e, _ := s.OpenWrite("/a")
+			if _, err := e.WriteAt(make([]byte, 100), 0); err != nil {
+				t.Fatal(err)
+			}
+			pin.SetOffline(offline)
+			ask := func() (error, time.Duration) {
+				began := time.Now()
+				_, err := e.WriteAt(make([]byte, 50), 100)
+				return err, time.Since(began)
+			}
+			for began := time.Now(); time.Since(began) < 900*time.Millisecond; {
+				if err, took := ask(); !errors.Is(err, pin.ErrSpoolBusy) || took > 350*time.Millisecond {
+					t.Fatalf("while uploads go on: %v after %v", err, took)
+				}
+				s.roomMoves()
+			}
+			began := time.Now()
+			for {
+				s.countLocal("a small file", 10)   // another program saves it again, and
+				s.releaseLocal("a small file", 10) // its last copy gives room back
+				err, took := ask()
+				if took > 350*time.Millisecond {
+					t.Fatalf("one call waited %v", took)
+				}
+				if err == ErrSpoolFull {
+					break
+				}
+				if !errors.Is(err, pin.ErrSpoolBusy) || time.Since(began) > 5*time.Second {
+					t.Fatalf("while nothing goes up: %v after %v", err, time.Since(began))
+				}
+			}
+			if took := time.Since(began); took < 300*time.Millisecond {
+				t.Errorf("no space left after %v already", took)
+			}
+		})
+	}
+}
+
+// A large save leaves the last part of the room to the small ones.
+func TestSmallSaveHasRoomBesideALargeOne(t *testing.T) {
+	const room = 64 << 20
+	s := newFixedCapSpool(t, room)
+	was := capacityWaitDeadline
+	capacityWaitDeadline = time.Second // the last part comes drop by drop
+	t.Cleanup(func() { capacityWaitDeadline = was })
+	large, _ := s.OpenWrite("/large")
+	buf := make([]byte, 1<<20)
+	off := int64(0)
+	for ; off < room; off += 1 << 20 {
+		if _, err := large.WriteAt(buf, off); err != nil {
+			break
+		}
+	}
+	if off != room-room/smallRoomPart {
+		t.Errorf("the large save got %d MiB of the room", off>>20)
+	}
+	small, err := s.OpenWrite("/small")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := small.WriteAt(buf, 0); err != nil {
+		t.Errorf("a small save: %v", err)
 	}
 }

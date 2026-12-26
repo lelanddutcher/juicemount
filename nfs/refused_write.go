@@ -180,6 +180,11 @@ func (jfs *juiceFS) AnnounceWrite(offset uint64, count uint32) {
 	}
 }
 
+// GivePlace implements internal/nfs.PlaceGiver.
+func (jfs *juiceFS) GivePlace(leave func(), back func() error) {
+	jfs.place = callerPlace{leave, back}
+}
+
 type byteRange struct{ off, end int64 }
 
 // awaitedWrite is a refused WRITE of a save that can still come: what is not

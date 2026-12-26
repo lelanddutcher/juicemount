@@ -267,7 +267,7 @@ func TestCompletionHoldRefusesMutations(t *testing.T) {
 				{"done", func() error { _, err := f.spool.Meta().MarkDone(f.row.ID); return err }},
 				{"delete", func() error { return f.spool.Meta().Delete(f.row.ID) }},
 				{"reopen", func() error { _, err := f.spool.Meta().ReopenReady(f.row.ID); return err }},
-				{"punch", func() error { return f.spool.Meta().SetPunchedEnd(f.row.ID, 1) }},
+				{"front", func() error { return f.spool.Meta().AnnounceFront(f.row.ID, f.row.SpoolFile, "front") }},
 				{"attempt", func() error { return f.spool.Meta().IncrementAttempts(f.row.ID, "retry") }},
 				{"new_writer", func() error {
 					_, err := f.spool.Meta().Insert(f.row.NFSPath, filepath.Join(f.root, SpoolFilesSubdir, "new"))

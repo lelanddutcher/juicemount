@@ -623,8 +623,8 @@ func TestSpooledMkdirSyncChildCreatesPendingParentWithItsInode(t *testing.T) {
 	}
 }
 
-// H1: the streaming drain must not create a pending parent folder.
-func TestSpooledMkdirStreamerWaitsForPendingFolder(t *testing.T) {
+// H1: a large save that goes up while it is written must not create a pending parent folder.
+func TestSpooledMkdirFrontWaitsForPendingFolder(t *testing.T) {
 	jfs, fuseRoot, spool, drainer, fake := newSpooledMkdirFixture(t)
 	if err := jfs.MkdirAll("w/new", 0o755); err != nil {
 		t.Fatal(err)
@@ -640,12 +640,11 @@ func TestSpooledMkdirStreamerWaitsForPendingFolder(t *testing.T) {
 	if !ok {
 		t.Fatal("file not spooled")
 	}
-	drainer.streamer = &streamer{sessions: map[int64]*streamSession{}}
-	if ss := drainer.sessionFor(e); ss != nil {
-		t.Fatal("stream session opened under a pending folder")
+	if _, err := drainer.movePiece(drainer.nsRoute(), e, frontPieceMax, nil); err == nil {
+		t.Fatal("a hidden file was made under a pending folder")
 	}
 	if _, err := os.Lstat(filepath.Join(fuseRoot, "w/new")); !os.IsNotExist(err) {
-		t.Fatalf("streamer created the pending folder: %v", err)
+		t.Fatalf("the pending folder was created: %v", err)
 	}
 	drainer.materializePendingDirs()
 	assertCreatedWithReservedInode(t, jfs, fake, "w/new", ino)

@@ -149,6 +149,14 @@ CREATE TABLE IF NOT EXISTS drain_stage_dirs (
     dir         TEXT PRIMARY KEY,
     noted_ns    INTEGER NOT NULL
 );
+-- Hidden files on the server that hold a part of a save (spool_fronts.go).
+CREATE TABLE IF NOT EXISTS spool_fronts (
+    spool_file  TEXT PRIMARY KEY,
+    stage       TEXT NOT NULL,
+    ino         INTEGER NOT NULL DEFAULT 0,
+    placed      INTEGER NOT NULL DEFAULT 0,
+    noted_ns    INTEGER NOT NULL
+);
 -- Additive, opt-in operation custody. A legacy spool row has no custody row
 -- and must never be inferred to own a stage or a public destination.
 CREATE TABLE IF NOT EXISTS spool_custody (
@@ -286,23 +294,11 @@ func InitSpoolSchema(db *sql.DB) error {
 		!strings.Contains(err.Error(), "duplicate column") {
 		return fmt.Errorf("init spool schema (suspect_zero_tail migration): %w", err)
 	}
-	// punched_end (streaming drain): the end of the prefix that has been copied
-	// to the backend AND punched out of the spool file. 0 for every row written
-	// by a non-streaming build, which is exactly the right default — it means
-	// "nothing punched", i.e. the historical assumption.
-	//
-	// THIS COLUMN IS A DATA-SAFETY REQUIREMENT, NOT BOOKKEEPING. F_PUNCHHOLE
-	// leaves a file's LOGICAL size unchanged, and boot recovery decides a spool
-	// file is intact by comparing sizes (nfs/spool.go, the failed→ready branch:
-	// `r.Size > 0 && diskSize == r.Size`). A half-punched file passes that test
-	// exactly. Without this column, a crash midway through a streamed copy looks
-	// like a complete spool file on the next boot: recovery resets it to ready,
-	// the drainer uploads the WHOLE file, and the punched prefix — zeros —
-	// overwrites real bytes already durably written to the backend. Silent, total
-	// loss of that prefix, with no error at any layer.
-	//
-	// Recovery must therefore treat punched_end > 0 as "this spool file is NOT
-	// self-sufficient" and refuse to re-drain it from disk.
+	// punched_end: not 0 when a part of the save can be only in a hidden file on the
+	// server (spool_fronts.go). The freed parts of the local copy read as zeros, and its
+	// length does not change, so recovery that goes by the length would upload zeros over
+	// good bytes. An older version of the app also reads this column, and then leaves such
+	// a save alone.
 	if _, err := db.Exec(`ALTER TABLE spool_entries ADD COLUMN punched_end INTEGER NOT NULL DEFAULT 0`); err != nil &&
 		!strings.Contains(err.Error(), "duplicate column") {
 		return fmt.Errorf("init spool schema (punched_end migration): %w", err)

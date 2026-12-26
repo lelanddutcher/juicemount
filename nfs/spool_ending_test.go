@@ -26,9 +26,9 @@ func TestAStopAnswersTheWritesThatWaitForRoom(t *testing.T) {
 				t.Fatal(err)
 			}
 			waits := func(write func() error) chan error {
-				before, answer := s.StallWaiters(), make(chan error, 1)
+				before, answer := s.stallWaiters.Load(), make(chan error, 1) // StallWaiters counts one that was told to come later, too
 				go func() { answer <- write() }()
-				for end := time.Now().Add(10 * time.Second); s.StallWaiters() == before; time.Sleep(time.Millisecond) {
+				for end := time.Now().Add(10 * time.Second); s.stallWaiters.Load() == before; time.Sleep(time.Millisecond) {
 					if time.Now().After(end) {
 						t.Fatal("the WRITE does not wait")
 					}

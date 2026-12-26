@@ -5,7 +5,6 @@ package main
 import (
 	"bufio"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"math/rand/v2"
@@ -41,10 +40,15 @@ const (
 // server must know that this file is not new.
 var halfWays = []string{"no COMMIT", "a COMMIT after each 4 MiB", "at once after a COMMIT in the middle of a block"}
 
-type nfsCalls struct{ v *nfsc.Target }
+type nfsCalls struct {
+	v    *nfsc.Target
+	conn *rpc.Client
+}
 
 func (l *lab) dialNFS() *nfsCalls {
 	addr := fmt.Sprintf("127.0.0.1:%d", nfsPort)
+	// An answer that comes after the limit of the library blocks its connection for ever.
+	rpc.DefaultReadTimeout = 2 * time.Minute
 	c, err := rpc.DialTCP("tcp", addr, false)
 	for n := 0; err != nil && n < 50; n++ { // it picks a random port, maybe one in use
 		c, err = rpc.DialTCP("tcp", addr, false)
@@ -52,7 +56,7 @@ func (l *lab) dialNFS() *nfsCalls {
 	must(err, "NFS connection")
 	v, err := (&nfsc.Mount{Client: c}).Mount(l.export, rpc.NewAuthUnix("edlab", 0, 0).Auth())
 	must(err, "NFS export")
-	return &nfsCalls{v: v}
+	return &nfsCalls{v: v, conn: c}
 }
 
 func nfsHeader(proc uint32) rpc.Header {
@@ -100,14 +104,13 @@ func (c *nfsCalls) lookup(rel string) ([]byte, error) {
 }
 
 func (c *nfsCalls) empty(fh []byte) error {
-	for {
-		_, err := c.v.SetAttr(fh, nfsc.Sattr3{Size: nfsc.SetSize{SetIt: true}})
-		var refused *nfsc.Error
-		if !errors.As(err, &refused) || refused.ErrorNum != tryLater {
-			return err
-		}
-		time.Sleep(50 * time.Millisecond)
-	}
+	_, err := c.call("SETATTR of the length", &struct { // the library does not know "try later"
+		rpc.Header
+		FH    []byte
+		Attr  nfsc.Sattr3
+		Guard uint32
+	}{nfsHeader(nfsc.NFSProc3SetAttr), fh, nfsc.Sattr3{Size: nfsc.SetSize{SetIt: true}}, 0})
+	return err
 }
 
 // writeHalf empties the file and writes body in the given way until the part number

@@ -38,11 +38,3 @@ func (s *SpoolStore) mayWait() bool {
 	}
 	return !s.closed.Load()
 }
-
-// noRoom is the error of a WRITE that got no room.
-func (s *SpoolStore) noRoom() error {
-	if !s.mayWait() {
-		return ErrVolumeEnds
-	}
-	return ErrSpoolFull
-}

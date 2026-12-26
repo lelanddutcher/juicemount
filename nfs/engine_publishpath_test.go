@@ -969,125 +969,6 @@ func TestPublishPathDirectSweepDrainStages(t *testing.T) {
 	}
 }
 
-func TestPublishPathDirectStreamerAndStreamFinish(t *testing.T) {
-	t.Setenv("JM_SPOOL_STREAM_DRAIN", "1")
-	origMin, origMargin, origHead := spoolStreamMinSize, spoolSealMargin, spoolSealHeadReserve
-	spoolStreamMinSize = 1 << 20
-	spoolSealMargin = 256 << 10
-	spoolSealHeadReserve = 256 << 10
-	t.Cleanup(func() {
-		spoolStreamMinSize, spoolSealMargin, spoolSealHeadReserve = origMin, origMargin, origHead
-	})
-	for _, tc := range []struct {
-		name     string
-		fuseRoot func(t *testing.T) string
-	}{
-		{"empty_fuseroot", func(t *testing.T) string { return "" }},
-		{"nonexistent_fuseroot", func(t *testing.T) string { return filepath.Join(t.TempDir(), "nonexistent", "must-not-touch") }},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			root := tc.fuseRoot(t)
-			f := newPubDirectFixture(t, root)
-			f.drainer.streamer = &streamer{sessions: map[int64]*streamSession{}}
-			t.Cleanup(f.drainer.closeAllStreamSessions)
-
-			// 1. On an active engine route, sessionFor keeps streaming FUSE-only so
-			// below-punch reads/rewrites never hit raw os.* on FuseRoot or CWD;
-			// the whole-file drainer publishes the file cleanly instead.
-			total := int64(2<<20) + 12345
-			for _, nfsPath := range []string{"stream_root.mov", "sub/stream_nested.mov"} {
-				payload := patternedPayload(int(total), 11)
-				// A finished upload needs the name in the mirror.
-				if err := f.h.store.Insert(metadata.MakeEntry(nfsPath, false, total, time.Now(), f.h.nextSyntheticInode())); err != nil {
-					t.Fatal(err)
-				}
-				e, err := f.spool.OpenWrite(nfsPath)
-				if err != nil {
-					t.Fatal(err)
-				}
-				if _, err := e.WriteAt(payload, 0); err != nil {
-					t.Fatal(err)
-				}
-				f.drainer.streamEntryOnce(e)
-				if e.PunchedEnd() != 0 {
-					t.Fatalf("%s: streamer unexpectedly punched %d bytes on engine route", nfsPath, e.PunchedEnd())
-				}
-				e.mu.RLock()
-				gotDest := e.streamDest
-				e.mu.RUnlock()
-				if gotDest != "" {
-					t.Fatalf("%s: streamer unexpectedly set streamDest=%q on engine route", nfsPath, gotDest)
-				}
-				// Head read and head rewrite must succeed without touching FuseRoot/CWD.
-				rf := &spoolReadFile{name: nfsPath, entry: e}
-				head := make([]byte, 16)
-				if _, err := rf.ReadAt(head, 0); err != nil {
-					rf.Close()
-					t.Fatalf("%s: head read failed: %v", nfsPath, err)
-				}
-				rf.Close()
-				if !bytes.Equal(head, payload[:16]) {
-					t.Fatalf("%s: head read mismatch", nfsPath)
-				}
-				newHead := []byte("REWRITTEN-HEADER")
-				if _, err := e.WriteAt(newHead, 0); err != nil {
-					t.Fatalf("%s: head rewrite failed: %v", nfsPath, err)
-				}
-				copy(payload[:len(newHead)], newHead)
-				if err := e.Close(); err != nil {
-					t.Fatal(err)
-				}
-				drainAllOnce(t, f.drainer, 1)
-
-				got, ok := f.cl.fileBytes(nfsPath)
-				if !ok || !bytes.Equal(got, payload) {
-					t.Fatalf("%s: published bytes ok=%v len=%d want=%d", nfsPath, ok, len(got), len(payload))
-				}
-				if open := f.cl.openCount(); open != 0 {
-					t.Fatalf("%s: leaked handles: %d", nfsPath, open)
-				}
-			}
-
-			// 2. finishStreamRoute RENAME_NOREPLACE refuses to clobber an existing file.
-			rt := f.drainer.nsRoute()
-			existingBytes := []byte("do-not-clobber")
-			f.cl.mu.Lock()
-			ea := f.cl.add(60, "taken.mov", wire.Attr{Type: 1, Mode: 0o644, Nlink: 1, Size: uint64(len(existingBytes))})
-			f.cl.data[ea.Inode] = append([]byte(nil), existingBytes...)
-			ta := f.cl.add(60, ".juicemount-streaming-99-taken.mov", wire.Attr{Type: 1, Mode: 0o644, Nlink: 1, Size: 7})
-			f.cl.data[ta.Inode] = []byte("newcopy")
-			f.cl.mu.Unlock()
-
-			eStub, err := f.spool.OpenWrite("w/taken.mov")
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer eStub.Close()
-			tempP := filepath.Join(root, "w/.juicemount-streaming-99-taken.mov")
-			realP := filepath.Join(root, "w/taken.mov")
-			if err := f.drainer.finishStreamRoute(rt, eStub, tempP, realP); !errors.Is(err, syscall.EEXIST) {
-				t.Fatalf("finishStreamRoute over existing = %v, want EEXIST", err)
-			}
-			if got, _ := f.cl.fileBytes("w/taken.mov"); !bytes.Equal(got, existingBytes) {
-				t.Fatalf("existing file was clobbered: %q", got)
-			}
-
-			// 3. rollbackStreamRoute removes temp file on DirectEngine and clears StreamDest.
-			eStub.SetStreamDest(tempP)
-			if err := f.drainer.rollbackStreamRoute(rt, eStub, tempP); err != nil {
-				t.Fatalf("rollbackStreamRoute: %v", err)
-			}
-			if f.cl.has(60, ".juicemount-streaming-99-taken.mov") {
-				t.Fatal("rollbackStreamRoute left temp file behind on engine")
-			}
-			if got := eStub.StreamDestPath(); got != "" {
-				t.Fatalf("StreamDest = %q after rollback, want empty", got)
-			}
-			assertFuseRootUntouched(t, root)
-		})
-	}
-}
-
 func TestPublishPathDirectDispatchLoopWithoutFUSEIdentity(t *testing.T) {
 	t.Setenv("JM_DRAIN_DIRECT_CREATE", "0")
 	root := filepath.Join(t.TempDir(), "nonexistent", "must-not-touch")
@@ -1279,9 +1160,7 @@ func TestPublishPathHybridCompleteAndDoorDropGate(t *testing.T) {
 			t.Fatal(err)
 		}
 		h.SetSpool(spool, d)
-		d.streamer = &streamer{sessions: map[int64]*streamSession{}}
 		t.Cleanup(func() {
-			d.closeAllStreamSessions()
 			d.Stop(5 * time.Second)
 		})
 
@@ -1317,28 +1196,6 @@ func TestPublishPathHybridCompleteAndDoorDropGate(t *testing.T) {
 
 		// 2. Post-drop staged drain (rt inactive -> FUSEIdentityOK gate blocks).
 		d.drainOne(row1)
-
-		// 3. Streamer with door dropped -> blocked by V2.3 G0 gate.
-		origMin, origMargin, origHead := spoolStreamMinSize, spoolSealMargin, spoolSealHeadReserve
-		spoolStreamMinSize = 1 << 20
-		spoolSealMargin = 256 << 10
-		spoolSealHeadReserve = 256 << 10
-		t.Cleanup(func() {
-			spoolStreamMinSize, spoolSealMargin, spoolSealHeadReserve = origMin, origMargin, origHead
-		})
-		eStream, err := spool.OpenWrite("stream_blocked.mov")
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer eStream.Close()
-		total := int64(2 << 20)
-		if _, err := eStream.WriteAt(patternedPayload(int(total), 17), 0); err != nil {
-			t.Fatal(err)
-		}
-		d.streamEntryOnce(eStream)
-		if eStream.PunchedEnd() != 0 {
-			t.Fatalf("streamer punched %d bytes with door down on plain dir", eStream.PunchedEnd())
-		}
 
 		// Plain directory must remain completely empty!
 		ents, err := os.ReadDir(plain)
@@ -1380,13 +1237,6 @@ func fmtInt(v int64, base int) string {
 func TestPublishPathDirectDoorDownNeverTouchesDiskOrCWD(t *testing.T) {
 	t.Setenv("JM_DRAIN_DIRECT_CREATE", "0")
 	t.Setenv("JM_SPOOL_STREAM_DRAIN", "1")
-	origMin, origMargin, origHead := spoolStreamMinSize, spoolSealMargin, spoolSealHeadReserve
-	spoolStreamMinSize = 1 << 20
-	spoolSealMargin = 256 << 10
-	spoolSealHeadReserve = 256 << 10
-	t.Cleanup(func() {
-		spoolStreamMinSize, spoolSealMargin, spoolSealHeadReserve = origMin, origMargin, origHead
-	})
 
 	runCase := func(t *testing.T, fuseRoot string, checkDir string) {
 		t.Helper()
@@ -1416,9 +1266,7 @@ func TestPublishPathDirectDoorDownNeverTouchesDiskOrCWD(t *testing.T) {
 			t.Fatal(err)
 		}
 		h.SetSpool(spool, d)
-		d.streamer = &streamer{sessions: map[int64]*streamSession{}}
 		t.Cleanup(func() {
-			d.closeAllStreamSessions()
 			d.Stop(5 * time.Second)
 		})
 
@@ -1462,20 +1310,6 @@ func TestPublishPathDirectDoorDownNeverTouchesDiskOrCWD(t *testing.T) {
 		// SweepDrainStages while door is down -> skips without touching disk/CWD.
 		if removed, err := d.SweepDrainStages(time.Now().Add(time.Hour)); err != nil || removed != 0 {
 			t.Fatalf("SweepDrainStages door-down = %d, %v", removed, err)
-		}
-
-		// Streamer sessionFor while door is down -> skips without touching disk/CWD.
-		eStream, err := spool.OpenWrite("stream/leaked.mov")
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer eStream.Close()
-		if _, err := eStream.WriteAt(patternedPayload(2<<20, 19), 0); err != nil {
-			t.Fatal(err)
-		}
-		d.streamEntryOnce(eStream)
-		if eStream.PunchedEnd() != 0 {
-			t.Fatalf("streamer punched %d bytes while DirectEngine door is down", eStream.PunchedEnd())
 		}
 
 		// dispatchLoop parks cleanly without dispatching or clearing identity pause.
@@ -1669,29 +1503,6 @@ func (f *chunkedEOFReadFile) ReadAt(p []byte, off int64) (int, error) {
 }
 func (f *chunkedEOFReadFile) Stat() (os.FileInfo, error) { return nil, nil }
 func (f *chunkedEOFReadFile) Close() error               { return nil }
-
-func TestPublishPathReaderAtVerifierChunkingAndEOF(t *testing.T) {
-	// > 4 MiB payload exercises chunked ReadAt AND exact-EOF (n == len(p), io.EOF) return.
-	payload := patternedPayload(streamVerifyReadChunk+123456, 23)
-	rf := &chunkedEOFReadFile{data: payload}
-	if err := (readerAtVerifier{f: rf}).verifyChunk(0, payload); err != nil {
-		t.Fatalf("verifyChunk failed on chunked exact-EOF reader: %v", err)
-	}
-	if len(rf.calls) != 2 || rf.calls[0] != streamVerifyReadChunk || rf.calls[1] != 123456 {
-		t.Fatalf("ReadAt chunk sizes = %v, want [%d 123456]", rf.calls, streamVerifyReadChunk)
-	}
-	// Truncated file (short read + EOF) must still fail.
-	short := &chunkedEOFReadFile{data: payload[:len(payload)-1]}
-	if err := (readerAtVerifier{f: short}).verifyChunk(0, payload); err == nil {
-		t.Fatal("verifyChunk accepted truncated read")
-	}
-	// Byte mismatch must fail.
-	bad := append([]byte(nil), payload...)
-	bad[streamVerifyReadChunk+7] ^= 0xff
-	if err := (readerAtVerifier{f: &chunkedEOFReadFile{data: bad}}).verifyChunk(0, payload); err == nil {
-		t.Fatal("verifyChunk accepted corrupted chunk")
-	}
-}
 
 func TestPublishPathCreateExclusiveResolvedRefPath(t *testing.T) {
 	f := newPubDirectFixture(t, "")

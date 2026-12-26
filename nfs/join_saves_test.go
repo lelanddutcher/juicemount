@@ -837,7 +837,8 @@ func TestAProgramWaitsForTheNameOfASetAsideSave(t *testing.T) {
 			a.onServer("/x", old)
 			a.write(a.emptied("x"), 0, part, stOK)
 			a.srv.Handler().VolumeLeft(false)
-			a.kept("x", savedNotFinished, len(part), old)
+			a.kept("x", cutNotFinished, len(part), old)
+			a.srv.Handler().VolumeMounted() // the program has it open on the next mount
 			saves, _ := a.spool.FailedSaves()
 			_, fh := a.c.lookup("/x")
 			// The moment again: the name is blocked, and something else holds it, so the

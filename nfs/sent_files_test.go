@@ -91,6 +91,8 @@ func (a *offlineApp) admission(at func(admit func(string) *namespaceOperation, n
 // noneKept checks that no record of a begun upload is left, and no copy.
 func (a *offlineApp) noneKept() {
 	a.t.Helper()
+	// A change that failed is settled a moment after its answer.
+	untilTrue(a.t, "the failed operations are settled", func() bool { return len(heldNames(a.srv.Handler())) == 0 })
 	untilTrue(a.t, "the records of begun uploads are gone", func() bool {
 		a.drainer.wakeNonBlocking()
 		files, err := a.spool.Meta().SentFiles()

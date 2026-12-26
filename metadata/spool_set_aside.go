@@ -59,7 +59,7 @@ func (s *SpoolStore) setAsideLocked(id int64, reason string) error {
 // spool rows of one unfinished record; the record itself stays.
 var spoolFaultRules = []struct{ reason, rows string }{
 	{"Part of this file's copy on this Mac was already freed during its upload, so the copy is not complete.",
-		`SELECT id FROM spool_entries WHERE punched_end>0 AND drain_state<>'done'`},
+		`SELECT id FROM spool_entries WHERE NOT ` + selfContained + ` AND drain_state<>'done'`},
 	{"This save was not finished when the app stopped.",
 		`SELECT spool_id FROM spool_bindings WHERE birth_id<>'' OR phase='publishing'`},
 	{"The upload of this file was not finished when the app stopped.",

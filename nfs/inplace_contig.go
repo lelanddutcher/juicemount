@@ -357,7 +357,6 @@ func (t *inPlaceTracker) inPlaceReadPlan(path string, off int64) (readPlan, bool
 		return planSpool, false
 	}
 	return planReadAt(off, readPlanInputs{
-		punchedEnd:    0, // in-place writes are never punched; that is streaming-drain-only
 		contiguousEnd: cend,
 		writtenEnd:    wend,
 		writerActive:  active,

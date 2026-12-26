@@ -122,6 +122,10 @@ var cases = map[string]caseFunc{
 	"openproject": caseOpenProject,
 	"opencold":    caseOpenCold,
 
+	"largesave": caseLargeSave,
+	"largekill": caseLargeKill,
+	"largecut":  caseLargeCut,
+
 	"cutduringsave": caseCutDuringSave,
 
 	"offlinefolders": caseOfflineFolders,
@@ -160,6 +164,11 @@ func main() {
 	case "peer":
 		if err := runPeer(os.Args[2:]); err != nil {
 			fmt.Fprintln(os.Stderr, "edlab peer:", err)
+			os.Exit(1)
+		}
+	case "stream":
+		if err := streamLarge(os.Args[2:]); err != nil {
+			fmt.Fprintln(os.Stderr, "edlab stream:", err)
 			os.Exit(1)
 		}
 	case "summary":
@@ -207,11 +216,11 @@ func runCase(args []string) int {
 	fs.BoolVar(&o.trace, "trace", false, "renamekinds: print each rename, and wait -settle after it")
 	fs.DurationVar(&o.hangLimit, "hang-limit", retryWindow, "the longest one call may take")
 	fs.IntVar(&o.spoolGB, "spool-gb", 1, "spool: the write buffer; with 3 the file fits, and the case must pass")
-	fs.IntVar(&o.files, "files", 0, "busy, kill: how many files the saves go to in turn (0 = busy: every save another file; kill: 10)")
+	fs.IntVar(&o.files, "files", 0, "busy, kill: how many files the saves go to in turn (0 = busy: every save another file; kill: 10); largesave: small files that wait when each save begins")
 	fs.BoolVar(&o.again, "again", false, "busy: at the end, quit and start the server on the same state; offlinemove: kill the app during each cut and start it without a link")
 	fs.DurationVar(&o.settle, "settle", 0, "replace: wait this long before the first read; reopen: the pause (31s)")
 	fs.BoolVar(&o.peer, "peer", false, "offlinemove: a teammate saves when the link is back; run `edlab peer` in the client of the other arm")
-	fs.StringVar(&o.then, "then", "", "restart: start again at this level (fuse or direct), with the saves that wait")
+	fs.StringVar(&o.then, "then", "", "restart: start again at this level (fuse or direct), with the saves that wait; largesave: the ways to save, with commas between them")
 	fs.StringVar(&o.journal, "journal", "", "powerwrite, powercheck: the journal of calls, outside the server's state")
 	fs.Int64Var(&o.cutNS, "cut", 0, "powercheck: the moment of the cut, in ns since 1970")
 	fs.StringVar(&o.change, "change", "replace", "pinchange: what the teammate does: "+strings.Join(pinChanges, ", "))

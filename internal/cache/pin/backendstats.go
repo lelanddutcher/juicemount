@@ -64,6 +64,9 @@ type BackendStats struct {
 	// amplification, and on a metered link it is the number that matters.
 	ObjectGetBytes int64 `json:"object_get_bytes"`
 	ObjectPutBytes int64 `json:"object_put_bytes"`
+	// ObjectErrors counts the requests that failed. The bytes of a failed one are in the
+	// counters above too.
+	ObjectErrors int64 `json:"object_errors"`
 	// MetaOps counts metadata operations, i.e. Redis round trips. This is the
 	// per-OPEN cost that dominates a high-RTT link: on the 2026-07-29 cellular
 	// session, 67 minutes of cumulative metadata wait against only 77 object
@@ -165,6 +168,8 @@ func parseBackendStats(body []byte) (BackendStats, bool) {
 			out.CacheMissBytes, found = n, true
 		case "juicefs_meta_ops_durations_histogram_seconds_count":
 			out.MetaOps, found = n, true
+		case "juicefs_object_request_errors":
+			out.ObjectErrors, found = n, true
 		case "juicefs_object_request_data_bytes":
 			// Labelled by method; GET and PUT are separate lines.
 			switch {

@@ -6,8 +6,6 @@ import (
 
 	"github.com/lelanddutcher/juicemount/internal/jmlog"
 	"github.com/lelanddutcher/juicemount/metadata"
-
-	nfslib "github.com/lelanddutcher/juicemount/internal/nfs"
 )
 
 // IS THE VOLUME STILL THERE?
@@ -227,32 +225,16 @@ func (s *SpoolStore) setAsideCut(e *SpoolEntry, by time.Time) {
 	reason := cutMaybeHalf
 	switch {
 	case e.lost.some.Load():
-		reason = savedNoRoom
+		reason = e.noRoomReasonLocked()
 	case e.parked > 0 || e.rec.open || len(e.rec.fresh) != 0:
 		reason = cutNotFinished
 	}
-	e.cut = true // until it is set aside, nothing may upload it
-	size := e.writtenEnd
-	err := e.file.Sync()
+	if e.cutWhy != "" {
+		reason = e.cutWhy // the first try has written a record since, and that looks like a COMMIT
+	}
+	e.cut, e.cutWhy = true, reason // until it is set aside, nothing may upload it
 	e.mu.Unlock()
-	if err == nil {
-		err = s.meta.SetAside(e.id, reason)
-	}
-	if err != nil {
-		jmlog.Error("a save that was cut when the volume went away is not set aside yet; it is tried again", "path", name, "error", err.Error())
-		return
-	}
-	s.blockHeld(name, e.id)
-	// The kernel can have sent WRITEs that are still on their way here. They would go into
-	// the server's file, which must stay whole.
-	s.endedOver.addCut(e.Inode(), &nfslib.NFSStatusError{NFSStatus: nfslib.NFSStatusStale})
-	e.retired.Store(true)
-	s.index.DeleteIfMatches(name, e)
-	e.cancelClose()
-	s.releaseCapacity(size)
-	s.namesToShow.add(name, e.id)
-	s.signalReady()
-	jmlog.Warn("the volume went away by force in the middle of a save; it is set aside", "path", name, "bytes", size)
+	s.setAsideOwned(e, reason, "the volume went away by force in the middle of a save")
 }
 
 // endedForQuit reports that a save that is still open when the volume is gone may be

@@ -2,6 +2,7 @@ package pin
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"sync"
@@ -367,6 +368,10 @@ func IsSpoolDrained(err error) bool { return errors.Is(err, ErrSpoolDrained) }
 // ErrSpoolIncomplete, so the internal/nfs handler can recognize it without an
 // internal/nfs <- nfs import cycle; the nfs-package spool.ErrSpoolBusy wraps it.
 var ErrSpoolBusy = errors.New("spool: path busy (prior entry still draining)")
+
+// ErrSpoolNoRoom is an ErrSpoolBusy: the room for saves that wait for their upload is full
+// at this moment. The answer has nothing to do with the state of the link.
+var ErrSpoolNoRoom = fmt.Errorf("spool: no room yet; an upload makes some: %w", ErrSpoolBusy)
 
 // IsSpoolBusy reports whether err is (or wraps) ErrSpoolBusy.
 func IsSpoolBusy(err error) bool { return errors.Is(err, ErrSpoolBusy) }
