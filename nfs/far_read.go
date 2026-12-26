@@ -313,7 +313,7 @@ func init() {
 		}
 		width, running, waiting, best := l.state()
 		return &metrics.FarLineSnapshot{
-			Width: width, Running: running, Waiting: waiting, BestMS: best.Milliseconds(),
+			Width: width, Running: running, Waiting: waiting, BestMS: best.Milliseconds(), AskMS: l.askCost().Milliseconds(),
 			OpensAhead: farOpensAhead.Load(), LongWaiting: farLongWaiting.Load(),
 		}
 	})

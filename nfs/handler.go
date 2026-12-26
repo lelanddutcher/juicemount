@@ -7516,12 +7516,14 @@ func (f *cachedFile) AuthoritativeSize() (int64, error) {
 	// On a far link the open and the stat are a trip to the server: the READ
 	// gives its place back and waits for one of the few such questions
 	// (far_read.go).
-	if f.farRoute(0, 1) {
+	far, trip := f.farRoute(0, 1), time.Time{}
+	if far {
 		asked, err := f.farAsk()
 		if err != nil {
 			return 0, err
 		}
 		defer asked()
+		trip = time.Now()
 	}
 	l, err := f.ensureLease()
 	if errors.Is(err, syscall.ESTALE) {
@@ -7541,6 +7543,9 @@ func (f *cachedFile) AuthoritativeSize() (int64, error) {
 	info, err := leaseStat(metrics.FUSESrcForeground, l, fuseStatTimeout())
 	if err != nil {
 		return 0, err
+	}
+	if far {
+		f.handler.farLine.asked(time.Since(trip)) // what a small question costs now
 	}
 	if sidecarInfoMatches(proof, info) {
 		f.sourceProofMu.Lock()

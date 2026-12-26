@@ -691,6 +691,9 @@ type FarLineSnapshot struct {
 	// BestMS is the fastest trip for the bytes of a file of late: what one
 	// costs when the link has room. 0: nothing learned yet.
 	BestMS int64 `json:"best_ms"`
+	// AskMS is the fastest small question to the far server of late (the open
+	// of a file before its read): what one costs when the link has room.
+	AskMS int64 `json:"ask_ms"`
 	// OpensAhead is how many files are opened ahead of the turn of their read.
 	OpensAhead int64 `json:"opens_ahead"`
 	// LongWaiting is how many long reads wait for a bulk place.

@@ -641,6 +641,29 @@ func TestTheSizeQuestionOfAFarReadHoldsNoPlace(t *testing.T) {
 	}
 }
 
+// The question for the size is a small trip to the far server. The line
+// learns from it what such a trip costs: it leaves room for them (far_line.go).
+func TestTheSizeQuestionTellsTheLineWhatASmallTripCosts(t *testing.T) {
+	h, e := farFixture(t, farWidthMin, false)
+	e.openTook = 30 * time.Millisecond
+	for i := range farWidthMin {
+		opened, err := (&juiceFS{handler: h}).OpenFile(farName(i), os.O_RDONLY, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := opened.(*cachedFile).AuthoritativeSize(); err != nil {
+			t.Fatal(err)
+		}
+		opened.Close()
+	}
+	h.farLine.mu.Lock()
+	n, low := h.farLine.askN, h.farLine.askLow
+	h.farLine.mu.Unlock()
+	if n != farWidthMin || low < e.openTook || low > 50*e.openTook {
+		t.Fatalf("%d questions of %v: the line counts %d, the fastest %v", farWidthMin, e.openTook, n, low)
+	}
+}
+
 // A READ that waits for its question longer than farSilence is told to come
 // again. It was not silent for longer.
 func TestASizeQuestionThatWaitsTooLongComesAgain(t *testing.T) {

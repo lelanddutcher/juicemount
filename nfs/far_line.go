@@ -30,20 +30,34 @@ import (
 //
 //   - best is what the trip for the bytes of a file costs when the link has
 //     room: the lowest middle of a round of files of late.
+//
 //   - With W files under way on a full link, each takes W times as long for
 //     its bytes, and the trips cost what they cost alone. When a file takes K
 //     times its time alone, the link carries bytes for (K-1)/K of the time:
 //     two thirds at 3 times, seven eighths at 8 times. The first rule of the
 //     line was "narrower at 3 times": 500 files on a link of 10 Mbit/s took
 //     46 s where the bytes need 31 s (lab), the line 5 to 7 wide.
+//
 //   - So the line doubles while a round took up to farRoomTimes as long as
 //     best, gets wider by a quarter up to farFullTimes, stays up to
 //     farOverTimes, and gets narrower beyond. No file may be under way for
 //     a third of farSilence and the line still get wider.
 //
-// So a link of 100 Mbit/s gets the 64 of the helper and one of 10 Mbit/s about
-// 40, with no number for either in the code. A film that plays makes the small
-// files slower, and so the line narrower: it takes what the film leaves.
+//   - The bytes are not all that the link carries. Every open, every list and
+//     every look at a cached file is a small question to the far server with a
+//     limit of about 2 s. On a link without room they wait behind the bytes of
+//     the line: with 50 files under way on 10 Mbit/s, cached files beside the
+//     folder took up to 17 s (lab), each told to come again. So the line also
+//     looks at the small question that each of its files asks first (farAsk):
+//     the fastest of a round against the fastest of late (askBase). Above
+//     farAskNear times it no longer doubles, above farAskCrowded times it gets
+//     no wider, above farAskFull times narrower. The fastest, not the middle:
+//     a question that waits for a new connection says nothing about the link.
+//
+// So a link of 100 Mbit/s gets the 64 of the helper, and a link of 10 Mbit/s
+// as many as leave the small questions fast, with no number for either in the
+// code. A film that plays makes the small files slower, and so the line
+// narrower: it takes what the film leaves.
 //
 // An engine that takes no more at once than the line starts with (macFUSE: 8)
 // gets that many, always: there is nothing to learn under its limit.
@@ -61,6 +75,13 @@ const (
 	farRoomTimes = 3  // up to here the line doubles
 	farFullTimes = 8  // up to here it gets wider by a quarter
 	farOverTimes = 12 // beyond this it gets narrower
+
+	// How many times askBase the fastest small question of a round may take.
+	farAskNear    = 1.5 // above: wider by a quarter at most
+	farAskCrowded = 2   // above: no wider
+	farAskFull    = 4   // above: narrower
+	// farAskTrip: a question that took less was answered on this machine.
+	farAskTrip = 5 * time.Millisecond
 
 	// farWidenUnder and farNarrowOver are the same limits in seconds, for a
 	// link whose trips are long: a READ in its turn must stay well under
@@ -112,6 +133,11 @@ type farLine struct {
 	hadLine bool            // somebody waited since the last look: the width was the limit
 	lastEnd time.Time
 
+	askN      int           // small questions since the last look (asked)
+	askLow    time.Duration // the fastest of them
+	askBase   time.Duration // the fastest of a look of late: a small question on a link with room
+	askBaseAt time.Time
+
 	passes map[pendingReadKey]time.Time // READs whose turn has been, and until when
 
 	maxWidth func() int
@@ -140,6 +166,7 @@ func (l *farLine) enter(key *pendingReadKey, n int) (*farTurn, error) {
 	defer l.mu.Unlock()
 	if l.running == 0 && len(l.queue) == 0 && !l.lastEnd.IsZero() && now.Sub(l.lastEnd) > farIdleReset {
 		l.width, l.best, l.turns, l.hadLine = farWidthStart, 0, l.turns[:0], false
+		l.askN, l.askLow, l.askBase = 0, 0, 0
 	}
 	l.width = min(l.width, float64(l.max()))
 	t := &farTurn{line: l, ready: make(chan struct{}), bytes: n}
@@ -267,6 +294,19 @@ func (l *farLine) learn(took time.Duration, now time.Time) {
 		// best is old. The link may be slower now for good.
 		l.best, l.bestAt = min(middle, l.best*5/4), now
 	}
+	// The small questions of this round, when there were enough of them.
+	ask := 0.0 // the fastest, in times askBase
+	if l.askN >= farWidthMin {
+		low := l.askLow
+		l.askN, l.askLow = 0, 0
+		switch {
+		case l.askBase == 0 || low < l.askBase:
+			l.askBase, l.askBaseAt = low, now
+		case now.Sub(l.askBaseAt) > farBestAge:
+			l.askBase, l.askBaseAt = min(low, l.askBase*5/4), now
+		}
+		ask = float64(low) / float64(l.askBase)
+	}
 	waited := l.hadLine
 	l.hadLine = len(l.queue) > 0
 	limit := float64(l.max())
@@ -275,15 +315,30 @@ func (l *farLine) learn(took time.Duration, now time.Time) {
 		return
 	}
 	switch {
-	case middle > farOverTimes*l.best || middle > farNarrowOver:
+	case middle > farOverTimes*l.best || middle > farNarrowOver || ask > farAskFull:
 		l.width = max(farWidthMin, l.width*0.7)
-	case !waited || middle > farWidenUnder:
-		// Nobody waited: the width was not what kept the files.
-	case middle <= farRoomTimes*l.best:
+	case !waited || middle > farWidenUnder || ask > farAskCrowded:
+		// Nobody waited: the width was not what kept the files. Or the link
+		// has no room for more.
+	case middle <= farRoomTimes*l.best && ask <= farAskNear:
 		l.width = min(limit, l.width*2)
 	case middle <= farFullTimes*l.best:
 		l.width = min(limit, l.width*1.25)
 	}
+}
+
+// asked takes the time of one small question to the far server: the open and
+// the stat of a file, before its read (farAsk).
+func (l *farLine) asked(took time.Duration) {
+	if took < farAskTrip {
+		return
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.askN == 0 || took < l.askLow {
+		l.askLow = took
+	}
+	l.askN++
 }
 
 // state is what the line is and has learned, for the metrics and for tests.
@@ -291,6 +346,13 @@ func (l *farLine) state() (width, running, waiting int, best time.Duration) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	return int(l.width), l.running, len(l.queue), l.best
+}
+
+// askCost is askBase: what a small question costs on a link with room.
+func (l *farLine) askCost() time.Duration {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.askBase
 }
 
 // farWidthMaxDirect and farWidthMaxFUSE are the most small READs at the far

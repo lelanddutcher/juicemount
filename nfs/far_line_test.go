@@ -187,6 +187,76 @@ func TestFarLineNarrowsWhenFilesTakeTwelveTimesAsLong(t *testing.T) {
 	}
 }
 
+// asks tells the line of four small questions since the last look; the
+// fastest took low.
+func asks(l *farLine, low time.Duration) {
+	for i := range farWidthMin {
+		l.asked(low + time.Duration(i)*low)
+	}
+}
+
+// Every open, list and look at a cached file is a small question to the far
+// server. On a link without room they wait behind the bytes of the line. So
+// the line looks at the small question that each of its files asks first: when
+// the fastest of a round takes more than 1.5 times as long as on a link with
+// room, the line no longer doubles; more than twice, it gets no wider; more
+// than four times, narrower. The times of the files themselves say "room" in
+// every round here.
+func TestFarLineLeavesRoomForSmallQuestions(t *testing.T) {
+	l, c := testLine(64)
+	asks(l, 200*time.Millisecond)
+	round(t, l, c, 500*time.Millisecond, true) // 16
+	asks(l, 300*time.Millisecond)              // 1.5 times: still room
+	round(t, l, c, 500*time.Millisecond, true) // 32
+	if width, _, _, _ := l.state(); width != 32 {
+		t.Fatalf("questions at 1.5 times their best: the width is %d, want 32", width)
+	}
+	asks(l, 360*time.Millisecond) // 1.8 times
+	round(t, l, c, 500*time.Millisecond, true)
+	if width, _, _, _ := l.state(); width != 40 {
+		t.Fatalf("questions at 1.8 times their best: the width is %d, want 40 (a quarter more)", width)
+	}
+	asks(l, 500*time.Millisecond) // 2.5 times
+	round(t, l, c, 500*time.Millisecond, true)
+	if width, _, _, _ := l.state(); width != 40 {
+		t.Fatalf("questions at 2.5 times their best: the width is %d, want 40 as before", width)
+	}
+	asks(l, 900*time.Millisecond) // 4.5 times
+	round(t, l, c, 500*time.Millisecond, true)
+	if width, _, _, _ := l.state(); width != 28 {
+		t.Fatalf("questions at 4.5 times their best: the width is %d, want 28 (40 less 30 %%)", width)
+	}
+	// A round without questions says nothing about them.
+	round(t, l, c, 500*time.Millisecond, true)
+	if width, _, _, _ := l.state(); width != 56 {
+		t.Fatalf("a round without questions: the width is %d, want 56", width)
+	}
+	if got := l.askCost(); got != 200*time.Millisecond {
+		t.Fatalf("a small question with room costs %v, want 200ms", got)
+	}
+}
+
+// The fastest question of a round counts, not the middle: a question that
+// waits for a new connection, or for a place at the helper, says nothing about
+// the link. And one that was answered on this machine is no trip.
+func TestFarLineJudgesSmallQuestionsByTheFastest(t *testing.T) {
+	l, c := testLine(64)
+	asks(l, 200*time.Millisecond)
+	round(t, l, c, 500*time.Millisecond, true) // 16
+	for range farWidthMin {
+		l.asked(2 * time.Second)
+	}
+	l.asked(210 * time.Millisecond)
+	l.asked(time.Millisecond) // on this machine
+	round(t, l, c, 500*time.Millisecond, true)
+	if width, _, _, _ := l.state(); width != 32 {
+		t.Fatalf("one fast question among slow ones: the width is %d, want 32", width)
+	}
+	if got := l.askCost(); got != 200*time.Millisecond {
+		t.Fatalf("a small question with room costs %v, want 200ms", got)
+	}
+}
+
 // On a link whose trips are long, a file in its turn must stay well under the
 // time after which a READ is told to come again: over a third of it the line
 // gets no wider, over half of it narrower, whatever best is.
