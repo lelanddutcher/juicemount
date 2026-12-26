@@ -1,0 +1,27 @@
+name: scratch-mac
+on:
+  push:
+    branches: ['scratch/mac-probes']
+permissions:
+  contents: read
+jobs:
+  mac:
+    runs-on: macos-26
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: true
+      - run: brew install redis && pip3 install --break-system-packages pyyaml
+      - name: probes
+        run: |
+          time JM_REDIS_OPTIONS_SERVER="$(brew --prefix redis)/bin/redis-server" scripts/run-swift-probes.sh "$RUNNER_TEMP/probes"
+      - name: Tests of the macOS NFS fixture
+        if: always()
+        run: |
+          python3 scripts/tagged-tests.py run --tags latency_acceptance --only-here --skip '^TestOwned' ./nfs
+          # TestOwnedKernelLatencyFixture is the server of this program. Its
+          # mounted mode measures one Mac and needs a sudo rule: by hand only.
+          python3 scripts/test-kernel-navigation-latency.py "$RUNNER_TEMP/kernel-control" --control-only
