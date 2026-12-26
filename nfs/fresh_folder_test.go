@@ -1,11 +1,13 @@
 package nfs
 
 import (
+	"os"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/lelanddutcher/juicemount/internal/cache/pin"
+	"github.com/lelanddutcher/juicemount/internal/netprofile"
 	"github.com/lelanddutcher/juicemount/metadata"
 )
 
@@ -274,5 +276,28 @@ func TestTheDrainerCountsItsUploads(t *testing.T) {
 	}
 	if own.ended.Load() == 0 || own.running.Load() != 0 {
 		t.Fatalf("after the upload: %d under way, end noted: %v", own.running.Load(), own.ended.Load() != 0)
+	}
+}
+
+// A teammate's change reaches this Mac as an event of Redis. That event is what
+// a request waits for: the first LOOKUP of the teammate's new file finds it,
+// on a link where the feed by itself reads the folder seconds later.
+func TestALookupWaitsForAnEventOfRedis(t *testing.T) {
+	forceLinkClass(t, netprofile.ClassMetered)
+	p := startPeerApp(t)
+	defer p.stop()
+	c := p.dial()
+	if _, _, err := c.v.Lookup("/new.txt"); err == nil {
+		t.Fatal("setup: the file is there before the teammate made it")
+	}
+	if err := os.WriteFile(p.volume("/new.txt"), []byte("a teammate's file"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	p.redis.changed("d", "/")
+	if !pollUntil(t, 10*time.Second, p.rc.AnyFolderUnread) {
+		t.Fatal("an event of Redis does not count as a change that a request waits for")
+	}
+	if _, _, err := c.v.Lookup("/new.txt"); err != nil {
+		t.Fatalf("the first LOOKUP after the event: %v", err)
 	}
 }
