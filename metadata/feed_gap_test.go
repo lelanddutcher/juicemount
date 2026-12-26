@@ -775,12 +775,21 @@ func TestDeletionsAfterAnOutageAreReadAgain(t *testing.T) {
 					t.Fatal("deleted inside the minute")
 				}
 			}
-			l.rc.mu.Lock()
-			l.rc.lastReconnect = time.Now().Add(-2 * time.Minute)
-			l.rc.lastDisconnect = l.rc.lastReconnect.Add(-time.Second)
-			l.rc.mu.Unlock()
-			clock.pass(outageRest + time.Second)
-			l.wait("the deleted file is gone", func() bool { return l.rc.store.LookupByPath("media/a.mov") == nil })
+			// A busy machine can cut the connection for real, and then the minute begins anew.
+			// So it ends at each look.
+			l.wait("the deleted file is gone", func() bool {
+				if l.rc.store.LookupByPath("media/a.mov") == nil {
+					return true
+				}
+				l.rc.mu.Lock()
+				l.rc.lastReconnect = time.Now().Add(-2 * time.Minute)
+				l.rc.lastDisconnect = l.rc.lastReconnect.Add(-time.Second)
+				l.rc.mu.Unlock()
+				if clock.waiting() > 0 {
+					clock.pass(outageRest + time.Second)
+				}
+				return false
+			})
 		})
 	}
 }
