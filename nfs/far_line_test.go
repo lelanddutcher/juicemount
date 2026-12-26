@@ -62,6 +62,28 @@ func TestFarLineBeginsInTheOrderOfArrival(t *testing.T) {
 	}
 }
 
+// A READ that arrives while others wait goes behind them, also when a place is
+// free at that moment (the line has just become wider): the order stays that of
+// arrival.
+func TestFarLineNewReadGoesBehindTheWaiters(t *testing.T) {
+	l, _ := testLine(64)
+	var turns []*farTurn
+	for range farWidthStart + 2 {
+		turns = append(turns, mustEnter(t, l, nil, 1))
+	}
+	l.mu.Lock()
+	l.width = farWidthStart + 4
+	l.mu.Unlock()
+	late := mustEnter(t, l, nil, 1)
+	if began(late) {
+		t.Fatal("the new READ began before the two that waited")
+	}
+	turns[0].end(0, nil)
+	if !began(turns[farWidthStart]) || !began(turns[farWidthStart+1]) || !began(late) {
+		t.Fatal("after the next end the waiters and the new READ are not all under way")
+	}
+}
+
 // A READ that leaves the line takes no place, and its end gives none away.
 func TestFarLineReadThatLeavesTakesNoPlace(t *testing.T) {
 	l, _ := testLine(64)
@@ -187,30 +209,34 @@ func TestFarLineNarrowsWhenFilesTakeTwelveTimesAsLong(t *testing.T) {
 	}
 }
 
-// asks tells the line of four small questions since the last look; the
-// fastest took low.
-func asks(l *farLine, low time.Duration) {
-	for i := range farWidthMin {
-		l.asked(low + time.Duration(i)*low)
+// asks tells the line of five small questions since the last look; the middle
+// one took mid.
+func asks(l *farLine, mid time.Duration) {
+	for _, took := range []time.Duration{mid * 4 / 5, mid - 1, mid, 2 * mid, 9 * mid} {
+		l.asked(took)
 	}
 }
 
 // Every open, list and look at a cached file is a small question to the far
 // server. On a link without room they wait behind the bytes of the line. So
 // the line looks at the small question that each of its files asks first: when
-// the fastest of a round takes more than 1.5 times as long as on a link with
-// room, the line no longer doubles; more than twice, it gets no wider; more
-// than four times, narrower. The times of the files themselves say "room" in
-// every round here.
+// the middle one of a round takes more than 1.5 times as long as on a link
+// with room, the line no longer doubles; more than twice, it gets no wider;
+// more than three times, narrower. The times of the files themselves say
+// "room" in every round here.
 func TestFarLineLeavesRoomForSmallQuestions(t *testing.T) {
 	l, c := testLine(64)
+	round(t, l, c, 500*time.Millisecond, true) // 16; the line knows what a file costs
 	asks(l, 200*time.Millisecond)
-	round(t, l, c, 500*time.Millisecond, true) // 16
-	asks(l, 300*time.Millisecond)              // 1.5 times: still room
 	round(t, l, c, 500*time.Millisecond, true) // 32
-	if width, _, _, _ := l.state(); width != 32 {
-		t.Fatalf("questions at 1.5 times their best: the width is %d, want 32", width)
+	asks(l, 300*time.Millisecond)              // 1.5 times: still room
+	round(t, l, c, 500*time.Millisecond, true) // 64
+	if width, _, _, _ := l.state(); width != 64 {
+		t.Fatalf("questions at 1.5 times their best: the width is %d, want 64", width)
 	}
+	l.mu.Lock()
+	l.width = 32
+	l.mu.Unlock()
 	asks(l, 360*time.Millisecond) // 1.8 times
 	round(t, l, c, 500*time.Millisecond, true)
 	if width, _, _, _ := l.state(); width != 40 {
@@ -221,10 +247,10 @@ func TestFarLineLeavesRoomForSmallQuestions(t *testing.T) {
 	if width, _, _, _ := l.state(); width != 40 {
 		t.Fatalf("questions at 2.5 times their best: the width is %d, want 40 as before", width)
 	}
-	asks(l, 900*time.Millisecond) // 4.5 times
+	asks(l, 700*time.Millisecond) // 3.5 times
 	round(t, l, c, 500*time.Millisecond, true)
 	if width, _, _, _ := l.state(); width != 28 {
-		t.Fatalf("questions at 4.5 times their best: the width is %d, want 28 (40 less 30 %%)", width)
+		t.Fatalf("questions at 3.5 times their best: the width is %d, want 28 (40 less 30 %%)", width)
 	}
 	// A round without questions says nothing about them.
 	round(t, l, c, 500*time.Millisecond, true)
@@ -236,24 +262,34 @@ func TestFarLineLeavesRoomForSmallQuestions(t *testing.T) {
 	}
 }
 
-// The fastest question of a round counts, not the middle: a question that
-// waits for a new connection, or for a place at the helper, says nothing about
-// the link. And one that was answered on this machine is no trip.
-func TestFarLineJudgesSmallQuestionsByTheFastest(t *testing.T) {
+// Only a trip counts as a small question. The helper answers some from its
+// own memory in a few milliseconds: such an answer is no trip (it is under a
+// quarter of what the bytes of a file cost), and before the line knows what a
+// file costs it takes no question at all.
+func TestFarLineCountsOnlyTripsAsSmallQuestions(t *testing.T) {
 	l, c := testLine(64)
-	asks(l, 200*time.Millisecond)
-	round(t, l, c, 500*time.Millisecond, true) // 16
-	for range farWidthMin {
-		l.asked(2 * time.Second)
-	}
-	l.asked(210 * time.Millisecond)
-	l.asked(time.Millisecond) // on this machine
+	asks(l, 200*time.Millisecond) // nothing is known yet: not taken
 	round(t, l, c, 500*time.Millisecond, true)
-	if width, _, _, _ := l.state(); width != 32 {
-		t.Fatalf("one fast question among slow ones: the width is %d, want 32", width)
+	if got := l.askCost(); got != 0 {
+		t.Fatalf("before the line knew what a file costs it took a question of %v", got)
 	}
+	for range 2 * farWidthMin {
+		l.asked(8 * time.Millisecond) // from the memory of the helper
+	}
+	asks(l, 200*time.Millisecond)
+	round(t, l, c, 500*time.Millisecond, true)
 	if got := l.askCost(); got != 200*time.Millisecond {
 		t.Fatalf("a small question with room costs %v, want 200ms", got)
+	}
+	// The questions of one round are kept up to a bound.
+	for range 4 * farAsksKept {
+		l.asked(200 * time.Millisecond)
+	}
+	l.mu.Lock()
+	kept := len(l.asks)
+	l.mu.Unlock()
+	if kept != farAsksKept {
+		t.Fatalf("%d questions of one round are kept, want %d", kept, farAsksKept)
 	}
 }
 

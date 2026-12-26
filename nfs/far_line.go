@@ -49,10 +49,9 @@ import (
 //     the line: with 50 files under way on 10 Mbit/s, cached files beside the
 //     folder took up to 17 s (lab), each told to come again. So the line also
 //     looks at the small question that each of its files asks first (farAsk):
-//     the fastest of a round against the fastest of late (askBase). Above
-//     farAskNear times it no longer doubles, above farAskCrowded times it gets
-//     no wider, above farAskFull times narrower. The fastest, not the middle:
-//     a question that waits for a new connection says nothing about the link.
+//     the middle one of a round against the lowest middle of late (askBase).
+//     Above farAskNear times it no longer doubles, above farAskCrowded times
+//     it gets no wider, above farAskFull times narrower.
 //
 // So a link of 100 Mbit/s gets the 64 of the helper, and a link of 10 Mbit/s
 // as many as leave the small questions fast, with no number for either in the
@@ -76,12 +75,12 @@ const (
 	farFullTimes = 8  // up to here it gets wider by a quarter
 	farOverTimes = 12 // beyond this it gets narrower
 
-	// How many times askBase the fastest small question of a round may take.
+	// How many times askBase the middle small question of a round may take.
 	farAskNear    = 1.5 // above: wider by a quarter at most
 	farAskCrowded = 2   // above: no wider
-	farAskFull    = 4   // above: narrower
-	// farAskTrip: a question that took less was answered on this machine.
-	farAskTrip = 5 * time.Millisecond
+	farAskFull    = 3   // above: narrower
+	// farAsksKept: no more questions of one round are kept.
+	farAsksKept = 256
 
 	// farWidenUnder and farNarrowOver are the same limits in seconds, for a
 	// link whose trips are long: a READ in its turn must stay well under
@@ -133,9 +132,8 @@ type farLine struct {
 	hadLine bool            // somebody waited since the last look: the width was the limit
 	lastEnd time.Time
 
-	askN      int           // small questions since the last look (asked)
-	askLow    time.Duration // the fastest of them
-	askBase   time.Duration // the fastest of a look of late: a small question on a link with room
+	asks      []time.Duration // the small questions since the last look (asked)
+	askBase   time.Duration   // the lowest middle of a look of late: a small question on a link with room
 	askBaseAt time.Time
 
 	passes map[pendingReadKey]time.Time // READs whose turn has been, and until when
@@ -166,7 +164,7 @@ func (l *farLine) enter(key *pendingReadKey, n int) (*farTurn, error) {
 	defer l.mu.Unlock()
 	if l.running == 0 && len(l.queue) == 0 && !l.lastEnd.IsZero() && now.Sub(l.lastEnd) > farIdleReset {
 		l.width, l.best, l.turns, l.hadLine = farWidthStart, 0, l.turns[:0], false
-		l.askN, l.askLow, l.askBase = 0, 0, 0
+		l.asks, l.askBase = l.asks[:0], 0
 	}
 	l.width = min(l.width, float64(l.max()))
 	t := &farTurn{line: l, ready: make(chan struct{}), bytes: n}
@@ -295,17 +293,18 @@ func (l *farLine) learn(took time.Duration, now time.Time) {
 		l.best, l.bestAt = min(middle, l.best*5/4), now
 	}
 	// The small questions of this round, when there were enough of them.
-	ask := 0.0 // the fastest, in times askBase
-	if l.askN >= farWidthMin {
-		low := l.askLow
-		l.askN, l.askLow = 0, 0
+	ask := 0.0 // the middle one, in times askBase
+	if len(l.asks) >= farWidthMin {
+		slices.Sort(l.asks)
+		mid := l.asks[len(l.asks)/2]
+		l.asks = l.asks[:0]
 		switch {
-		case l.askBase == 0 || low < l.askBase:
-			l.askBase, l.askBaseAt = low, now
+		case l.askBase == 0 || mid < l.askBase:
+			l.askBase, l.askBaseAt = mid, now
 		case now.Sub(l.askBaseAt) > farBestAge:
-			l.askBase, l.askBaseAt = min(low, l.askBase*5/4), now
+			l.askBase, l.askBaseAt = min(mid, l.askBase*5/4), now
 		}
-		ask = float64(low) / float64(l.askBase)
+		ask = float64(mid) / float64(l.askBase)
 	}
 	waited := l.hadLine
 	l.hadLine = len(l.queue) > 0
@@ -329,16 +328,19 @@ func (l *farLine) learn(took time.Duration, now time.Time) {
 
 // asked takes the time of one small question to the far server: the open and
 // the stat of a file, before its read (farAsk).
+//
+// Only a trip counts. The helper answers some questions from its own memory
+// in a few milliseconds; one such answer as "what a question costs" made
+// every trip look 25 times too slow (lab), and the line narrow. A trip cannot
+// be much shorter than the trip for the bytes of a small file, so a question
+// under a quarter of best is none, and before best is known nothing is.
 func (l *farLine) asked(took time.Duration) {
-	if took < farAskTrip {
-		return
-	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	if l.askN == 0 || took < l.askLow {
-		l.askLow = took
+	if l.best == 0 || took < l.best/4 || len(l.asks) >= farAsksKept {
+		return
 	}
-	l.askN++
+	l.asks = append(l.asks, took)
 }
 
 // state is what the line is and has learned, for the metrics and for tests.

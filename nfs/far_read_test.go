@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -260,6 +261,7 @@ func TestAFarReadThatComesAgainKeepsItsTurn(t *testing.T) {
 	if !a.left {
 		t.Error("the ninth READ kept its place while it waited")
 	}
+	time.Sleep(20 * time.Millisecond) // a turn that is given up leaves the line in this time
 	if _, _, waiting, _ := h.farLine.state(); waiting != 1 {
 		t.Fatalf("%d in the line, want the turn of the ninth READ", waiting)
 	}
@@ -646,6 +648,9 @@ func TestTheSizeQuestionOfAFarReadHoldsNoPlace(t *testing.T) {
 func TestTheSizeQuestionTellsTheLineWhatASmallTripCosts(t *testing.T) {
 	h, e := farFixture(t, farWidthMin, false)
 	e.openTook = 30 * time.Millisecond
+	h.farLine.mu.Lock()
+	h.farLine.best = 40 * time.Millisecond // the line knows what the bytes of a file cost
+	h.farLine.mu.Unlock()
 	for i := range farWidthMin {
 		opened, err := (&juiceFS{handler: h}).OpenFile(farName(i), os.O_RDONLY, 0)
 		if err != nil {
@@ -657,10 +662,10 @@ func TestTheSizeQuestionTellsTheLineWhatASmallTripCosts(t *testing.T) {
 		opened.Close()
 	}
 	h.farLine.mu.Lock()
-	n, low := h.farLine.askN, h.farLine.askLow
+	got := slices.Clone(h.farLine.asks)
 	h.farLine.mu.Unlock()
-	if n != farWidthMin || low < e.openTook || low > 50*e.openTook {
-		t.Fatalf("%d questions of %v: the line counts %d, the fastest %v", farWidthMin, e.openTook, n, low)
+	if len(got) != farWidthMin || slices.Min(got) < e.openTook || slices.Max(got) > 50*e.openTook {
+		t.Fatalf("%d questions of %v: the line has %v", farWidthMin, e.openTook, got)
 	}
 }
 
