@@ -163,8 +163,10 @@ jobs:
           JM_TEST_METADATA_REDIS: redis://127.0.0.1:6379/14
           JM_TEST_REDIS: redis://127.0.0.1:6379/15
           JM_RESPPROXY_TEST_REDIS: 127.0.0.1:6380
-        # The nfs package alone takes 22 to 26 minutes here.
-        run: go test -count=1 -timeout=40m ./...
+        run: |
+          all=$(go list ./...)
+          # shellcheck disable=SC2046 # one word for each package
+          go test -count=1 -timeout=20m $(grep -vx github.com/lelanddutcher/juicemount/nfs <<<"$all")  # ./nfs: linux-nfs
       - name: Proxy rules with real juicefs mounts
         # The bundled juicefs, as root: the volume's folders belong to root, and
         # only root may take something out of the trash.
@@ -270,6 +272,25 @@ jobs:
             others) go test -count=1 -race -timeout=25m ./cache ./metadata ./internal/enginehost ./internal/respproxy ./internal/unmountd/... ./internal/farmqueue ;;
             *) echo "unknown part $PART" >&2; exit 1 ;;
           esac
+
+  # The file server's tests without -race. With it, in ci.yml, those that try every case
+  # take only some of them.
+  linux-nfs:
+    name: linux-nfs (${{ matrix.part }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [1/2, 2/2]
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: File server tests
+        run: scripts/go-test-shard.sh ./nfs ${{ matrix.part }} -timeout=25m
 
   mac-app:
     runs-on: macos-26
