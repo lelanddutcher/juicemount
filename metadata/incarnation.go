@@ -163,7 +163,7 @@ func (s *Store) CaptureMirror(name string) (MirrorToken, error) {
 		cachedVersion = cached.Version
 	}
 	s.mu.RUnlock()
-	v, err := captureToken(s.db, name)
+	v, err := captureToken(s.kept.on(s.db), name)
 	if err == nil {
 		if present && cachedVersion != v {
 			return MirrorToken{}, ErrMirrorConflict
@@ -190,7 +190,7 @@ func (s *Store) CaptureDirectoryForFUSE(name string) (MirrorToken, StoreEpoch, e
 	}
 	generation := s.cacheGeneration
 	s.mu.RUnlock()
-	v, err := captureToken(s.db, name)
+	v, err := captureToken(s.kept.on(s.db), name)
 	if err != nil {
 		return MirrorToken{}, StoreEpoch{}, err
 	}

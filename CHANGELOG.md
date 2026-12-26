@@ -90,6 +90,10 @@
   replaced or deleted `out_old.mov`. A player or a copy that still had the old one open
   then got the bytes of the new `out.mov`, with no error. Files on the server were never
   damaged this way.
+- Copies to the volume are faster, most of all on a Mac with little memory, where macOS
+  sends many small writes. For each write the app asked its own database four to six
+  questions, and the database read their text anew each time. In a test on Linux with
+  writes of 128 KB: about 190 MB/s before, 360 MB/s after.
 - A program that changes a part of a file no longer stands still for four seconds or
   more now and then. The part had arrived on the server, but when the app was busy with
   the same file just then, macOS heard "try again later" and sent it once more.

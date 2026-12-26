@@ -227,6 +227,7 @@ type PinChecker interface {
 // Store is a SQLite-backed metadata store with in-memory caches.
 type Store struct {
 	db                 *sql.DB
+	kept               keptRows
 	fileLock           *storeFileLock
 	pruneLadderOwnerID string
 	writeMu            sync.Mutex // serializes all SQLite write operations (eliminates SQLITE_BUSY)
