@@ -26,7 +26,7 @@ import (
 // A save over a file of the server, and the volume leaves: on the real macOS, with our
 // server, the kernel's own answers and its own goodbye. By force in the middle of the save,
 // the server keeps the whole old file and the half one is in the list. An ordinary eject
-// right after the save: the new one goes up.
+// right after the save: the new one goes up. The same for a large file that is new.
 //
 // Set JM_EJECT_ROUNDS, and put juicemount-mount-probe beside this test program.
 func TestAForcedEjectOnTheRealKernel(t *testing.T) {
@@ -38,18 +38,21 @@ func TestAForcedEjectOnTheRealKernel(t *testing.T) {
 		cmd   []string
 		force bool
 		other bool // just before it, a second mount of the export says goodbye
+		fresh bool // the server has no such file yet
 	}{
-		{"umount -f", []string{"/sbin/umount", "-f"}, true, false},
-		{"Force Eject", []string{"/usr/sbin/diskutil", "unmount", "force"}, true, false},
-		{"umount -f after the goodbye of another mount", []string{"/sbin/umount", "-f"}, true, true},
-		{"umount", []string{"/sbin/umount"}, false, false},
-		{"Eject", []string{"/usr/sbin/diskutil", "unmount"}, false, false},
+		{"umount -f", []string{"/sbin/umount", "-f"}, true, false, false},
+		{"Force Eject", []string{"/usr/sbin/diskutil", "unmount", "force"}, true, false, false},
+		{"umount -f after the goodbye of another mount", []string{"/sbin/umount", "-f"}, true, true, false},
+		{"umount", []string{"/sbin/umount"}, false, false, false},
+		{"Eject", []string{"/usr/sbin/diskutil", "unmount"}, false, false, false},
+		{"Force Eject, a new file", []string{"/usr/sbin/diskutil", "unmount", "force"}, true, false, true},
+		{"Eject, a new file", []string{"/usr/sbin/diskutil", "unmount"}, false, false, true},
 	} {
-		t.Run(c.name, func(t *testing.T) { saveAndEject(t, c.cmd, c.force, c.other) })
+		t.Run(c.name, func(t *testing.T) { saveAndEject(t, c.cmd, c.force, c.other, c.fresh) })
 	}
 }
 
-func saveAndEject(t *testing.T, cmd []string, force, other bool) {
+func saveAndEject(t *testing.T, cmd []string, force, other, fresh bool) {
 	servingDesiredFixture(t)
 	t.Setenv("JM_SPOOL_SWEEP_IDLE_SEC", "3")
 	base, err := filepath.EvalSymlinks(t.TempDir())
@@ -170,11 +173,18 @@ func saveAndEject(t *testing.T, cmd []string, force, other bool) {
 			}
 		}
 	}
-	write("old take ", 300_000, false)()
-	until("the old file is on the server", func() bool { return bytes.Equal(server(), wholeOld) && !h.SavesThatCanBeCut() })
-	end := write("new take ", 100_000, force)
+	before, came := wholeOld, halfNew
+	if fresh { // more than 16 MiB: a smaller new file goes up as its program left it
+		before, came = nil, bytes.Repeat([]byte("new take "), 2_000_000)
+	} else {
+		write("old take ", 300_000, false)()
+		until("the old file is on the server", func() bool { return bytes.Equal(server(), before) && !h.SavesThatCanBeCut() })
+	}
+	end := write("new take ", len(came)/len("new take "), force)
 	if !force {
 		end()
+	} else if fresh {
+		time.Sleep(time.Second) // it has written more since the first COMMIT, so that was not the end
 	}
 	if !h.SavesThatCanBeCut() {
 		t.Fatal("the save is not open; the test does not reach its case")
@@ -223,7 +233,7 @@ func saveAndEject(t *testing.T, cmd []string, force, other bool) {
 	if force {
 		until("the half save is in the list", func() bool { s, err := spool.FailedSaves(); return err == nil && len(s) == 1 })
 	} else {
-		until("the new file is on the server", func() bool { return bytes.Equal(server(), halfNew) })
+		until("the new file is on the server", func() bool { return bytes.Equal(server(), came) })
 	}
 	heard := "none"
 	if at := bye.Load(); at != nil {
@@ -240,10 +250,10 @@ func saveAndEject(t *testing.T, cmd []string, force, other bool) {
 	}
 	saves, err := spool.FailedSaves()
 	if force {
-		if !bytes.Equal(server(), wholeOld) || err != nil || len(saves) != 1 || saves[0].Kind != jmnfs.FailedKept || saves[0].Size < int64(len(halfNew)) || heard != "none" {
+		if !bytes.Equal(server(), before) || err != nil || len(saves) != 1 || saves[0].Kind != jmnfs.FailedKept || saves[0].Size < int64(len(came)) || heard != "none" {
 			t.Fatalf("the server has %d bytes, the list %+v, %v", len(server()), saves, err)
 		}
-	} else if !bytes.Equal(server(), halfNew) || err != nil || len(saves) != 0 || heard == "none" {
+	} else if !bytes.Equal(server(), came) || err != nil || len(saves) != 0 || heard == "none" {
 		t.Fatalf("the server has %d bytes, the list %+v, %v", len(server()), saves, err)
 	}
 }
