@@ -21,15 +21,17 @@
   read waits for its turn. The same holds for the lists of blocks of these files,
   for more than 128 reads at the same moment, and for files that are not in the
   cache yet.
+- A program that opens or saves a file right after the start no longer gets "input/output
+  error" when an earlier save of that file is in the menu's list. The app first asks the
+  server which version the name shows. That takes a moment, or some seconds when the first
+  question fails, and programs wait for it now.
 - A program that empties a file and writes it again (`cat > x`, `cp` over a file,
   many editors and exporters) no longer waits for the server. Such a save changed
   the server's file directly: on a slow link it took minutes or failed, and it
   left an empty or half file for everybody else. With the engine without a mount
   it failed always. Now the save goes to the local copy and is uploaded like a new
   file. The server and other Macs go from the whole old file to the whole new one.
-  There is one gap: a program that stops writing for longer than about five
-  seconds in the middle of its save looks finished. Others then see the part that
-  came, until the program has written the rest. If a teammate changed the file
+  If a teammate changed the file
   meanwhile, that change stays and the save becomes a conflict copy beside it. The
   file keeps its mode, group, Finder tags and other attributes. The server is
   changed directly, as before, for a file with several hard links, a file of

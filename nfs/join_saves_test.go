@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -788,6 +790,89 @@ func TestForcedEjectWhileTheAppLivesOn(t *testing.T) {
 	a.write(a.emptied("closed"), 0, part, stOK)
 	a.srv.Handler().VolumeLeft(true)
 	a.ends(map[string][]byte{"new": part, "dated": part, "closed": part})
+}
+
+// A save was set aside, and the server is asked which version its name shows now. A program
+// that opens the file in that moment waits. It got an input/output error.
+func TestAProgramWaitsForTheNameOfASetAsideSave(t *testing.T) {
+	old, part := patternedPayload(200_000, 2), patternedPayload(1<<20, 3)
+	for name, tc := range map[string]struct {
+		do   func(a *offlineApp, fh []byte) uint32
+		long bool // the answer takes longer than one call waits
+		open bool // nothing holds the name; the server is only not asked yet
+		want uint32
+	}{
+		"a read": {func(a *offlineApp, fh []byte) uint32 {
+			st, body := a.c.readBy(fh)
+			if st == stOK && !bytes.Equal(body, old) {
+				a.t.Errorf("it read %d bytes, not the old version", len(body))
+			}
+			return st
+		}, false, false, stOK},
+		"a read, and a slow answer": {func(a *offlineApp, fh []byte) uint32 { st, _ := a.c.readBy(fh); return st }, true, false, stOK},
+		"a save by rename": {func(a *offlineApp, _ []byte) uint32 {
+			if !a.c.save("/x.tmp", part) || !a.c.rename("/x.tmp", "/x") {
+				return 1
+			}
+			return stOK
+		}, false, true, stOK},
+		"a new file at the name": {func(a *offlineApp, _ []byte) uint32 {
+			a.c.end = time.Now()
+			return map[bool]uint32{true: stOK, false: stJukebox}[a.c.save("/x", part)]
+		}, false, true, stJukebox},
+		"a write into it":               {func(a *offlineApp, fh []byte) uint32 { return a.c.writeOnceAt(fh, 0, []byte("NEW")) }, false, false, stOK},
+		"a write, and nobody has asked": {func(a *offlineApp, fh []byte) uint32 { return a.c.writeOnceAt(fh, 0, []byte("NEW")) }, false, true, stJukebox},
+		"a read offline": {func(a *offlineApp, fh []byte) uint32 {
+			a.offline()
+			began := time.Now()
+			st, _ := a.c.readBy(fh)
+			if took := time.Since(began); took > time.Second {
+				a.t.Errorf("offline nobody can answer, and the program waited %v", took)
+			}
+			return st
+		}, true, false, stIO},
+	} {
+		t.Run(name, func(t *testing.T) {
+			a := startStoppableApp(t, false)
+			a.onServer("/x", old)
+			a.write(a.emptied("x"), 0, part, stOK)
+			a.srv.Handler().VolumeLeft(false)
+			a.kept("x", savedNotFinished, len(part), old)
+			saves, _ := a.spool.FailedSaves()
+			_, fh := a.c.lookup("/x")
+			// The moment again: the name is blocked, and something else holds it, so the
+			// server cannot be asked yet.
+			op := a.drainer.onDrainAdmission("x")
+			if op == nil {
+				t.Fatal("the name is held")
+			}
+			a.spool.blockHeld("x", saves[0].row.ID)
+			a.spool.namesToShow.add("x", saves[0].row.ID)
+			free := 300 * time.Millisecond
+			if tc.long {
+				free = shownWait + 500*time.Millisecond
+			}
+			if tc.open {
+				op.finish(nil)
+			}
+			answered := make(chan struct{})
+			time.AfterFunc(free, func() {
+				if !tc.open {
+					op.finish(nil)
+				}
+				a.drainer.showServerNames()
+				close(answered)
+			})
+			st := tc.do(a, fh)
+			if tc.want != stIO && slices.ContainsFunc(a.c.log, func(l string) bool { return strings.Contains(l, "-> 5 (") }) {
+				t.Errorf("an input/output error: %s", strings.Join(a.c.log, " | "))
+			}
+			if st != tc.want {
+				t.Errorf("the answer is %d, want %d: %s", st, tc.want, strings.Join(a.c.log, " | "))
+			}
+			<-answered
+		})
+	}
 }
 
 // What else can happen to a save in place around a stop.
