@@ -16,6 +16,7 @@
 #   SS_CHASE=3                  seconds that a reader on the second client reads a file while the new one takes its name
 #   SS_END=45                   seconds that each side has to show the last save of each file
 #   SS_WATCHERS=2               readers that ask the second client's server itself, in NFS calls
+#   SS_ENGINE=direct            both servers use the engine without a mount (fuse: over their mount)
 #   SS_ENV="JM_X=1"             extra settings for the server
 #   SS_OUT=DIR                  keep the report and the servers' logs there
 #   SS_LIMIT=600                seconds after which a lab that hangs says where, and ends
@@ -97,8 +98,14 @@ mount t --attr-cache 0 --entry-cache 0 --dir-entry-cache 0 --negative-entry-cach
 client mkdir -p /mnt/t/lab
 
 start() { # start CLIENT PORT: jm5 over the client's mount; prints its export path
-  client sh -c "cd /var/jm/$1 && : > jm5.log && HOME=/var/jm/$1 ${SS_ENV:-} JM_NET_FORCE_CLASS=fast JM_SPOOL_ENABLE=1 \
-    JM_SPOOL_DIR=/var/jm/$1/spool JM_SPOOL_SIZE_GB=4 nohup /bin2/jm5 --redis $META --fuse-path /mnt/$1 --no-fuse --no-mount \
+  local jm5=/bin2/jm5 over="--fuse-path /mnt/$1 --no-fuse"
+  if [ "${SS_ENGINE:-fuse}" = direct ]; then
+    # The engine without a mount starts juicefs itself, and takes only the one beside the server.
+    client sh -c "cp /bin2/jm5 /var/jm/$1/jm5 && cp \"\$(command -v juicefs)\" /var/jm/$1/juicefs"
+    jm5="/var/jm/$1/jm5" over=""
+  fi
+  client sh -c "cd /var/jm/$1 && : > jm5.log && HOME=/var/jm/$1 ${SS_ENV:-} JM_ENGINE=${SS_ENGINE:-fuse} JM_NET_FORCE_CLASS=fast JM_SPOOL_ENABLE=1 \
+    JM_SPOOL_DIR=/var/jm/$1/spool JM_SPOOL_SIZE_GB=4 nohup $jm5 --redis $META $over --no-mount \
     --log-level ${SS_LOG:-info} --listen 127.0.0.1:$2 --metrics-addr 127.0.0.1:$(($2 + 1)) --db /var/jm/$1/metadata.db >> jm5.log 2>&1 &"
   local x
   for _ in $(seq 240); do

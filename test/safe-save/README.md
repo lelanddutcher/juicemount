@@ -7,6 +7,7 @@ ways of TextEdit, Preview and Blender through JuiceMount's own server, over a re
     test/safe-save/run.sh                       # 1,120 saves, about 2 minutes after the build
     SS_LOAD=1 test/safe-save/run.sh             # the same on a busy computer
     SS_JM5=/path/to/other/jm5 test/safe-save/run.sh    # the same against another build
+    SS_ENGINE=direct test/safe-save/run.sh      # both servers with the engine that has no mount
 
 It needs Docker with `/dev/fuse` and the kernel's NFS client. It makes one private network and three containers named
 `jm-safe-save-*`, and removes them. Exit 1 means that a check failed. The other settings are at the top of `run.sh`.
@@ -62,5 +63,7 @@ and neither fails the lab:
 - `after the last save the second client showed other bytes of N files: ...`: what the looks saw before they were right, and
   when the last file was right.
 - `a look at FOLDER of the second client began ... and ended after ...`: the former rule would have failed this run.
+
+With `SS_ENGINE=direct` there is no such mount and no such wait: the end is right at once.
 
 The client is Linux. It does not show how macOS or macFUSE cache names, and no real program takes part.
