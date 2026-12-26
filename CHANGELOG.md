@@ -4,6 +4,12 @@
 
 ### App
 
+- A save that you make without a link, over a file that this Mac had read before,
+  now goes to the server when the link is back. Versions 0.5.0 to 0.5.2 kept it on
+  this Mac without an end, and the next save over the same file failed. Saves that
+  wait from one of these versions go up after the update. If a teammate changed the
+  file meanwhile, both versions are kept, also when their version has the same length
+  and date as the old file.
 - A program that empties a file and writes it again (`cat > x`, `cp` over a file,
   many editors and exporters) no longer waits for the server. Such a save changed
   the server's file directly: on a slow link it took minutes or failed, and it

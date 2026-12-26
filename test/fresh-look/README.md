@@ -38,3 +38,24 @@ A Mac cannot set the old date back within one save here, so use `FL_CHANGES=inpl
 
 The client is Linux. Its kernel keeps attributes and names as long as the app's settings say (10 and 60 seconds). It does not
 show how macFUSE uses these settings.
+
+## Offline saves
+
+    FL_RUN=offline test/fresh-look/run.sh                              # a table, about a minute after the build
+    FL_RUN=offline FL_LEASES=enforce test/fresh-look/run.sh            # with the proxy's strict mode
+    FL_RUN=offline FL_RESTART=stop test/fresh-look/run.sh              # the app stops and starts without a link (or: kill)
+    FL_RUN=offline FL_JM5=/path/to/old/jm5 FL_NEXT=/path/to/new/jm5 test/fresh-look/run.sh    # an update while saves wait
+
+This Mac reads some files and loses its link. A program saves over them by rename, teammates change some of them, and the
+link comes back. Every save must be on the server within `FL_WAIT` (15 s): at its name, or in a conflict copy when a teammate
+changed the file. The next save over the same file must work. The lab fails when one row fails.
+
+The app has its own cache reader here, as on a Mac, so it knows the blocks of the files that it read. The other labs start it
+without that reader. They did not see that versions 0.5.0 to 0.5.2 never sent such a save.
+
+With `FL_NEXT` the old build makes the saves, and the lab puts their records into each phase that an old build can have left
+(`metadata/accepted_saves.go` has the list). One row differs then: when the server packed the blocks of the old file meanwhile,
+an old record cannot tell that from a change, and both versions are kept.
+
+One row is slow: when a teammate replaced a file that this Mac had read in the last minute, the conflict copy comes only when
+the kernel forgets the old file, after up to 60 seconds (`--entry-cache`).

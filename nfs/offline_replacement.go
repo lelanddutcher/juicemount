@@ -11,6 +11,11 @@ import (
 	"github.com/lelanddutcher/juicemount/metadata"
 )
 
+// keepAcceptedImages brings back the way of versions 0.5.0 to 0.5.2 for the tests of
+// it. Nothing else sets it: every save goes up in one way (metadata/accepted_saves.go).
+// It goes away with that code.
+var keepAcceptedImages bool
+
 // acceptOfflineReplacement owns the complete local save boundary. It never
 // cancels a destination or touches FUSE. Accepted images remain queued until
 // conditional remote publication can compare the persisted original graph.

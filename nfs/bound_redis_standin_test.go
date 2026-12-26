@@ -136,6 +136,8 @@ func (s *standInRedis) do(a []string) any {
 	case "RPUSH":
 		s.list[a[1]] = append(s.list[a[1]], a[2:]...)
 		return len(s.list[a[1]])
+	case "LRANGE": // the tests ask for whole lists only
+		return append([]string{}, s.list[a[1]]...)
 	case "EVAL", "EVALSHA":
 		if cmd == "EVALSHA" && !s.loaded[a[1]] {
 			return errors.New("NOSCRIPT No matching script. Please use EVAL.")

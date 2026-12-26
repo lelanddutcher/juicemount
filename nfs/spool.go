@@ -1532,6 +1532,11 @@ func (s *SpoolStore) RecoverOnBoot(ctx context.Context) (RecoveryReport, error) 
 	if err := s.finishTakeouts(); err != nil {
 		return report, fmt.Errorf("recover: %w", err)
 	}
+	if !keepAcceptedImages {
+		if err := s.meta.EndAcceptedSaves(s.removeUploaded); err != nil {
+			return report, fmt.Errorf("recover: %w", err)
+		}
+	}
 	if err := s.setAsidePrivateBirths(); err != nil {
 		return report, fmt.Errorf("recover: %w", err)
 	}
@@ -1984,6 +1989,17 @@ func (s *SpoolStore) RecoverOnBoot(ctx context.Context) (RecoveryReport, error) 
 	}
 	s.releaseHeldNames()
 	return report, nil
+}
+
+// removeUploaded deletes the local copy of a save that is on the server.
+func (s *SpoolStore) removeUploaded(file string) error {
+	if _, ok := s.privateSpoolLeaf(file); !ok {
+		return fmt.Errorf("%q is not a local copy", file)
+	}
+	if err := os.Remove(file); err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	return nil
 }
 
 // restoreReadAuthority runs before SetSpool publishes this store to NFS. It

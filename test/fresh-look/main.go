@@ -3,6 +3,7 @@
 //
 //	fresh-look feed -listen ADDR -to ADDR -ctl ADDR   Redis proxy; /feed?on=0 stops the change feed
 //	fresh-look run  ...                               the saves, the changes and the table
+//	fresh-look offline-saves -part PART ...           saves without a link (offline.go)
 //
 // See README.md.
 package main
@@ -39,7 +40,7 @@ func main() {
 	log.SetFlags(log.Ltime | log.Lmicroseconds)
 	rpc.DefaultReadTimeout = 10 * time.Minute // macOS does not send a call again on one connection
 	if len(os.Args) < 2 {
-		log.Fatal("fresh-look feed|run")
+		log.Fatal("fresh-look feed|run|offline-saves")
 	}
 	var err error
 	switch os.Args[1] {
@@ -47,6 +48,8 @@ func main() {
 		err = feed(os.Args[2:])
 	case "run":
 		err = run(os.Args[2:])
+	case "offline-saves":
+		err = offlineSaves(os.Args[2:])
 	default:
 		err = fmt.Errorf("unknown command %q", os.Args[1])
 	}

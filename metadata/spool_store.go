@@ -189,9 +189,9 @@ func (s *SpoolStore) InsertWithBase(nfsPath, spoolFile string, base SpoolBase, a
 	}
 	res, err := s.db.Exec(
 		`INSERT INTO spool_entries (nfs_path, spool_file, size, drain_state, drain_attempts, created_at, updated_at,
-		 base_ino, base_mtime_ns, base_ctime_ns, base_len, accepted_epoch, claim_ctime_ns)
-		 VALUES (?, ?, 0, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		nfsPath, spoolFile, DrainWriting, now, now, ino, mt, ct, ln, int64(acceptedEpoch), replaced,
+		 base_ino, base_mtime_ns, base_ctime_ns, base_len, accepted_epoch, claim_ctime_ns, base_blocks)
+		 VALUES (?, ?, 0, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		nfsPath, spoolFile, DrainWriting, now, now, ino, mt, ct, ln, int64(acceptedEpoch), replaced, base.blocksColumn(),
 	)
 	if err != nil {
 		return 0, fmt.Errorf("spool insert %q: %w", nfsPath, err)
@@ -740,16 +740,17 @@ func (s *SpoolStore) migrateActive(oldPath, newPath string, only int64, resolve 
 		m := SpoolPathMigration{OldID: r.ID, NewID: r.ID, OldPath: r.NFSPath, NewPath: newRowPath}
 		var oIno, oMt, oCt, oLen, oEpoch, claimCt, claimSize, claimDone int64
 		var oHold string
-		var claimSHA, claimEarlier []byte
+		var claimSHA, claimEarlier, blocks []byte
 		if err := tx.QueryRow(`SELECT base_ino, base_mtime_ns, base_ctime_ns, base_len, accepted_epoch, clone_hold,
-		 claim_ctime_ns, claim_sha256, claim_size, claim_done, claim_earlier FROM spool_entries WHERE id=?`, r.ID).
-			Scan(&oIno, &oMt, &oCt, &oLen, &oEpoch, &oHold, &claimCt, &claimSHA, &claimSize, &claimDone, &claimEarlier); err != nil {
+		 claim_ctime_ns, claim_sha256, claim_size, claim_done, claim_earlier, base_blocks FROM spool_entries WHERE id=?`, r.ID).
+			Scan(&oIno, &oMt, &oCt, &oLen, &oEpoch, &oHold, &claimCt, &claimSHA, &claimSize, &claimDone, &claimEarlier, &blocks); err != nil {
 			return nil, fmt.Errorf("spool migrate-paths base %d: %w", r.ID, err)
 		}
 		if oEpoch < 0 {
 			oEpoch = 0
 		}
 		newBase, newEpoch := spoolBaseFromColumns(oIno, oMt, oCt, oLen), uint64(oEpoch)
+		newBase.setBlocks(blocks)
 		if resolve != nil {
 			newBase, newEpoch = resolve(newRowPath, newBase, newEpoch)
 		}
@@ -786,11 +787,11 @@ func (s *SpoolStore) migrateActive(oldPath, newPath string, only int64, resolve 
 			res, err := tx.Exec(
 				`INSERT INTO spool_entries (nfs_path, spool_file, size, sha256, drain_state, drain_attempts, last_error, suspect_zero_tail, punched_end, created_at, updated_at,
 				 base_ino, base_mtime_ns, base_ctime_ns, base_len, accepted_epoch, clone_hold, pause_since_ns, retry_after_ns, qualification_hold, retired_by,
-				 claim_ctime_ns, claim_sha256, claim_size, claim_done, claim_earlier)
-				 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+				 claim_ctime_ns, claim_sha256, claim_size, claim_done, claim_earlier, base_blocks)
+				 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 				newRowPath, r.SpoolFile, r.Size, r.SHA256, DrainReady, r.DrainAttempts, r.LastError, r.SuspectZeroTail, r.PunchedEnd, r.CreatedAt.Unix(), now,
 				bIno, bMt, bCt, bLen, int64(newEpoch), oHold, pauseNS, retryNS, r.QualificationHold, r.RetiredBy,
-				claimCt, claimSHA, claimSize, claimDone, claimEarlier,
+				claimCt, claimSHA, claimSize, claimDone, claimEarlier, newBase.blocksColumn(),
 			)
 			if err != nil {
 				return nil, fmt.Errorf("spool migrate-paths requeue %d: %w", r.ID, err)
@@ -827,8 +828,8 @@ func (s *SpoolStore) migrateActive(oldPath, newPath string, only int64, resolve 
 		default: // writing, ready
 			res, err := tx.Exec(
 				`UPDATE spool_entries SET nfs_path=?, updated_at=?, base_ino=?, base_mtime_ns=?, base_ctime_ns=?,
-				 base_len=?, accepted_epoch=?, claim_ctime_ns=?, wait_project='' WHERE id=?`,
-				newRowPath, now, bIno, bMt, bCt, bLen, int64(newEpoch), claimCt, r.ID,
+				 base_len=?, accepted_epoch=?, claim_ctime_ns=?, base_blocks=?, wait_project='' WHERE id=?`,
+				newRowPath, now, bIno, bMt, bCt, bLen, int64(newEpoch), claimCt, newBase.blocksColumn(), r.ID,
 			)
 			if err != nil {
 				return nil, fmt.Errorf("spool migrate-paths update %d: %w", r.ID, err)
@@ -1796,7 +1797,8 @@ func (k SpoolBaseKind) String() string {
 //	         of other ones that a send with the same number carried before
 //	moved    base_ino > 0, base_ctime_ns = -2, base_mtime_ns, base_len
 //	replace  base_ino > 0, base_ctime_ns = -3 (-5 with Keep), base_mtime_ns,
-//	         base_len, and claim_ctime_ns, 0 when not known
+//	         base_len, and claim_ctime_ns, 0 when not known; base_blocks is
+//	         Blocks with the file it is of, and is ignored for any other base
 //
 // A build that predates "replace" (or Keep) reads it as present with ctime -3
 // (-5), which never matches a real file: it publishes a conflict copy (the safe
@@ -1833,6 +1835,35 @@ type SpoolBase struct {
 	// Finished (claimed only): as Uploaded, but the application can have saved into the
 	// row since. The file is a whole older version of it.
 	Finished bool
+	// Blocks (replace only) is the checksum of the block lists of the file that this
+	// Mac showed, "" when it did not know them, and BlocksCtimeNs the change time that
+	// it had then, 0 when not known. They find a change that kept the length and the
+	// date (nfs/shown_version.go).
+	Blocks        string
+	BlocksCtimeNs int64
+}
+
+// blocksColumn is Blocks for the column base_blocks, with the file that it is of: a
+// writer that does not know the column can give the row another base.
+func (b SpoolBase) blocksColumn() []byte {
+	if b.Kind != SpoolBaseReplace || len(b.Blocks) != sha256.Size {
+		return nil
+	}
+	raw := make([]byte, 0, 4*8+sha256.Size)
+	for _, v := range []uint64{b.Ino, uint64(b.MtimeNs), uint64(b.Len), uint64(b.BlocksCtimeNs)} { //nolint:gosec // two's complement, read back below
+		raw = binary.BigEndian.AppendUint64(raw, v)
+	}
+	return append(raw, b.Blocks...)
+}
+
+func (b *SpoolBase) setBlocks(raw []byte) {
+	if b.Kind != SpoolBaseReplace || len(raw) != 4*8+sha256.Size {
+		return
+	}
+	of := func(i int) int64 { return int64(binary.BigEndian.Uint64(raw[8*i:])) } //nolint:gosec // two's complement
+	if uint64(of(0)) == b.Ino && of(1) == b.MtimeNs && of(2) == b.Len {          //nolint:gosec // as above
+		b.BlocksCtimeNs, b.Blocks = of(3), string(raw[4*8:])
+	}
 }
 
 // sentRecord is one entry of SpoolBase.Earlier: the length (8 bytes) and the
@@ -1953,10 +1984,10 @@ func (s *SpoolStore) Owner() *Store { return s.owner.Load() }
 // DrainBase returns the row's base identity and accepted lease epoch.
 func (s *SpoolStore) DrainBase(id int64) (SpoolBase, uint64, error) {
 	var ino, mt, ct, ln, epoch, claimCt, sentLen, done int64
-	var saved, sent, earlier []byte
+	var saved, sent, earlier, blocks []byte
 	err := s.db.QueryRow(`SELECT base_ino, base_mtime_ns, base_ctime_ns, base_len, accepted_epoch, claim_ctime_ns,
-	 sha256, claim_sha256, claim_size, claim_done, claim_earlier FROM spool_entries WHERE id=?`, id).
-		Scan(&ino, &mt, &ct, &ln, &epoch, &claimCt, &saved, &sent, &sentLen, &done, &earlier)
+	 sha256, claim_sha256, claim_size, claim_done, claim_earlier, base_blocks FROM spool_entries WHERE id=?`, id).
+		Scan(&ino, &mt, &ct, &ln, &epoch, &claimCt, &saved, &sent, &sentLen, &done, &earlier, &blocks)
 	if err != nil {
 		return SpoolBase{}, 0, err
 	}
@@ -1966,6 +1997,7 @@ func (s *SpoolStore) DrainBase(id int64) (SpoolBase, uint64, error) {
 	base := spoolBaseFromColumns(ino, mt, ct, ln)
 	if base.Kind == SpoolBaseReplace {
 		base.CtimeNs = claimCt
+		base.setBlocks(blocks)
 	}
 	if base.Kind == SpoolBaseClaimed {
 		if len(sent) == sha256.Size {

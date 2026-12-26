@@ -246,6 +246,9 @@ func (h *JuiceMountHandler) knownBase(e *metadata.Entry, save localSave) metadat
 	if fromRow.Ino == 0 {
 		return metadata.SpoolBase{}
 	}
+	if !save.waits {
+		h.addShownBlocks(&fromRow, e)
+	}
 	return fromRow
 }
 
