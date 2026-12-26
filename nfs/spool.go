@@ -3031,6 +3031,8 @@ type SpoolEntry struct {
 	// not read yet. wanted is one that the local copy cannot take.
 	date, wanted atomic.Pointer[time.Time]
 	still        atomic.Pointer[time.Time] // what clients hear instead (ShownDate)
+	dateNow      bool                      // the next WRITE moves it at once; guarded by mu, as is
+	dateOwed     bool                      // it had to move, and could not (tellDateLocked)
 
 	// awaited: refused WRITEs that can still be sent again. The file is not
 	// finished while there are any (refused_write.go).
@@ -3234,11 +3236,8 @@ func (e *SpoolEntry) syncAs(byWrite bool) error {
 		return nil
 	}
 	e.noteReopenedBusy()
-	err := e.commitLocked(false)
-	if err == nil && !e.moreWaitsLocked() {
-		e.still.Store(nil)
-	}
-	return err
+	e.endDateLocked()
+	return e.commitLocked(false)
 }
 
 // cancelClose marks the entry closed and closes its fd. Used by CancelForDelete
@@ -3475,10 +3474,13 @@ type callerPlace struct {
 }
 
 func (e *SpoolEntry) WriteAt(p []byte, off int64) (n int, err error) {
-	return e.writeAt(p, off, callerPlace{})
+	n, _, err = e.writeAt(p, off, callerPlace{}, func() bool { return true })
+	return n, err
 }
 
-func (e *SpoolEntry) writeAt(p []byte, off int64, place callerPlace) (n int, err error) {
+// writeAt also returns what clients knew of the save until then. newest is that of
+// nfslib.DatedWriter.
+func (e *SpoolEntry) writeAt(p []byte, off int64, place callerPlace, newest func() bool) (n int, before nfslib.Heard, err error) {
 	defer func() {
 		if errors.Is(err, errRoomLater) {
 			return // nothing changed, and the client sends it again
@@ -3503,18 +3505,18 @@ func (e *SpoolEntry) writeAt(p []byte, off int64, place callerPlace) (n int, err
 		}
 	}()
 	if len(p) == 0 {
-		return 0, nil
+		return 0, before, nil
 	}
 	e.mu.Lock()
 	if e.closed || e.shutdownSealed || e.file == nil {
 		e.mu.Unlock()
-		return 0, fmt.Errorf("spool: write to closed entry")
+		return 0, before, fmt.Errorf("spool: write to closed entry")
 	}
 	newEnd := off + int64(len(p))
 	reserved, err := e.takeRoomLocked(off, newEnd, place) // it can give up e.mu for a while
 	if err != nil {
 		e.mu.Unlock()
-		return 0, err
+		return 0, before, err
 	}
 	// The streaming hash is the file's hash only while each write starts exactly
 	// at the end. A write PAST the end leaves a gap that the file reads as zeros
@@ -3527,7 +3529,7 @@ func (e *SpoolEntry) writeAt(p []byte, off int64, place callerPlace) (n int, err
 			e.store.releaseCapacity(reserved)
 		}
 		e.mu.Unlock()
-		return 0, err
+		return 0, before, err
 	}
 	e.committed = false // that COMMIT was not the end
 	e.rec.resent, e.rec.reserved = true, e.rec.grown
@@ -3536,12 +3538,11 @@ func (e *SpoolEntry) writeAt(p []byte, off int64, place callerPlace) (n int, err
 	n, err = e.file.WriteAt(p, off)
 	if n > 0 {
 		e.noteFreshLocked(off, p[:n])
-		if max(off+int64(n), e.writtenEnd) > largeSaveBytes && e.still.Load() == nil {
-			shown := e.ModTime()
-			e.still.Store(&shown) // before the date moves
-		}
-		e.readDateLocked()
 		end := off + int64(n)
+		before = nfslib.Heard{Size: e.writtenEnd, Date: e.ShownDate()}
+		e.still.Store(&before.Date) // before the date moves
+		e.readDateLocked()
+		e.tellDateLocked(max(end, e.writtenEnd), newest)
 		e.store.releaseCapacity(reserved - e.needsLocked(off, end))
 		e.writtenLocked(off, end)
 		if end > e.writtenEnd {
@@ -3570,7 +3571,7 @@ func (e *SpoolEntry) writeAt(p []byte, off int64, place callerPlace) (n int, err
 		e.store.releaseCapacity(reserved)
 	}
 	e.mu.Unlock()
-	return n, err
+	return n, before, err
 }
 
 // takeRoomLocked takes the room for a WRITE of [off,end), and waits for it if there is
@@ -3994,6 +3995,7 @@ func (e *SpoolEntry) finalizeLocked() error {
 
 	var firstErr error
 	if e.file != nil {
+		e.endDateLocked()
 		e.keepDateLocked()
 		// With its record: the save can be opened again later, and a crash
 		// after that must find what it holds now.

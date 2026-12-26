@@ -41,17 +41,22 @@ func (e *SpoolEntry) ModTime() time.Time {
 	return e.LastWrite()
 }
 
-// stillFor: after this time without a WRITE a large save shows its real date.
-const stillFor = 2 * time.Second
-
-// ShownDate is what a client hears about the date of the save. It is ModTime, but the date
-// of a large one stands still while its WRITEs come, and moves once: at the COMMIT that ends
-// them, or when they pause.
+// What a client hears about the date of a save (ShownDate) is ModTime, but it moves in the
+// answer to a WRITE only.
 //
 // macOS takes a date that it did not expect for a change by somebody else: before it
-// answers `ls` it writes out all that it holds of the file. While the WRITEs wait for room
-// that takes as long as the uploads, and each look at the folder waited 10 s. The end of a
-// save must show the real date, because the program remembers it (above).
+// answers `ls` it writes out all that it holds of the file, and it forgets what it has read.
+// While the WRITEs wait for room, that takes as long as the uploads: each look at the
+// folder waited 10 s. A new date is expected only in the answer to a WRITE that names the
+// one before (nfslib.DatedWriter). A COMMIT cannot bring one.
+
+// dateEvery: the date of a large save moves once in this time. A look at the file beside
+// each move is a chance that macOS hears of it in the wrong order.
+const dateEvery = time.Second
+
+// stillFor: after this time without a WRITE a save shows its real date in any case.
+const stillFor = 2 * time.Second
+
 func (e *SpoolEntry) ShownDate() time.Time {
 	at := e.still.Load()
 	if at == nil {
@@ -62,6 +67,39 @@ func (e *SpoolEntry) ShownDate() time.Time {
 	}
 	e.still.CompareAndSwap(at, nil)
 	return e.ModTime()
+}
+
+// tellDateLocked decides whether the answer to this WRITE brings the new date, after which
+// the save is size long. Until then clients hear still. The caller holds e.mu.
+func (e *SpoolEntry) tellDateLocked(size int64, newest func() bool) {
+	told := e.still.Load()
+	if told == nil || size > largeSaveBytes && !e.dateNow && !e.dateOwed && e.ModTime().Sub(*told).Abs() < dateEvery {
+		return
+	}
+	if e.dateOwed = !newest(); !e.dateOwed {
+		e.dateNow = false
+		e.still.Store(nil)
+	}
+}
+
+// endDateLocked: a COMMIT can be the end of the save, and the program remembers the date
+// that it sees then. So the save keeps the one that clients heard last, if that is as good
+// as the real one. The caller holds e.mu.
+func (e *SpoolEntry) endDateLocked() {
+	if e.moreWaitsLocked() {
+		return
+	}
+	told := e.still.Load()
+	switch {
+	case told == nil:
+	case !e.dateOwed:
+		e.noteDate(*told)
+		e.keepDateLocked()
+	case e.writtenEnd > largeSaveBytes:
+		return // more is coming, or stillFor ends it
+	}
+	e.dateNow, e.dateOwed = true, false
+	e.still.Store(nil)
 }
 
 // moreWaitsLocked: a WRITE waits for room, or was told to come later. A COMMIT is not the
