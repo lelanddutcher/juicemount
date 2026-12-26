@@ -1,0 +1,55 @@
+name: pause-lab
+on:
+  push:
+    branches: ['prototype/no-half-file-lab-*']
+permissions:
+  contents: read
+jobs:
+  lab:
+    runs-on: ubuntu-latest
+    timeout-minutes: 100
+    name: ${{ matrix.j.name }}
+    strategy:
+      fail-fast: false
+      matrix:
+        j: [{"name": "near-40-fuse", "arm": "fuse", "link": "lan", "flags": "-mb 512 -part 1001 -pauses 1 -pause 40s", "runs": 20, "build": "head"}, {"name": "far-40-fuse-a", "arm": "fuse", "link": "far-100", "flags": "-mb 512 -part 1001 -pauses 1 -pause 40s", "runs": 10, "build": "head"}, {"name": "far-40-fuse-b", "arm": "fuse", "link": "far-100", "flags": "-mb 512 -part 1001 -pauses 1 -pause 40s", "runs": 10, "build": "head"}, {"name": "near-40-before-fuse", "arm": "fuse", "link": "lan", "flags": "-mb 512 -part 1001 -pauses 1 -pause 40s", "runs": 5, "build": "old"}, {"name": "far-40-before-fuse", "arm": "fuse", "link": "far-100", "flags": "-mb 512 -part 1001 -pauses 1 -pause 40s", "runs": 5, "build": "old"}, {"name": "near-dated-pairs-fuse", "arm": "fuse", "link": "lan", "flags": "-mb 500 -pauses 0 -dated", "runs": 20, "build": "pairs"}, {"name": "far-dated-pairs-fuse", "arm": "fuse", "link": "far-100", "flags": "-mb 500 -pauses 0 -dated", "runs": 12, "build": "pairs"}, {"name": "near-plain-pairs-fuse", "arm": "fuse", "link": "lan", "flags": "-mb 500 -pauses 0", "runs": 8, "build": "pairs"}, {"name": "far-plain-pairs-fuse", "arm": "fuse", "link": "far-100", "flags": "-mb 500 -pauses 0", "runs": 8, "build": "pairs"}, {"name": "near-40-direct", "arm": "direct", "link": "lan", "flags": "-mb 512 -part 1001 -pauses 1 -pause 40s", "runs": 20, "build": "head"}, {"name": "far-40-direct-a", "arm": "direct", "link": "far-100", "flags": "-mb 512 -part 1001 -pauses 1 -pause 40s", "runs": 10, "build": "head"}, {"name": "far-40-direct-b", "arm": "direct", "link": "far-100", "flags": "-mb 512 -part 1001 -pauses 1 -pause 40s", "runs": 10, "build": "head"}, {"name": "near-40-before-direct", "arm": "direct", "link": "lan", "flags": "-mb 512 -part 1001 -pauses 1 -pause 40s", "runs": 5, "build": "old"}, {"name": "far-40-before-direct", "arm": "direct", "link": "far-100", "flags": "-mb 512 -part 1001 -pauses 1 -pause 40s", "runs": 5, "build": "old"}, {"name": "near-dated-pairs-direct", "arm": "direct", "link": "lan", "flags": "-mb 500 -pauses 0 -dated", "runs": 20, "build": "pairs"}, {"name": "far-dated-pairs-direct", "arm": "direct", "link": "far-100", "flags": "-mb 500 -pauses 0 -dated", "runs": 12, "build": "pairs"}, {"name": "near-plain-pairs-direct", "arm": "direct", "link": "lan", "flags": "-mb 500 -pauses 0", "runs": 8, "build": "pairs"}, {"name": "far-plain-pairs-direct", "arm": "direct", "link": "far-100", "flags": "-mb 500 -pauses 0", "runs": 8, "build": "pairs"}]
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with: {fetch-depth: 0}
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Prepare
+        run: |
+          for m in nfsv3 sch_netem sch_htb; do sudo modprobe $m || { sudo apt-get install -y -q "linux-modules-extra-$(uname -r)"; sudo modprobe $m; }; done
+          sudo modprobe tcp_bbr || true
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h / ; nproc; free -g
+      - name: Lab up
+        run: cd test/engine-direct-lab && ED_ARMS=${{ matrix.j.arm }} ./run.sh up 2>&1 | tail -20
+      - name: Run
+        env: {ARM: "${{ matrix.j.arm }}", LINK: "${{ matrix.j.link }}", FLAGS: "${{ matrix.j.flags }}", RUNS: "${{ matrix.j.runs }}", BUILD: "${{ matrix.j.build }}", OLD: "2eb57a46"}
+        run: |
+          export ED_OUT=$RUNNER_TEMP/out; mkdir -p $ED_OUT
+          B=$PWD/test/remote-lab/.state-engine/engine-bin
+          cp $B/jm5 $RUNNER_TEMP/head-jm5
+          if [ "$BUILD" != head ]; then
+            git worktree add -q ../base $OLD
+            (cd ../base && CGO_ENABLED=0 go build -trimpath -tags nosqlite,nomysql,nopg,notikv,nobadger,noetcd -o $RUNNER_TEMP/old-jm5 ./cmd/jm5)
+          fi
+          cd test/engine-direct-lab
+          for i in $(seq 1 $RUNS); do
+            which=head
+            if [ "$BUILD" = old ] || { [ "$BUILD" = pairs ] && [ $((i % 2)) = 1 ]; }; then which=old; fi
+            sudo cp $RUNNER_TEMP/$which-jm5 $B/jm5
+            timeout -k 20 15m ./run.sh case longcopy $LINK $ARM $FLAGS -run $i >/dev/null 2>&1 || true
+            tail -1 $ED_OUT/results.jsonl | jq -c --arg b $which --argjson i $i '[$b,$i,.case,.profile,.arm,.pass,.numbers,[.checks[]|select(.ok|not)|.name+": "+.detail]]' | sed 's/^/RESULT /'
+            df -h / | tail -1
+          done
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: ${{ matrix.j.name }}
+          path: ${{ runner.temp }}/out/
+          if-no-files-found: warn
