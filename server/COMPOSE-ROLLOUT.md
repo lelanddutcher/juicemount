@@ -267,6 +267,11 @@ lease and logs `WOULD_DENY` without refusing; command and key-class gates
 already refuse in every mode. Watch
 `jm_respproxy_decisions_total{outcome="would_deny",…}` on `/metrics`.
 
+In `passthrough` and `observe` mode a Mac never waits for a project: when it
+asks for one that another Mac holds, the proxy answers that leases are not
+enforced, and the Mac uploads. So `observe` also shows you the writes that
+`enforce` would refuse.
+
 Exit criteria: 7 days with zero unexplained would-denies, every named Mac
 enrolled, no auto-approved Mac left unreviewed, and the window closed.
 

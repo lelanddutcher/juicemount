@@ -9,6 +9,10 @@ package respproxy
 //	     status GRANTED (new epoch) | RENEWED (caller already held it) |
 //	            HELD (another principal holds it; nothing changed)
 //	     holder "<principal>@<host>" of the current holder ("" if free)
+//	     HELD goes to the caller only where it is the truth for its writes.
+//	     A Mac that asks "auto" (what an upload asks) for a project of
+//	     another principal gets an error in passthrough and observe mode,
+//	     because the proxy admits its writes there: see notEnforcedReply.
 //	     expires_ms: when the lease ends by itself (checkout end, or last
 //	            sign of life + orphan_s); 0 when free
 //	     foreign_since: 1 when another principal held the project after the
@@ -62,8 +66,13 @@ func holderStr(name, host string) string {
 	return name + "@" + host
 }
 
-// HandleLocal implements LocalHandler.
+// HandleLocal implements LocalHandler. The proxy itself calls handleLocal with
+// the mode it runs in.
 func (e *LeaseEngine) HandleLocal(p Principal, db int, args [][]byte) []byte {
+	return e.handleLocal(p, args, ModeEnforce)
+}
+
+func (e *LeaseEngine) handleLocal(p Principal, args [][]byte, proxyMode Mode) []byte {
 	if len(args) < 2 || !strings.EqualFold(string(args[0]), "JM.LEASE") {
 		return errFrame("unknown command '" + sanitizeToken(string(args[0])) + "'")
 	}
@@ -71,7 +80,7 @@ func (e *LeaseEngine) HandleLocal(p Principal, db int, args [][]byte) []byte {
 	rest := args[2:]
 	switch sub {
 	case "ACQUIRE":
-		return e.cmdAcquire(p, rest)
+		return e.cmdAcquire(p, rest, proxyMode)
 	case "HEARTBEAT":
 		return e.cmdHeartbeat(p, rest)
 	case "RELEASE":
@@ -143,7 +152,19 @@ type errBadProj string
 
 func (e errBadProj) Error() string { return string(e) }
 
-func (e *LeaseEngine) cmdAcquire(p Principal, a [][]byte) []byte {
+// notEnforcedReply answers a Mac that asked for a project another principal
+// holds while the proxy does not enforce leases. The Mac app keeps its uploads
+// back for as long as it hears HELD, up to 4 h after the holder's last write,
+// although the proxy would admit every one of them. "unknown command" is the
+// answer each released app already knows as "no leases here": it uploads, and it
+// lets go of what it kept back earlier. Those apps then send no heartbeat for
+// five minutes, so the question itself is a sign of life (signOfLife).
+func notEnforcedReply(proj uint64, holder string, proxyMode Mode) []byte {
+	return errFrame("unknown command 'JM.LEASE ACQUIRE' for a held project in " + string(proxyMode) +
+		" mode: leases are not enforced, write without one (project " + strconv.FormatUint(proj, 10) + " is held by " + holder + ")")
+}
+
+func (e *LeaseEngine) cmdAcquire(p Principal, a [][]byte, proxyMode Mode) []byte {
 	if len(a) < 2 || len(a) > 3 {
 		return errFrame("usage: JM.LEASE ACQUIRE <proj> <auto|checkout> [ttl_s]")
 	}
@@ -189,6 +210,10 @@ func (e *LeaseEngine) cmdAcquire(p Principal, a [][]byte) []byte {
 	status := "GRANTED"
 	switch {
 	case s.Holder != p.Name:
+		if proxyMode != ModeEnforce && p.Kind == KindMac && mode == LeaseAuto {
+			e.signOfLife(p)
+			return notEnforcedReply(proj, holderStr(s.Holder, s.Host), proxyMode)
+		}
 		status = "HELD"
 	case wasMine:
 		status = "RENEWED"
