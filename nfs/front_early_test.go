@@ -151,6 +151,21 @@ func (a *offlineApp) wholeHere(e *SpoolEntry) {
 	}
 }
 
+// readHere checks that no read of the save opened its hidden file: the bytes that went up
+// ahead are here too. (The stand-in of the server answers such a read without a link.)
+func (a *offlineApp) readHere(e *SpoolEntry) {
+	a.t.Helper()
+	f := e.frontNow()
+	if f == nil {
+		a.t.Fatal("the save has no hidden file")
+	}
+	f.readMu.Lock()
+	defer f.readMu.Unlock()
+	if f.r != nil {
+		a.t.Error("a read went to the server for bytes that are on this Mac")
+	}
+}
+
 // flushes are the two places at which a program can flush its file before it pauses. In the
 // middle of a block macOS sends that block half full, as it does at a close.
 var flushes = map[string]int{"at the end of a block": testHalf, "in the middle of a block": testHalf - 1000}
@@ -187,6 +202,7 @@ func pauseInALargeSave(t *testing.T, testHalf int) {
 		a.quick("a read in the pause, without a link", func() bool { return a.holds(a.c, "without a link", "/x.mov", body[:testHalf], false) })
 		a.link(true) // not online(): that ends every save at once
 		pin.SetOffline(false)
+		a.readHere(e)
 		silentFor(e, notYet)
 		a.spool.sweepOnce(usualIdle)
 		if e.IsClosed() {
@@ -614,6 +630,7 @@ func TestScatteredWritesAfterAPauseDoNotWait(t *testing.T) {
 		a.allUp(e)
 		page := patternedPayload(4096, 9)
 		var longest time.Duration
+		a.link(false) // the mover can close no gap now: a WRITE that waits for it waits long
 		for n := 0; n < 3*frontMaxParts; n++ {
 			off := 8192 + n*(64<<10)
 			copy(body[off:], page)
@@ -623,6 +640,7 @@ func TestScatteredWritesAfterAPauseDoNotWait(t *testing.T) {
 			}
 			longest = max(longest, time.Since(began))
 		}
+		a.link(true)
 		if longest > time.Second {
 			t.Errorf("a WRITE took %v", longest)
 		}

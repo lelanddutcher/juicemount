@@ -24,8 +24,8 @@
   its name as fast as before. A large file from a program that gives no sign, such as a
   plain `cp`, is seen by teammates up to 40 s later than before on a fast link. The Mac
   itself shows the file all the time and reads it from its own disk. Smaller files are
-  saved as before. After a stop of the app in such a wait the file is in the menu
-  under "Saves that need a look", with the half that went up kept.
+  saved as before. When the app crashes or the Mac loses power in such a wait, the
+  file is in the list of failed saves, and "Save to this Mac" puts it together.
 - A copy that waits for space on the Mac no longer blocks everything else. Small saves
   keep a part of the space, and a request waits for 8 s at most before the Mac is told
   to try again. A Mac sends only 128 writes of a volume at once, and a large file that
