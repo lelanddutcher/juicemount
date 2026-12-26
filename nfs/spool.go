@@ -3030,6 +3030,7 @@ type SpoolEntry struct {
 	// date is the save's date, the one its local copy has (save_date.go). nil:
 	// not read yet. wanted is one that the local copy cannot take.
 	date, wanted atomic.Pointer[time.Time]
+	still        atomic.Pointer[time.Time] // what clients hear instead (ShownDate)
 
 	// awaited: refused WRITEs that can still be sent again. The file is not
 	// finished while there are any (refused_write.go).
@@ -3233,7 +3234,11 @@ func (e *SpoolEntry) syncAs(byWrite bool) error {
 		return nil
 	}
 	e.noteReopenedBusy()
-	return e.commitLocked(false)
+	err := e.commitLocked(false)
+	if err == nil && !e.moreWaitsLocked() {
+		e.still.Store(nil)
+	}
+	return err
 }
 
 // cancelClose marks the entry closed and closes its fd. Used by CancelForDelete
@@ -3531,6 +3536,10 @@ func (e *SpoolEntry) writeAt(p []byte, off int64, place callerPlace) (n int, err
 	n, err = e.file.WriteAt(p, off)
 	if n > 0 {
 		e.noteFreshLocked(off, p[:n])
+		if max(off+int64(n), e.writtenEnd) > largeSaveBytes && e.still.Load() == nil {
+			shown := e.ModTime()
+			e.still.Store(&shown) // before the date moves
+		}
 		e.readDateLocked()
 		end := off + int64(n)
 		e.store.releaseCapacity(reserved - e.needsLocked(off, end))
@@ -3750,6 +3759,7 @@ func (e *SpoolEntry) Truncate(size int64) (retErr error) {
 	// finalize between a client's ftruncate and its first WRITE.
 	e.lastWrite.Store(time.Now())
 	e.readDateLocked()
+	e.still.Store(nil)
 	return nil
 }
 
