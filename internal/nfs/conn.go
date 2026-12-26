@@ -625,7 +625,6 @@ func (c *conn) err(ctx context.Context, w *response, err error) error {
 	if w.responded {
 		return nil
 	}
-	noteLater(err)
 
 	rpcErr := w.errorFmt(err)
 	if writeErr := w.writeHeader(rpcErr.Code()); writeErr != nil {

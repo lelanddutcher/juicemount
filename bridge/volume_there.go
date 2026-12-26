@@ -5,8 +5,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/lelanddutcher/juicemount/internal/mounttable"
-	jmlibnfs "github.com/lelanddutcher/juicemount/internal/nfs"
 	jmnfs "github.com/lelanddutcher/juicemount/nfs"
 )
 
@@ -73,17 +71,6 @@ func volumeState() jmnfs.VolumeState {
 	}
 }
 
-// comesAgain is past the longest time between two answers "come again" to one call: macOS
-// waits up to 30 s before it sends the call again, and the service can hold it for 20 s.
-const comesAgain = time.Minute
-
-var saidLater = jmlibnfs.SaidLater
-
-// noAnswer reports that macOS waits for the service. The kernel says so too while a call
-// is told to come again, which the service does on purpose: the WRITEs of a copy that find
-// no room for hours, for example. It works then, and no other save has to wait for that.
-func noAnswer(s mounttable.NFSState) bool { return s.Waiting && !saidLater(comesAgain) }
-
 // lookAtVolume looks once. gone: it is not mounted, and it is not said yet how it left.
 func lookAtVolume() (state jmnfs.VolumeState, gone bool) {
 	globalMu.Lock()
@@ -123,7 +110,7 @@ func lookAtVolume() (state jmnfs.VolumeState, gone bool) {
 		return jmnfs.VolumeUnknown, true
 	case !listed: // the unmount still runs, and macOS can refuse it at the end
 		return jmnfs.VolumeUnknown, false
-	case !knows, noAnswer(now): // the client still has something to send, or is about to be given up
+	case !knows, now.Waiting: // the client still has something to send, or is about to be given up
 		return jmnfs.VolumeUnknown, false
 	}
 	return jmnfs.VolumeThere, false
