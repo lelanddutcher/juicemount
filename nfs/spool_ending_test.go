@@ -50,6 +50,9 @@ func TestAStopAnswersTheWritesThatWaitForRoom(t *testing.T) {
 			first := waits(next)
 			s.EndWaits(by)
 			refused(first)
+			if n := s.StallWaiters(); n != 0 {
+				t.Fatalf("%d calls wait after the last one was answered", n)
+			}
 			began := time.Now()
 			if err := next(); !errors.Is(err, ErrVolumeEnds) || time.Since(began) > time.Second {
 				t.Fatalf("a later WRITE: %v after %v", err, time.Since(began))
@@ -68,6 +71,23 @@ func TestAStopAnswersTheWritesThatWaitForRoom(t *testing.T) {
 				t.Fatalf("%v", err)
 			}
 			s.AllowWaits(other)
+			// One that was told to come later is still out there. An eject waits until it has
+			// come and got its answer, so that its program closes the file.
+			was := roomPatience
+			roomPatience = 0
+			err = next()
+			roomPatience = was
+			if !errors.Is(err, errRoomLater) {
+				t.Fatalf("a WRITE without room: %v", err)
+			}
+			s.EndWaits(by)
+			if n := s.StallWaiters(); n != 1 {
+				t.Fatalf("%d calls wait, want the one that comes again", n)
+			}
+			if err := next(); !errors.Is(err, ErrVolumeEnds) || s.StallWaiters() != 0 {
+				t.Fatalf("it came again: %v, and %d wait", err, s.StallWaiters())
+			}
+			s.AllowWaits(by)
 			again := waits(next)
 			s.used.Store(64)
 			opens := waits(func() error { _, err := s.OpenWrite("/new.mov"); return err })

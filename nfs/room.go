@@ -96,6 +96,14 @@ func (s *SpoolStore) stoodStill() time.Duration {
 	return now.Sub(c.since)
 }
 
+// answered says that a call which waited has got its last word, so nobody comes again
+// (StallWaiters). An eject waits for that.
+func (c *roomClock) answered() {
+	c.mu.Lock()
+	c.asked = time.Time{}
+	c.mu.Unlock()
+}
+
 // sentMore looks at the counters of JuiceFS. On a link that became slow, one flush can take
 // longer than the limit while bytes go up all the time.
 func (s *SpoolStore) sentMore() bool {
@@ -123,6 +131,7 @@ func (s *SpoolStore) waitForRoom(began time.Time, try func() bool, touch func())
 	s.wakeFronts()
 	for ; ; time.Sleep(capacityWaitPoll) {
 		if !s.mayWait() {
+			s.clock.answered()
 			return ErrVolumeEnds // the app quits, or the volume goes: no room is not the reason
 		}
 		if touch != nil {
