@@ -5,20 +5,28 @@
 ### App
 
 - A program that changes many bytes inside a file of the server uses the link: a
-  database, `rsync --inplace`, `dd conv=notrunc`, the rest of an export after a
-  pause. macOS cuts such a change into requests of 128 KB to 1 MB and sends up to
-  128 of them at once. Each one was a whole operation with seven round trips to
-  the server, and the server got one small piece for each. On a link with
-  10 Mbit/s and 200 ms the program had 0.6 of the 10 Mbit/s, and 60 MB took 14 s
-  on a fast link. Now the requests that wait for the same file go to the server
-  together, as one operation, and each one gets its own answer when the server has
-  the bytes of all. 60 MB in requests of 128 KB take 1.4 s on a fast link, and the
-  slow link carries 5.9 of its 10 Mbit/s. Nobody is answered before the server has
-  the bytes. When an operation fails, each request is done again by itself, so
-  each one hears the answer to its own bytes. Bytes that overlap are written in
-  the order in which the requests came. One small change alone costs what it did.
-  With the mount, one operation asked the server six times for the free space of
-  the volume (twelve round trips); it asks once for each mount now.
+  database, `rsync --inplace`, `dd conv=notrunc`. macOS cuts such a change into
+  requests of 128 KB to 1 MB and sends up to 128 of them at once. Each one was a
+  whole operation with seven round trips to the server, one after the other, and
+  the server got one small piece for each. On a link with 10 Mbit/s and 200 ms the
+  program had 0.6 of the 10 Mbit/s, and 60 MB took 25 s on a fast link. Now the
+  requests that wait for the same file go to the server together, as one
+  operation, and each one gets its own answer when the server has its bytes.
+  60 MB in requests of 128 KB take 0.7 s on a fast link (1.1 s with the mount).
+  Nobody is answered before the server has the bytes. When an operation fails,
+  each request is done again by itself, so each one hears the answer to its own
+  bytes. Bytes that overlap are written in the order in which the requests came.
+  One small change alone costs what it did.
+  - With the helper (engine `direct`), and for a file that keeps its length, the
+    next bytes go to the server while it commits the ones before: one operation
+    has rounds, and each round is answered when the server has it. The slow link
+    then carries 7 to 8 of its 10 Mbit/s. This needs a new call between the app
+    and its helper (JuiceFS patch 0055, `-jm39`): "send what is written so far,
+    and do not hold the later writes".
+  - With the mount, and for a file that grows, one operation is one round. The
+    slow link carries about 5 of its 10 Mbit/s there. With the mount, one
+    operation also asked the server six times for the free space of the volume
+    (twelve round trips); it asks once for each mount now.
 
 - A program that empties a file and writes it again (`cat > x`, `cp` over a file,
   many editors and exporters) no longer waits for the server. Such a save changed
