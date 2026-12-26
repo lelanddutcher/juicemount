@@ -408,13 +408,15 @@ VIEWS = (("volume", TRUTH), ("server", ""), ("second client", OTHER))
 def settle(d, who, root):
     end = time.time() + 45
     while True:
-        out, got = [], walk(root, d)
+        began, out, got = time.time(), [], walk(root, d)
         for n in sorted(set(got) | set(want.get(d, {}))):
             w, g = want.get(d, {}).get(n), got.get(n)
             if w != g:
                 kind = "conflict copy" if "conflict" in n else "name too many" if w is None else "missing" if g is None else "wrong content"
                 out.append(("end, %s: %s" % (who, kind), {"dir": d, "file": n, "got": (g or "")[:12]}))
-        if not out or time.time() > end:
+        # One file that keeps a look waiting for a minute must not make the look
+        # before it at its neighbour the last one.
+        if not out or began > end:
             return out
         time.sleep(1)
 

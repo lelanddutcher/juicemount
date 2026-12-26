@@ -65,7 +65,7 @@ func readHandleOpenWithTimeout(reads *readHandlePool, ref NodeRef, timeout time.
 	defer timer.Stop()
 	select {
 	case r := <-ch:
-		if r.l == nil && ctx.Err() != nil && errors.Is(r.err, ctx.Err()) {
+		if r.l == nil && errors.Is(r.err, context.DeadlineExceeded) {
 			return nil, nil, false // the bound passed first: a timeout, not an error
 		}
 		return r.l, r.err, true

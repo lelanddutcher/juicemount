@@ -6998,6 +6998,7 @@ func readAtCallBoundedLate(read func([]byte, int64) (int, error), buf []byte, of
 type cachedFile struct {
 	snapshotProof         *sidecarSnapshotHandle // immutable read-only body, attrs and terminal size
 	sidecarProof          *sidecarReadProof      // immutable body pinned through the entire READ RPC
+	pathRefused           bool                   // the server was asked for this READ and refused or said nothing: no cached bytes (ServerQuestion)
 	sourceProofMu         sync.Mutex
 	sourceProof           *sidecarReadProof // authoritative size observation, captured before a FUSE body read
 	completedSourceProof  *sidecarReadProof // first complete FUSE read; protected by sourceProofMu
@@ -7256,7 +7257,7 @@ func leaseStat(src metrics.FUSESource, l *readHandleLease, bound time.Duration) 
 	defer cancel()
 	a, err := h.Stat(ctx)
 	if err != nil {
-		if ctx.Err() != nil && errors.Is(err, ctx.Err()) {
+		if errors.Is(err, context.DeadlineExceeded) {
 			return nil, errFUSETimeout // JUKEBOX, not EIO
 		}
 		return nil, err
@@ -8187,6 +8188,10 @@ func (f *cachedFile) verifiedSSDEnabled() bool {
 func (f *cachedFile) readVerifiedSSD(p []byte, off int64, trace *cachedReadTrace) (n int, err error, handled bool) {
 	if f.handler != nil && f.handler.testVerifiedSSD != nil {
 		return f.handler.testVerifiedSSD(f.name, p, off)
+	}
+	if f.pathRefused {
+		metrics.Default().IncDirectSSDCacheMiss()
+		return 0, nil, false
 	}
 	// An earlier authoritative size check may have captured this exact
 	// descriptor's identity. Only a complete selected-volume-bound SSD

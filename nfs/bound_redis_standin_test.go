@@ -130,6 +130,11 @@ func (s *standInRedis) do(a []string) any {
 		}
 		s.hash[a[1]][a[2]] = a[3]
 		return 1
+	case "HGET":
+		if v, ok := s.hash[a[1]][a[2]]; ok {
+			return v
+		}
+		return nil
 	case "HDEL":
 		delete(s.hash[a[1]], a[2])
 		return 1
