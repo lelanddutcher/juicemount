@@ -46,6 +46,21 @@ type WriteOrderer interface {
 	WriteTurn(ctx context.Context, filename string, waits func()) (done func(), err error)
 }
 
+// WriteGatherer is a WriteOrderer in which the WRITE that has the turn can take
+// those along that wait behind it, and write their bytes with its own in one
+// operation.
+type WriteGatherer interface {
+	WriteOrderer
+	// GatherTurn is WriteTurn for a WRITE of data at offset. taken: the WRITE that
+	// had the turn before this one wrote these bytes too. The file has them as
+	// that one's own, and this one holds no turn.
+	GatherTurn(ctx context.Context, filename string, offset uint64, data []byte, waits func()) (done func(), taken bool, err error)
+	// WriteAlone reports whether the WRITE of this request, which just failed,
+	// had others with it. Its error can then be about their bytes, and it is
+	// done once more by itself, with the turn that it still has.
+	WriteAlone() bool
+}
+
 func onWrite(ctx context.Context, w *response, userHandle Handler) error {
 	w.errorFmt = wccDataErrorFormatter
 	var req writeArgs
@@ -71,17 +86,35 @@ func onWrite(ctx context.Context, w *response, userHandle Handler) error {
 		if !billy.CapabilityCheck(fs, billy.WriteCapability) {
 			return &NFSStatusError{NFSStatusROFS, os.ErrPermission}
 		}
+		gatherer, _ := fs.(WriteGatherer)
 		if o, ok := fs.(WriteOrderer); ok {
-			turn, err := o.WriteTurn(ctx, fs.Join(path...), w.slot.leave)
+			var turn func()
+			var taken bool
+			var err error
+			if gatherer != nil {
+				turn, taken, err = gatherer.GatherTurn(ctx, fs.Join(path...), req.Offset, req.bytes(), w.slot.leave)
+			} else {
+				turn, err = o.WriteTurn(ctx, fs.Join(path...), w.slot.leave)
+			}
 			if err != nil {
 				return nfsStatusErrorFrom(err)
+			}
+			if taken {
+				writtenCount = len(req.bytes())
+				dataXferCount.Add(1)
+				stability, err = stableWrite(fs, fs.Join(path...), &req)
+				return err
 			}
 			done = turn
 			if err := w.slot.comeBack(ctx); err != nil {
 				return &NFSStatusError{NFSStatusJukebox, err}
 			}
 		}
-		if writtenCount, stability, err = writeOnce(w, fs, fs.Join(path...), &req); err != nil {
+		writtenCount, stability, err = writeOnce(w, fs, fs.Join(path...), &req)
+		if err != nil && gatherer != nil && gatherer.WriteAlone() && !isTryLater(err) {
+			writtenCount, stability, err = writeOnce(w, fs, fs.Join(path...), &req)
+		}
+		if err != nil {
 			done() // not while the reason is looked for
 			done = func() {}
 		}
@@ -91,6 +124,16 @@ func onWrite(ctx context.Context, w *response, userHandle Handler) error {
 	}
 
 	return writeReply(w, fs, path, writtenCount, stability)
+}
+
+// bytes is what the request writes.
+func (req *writeArgs) bytes() []byte {
+	return req.Data[:min(int(req.Count), len(req.Data))]
+}
+
+func isTryLater(err error) bool {
+	var status *NFSStatusError
+	return errors.As(err, &status) && status.NFSStatus == NFSStatusJukebox
 }
 
 // writeOnce writes the request's bytes to the file at fullPath, as durable as the
@@ -190,26 +233,33 @@ func writeOnce(w *response, fs billy.Filesystem, fullPath string, req *writeArgs
 		dataXferCount.Add(1)
 	}
 
-	// Honor the requested write stability. UNSTABLE (the default, and what
-	// macOS uses for buffered copies) defers durability to a later COMMIT. But
-	// if the client asked for DATA_SYNC/FILE_SYNC it expects these bytes durable
-	// NOW, so force the spool fsync barrier before acking that stability —
-	// otherwise we'd claim a durability level we didn't provide and a power
-	// loss would lose acknowledged data.
-	stability := unstable
-	if req.How != uint32(unstable) {
-		var cErr error
-		if c, ok := fs.(StableWriter); ok {
-			cErr = c.CommitWrite(fullPath)
-		} else if c, ok := fs.(Committer); ok {
-			cErr = c.CommitFile(fullPath)
-		}
-		if cErr != nil {
-			return 0, unstable, writeRefusalStatus(cErr, NFSStatusIO)
-		}
-		stability = writeStability(req.How)
+	stability, err := stableWrite(fs, fullPath, req)
+	if err != nil {
+		return 0, unstable, err
 	}
 	return writtenCount, stability, nil
+}
+
+// stableWrite honors the requested write stability. UNSTABLE (the default, and
+// what macOS uses for buffered copies) defers durability to a later COMMIT. But
+// if the client asked for DATA_SYNC/FILE_SYNC it expects these bytes durable
+// NOW, so force the spool fsync barrier before acking that stability —
+// otherwise we'd claim a durability level we didn't provide and a power loss
+// would lose acknowledged data.
+func stableWrite(fs billy.Filesystem, fullPath string, req *writeArgs) (writeStability, error) {
+	if req.How == uint32(unstable) {
+		return unstable, nil
+	}
+	var cErr error
+	if c, ok := fs.(StableWriter); ok {
+		cErr = c.CommitWrite(fullPath)
+	} else if c, ok := fs.(Committer); ok {
+		cErr = c.CommitFile(fullPath)
+	}
+	if cErr != nil {
+		return unstable, writeRefusalStatus(cErr, NFSStatusIO)
+	}
+	return writeStability(req.How), nil
 }
 
 func writeReply(w *response, fs billy.Filesystem, path []string, writtenCount int, stability writeStability) error {

@@ -36,7 +36,9 @@ type folderHelper struct {
 
 	dead   atomic.Bool
 	onCall atomic.Pointer[func(op string) error] // before each call; its error is the answer
-	calls  sync.Map                              // op -> *atomic.Int64
+	// refuse, when set, is asked about the bytes of each write; its error is the answer.
+	refuse atomic.Pointer[func(off uint64, n int) error]
+	calls  sync.Map // op -> *atomic.Int64
 }
 
 type folderHandle struct {
@@ -96,6 +98,7 @@ func (c *folderHelper) die() (again func()) {
 	return func() {
 		n := &folderHelper{t: c.t, root: c.root, src: c.src, paths: map[uint64]string{}, files: map[uint64]*folderHandle{}}
 		n.onCall.Store(c.onCall.Load())
+		n.refuse.Store(c.refuse.Load())
 		c.src.mu.Lock()
 		c.src.cl, c.src.status.State = n, enginehost.StateReady
 		var told []func(uint64)
@@ -339,6 +342,11 @@ func (c *folderHelper) ReadInto(ctx context.Context, ino, fh, off uint64, dst []
 func (c *folderHelper) Write(ctx context.Context, fh, off uint64, data []byte) (uint32, error) {
 	if err := c.begin(ctx, "write"); err != nil {
 		return 0, err
+	}
+	if f := c.refuse.Load(); f != nil {
+		if err := (*f)(off, len(data)); err != nil {
+			return 0, err
+		}
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()

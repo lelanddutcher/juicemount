@@ -112,8 +112,15 @@ process of the machine that asks for memory. If `ps` hangs during a run, kill th
 | `crash` | `kill -9` the server itself (`jm5`) every 30 s, and start it again 2 s later, during a copy of 40 files, 40 project saves in four ways of real programs, and a render that writes one file the whole time. The kernel's mount stays. `-long`: 10 minutes, 200 files up to 1 GiB, 100 saves. `-again`: the same work without a kill, to compare. | 0 application errors, every file with the right bytes in its folder and on the server, no conflict copy, nothing set aside, the volume back within 10 s each time. |
 | `crashdone` | Four copies of 100 MiB, a new folder and a rename end. Two seconds later the server is killed. `-again`: the mount goes too, as after a start of the machine. | All four are in their folders with the right bytes, and on the server. Nothing is set aside. |
 | `speed` | Five rounds: 300 small files, 50 saves, one file of 1 GiB. | It measures; compare two builds with `ED_BIN`. |
+| `insidespeed` | A program changes `-mb` MiB (60) inside a file of the server, in WRITEs of `-part` KB (1024; macOS uses 128 to 512). `-way mac` sends the calls itself as macOS does: in the order of the file, on one connection, each one once, at most `-at-once` (128) without an answer. `-way dd` is the same change through the kernel's mount with that `wsize`. `-way small -rounds N` is one small write alone, N times. First make the files on a fast link: `-way prepare -files N`; a run changes file number `-run`. `-bin NAME` runs the `jm5` and `juicefs` in `/lab/bin/NAME`, for example a build of before a change. Links: `lan`, `mid` (50 Mbit/s, 40 ms) and `thin-far`. | The server has exactly the bytes. The numbers are what counts: `mbit_per_s`, the longest wait of one write of the program, and what the change cost on the link: `trips_to_the_database`, `trips_to_the_blocks`, `sent_on_the_link_percent` (counted from the packets of the client). |
 
-`crash`, `crashdone` and `speed` are not part of `run.sh all`.
+`crash`, `crashdone`, `speed` and `insidespeed` are not part of `run.sh all`.
+
+The kernel's client of Linux sends every WRITE of a flush at once, some hundred of
+them. The server lets 256 WRITEs of one file wait (twice what macOS sends) and tells
+the others to come later, which Linux does after 5 s. So `insidespeed -way dd` has
+those 5 s in it; `answers_try_later` counts them. macOS never has more than 128 on
+the way.
 
 `run.sh power [ROUNDS]` is the power cut. The server's state is on a disk
 that logs every write (the kernel's `dm-log-writes`). Three writers copy,

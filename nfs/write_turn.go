@@ -52,6 +52,13 @@ const turnOpenWait = 10 * time.Second
 
 // WriteTurn implements internal/nfs.WriteOrderer.
 func (jfs *juiceFS) WriteTurn(ctx context.Context, filename string, waits func()) (done func(), err error) {
+	done, _, err = jfs.writeTurn(ctx, filename, nil, waits)
+	return done, err
+}
+
+// writeTurn waits for the turn of a WRITE. part is what it writes, when the WRITE
+// before it may take it along (write_gather.go); taken: that one did.
+func (jfs *juiceFS) writeTurn(ctx context.Context, filename string, part *gatherPart, waits func()) (done func(), taken bool, err error) {
 	name := cleanNamespaceName(filename)
 	open, gone := func() bool { return false }, func() {}
 	if spool := jfs.handler.spool.Load(); spool != nil {
@@ -60,12 +67,17 @@ func (jfs *juiceFS) WriteTurn(ctx context.Context, filename string, waits func()
 			return saved && !save.IsClosed()
 		}
 		if open() {
-			return func() {}, nil
+			return func() {}, false, nil
 		}
 		gone = spool.coming.add(name)
 	}
-	wait := gateWait{patience: writeTurnPatience, gone: ctx.Done(), onQueued: waits}
+	wait := gateWait{patience: writeTurnPatience, gone: ctx.Done(), onQueued: waits, part: part}
 	turn, err := jfs.handler.writeTurns.acquireAs(name, wait)
+	if err == nil && turn.taken {
+		gone()
+		return nil, true, nil // the server has the bytes
+	}
+	wait.part = nil
 	if err == nil {
 		if err = jfs.handler.namespace.awaitFree(name, wait, turn.moved); err == nil && ctx.Err() != nil {
 			// The client has sent this WRITE again, and maybe a newer one, on
@@ -80,14 +92,19 @@ func (jfs *juiceFS) WriteTurn(ctx context.Context, filename string, waits func()
 	jfs.hasTurn = err == nil
 	if err != nil {
 		gone()
-		return nil, err
+		return nil, false, err
 	}
 	if open() {
 		gone()
 		turn.done() // the WRITE before this one opened the save again (take_back.go)
-		return func() {}, nil
+		return func() {}, false, nil
 	}
-	return func() { gone(); turn.done() }, nil
+	if part == nil {
+		return func() { gone(); turn.done() }, false, nil
+	}
+	lead := &writeLead{h: jfs.handler, name: name}
+	jfs.lead = lead
+	return func() { lead.end(); gone(); turn.done() }, false, nil
 }
 
 // awaitFree waits until no operation holds name, from since on for as long as the
