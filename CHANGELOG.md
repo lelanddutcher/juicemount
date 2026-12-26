@@ -312,7 +312,8 @@
   that same room is used up, macOS puts the program to sleep and can forget to wake it.
   A test Mac with 8 GB stood still in 3 of 24 files. All writes together now take at most
   half of the room: macOS sends 128 KB at a time on a Mac with 8 GB, 256 KB with 16 GB
-  and 512 KB with 32 GB or more.
+  and 512 KB with 32 GB or more. It is less when something else on the Mac holds much of
+  the room all the time, such as the driver of the network card in a virtual Mac.
   A change inside a file on the server sends these one after the other and gets slower
   for now: in a test without a network by 42 %, 30 % and 11 %. A save of a whole file does
   not.
