@@ -17,17 +17,18 @@ import (
 // silent: Force Eject in Finder, `umount -f`, a mount that macOS gave up or dropped.
 // Nobody tells the service, or it hears of it later than those seconds.
 //
-// For a small new file that is no harm: the server gets what its program left. A save into
-// a whole file of the server would replace that file with a half one, and half of a large
-// new file looks like a whole one to everybody else. So before the silence ends such a
-// save (halfDoesHarm), the kernel is asked:
+// A program writes a small new file in one piece, so the silence is a good sign of its end.
+// A save into a whole file of the server would replace that file with a half one, and a
+// large new file takes long enough to be cut. So before the silence ends such a save
+// (halfDoesHarm), the kernel is asked:
 //
 //	the volume is there      the silence counts, as for any save. The question must have
 //	                         begun after the silence had lasted long enough
 //	it left with a goodbye   an ordinary unmount. macOS refuses it while a file is open,
 //	                         so the program had closed the file: the save is whole
 //	it left by force         the save needs a sign of its end (endedBefore). Without one it
-//	                         is set aside, in the menu's list, and the server's file stays
+//	                         is set aside, in the menu's list, and the server's file stays.
+//	                         For a small new file a COMMIT after its last byte is enough
 //	no answer                nothing is decided, and the next look asks again. The save is
 //	                         on this Mac meanwhile
 //
@@ -109,8 +110,8 @@ func (h *JuiceMountHandler) volumeLeft(clean bool, by time.Time) {
 	}
 }
 
-// SavesThatCanBeCut reports that a save is open whose half does harm (halfDoesHarm), and
-// nobody has said yet that its program is done.
+// SavesThatCanBeCut reports that a save is open whose half does harm (halfDoesHarm), or
+// that has bytes which no COMMIT followed, and nobody has said yet that its program is done.
 func (h *JuiceMountHandler) SavesThatCanBeCut() bool {
 	s := h.spool.Load()
 	if s == nil {
@@ -118,7 +119,7 @@ func (h *JuiceMountHandler) SavesThatCanBeCut() bool {
 	}
 	for _, e := range s.index.Snapshot() {
 		e.mu.RLock()
-		open := !e.closed && e.halfDoesHarm() && !e.programDone
+		open := !e.closed && (e.halfDoesHarm() || e.bytesFollow()) && !e.programDone
 		e.mu.RUnlock()
 		if open {
 			return true
@@ -133,10 +134,16 @@ func (e *SpoolEntry) inPlace() bool { return e.over || intoServerFile(e.base) }
 
 // halfDoesHarm: an upload of this save needs more than silence, because half of it would
 // replace a whole file of the server, or stand there as a large new file that nothing
-// marks as half. A small new file goes up as its program left it: many are made at once,
-// and a program writes them in one piece. The caller holds e.mu.
+// marks as half. A small new file ends with the silence: many are made at once, and a
+// program writes them in one piece. The caller holds e.mu.
 func (e *SpoolEntry) halfDoesHarm() bool {
 	return e.inPlace() || e.writtenEnd > smallSpoolFinalizeBytes
+}
+
+// bytesFollow: bytes came after the last COMMIT, or wait for room. macOS sends a COMMIT
+// when the program closes the file, so it had not. The caller holds e.mu.
+func (e *SpoolEntry) bytesFollow() bool {
+	return e.parked > 0 || e.rec.open || len(e.rec.fresh) != 0
 }
 
 // unsureLocked: the save was silent for `quiet`, and it is not known whether the volume
@@ -228,7 +235,10 @@ func (s *SpoolStore) setAsideCut(e *SpoolEntry, by time.Time) {
 		e.mu.Unlock()
 		return
 	}
-	if e.endedForQuit() {
+	// Known to be by force: a small new file with bytes after its last COMMIT was still open.
+	// A "._" file is whole after each step of the system.
+	follow := e.bytesFollow() && !e.rec.adopt && !isAppleDoubleNFSPath(e.nfsPath)
+	if !follow && e.endedForQuit() {
 		e.programDone = true
 		e.mu.Unlock()
 		return
@@ -237,7 +247,7 @@ func (s *SpoolStore) setAsideCut(e *SpoolEntry, by time.Time) {
 	switch {
 	case e.lost.some.Load():
 		reason = savedNoRoom
-	case e.parked > 0 || e.rec.open || len(e.rec.fresh) != 0:
+	case e.bytesFollow():
 		reason = cutNotFinished
 	}
 	e.cut = true // until it is set aside, nothing may upload it
@@ -283,7 +293,7 @@ func (e *SpoolEntry) endedForQuit() bool {
 	if e.programDone {
 		return true
 	}
-	if e.rec.open || len(e.rec.fresh) != 0 {
+	if e.bytesFollow() {
 		return false
 	}
 	rec, _, _, err := readSpoolRecord(e.file)

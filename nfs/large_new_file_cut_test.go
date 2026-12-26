@@ -11,7 +11,7 @@ import (
 
 // The volume goes away in the middle of an export. Half of a large new file on the server
 // looks like a whole one to everybody else, so it goes up only with a sign of its end, as
-// after a kill. A small one goes up as its program left it.
+// after a kill. A small one goes up when a COMMIT followed its last byte.
 func TestHalfOfALargeNewFileNeedsASignOfItsEnd(t *testing.T) {
 	const block, small, large = 1 << 20, 4 << 20, smallSpoolFinalizeBytes + 1<<20
 	dated := func(a *volumeApp, _ []byte) {
@@ -31,7 +31,10 @@ func TestHalfOfALargeNewFileNeedsASignOfItsEnd(t *testing.T) {
 		"force after a COMMIT":            {size: large, commit: true, state: VolumeCut, reason: cutMaybeHalf},
 		"force after its date":            {size: large, commit: true, then: dated, state: VolumeCut},
 		"force after the end of a block":  {size: large + 100, commit: true, state: VolumeCut},
-		"force, a small file":             {size: small, state: VolumeCut},
+		"force, a small file":             {size: small, state: VolumeCut, reason: cutNotFinished},
+		"force, a small file, closed":     {size: small, commit: true, state: VolumeCut},
+		"force, 16 MiB, closed":           {size: smallSpoolFinalizeBytes, commit: true, state: VolumeCut},
+		"an ordinary unmount, small":      {size: small, state: VolumeLeftCleanly},
 		"an ordinary unmount":             {size: large, state: VolumeLeftCleanly},
 		"the volume is there":             {size: large, state: VolumeThere},
 		"force, another name at its end":  {size: large, commit: true, state: VolumeCut, then: func(a *volumeApp, _ []byte) { a.steps(stepMove("x", "y")) }},
@@ -55,11 +58,17 @@ func TestHalfOfALargeNewFileNeedsASignOfItsEnd(t *testing.T) {
 			if what == "force, another name at its end" {
 				name = "y"
 			}
-			a.spool.sweepOnce(0)
-			if save, open := a.spool.LookupActive(name); tc.size > small && (!open || save.IsClosed()) {
+			isSmall := tc.size <= smallSpoolFinalizeBytes
+			if !isSmall {
+				a.spool.sweepOnce(0)
+			}
+			if save, open := a.spool.LookupActive(name); !open || save.IsClosed() {
 				t.Error("it ended before macOS had said whether the volume is there")
 			}
 			a.mac(tc.state)
+			if isSmall { // the silence would end it without a question; the eject comes first
+				a.srv.Handler().VolumeLeft(tc.state == VolumeLeftCleanly)
+			}
 			untilTrue(t, "the uploads end", func() bool { a.send(); return a.waiting() == 0 && a.spool.namesToShow.empty() })
 			saves, err := a.spool.FailedSaves()
 			if err != nil {
