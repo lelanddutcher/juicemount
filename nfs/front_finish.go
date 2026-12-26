@@ -235,7 +235,8 @@ func (d *Drainer) frontLost(rt drainRoute, row *metadata.SpoolRow, e *SpoolEntry
 	case errors.Is(err, errFrontGone):
 		d.holdParts(row)
 	case errors.Is(err, errSaveChanged):
-		_ = d.spool.Meta().ResetToReady(row.ID) // it has all its bytes here: an ordinary upload
+		// It has all its bytes here: an ordinary upload. Only while the row is still claimed.
+		_ = d.spool.Meta().DeferReady(row.ID, time.Now())
 		d.scheduleDelayedWake(d.backoffDuration(1))
 	default:
 		d.failTransient(row, err)
@@ -271,7 +272,7 @@ func (d *Drainer) finishFront(rt drainRoute, row *metadata.SpoolRow, tgt *drainT
 			jmlog.Info("drain: stopped the upload of a save that a newer one replaced, or that goes on", "path", row.NFSPath)
 			return
 		case errors.Is(err, errSaveChanged): // the app stops, or the save has no front any more
-			_ = d.spool.Meta().ResetToReady(row.ID)
+			_ = d.spool.Meta().DeferReady(row.ID, time.Now())
 			d.scheduleDelayedWake(d.backoffDuration(1))
 			return
 		case errors.Is(err, errFrontGone):

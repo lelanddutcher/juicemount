@@ -507,6 +507,12 @@ func (e *SpoolEntry) announceFront(id int64, name, stage string) (*front, error)
 	if err := e.store.meta.AnnounceFront(id, e.spoolFile, stage); errors.Is(err, metadata.ErrMirrorConflict) {
 		return nil, errSaveChanged
 	} else if err != nil {
+		// The change can be in the database although the call failed: the flush of its log
+		// comes after the commit (metadata.flushedTx). Memory says what the database says,
+		// and makeFront flushes again before it makes the file.
+		if _, found, lookErr := e.store.meta.Front(e.spoolFile); lookErr == nil && found {
+			e.front = newFront(0, nil, false)
+		}
 		return nil, err
 	}
 	e.front = newFront(0, nil, false)
@@ -521,6 +527,12 @@ func (d *Drainer) makeFront(rt drainRoute, e *SpoolEntry, f *front) error {
 	}
 	if !found {
 		return errSaveChanged // it is gone from this Mac
+	}
+	// The announcement is on the disk before the file is made, also when its own flush failed.
+	if owner := d.spool.meta.Owner(); owner != nil {
+		if err := owner.FlushLog(); err != nil {
+			return fmt.Errorf("make the hidden file: %w", err)
+		}
 	}
 	stage := d.destOf(rec.Stage)
 	w, attr, err := d.nsCreateExclusive(rt, stage, 0o666)
@@ -560,6 +572,15 @@ func (d *Drainer) makeFront(rt drainRoute, e *SpoolEntry, f *front) error {
 // wholeAgain takes from e a front that holds nothing: the save is an ordinary one again.
 // The caller holds f.step. It returns errSaveChanged when that is done.
 func (d *Drainer) wholeAgain(rt drainRoute, e *SpoolEntry, f *front) error {
+	// Only the front that the save has now: an upload can hold an older one (frontLost).
+	// Nobody takes f from the save while step is held, so this look holds until the end.
+	e.mu.RLock()
+	mine := e.front == f && len(f.moved) == 0
+	closed, opened := e.closed, e.wrongEnds
+	e.mu.RUnlock()
+	if !mine {
+		return errSaveChanged
+	}
 	// The hidden file first, while the database still knows its name.
 	rec, found, err := d.spool.meta.Front(e.spoolFile)
 	if err == nil && found {
@@ -568,14 +589,12 @@ func (d *Drainer) wholeAgain(rt drainRoute, e *SpoolEntry, f *front) error {
 	if err != nil {
 		return err
 	}
-	e.mu.RLock()
-	closed, opened := e.closed, e.wrongEnds
-	e.mu.RUnlock()
 	var sum []byte
 	if closed {
 		if sum, _, err = hashSpoolFileUnless(e.spoolFile, nil); err != nil {
 			return err
 		}
+		frontStep("summed", e)
 	}
 	e.mu.Lock()
 	defer e.mu.Unlock()
@@ -583,6 +602,9 @@ func (d *Drainer) wholeAgain(rt drainRoute, e *SpoolEntry, f *front) error {
 		return errSaveChanged
 	}
 	if err := d.spool.meta.FrontNotNeeded(e.spoolFile, sum); err != nil && !errors.Is(err, metadata.ErrMirrorConflict) {
+		if _, found, lookErr := d.spool.meta.Front(e.spoolFile); lookErr == nil && !found {
+			e.front = nil // as in announceFront: the change is in the database
+		}
 		return err
 	} else if err == nil {
 		e.front = nil

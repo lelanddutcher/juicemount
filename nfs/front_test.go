@@ -1163,6 +1163,8 @@ func TestLargeSaveGoesOnWithRoom(t *testing.T) {
 		time.Sleep(3 * frontPoll) // the save ends soon after that: here it needs 1.5 s of silence
 		if n := moved(); n > testHalf-again {
 			t.Errorf("%d bytes are on the server, and the program writes them again", n)
+		} else if n < testHalf-again-2*frontAlign {
+			t.Errorf("%d bytes are on the server: more went away than the program writes again", n)
 		}
 		a.put(fh, testHalf, body[testHalf:])
 		if a.c.commit(fh) != stOK {

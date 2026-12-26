@@ -11,6 +11,7 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+	_ "unsafe" // go:linkname
 
 	"golang.org/x/sys/unix"
 
@@ -494,5 +495,200 @@ func TestNumberOfTheHiddenFileIsLost(t *testing.T) {
 		if got, err := os.ReadFile(res.Saved[0].File); err != nil || !bytes.Equal(got, body[:size]) {
 			t.Errorf("the file on this Mac has %d bytes and is not the save, %v", len(got), err)
 		}
+	})
+}
+
+// logSync is metadata.testLogSync, the flush of the database's log.
+//
+//go:linkname logSync github.com/lelanddutcher/juicemount/metadata.testLogSync
+var logSync func(*os.File) error
+
+// logFailsOnce: from arm on the first flush of the log for which it says true fails. The
+// change that the flush belongs to is in the database by then.
+func logFailsOnce(t *testing.T) (arm func(when func() bool), failed *atomic.Bool) {
+	was := logSync
+	var armed atomic.Pointer[func() bool]
+	failed = new(atomic.Bool)
+	logSync = func(f *os.File) error {
+		if when := armed.Load(); when != nil && (*when)() && armed.CompareAndSwap(when, nil) {
+			failed.Store(true)
+			return errors.New("the log could not be flushed")
+		}
+		return was(f)
+	}
+	t.Cleanup(func() { logSync = was })
+	return func(when func() bool) { armed.Store(&when) }, failed
+}
+
+// The database has a step and its flush fails: the hidden file is announced, or it is
+// forgotten. Memory must say the same, or nothing moves until the app starts again.
+func TestFlushFailsAfterAStepOfTheHiddenFile(t *testing.T) {
+	for _, step := range []string{"announced", "forgotten"} {
+		for what, sizes := range map[string][2]int64{"fits": {fitsRoom, fits}, "larger than the room": {testRoom, testLarge}} {
+			t.Run(step+"/"+what, func(t *testing.T) {
+				for engine, direct := range map[string]bool{"fuse": false, "direct": true} {
+					t.Run(engine, func(t *testing.T) {
+						arm, failed := logFailsOnce(t) // it ends after the app
+						a := roomApp(t, direct, sizes[0])
+						body := patternedPayload(int(sizes[1]), 1)
+						fronts := func() (n int) {
+							if err := a.store.DB().QueryRow(`SELECT count(*) FROM spool_fronts`).Scan(&n); err != nil {
+								t.Error(err)
+							}
+							return n
+						}
+						var once sync.Once
+						at := func(now string, _ *SpoolEntry) {
+							if now == "announced" && step == "forgotten" {
+								once.Do(func() { // as a rename of the folder that this Mac does not know of yet
+									if _, err := a.store.DB().Exec(`UPDATE spool_fronts SET stage='gone/'||stage`); err != nil {
+										t.Error(err)
+									}
+									arm(func() bool { return fronts() == 0 })
+								})
+							}
+						}
+						testFrontStep.Store(&at)
+						fh := a.created("x.mov")
+						a.uploads(false)
+						if step == "announced" {
+							arm(func() bool { return fronts() == 1 })
+						}
+						done := make(chan bool, 1)
+						go func() { done <- a.c.fill(fh, body) }()
+						untilTrue(t, "the flush fails", failed.Load)
+						select {
+						case ok := <-done:
+							if !ok {
+								t.Fatal(a.c.log)
+							}
+						case <-time.After(20 * time.Second):
+							t.Fatalf("the program waits for room for ever; %s", a.rows())
+						}
+						a.uploads(true)
+						a.allSentSoon(map[string][]byte{"x.mov": body})
+					})
+				}
+			})
+		}
+	}
+}
+
+// While the log cannot be flushed at all, no hidden file is made: after a loss of power
+// nobody would know of it, and it would stay on the server.
+func TestNoHiddenFileBeforeItsAnnouncementIsOnDisk(t *testing.T) {
+	body := patternedPayload(fits, 1)
+	for engine, direct := range map[string]bool{"fuse": false, "direct": true} {
+		t.Run(engine, func(t *testing.T) {
+			was, wait := logSync, frontRetryWait
+			var broken atomic.Bool
+			var tries atomic.Int32
+			logSync = func(f *os.File) error {
+				if broken.Load() {
+					tries.Add(1)
+					return errors.New("the log cannot be flushed")
+				}
+				return was(f)
+			}
+			frontRetryWait = 50 * time.Millisecond
+			t.Cleanup(func() { logSync, frontRetryWait = was, wait }) // after the app
+			a := roomApp(t, direct, fitsRoom)
+			came, release := a.moverStopsAt("chosen")
+			fh := a.created("x.mov")
+			a.uploads(false)
+			a.put(fh, 0, body)
+			if a.c.commit(fh) != stOK {
+				t.Fatal(a.c.log)
+			}
+			untilTrue(t, "the mover has chosen the save", came.Load)
+			broken.Store(true)
+			release()
+			untilTrue(t, "the mover has tried again", func() bool { return tries.Load() >= 4 })
+			if n := a.fronts(); len(n) != 0 {
+				t.Errorf("hidden files on the server that a loss of power would leave there: %q", n)
+			}
+			broken.Store(false)
+			a.uploads(true)
+			a.allSentSoon(map[string][]byte{"x.mov": body})
+		})
+	}
+}
+
+// An upload that comes late with a hidden file which the save no longer has leaves the one
+// that it has now alone.
+func TestLateUploadWithAnOldHiddenFile(t *testing.T) {
+	body := patternedPayload(testLarge, 1)
+	eachSmallRoom(t, func(t *testing.T, a *offlineApp) {
+		fh := a.created("x.mov")
+		a.uploads(false)
+		a.put(fh, 0, body)
+		a.movedAlready("x.mov")
+		e, _ := a.spool.LookupActive("x.mov")
+		row, err := a.spool.Meta().Get(e.ID())
+		if err != nil {
+			t.Fatal(err)
+		}
+		a.drainer.frontLost(a.drainer.nsRoute(), row, e, newFront(0, nil, false))
+		if now, err := a.spool.Meta().Get(e.ID()); err != nil || now.DrainState != metadata.DrainWriting {
+			t.Errorf("the save is still written, and its row says %+v, %v", now, err)
+		}
+		if n := a.fronts(); len(n) != 1 {
+			t.Errorf("hidden files on the server: %q; %d bytes of the save are only there", n, e.MovedBytes())
+		}
+		if a.c.commit(fh) != stOK {
+			t.Fatal(a.c.log)
+		}
+		a.uploads(true)
+		a.allSentSoon(map[string][]byte{"x.mov": body})
+	})
+}
+
+// The hidden file is not needed, and the upload makes the checksum of the local copy. The
+// program goes on in that time and ends again. The old checksum must not come to the new
+// bytes, or a good save is set aside.
+func TestChecksumOfAnEarlierEndIsNotTaken(t *testing.T) {
+	body := patternedPayload(fits, 1)
+	final := append(patternedPayload(300_000, 4), body[300_000:]...)
+	eachRoom(t, fitsRoom, func(t *testing.T, a *offlineApp) {
+		var cut atomic.Bool
+		var summed atomic.Int32
+		goOn := make(chan struct{})
+		release := sync.OnceFunc(func() { close(goOn) })
+		t.Cleanup(release)
+		at := func(step string, _ *SpoolEntry) {
+			switch {
+			case step == "announced" && !cut.Swap(true):
+				a.link(false)
+			case step == "summed" && summed.Add(1) == 1:
+				select {
+				case <-goOn:
+				case <-time.After(20 * time.Second):
+				}
+			}
+		}
+		testFrontStep.Store(&at)
+		fh := a.created("x.mov")
+		a.uploads(false)
+		a.put(fh, 0, body)
+		if a.c.commit(fh) != stOK {
+			t.Fatal(a.c.log)
+		}
+		untilTrue(t, "the hidden file is announced and not made", cut.Load)
+		a.spool.sweepOnce(0) // the save ends
+		a.link(true)
+		a.uploads(true)
+		a.send()
+		untilTrue(t, "the upload has the checksum", func() bool { return summed.Load() > 0 })
+		a.put(fh, 0, final[:300_000])
+		if a.c.commit(fh) != stOK {
+			t.Fatal(a.c.log)
+		}
+		untilTrue(t, "the save has ended again and its upload has begun", func() bool {
+			a.send()
+			rows, err := a.spool.Meta().ListAll()
+			return err == nil && len(rows) == 1 && rows[0].DrainState == metadata.DrainDraining
+		})
+		release()
+		a.allSentSoon(map[string][]byte{"x.mov": final})
 	})
 }
