@@ -110,6 +110,7 @@ jobs:
           # Patch 0048: what a rename may replace. Patch 0046: the ask-ahead message.
           # Patch 0051: a wait for a server that is gone ends.
           # Patch 0053: a flush that moves does not end.
+          # Patch 0055: a flush of what is written so far holds no later write.
           go test -count=1 -race -run 'TestInodeSliceAllocationSerializesInitialAndFlush|TestJMUploadLane|TestJMPin|TestJMLink|TestReadError|TestJMWaited|TestJMRefresh|TestJMWriterMark|TestJMControl|TestJMAskAhead|TestJMFlush' ./pkg/vfs
           # Fork-owned packages (replacement guards, slice graph, engine helper,
           # signal policy, link state) plus the non-Darwin FUSE rename-flag check.

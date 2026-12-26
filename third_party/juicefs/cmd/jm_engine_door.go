@@ -772,6 +772,28 @@ func (e *jmDoorVFS) Fsync(ctx context.Context, ino, fh uint64, flush bool) sysca
 	})
 }
 
+// MarkSoFar and KeptSoFar implement jmengine.SoFarBackend (patch 0055,
+// pkg/vfs/jm_so_far.go).
+func (e *jmDoorVFS) MarkSoFar(ctx context.Context, ino, fh uint64) (mark uint64, st syscall.Errno) {
+	st = e.callMut(ctx, func(lctx vfs.Context) (st syscall.Errno) {
+		mark, st = e.v.JMMarkSoFar(lctx, meta.Ino(ino), fh)
+		return st
+	})
+	return mark, st
+}
+
+func (e *jmDoorVFS) SentSoFar(ctx context.Context, ino, fh, mark uint64) syscall.Errno {
+	return e.callMut(ctx, func(lctx vfs.Context) syscall.Errno {
+		return e.v.JMSentSoFar(lctx, meta.Ino(ino), fh, mark)
+	})
+}
+
+func (e *jmDoorVFS) KeptSoFar(ctx context.Context, ino, fh, mark uint64) syscall.Errno {
+	return e.callMut(ctx, func(lctx vfs.Context) syscall.Errno {
+		return e.v.JMKeptSoFar(lctx, meta.Ino(ino), fh, mark)
+	})
+}
+
 func (e *jmDoorVFS) Flush(ctx context.Context, ino, fh uint64) syscall.Errno {
 	return e.callMut(ctx, func(lctx vfs.Context) syscall.Errno {
 		return e.v.Fsync(lctx, meta.Ino(ino), 0, fh)
