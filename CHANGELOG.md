@@ -19,10 +19,13 @@
   grow for a minute. Now a file of more than 16 MiB that shows no sign of its end goes
   up after the same silence as before, but into a hidden file, and gets its name after
   45 s of silence. A program that goes on in that time loses nothing: only what it
-  changes goes up again. Signs of an end are a date that the program sets, a new name,
-  a last block that is not full, and an ordinary unmount; a file with one of them gets
-  its name as fast as before. The Mac itself shows the file all the time and reads it
-  from its own disk. Smaller files are saved as before.
+  changes goes up again. Signs of an end are a date that the program sets (Finder,
+  `cp -p`, rsync), a new name, and an ordinary unmount; a file with one of them gets
+  its name as fast as before. A large file from a program that gives no sign, such as a
+  plain `cp`, is seen by teammates up to 40 s later than before on a fast link. The Mac
+  itself shows the file all the time and reads it from its own disk. Smaller files are
+  saved as before. After a stop of the app in such a wait the file is in the menu
+  under "Saves that need a look", with the half that went up kept.
 - A copy that waits for space on the Mac no longer blocks everything else. Small saves
   keep a part of the space, and a request waits for 8 s at most before the Mac is told
   to try again. A Mac sends only 128 writes of a volume at once, and a large file that

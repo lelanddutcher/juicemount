@@ -115,7 +115,19 @@ func (c *nfsCalls) commitOf(t *timedCalls, fh []byte) error {
 	return err
 }
 
-// writeParts sends the parts from first to last of body, copyAtOnce at a time.
+// dateOf sets the date of a file, as cp -p and Finder do after the last byte. The app
+// takes it for a sign that the file is complete.
+func (c *nfsCalls) dateOf(t *timedCalls, fh []byte, at time.Time) error {
+	_, err := c.asMac(t, "SETATTR", &struct {
+		rpc.Header
+		FH    []byte
+		Attr  nfsc.Sattr3
+		Guard uint32
+	}{nfsHeader(nfsc.NFSProc3SetAttr), fh, nfsc.Sattr3{Mtime: nfsc.SetTime{SetIt: nfsc.SetToClientTime,
+		Time: nfsc.NFS3Time{Seconds: uint32(at.Unix()), Nseconds: uint32(at.Nanosecond())}}}, 0})
+	return err
+}
+
 // writeParts sends body[first*each:last*each] in WRITEs of each bytes.
 func (c *nfsCalls) writeParts(t *timedCalls, fh, body []byte, each, first, last int) error {
 	parts, errs := make(chan int), make(chan error, copyAtOnce)
@@ -327,6 +339,9 @@ func caseLongCopy(l *lab, r *result) {
 		if werr == nil {
 			werr = calls.commitOf(t, fh)
 		}
+		if werr == nil && l.dated && n == l.pauses {
+			werr = calls.dateOf(t, fh, begin.Add(-time.Hour))
+		}
 		active += time.Since(step)
 		logf("part %d of %d after %.1f s, %.1f MB sent on the link", n+1, l.pauses+1, time.Since(begin).Seconds(), float64(sentBytes()-sent)/1e6)
 	}
@@ -371,7 +386,7 @@ func caseLongCopy(l *lab, r *result) {
 	t.mu.Unlock()
 	sort.Strings(kinds)
 	for _, what := range kinds {
-		if what == "WRITE" || what == "COMMIT" {
+		if what == "WRITE" || what == "COMMIT" || what == "SETATTR" {
 			continue
 		}
 		longest, over, n, later := t.longest(what)
