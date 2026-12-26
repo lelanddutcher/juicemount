@@ -88,8 +88,10 @@ jobs:
           JM_TEST_METADATA_REDIS: redis://127.0.0.1:6379/14
           JM_TEST_REDIS: redis://127.0.0.1:6379/15
           JM_RESPPROXY_TEST_REDIS: 127.0.0.1:6380
-        # The nfs package alone takes longer than the 10 minutes that Go allows.
-        run: go test -count=1 -timeout=40m ./...
+        run: |
+          all=$(go list ./...)
+          # shellcheck disable=SC2046 # one word for each package
+          go test -count=1 -timeout=20m $(grep -vx github.com/lelanddutcher/juicemount/nfs <<<"$all")  # ./nfs: the job file-server
       - name: Redis-backed farm durability tests
         env:
           JM_FARM_TEST_REDIS_URL: redis://127.0.0.1:6379/15
@@ -127,6 +129,27 @@ jobs:
           docker compose -f server/docker-compose.yml -f server/docker-compose.link.yml config --quiet
           bash server/scripts/update-server.test.sh
 
+  # The file server's tests without -race. With it, in ci.yml, those that try every case
+  # take only some of them.
+  file-server:
+    name: file-server (${{ matrix.part }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [1/2, 2/2]
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: File server tests
+        run: scripts/go-test-shard.sh ./nfs ${{ matrix.part }} -timeout=25m
+
   mac-app:
     runs-on: macos-26
     permissions:
@@ -159,7 +182,7 @@ jobs:
           fi
 
   build:
-    needs: [quality, mac-app]
+    needs: [quality, file-server, mac-app]
     runs-on: ubuntu-latest
     permissions:
       contents: read
