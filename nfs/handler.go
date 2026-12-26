@@ -8383,6 +8383,17 @@ type writeFile struct {
 	bound    metadata.MirrorToken
 	identity os.FileInfo
 	closed   bool
+	// What the changes through this file came to (note).
+	done, failed atomic.Bool
+}
+
+// note keeps the outcome of one change, for the end of the request.
+func (f *writeFile) note(err error) {
+	if err != nil {
+		f.failed.Store(true)
+	} else {
+		f.done.Store(true)
+	}
 }
 
 func (f *writeFile) Name() string  { return f.name }
@@ -8392,7 +8403,7 @@ func (f *writeFile) Unlock() error { return nil }
 // Truncate publishes the authoritative size synchronously, including zero.
 // The per-path lock orders its syscall and CAS against writes and closes.
 func (f *writeFile) Truncate(size int64) (err error) {
-	defer func() { f.request().noteWait(err) }()
+	defer func() { f.note(err); f.request().noteWait(err) }()
 	op := f.handler.namespace.begin([]string{f.name})
 	if op == nil {
 		return f.handler.namespace.refusal(f.name)
@@ -8426,6 +8437,13 @@ func (f *writeFile) Close() error {
 	op := f.handler.namespace.begin([]string{f.name})
 	if op == nil {
 		f.release()
+		if f.done.Load() && !f.failed.Load() {
+			// Somebody else has the name now, for example the drainer, which looks after the
+			// journal of such writes. That says nothing about the changes of this file: each
+			// one ended in an operation of its own. "Try later" here made macOS send bytes
+			// that the server had once more, 4 s later or more.
+			return nil
+		}
 		return f.handler.namespace.refusal(f.name)
 	}
 	unlock := f.handler.lockInPlaceMutation(f.name, true)

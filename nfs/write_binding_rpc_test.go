@@ -222,14 +222,19 @@ func (f closeAdmissionFile) Close() error {
 	return f.File.Close()
 }
 
-func TestWriteBindingRPCCloseAdmissionCollisionRetries(t *testing.T) {
+// Somebody takes the name between the WRITE and the end of its request. The bytes are on
+// the server: the client hears "done", and neither an error nor "try later".
+func TestWriteBindingRPCCloseAdmissionCollisionIsDone(t *testing.T) {
 	jfs, store, root := newIntegrityHarness(t)
 	seedFile(t, jfs, store, root, "take.mov", []byte("original"))
 	handle := jfs.handler.ToHandle(jfs, []string{"take.mov"})
 	address := bindingRPCAddress(t, closeAdmissionHandler{jfs.handler})
 	status, err := bindingRPCStatus(address, nfslib.NFSProcedureWrite, bindingWriteArgs{Handle: handle, Count: 4, Data: []byte("data")})
-	if err != nil || status != uint32(nfslib.NFSStatusJukebox) {
-		t.Fatalf("Close collision status=%d err=%v, want JUKEBOX", status, err)
+	if err != nil || status != uint32(nfslib.NFSStatusOk) {
+		t.Fatalf("Close collision status=%d err=%v, want done", status, err)
+	}
+	if got := onDisk(t, root, "take.mov"); string(got) != "datainal" {
+		t.Fatalf("the server has %q", got)
 	}
 }
 
