@@ -23,16 +23,19 @@
   and what to do. Before, offline copies waited without an end.
 - A program that empties a file and writes it again (`cat > x`, `cp` over a file,
   many editors and exporters) no longer waits for the server. Such a save changed
-  the server's file directly: on a slow link it took minutes or failed, and it left
-  an empty or half file for everybody else. With the engine without a mount it
-  failed always. Now the save goes to the local copy and is uploaded like a new
+  the server's file directly: on a slow link it took minutes or failed, and it
+  left an empty or half file for everybody else. With the engine without a mount
+  it failed always. Now the save goes to the local copy and is uploaded like a new
   file. The server and other Macs go from the whole old file to the whole new one.
-  If a teammate changed the file meanwhile, that change stays and the save becomes
-  a conflict copy beside it. The file keeps its mode, group, Finder tags and other
-  attributes. The server is changed directly, as before, for a file with several
-  hard links, a file of another user, and for logs, lock files and database journals (`.log`, `.lock`, `.pid`,
-  `-journal`, `-wal` and the like). If this Mac's disk gets full during the save,
-  the program gets "no space left" and the server keeps the old file.
+  There is one gap: a program that stops writing for longer than about five
+  seconds in the middle of its save looks finished. Others then see the part that
+  came, until the program has written the rest. If a teammate changed the file
+  meanwhile, that change stays and the save becomes a conflict copy beside it. The
+  file keeps its mode, group, Finder tags and other attributes. The server is
+  changed directly, as before, for a file with several hard links, a file of
+  another user, and for logs, lock files and database journals (`.log`, `.lock`,
+  `.pid`, `-journal`, `-wal` and the like). If this Mac's disk gets full during the
+  save, the program gets "no space left" and the server keeps the old file.
 - A program that keeps a file open can go on with it after the upload, also when
   another program on this Mac saved over that file, as in `: > output.txt` under a
   running job. The file got a new number after the upload, and Linux clients
