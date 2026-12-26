@@ -109,7 +109,7 @@ func (a *offlineApp) closesTo(name string) {
 	untilTrue(a.t, name+" is closed", func() bool {
 		a.send()
 		fi, err := os.Stat(at)
-		return err == nil && fi.Mode().Perm() == 0o555 && len(a.store.ListFolderRights()) == 0
+		return err == nil && fi.Mode().Perm() == 0o555 && len(a.store.ListWaitingAttrs()) == 0
 	})
 	if e := a.store.LookupByPath(name); e == nil || e.Mode.Perm() != 0o555 {
 		a.t.Errorf("this Mac shows %s as %+v", name, e)
@@ -119,7 +119,12 @@ func (a *offlineApp) closesTo(name string) {
 func (a *offlineApp) chmod(name string, mode os.FileMode) {
 	a.t.Helper()
 	h := a.srv.Handler()
-	if err := h.Change(&juiceFS{handler: h}).Chmod(name, mode); err != nil {
+	err := h.Change(&juiceFS{handler: h}).Chmod(name, mode)
+	for end := time.Now().Add(5 * time.Second); errors.Is(err, errFUSETimeout) && time.Now().Before(end); { // an upload has the name just then: the client asks again
+		time.Sleep(10 * time.Millisecond)
+		err = h.Change(&juiceFS{handler: h}).Chmod(name, mode)
+	}
+	if err != nil {
 		a.t.Fatalf("chmod %o %s: %v", mode, name, err)
 	}
 }
@@ -153,7 +158,7 @@ func TestFolderIsClosedAfterTheNamesInIt(t *testing.T) {
 			a.uploads(false)
 			a.steps(stepSave("d/z", moveSaves[2]))
 			a.chmod("d", 0o555)
-			if n := len(a.store.ListFolderRights()); n != 1 {
+			if n := len(a.store.ListWaitingAttrs()); n != 1 {
 				t.Fatalf("%d folders wait", n)
 			}
 			a.offline()
@@ -199,7 +204,7 @@ func TestFolderIsClosedAfterItsSaves(t *testing.T) {
 		a.saveOver("d/x", teamMine)
 		a.teammate("d/x", teamTheirs)
 		a.chmod("d", 0o555)
-		if n := len(a.store.ListFolderRights()); n != 1 {
+		if n := len(a.store.ListWaitingAttrs()); n != 1 {
 			t.Fatalf("%d folders wait", n)
 		}
 		a.uploads(true)

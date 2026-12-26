@@ -245,9 +245,11 @@ func (e *DirectEngine) directDone(ctx context.Context, refs []NodeRef, bad bool,
 }
 func (e *DirectEngine) OpenRead(ctx context.Context, ref NodeRef) (ReadHandle, EngineAttr, error) {
 	gen := e.epoch.Load()
-	r, err := directCall(ctx, e, hybridClient.SupportsReads, []NodeRef{ref}, false, nil, func(cl hybridClient, inos []uint64) (directPair[ReadHandle, EngineAttr], error) {
-		fh, a, err := cl.Open(ctx, inos[0], syscall.O_RDONLY)
-		return directPair[ReadHandle, EngineAttr]{&doorReadHandle{cl: cl, ino: inos[0], fh: fh, epoch: gen}, wireAttrToEngineAttr(a)}, err
+	r, err := readWhenFree(ctx, func() (directPair[ReadHandle, EngineAttr], error) {
+		return directCall(ctx, e, hybridClient.SupportsReads, []NodeRef{ref}, false, nil, func(cl hybridClient, inos []uint64) (directPair[ReadHandle, EngineAttr], error) {
+			fh, a, err := cl.Open(ctx, inos[0], syscall.O_RDONLY)
+			return directPair[ReadHandle, EngineAttr]{&doorReadHandle{cl: cl, ino: inos[0], fh: fh, epoch: gen}, wireAttrToEngineAttr(a)}, err
+		})
 	})
 	return r.a, r.b, err
 }
@@ -307,7 +309,9 @@ func (e *DirectEngine) Control(ctx context.Context, _ ControlClass, msg []byte, 
 // ---- MetaEngine ------------------------------------------------------------
 
 func (e *DirectEngine) Stat(ctx context.Context, ref NodeRef) (EngineMetaAttr, error) {
-	return e.directAttr(ctx, hybridClient.SupportsMeta, []NodeRef{ref}, false, nil, func(cl hybridClient, inos []uint64) (wire.Attr, error) { return attrCtx(ctx, cl, inos[0]) })
+	return readWhenFree(ctx, func() (EngineMetaAttr, error) {
+		return e.directAttr(ctx, hybridClient.SupportsMeta, []NodeRef{ref}, false, nil, func(cl hybridClient, inos []uint64) (wire.Attr, error) { return attrCtx(ctx, cl, inos[0]) })
+	})
 }
 func (e *DirectEngine) Lookup(ctx context.Context, parent NodeRef, name string) (EngineMetaAttr, error) {
 	if name == "." {

@@ -171,37 +171,6 @@ func newBoundContinuationFixture(t *testing.T, ready bool) boundContinuationFixt
 	return boundContinuationFixture{db, m, spool, e, r, body}
 }
 
-func TestLegacyActiveStreamingContinuation(t *testing.T) {
-	t.Setenv("JM_SPOOL_STREAM_DRAIN", "")
-	origMin, origMargin, origHead := spoolStreamMinSize, spoolSealMargin, spoolSealHeadReserve
-	spoolStreamMinSize, spoolSealMargin, spoolSealHeadReserve = 1<<20, 64<<10, 64<<10
-	t.Cleanup(func() {
-		spoolStreamMinSize, spoolSealMargin, spoolSealHeadReserve = origMin, origMargin, origHead
-	})
-	spool, d := newTestDrainer(t, DrainerConfig{})
-	d.streamer = &streamer{sessions: make(map[int64]*streamSession)}
-	t.Cleanup(d.closeAllStreamSessions)
-	e, err := spool.OpenWrite("DCIM/legacy-stream.mov")
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = e.Close() })
-	if _, err := e.WriteAt(make([]byte, 2<<20), 0); err != nil {
-		t.Fatal(err)
-	}
-	d.streamOnce()
-	if e.PunchedEnd() <= 0 {
-		t.Fatalf("production stream did not punch: eligibility=%q", streamIneligible(e))
-	}
-	got, err := spool.OpenWrite("DCIM/legacy-stream.mov")
-	if err != nil || got != e {
-		t.Fatalf("legacy active continuation=(%p,%v), want %p", got, err, e)
-	}
-	if err := got.Close(); err != nil {
-		t.Fatal(err)
-	}
-}
-
 func TestBoundActiveContinuationUsesExactFD(t *testing.T) {
 	for _, replace := range []bool{false, true} {
 		name := "same"
@@ -306,7 +275,7 @@ func TestBoundReadyContinuationRefusesStaleCohort(t *testing.T) {
 					t.Fatalf("claim=(%v,%v)", ok, err)
 				}
 			case "punched":
-				if err := f.meta.SetPunchedEnd(f.receipt.SpoolID, 1); err != nil {
+				if _, err := f.store.DB().Exec(`UPDATE spool_entries SET punched_end=1 WHERE id=?`, f.receipt.SpoolID); err != nil {
 					t.Fatal(err)
 				}
 			}

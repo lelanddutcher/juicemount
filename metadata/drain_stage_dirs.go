@@ -2,6 +2,7 @@ package metadata
 
 import (
 	"fmt"
+	"math"
 	"unicode/utf8"
 )
 
@@ -26,8 +27,11 @@ func (s *SpoolStore) NoteStageDir(dir string, noted int64) error {
 }
 
 // StageDirs returns every noted folder.
-func (s *SpoolStore) StageDirs() ([]string, error) {
-	rows, err := s.db.Query(`SELECT dir FROM drain_stage_dirs ORDER BY dir`)
+func (s *SpoolStore) StageDirs() ([]string, error) { return s.StageDirsBefore(math.MaxInt64) }
+
+// StageDirsBefore returns the folders that were noted before that time.
+func (s *SpoolStore) StageDirsBefore(noted int64) ([]string, error) {
+	rows, err := s.db.Query(`SELECT dir FROM drain_stage_dirs WHERE noted_ns<? ORDER BY dir`, noted)
 	if err != nil {
 		return nil, fmt.Errorf("list stage folders: %w", err)
 	}
@@ -54,14 +58,23 @@ func (s *SpoolStore) ForgetStageDir(dir string, started int64) error {
 	return nil
 }
 
-// MoveStageDirs follows a folder that was renamed on the server.
+// MoveStageDirs follows a folder that was renamed on the server: the folders that can
+// hold a stage, and the hidden files that hold a part of a save (spool_fronts.go).
 func (s *SpoolStore) MoveStageDirs(oldDir, newDir string) error {
 	prefix := oldDir + "/"
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
-	if _, err := s.db.Exec(`UPDATE OR REPLACE drain_stage_dirs SET dir=?||substr(dir,?) WHERE dir=? OR substr(dir,1,?)=?`,
+	tx, err := s.db.Begin()
+	if err != nil {
+		return fmt.Errorf("move stage folders: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }() // no-op after Commit
+	if _, err := tx.Exec(`UPDATE OR REPLACE drain_stage_dirs SET dir=?||substr(dir,?) WHERE dir=? OR substr(dir,1,?)=?`,
 		newDir, utf8.RuneCountInString(oldDir)+1, oldDir, utf8.RuneCountInString(prefix), prefix); err != nil {
 		return fmt.Errorf("move stage folders: %w", err)
 	}
-	return nil
+	if err := moveFronts(tx, oldDir, newDir); err != nil {
+		return err
+	}
+	return tx.Commit()
 }

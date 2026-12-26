@@ -135,7 +135,6 @@ type JuiceMountHandler struct {
 	inPlaceDates           inPlaceDates // in_place_date.go
 	namespace              namespaceCoordinator
 	volumeDev              atomic.Uint64 // see onVolume
-	laterDates             laterDates    // dates that wait for the volume (later_date.go)
 	completedMutations     completedMutations
 	existingCreates        existingCreates // create_existing.go
 	heldUploads            heldUploads     // namespace_settle.go
@@ -2463,11 +2462,6 @@ func (h *JuiceMountHandler) stopHandlerWithDeadline(deadline time.Duration) bool
 		return false
 	}
 	select {
-	case <-h.laterDates.ended():
-	case <-time.After(deadline):
-		return false
-	}
-	select {
 	case <-previewDone:
 	case <-time.After(deadline):
 		// Retain spool, FD pool, session, and store while source/proof owns them.
@@ -3230,6 +3224,8 @@ type juiceFS struct {
 	file uint64
 	// write is what the request writes, nil when it is not a WRITE.
 	write *byteRange
+	// place is that of a WRITE among those that the server works on (GivePlace).
+	place callerPlace
 	// retryPrincipal is the RPC credential of the request this value serves
 	// (defense in depth only); see SetMutationPrincipal.
 	retryPrincipal string
@@ -3363,6 +3359,11 @@ func (jfs *juiceFS) entryToFileInfo(e *metadata.Entry) os.FileInfo {
 	if e != nil && e.IsDir {
 		mtime := jfs.handler.store.DirectoryVisibilityMtime(e.Path, e.Mtime)
 		return e.FileInfoWithModTime(mtime)
+	}
+	if at, waits := jfs.handler.store.ShownDate(e.Inode); waits {
+		clone := *e
+		clone.ResetGetAttrCache()
+		return clone.FileInfoWithModTime(at).WithNumber(jfs.number(e.Inode))
 	}
 	return e.FileInfo().WithNumber(jfs.number(e.Inode))
 }
@@ -3857,7 +3858,7 @@ func (jfs *juiceFS) readDir(dirname string) ([]os.FileInfo, error) {
 				// it gives.
 				if active, ok := spool.LookupActive(e.Path); ok {
 					saved := *e
-					saved.Size, saved.Mtime = active.WrittenEnd(), active.ModTime()
+					saved.Size, saved.Mtime = active.WrittenEnd(), active.ShownDate()
 					saved.ResetGetAttrCache()
 					if inode := jfs.handler.ownInode(e.Path); inode != 0 {
 						saved.Inode = inode // its handle's, not the replaced file's
@@ -4627,7 +4628,7 @@ func (jfs *juiceFS) openFileBound(filename string, flag int, perm os.FileMode, c
 				return nil, err
 			}
 			if save, ok := f.(*spoolWriteFile); ok {
-				save.file = jfs.file
+				save.file, save.place = jfs.file, jfs.place
 			}
 			if wf, ok := f.(*writeFile); ok {
 				wf.file = jfs.file
@@ -4734,7 +4735,9 @@ func (jfs *juiceFS) openFileExpected(op *namespaceOperation, filename string, fl
 	isWrite := flag&(os.O_WRONLY|os.O_RDWR|os.O_CREATE|os.O_TRUNC) != 0
 	if spool := jfs.handler.spool.Load(); spool != nil {
 		if spool.ReadFault(filename) {
-			return nil, syscall.EIO // never serve an older backend image
+			if err := spool.awaitShown(filename, isWrite); err != nil {
+				return nil, err
+			}
 		}
 		// O_EXCL is a change of the length (SETATTR): a program that starts the
 		// file again makes it its own.
@@ -5347,7 +5350,9 @@ func (jfs *juiceFS) CreateMode(filename string, how nfslib.CreateHow) (billy.Fil
 func (jfs *juiceFS) create(filename string, how nfslib.CreateHow, op *namespaceOperation) (billy.File, error) {
 	spool := jfs.handler.spool.Load()
 	if spool != nil && spool.ReadFault(filename) {
-		return nil, syscall.EIO
+		if err := spool.awaitShown(filename, true); err != nil {
+			return nil, err
+		}
 	}
 	// GUARDED and EXCLUSIVE refuse an existing name (RFC 1813 section 3.3.8).
 	// The operation owns the name, so the answer holds until it publishes. A
@@ -5612,8 +5617,17 @@ func (jfs *juiceFS) captureRename(oldEntry, destEntry *metadata.Entry, oldpath, 
 
 func (jfs *juiceFS) rename(oldpath, newpath string, op *namespaceOperation) error {
 	op.what = "rename"
-	if spool := jfs.handler.spool.Load(); spool != nil && (spool.ReadFaultUnder(oldpath) || spool.ReadFaultUnder(newpath)) {
-		return syscall.EIO // unresolved saved bytes require explicit recovery
+	if spool := jfs.handler.spool.Load(); spool != nil {
+		for _, name := range []string{oldpath, newpath} {
+			if spool.ReadFault(name) {
+				if err := spool.awaitShown(name, true); err != nil {
+					return err
+				}
+			}
+			if spool.ReadFaultUnder(name) {
+				return syscall.EIO // unresolved saved bytes require explicit recovery
+			}
+		}
 	}
 	save, offline := jfs.handler.localSave(oldpath), pin.IsOffline()
 	destSave := jfs.handler.localSave(newpath) // it ends below
@@ -5636,7 +5650,7 @@ func (jfs *juiceFS) rename(oldpath, newpath string, op *namespaceOperation) erro
 		dest := jfs.handler.store.LookupByPath(newpath)
 		local := src != nil && src.LocalOnly && !save.overAFile() && (dest == nil || (dest.Mode.IsRegular() && save.onlyHere(offline))) &&
 			(srcPending || (!src.IsDir && spool.HasPending(oldpath)))
-		if !local {
+		if !local && !offline { // without a link the volume has no part in this, or it would have been refused
 			drainer := jfs.handler.drainer.Load()
 			if drainer == nil {
 				return errFUSETimeout
@@ -5675,6 +5689,7 @@ func (jfs *juiceFS) rename(oldpath, newpath string, op *namespaceOperation) erro
 		if handled, err := jfs.acceptOfflineReplacement(oldEntry, destEntry, op); handled {
 			if err == nil {
 				jfs.handler.noteEnded(destEntry)
+				jfs.handler.dropAttrs(destEntry)
 			}
 			return err
 		}
@@ -5695,16 +5710,30 @@ func (jfs *juiceFS) rename(oldpath, newpath string, op *namespaceOperation) erro
 	// folder: JUKEBOX, and the client's retry finds it on the volume.
 	pendingSource := false
 	if spool := jfs.handler.spool.Load(); spool != nil && oldpath != newpath {
-		_, pendingSource = spool.pendingDir(oldpath)
+		var row metadata.PendingDir
+		row, pendingSource = spool.pendingDir(oldpath)
 		// A rename onto a pending folder (even an empty one), or of a pending
 		// folder onto an existing name, is not done locally: the drainer is
 		// woken to create the pending folders on the volume, and the client's
 		// JUKEBOX retry then takes the ordinary rename path. Offline, it
 		// waits for the link (ErrPendingDirConflict documents the same rule
-		// for the durable rows).
-		if spool.pendingAtOrUnder(newpath) || (pendingSource && destEntry != nil) {
-			spool.SignalReady()
-			return errFUSETimeout
+		// for the durable rows). So does a folder that the volume was asked to
+		// make: it can be there, and would keep its old name for everyone else.
+		if spool.pendingAtOrUnder(newpath) || (pendingSource && (destEntry != nil || row.Tried)) {
+			if !offline {
+				spool.SignalReady()
+				return errFUSETimeout
+			}
+			if err := jfs.handler.takeEmptyFolderAway(oldEntry, newpath); err != nil {
+				return err
+			}
+			op.mutated = true
+			if destEntry, destinationToken = nil, (metadata.MirrorToken{}); !sourceToken.IsZero() {
+				if _, destEntry, tokens, err = jfs.observeRename(oldpath, newpath); err != nil {
+					return err
+				}
+				sourceToken, destinationToken, destinationParentToken = tokens.source, tokens.destination, tokens.destinationParent
+			}
 		}
 	}
 
@@ -5924,6 +5953,7 @@ func (jfs *juiceFS) rename(oldpath, newpath string, op *namespaceOperation) erro
 			jfs.handler.noteMovedAway(oldpath, newpath, shownFile{entry: oldEntry, save: save})
 		}
 		var file uint64 // set when the server is asked what became of the rename
+		done := jfs.handler.ownChange(oldpath, newpath)
 		gone, err := askAgain(func() error { return move(oldpath, newpath) }, func() (became, error) {
 			if file = jfs.handler.numberOf(oldpath, oldEntry, save); uploaded != nil {
 				file = uploaded.ino
@@ -5931,6 +5961,7 @@ func (jfs *juiceFS) rename(oldpath, newpath string, op *namespaceOperation) erro
 			guess.only = file
 			return jfs.handler.renameBecame(oldpath, newpath, file)
 		})
+		done(err)
 		if errors.Is(err, errTheirs) {
 			if migrated == 0 {
 				return jfs.handler.renameBeside(oldEntry, oldpath, newpath, op)
@@ -5990,6 +6021,7 @@ func (jfs *juiceFS) rename(oldpath, newpath string, op *namespaceOperation) erro
 	op.mutated = true
 	if oldEntry == nil || (destEntry != nil && !jfs.handler.store.SameFile(oldEntry.Inode, destEntry.Inode)) {
 		jfs.handler.noteEnded(destEntry)
+		jfs.handler.dropAttrs(destEntry) // the file that is there now came with its own
 	}
 	jfs.handler.conflictRenamed(oldpath, newpath, !skipFUSERename)
 	// Pending folder rows moved with the spool rows (MigrateForRename, one
@@ -6245,6 +6277,10 @@ func (jfs *juiceFS) remove(filename string, rmdir bool, op *namespaceOperation) 
 			if len(children) > 0 || spool.pendingAtOrUnderExcept(filename) {
 				return syscall.ENOTEMPTY
 			}
+			if row.Tried { // the volume can have it; the client comes back when it is made
+				spool.SignalReady()
+				return errFUSETimeout
+			}
 			if err := spool.removePendingDir(row); err != nil {
 				return err
 			}
@@ -6266,16 +6302,19 @@ func (jfs *juiceFS) remove(filename string, rmdir bool, op *namespaceOperation) 
 	taken := false // a teammate has a new file at the name by now
 	if !skipBackendRemove {
 		var gone bool
-		if gone, removeErr = askAgain(func() error { return jfs.handler.removeKnown(filename, save) }, func() (is became, _ error) {
+		done := jfs.handler.ownChange(filename)
+		gone, removeErr = askAgain(func() error { return jfs.handler.removeKnown(filename, save) }, func() (is became, _ error) {
 			is, taken = jfs.handler.deleteBecame(filename, e, jfs.handler.numberOf(filename, e, save))
 			return is, nil
-		}); save.doneAlone(gone, removeErr) {
+		})
+		done(removeErr)
+		if save.doneAlone(gone, removeErr) {
 			skipBackendRemove, removeErr = true, nil
 		} else if !rmdir && endedOffline(gone, removeErr) && !os.IsNotExist(removeErr) {
 			// It can have happened. This Mac goes on, and the server follows.
-			if done, _, err := jfs.handler.deleteAlone(filename, e, save, true); err != nil {
+			if alone, _, err := jfs.handler.deleteAlone(filename, e, save, true); err != nil {
 				removeErr = errors.Join(removeErr, err)
-			} else if done {
+			} else if alone {
 				skipBackendRemove, removeErr, waits = true, nil, true
 			}
 		}
@@ -6302,6 +6341,7 @@ func (jfs *juiceFS) remove(filename string, rmdir bool, op *namespaceOperation) 
 	if err := jfs.handler.store.Delete(filename); err != nil {
 		return err
 	}
+	jfs.handler.dropAttrs(e) // they were for this one, not for the next one with its name
 
 	// The backing name is gone: a folder later created here starts with no
 	// listing record. A file has none.
@@ -6554,6 +6594,10 @@ func (jfs *juiceFS) symlink(target, link string, op *namespaceOperation) error {
 		if err := spool.Meta().PutPendingSymlink(link, target); err != nil {
 			return err
 		}
+		if d := jfs.handler.drainer.Load(); d != nil {
+			d.symlinkWake.Store(true) // it can sleep through a short time without a link
+			d.wakeNonBlocking()
+		}
 		op.mutated = true
 	}
 
@@ -6716,9 +6760,9 @@ func (jc *juiceChange) Chmod(name string, mode os.FileMode) error {
 				_, result.spoolPending = spool.pendingDir(rel)
 			}
 		}
-		// A folder that this closes stays open on the volume while uploads
-		// into it wait (folder_rights.go).
-		rights, err := h.planFolderRights(row, mode, backendEligible)
+		// The volume gets them later without a link, and a folder that this closes
+		// stays open there while uploads into it wait (waiting_attrs.go).
+		rights, err := h.planRights(row, mode, backendEligible)
 		if err != nil {
 			return result, errFUSETimeout
 		}
@@ -6772,8 +6816,8 @@ func (jc *juiceChange) Chmod(name string, mode os.FileMode) error {
 			}
 		}
 		err = h.store.UpdateMode(rel, mode)
-		var pending *metadata.PendingDrainCompletion
-		if errors.Is(err, metadata.ErrMirrorConflict) || errors.As(err, &pending) {
+		var held *metadata.PendingDrainCompletion // heldUploads has the answer
+		if errors.Is(err, metadata.ErrMirrorConflict) && !errors.As(err, &held) {
 			err = errFUSETimeout
 		}
 		return result, err
@@ -6969,6 +7013,7 @@ func readAtCallBoundedLate(read func([]byte, int64) (int, error), buf []byte, of
 type cachedFile struct {
 	snapshotProof         *sidecarSnapshotHandle // immutable read-only body, attrs and terminal size
 	sidecarProof          *sidecarReadProof      // immutable body pinned through the entire READ RPC
+	pathRefused           bool                   // the server was asked for this READ and refused or said nothing: no cached bytes (ServerQuestion)
 	sourceProofMu         sync.Mutex
 	sourceProof           *sidecarReadProof // authoritative size observation, captured before a FUSE body read
 	completedSourceProof  *sidecarReadProof // first complete FUSE read; protected by sourceProofMu
@@ -7227,7 +7272,7 @@ func leaseStat(src metrics.FUSESource, l *readHandleLease, bound time.Duration) 
 	defer cancel()
 	a, err := h.Stat(ctx)
 	if err != nil {
-		if ctx.Err() != nil && errors.Is(err, ctx.Err()) {
+		if errors.Is(err, context.DeadlineExceeded) {
 			return nil, errFUSETimeout // JUKEBOX, not EIO
 		}
 		return nil, err
@@ -8158,6 +8203,10 @@ func (f *cachedFile) verifiedSSDEnabled() bool {
 func (f *cachedFile) readVerifiedSSD(p []byte, off int64, trace *cachedReadTrace) (n int, err error, handled bool) {
 	if f.handler != nil && f.handler.testVerifiedSSD != nil {
 		return f.handler.testVerifiedSSD(f.name, p, off)
+	}
+	if f.pathRefused {
+		metrics.Default().IncDirectSSDCacheMiss()
+		return 0, nil, false
 	}
 	// An earlier authoritative size check may have captured this exact
 	// descriptor's identity. Only a complete selected-volume-bound SSD

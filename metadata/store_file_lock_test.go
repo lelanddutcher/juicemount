@@ -9,6 +9,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"golang.org/x/sys/unix"
 )
 
 func TestStoreFileLockContentionAndClose(t *testing.T) {
@@ -27,6 +29,32 @@ func TestStoreFileLockContentionAndClose(t *testing.T) {
 	second, err := Open(dbPath)
 	if err != nil {
 		t.Fatalf("Open after Close: %v", err)
+	}
+	if err := second.Close(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// A process that the app starts holds a copy of each open file until its own program
+// runs. The lock must not live on in that copy: a store that is closed can be opened
+// again at once.
+func TestStoreFileLockEndsWithItsStore(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "metadata.db")
+	first, err := Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	child, err := unix.Dup(int(first.fileLock.file.Fd()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unix.Close(child)
+	if err := first.Close(); err != nil {
+		t.Fatal(err)
+	}
+	second, err := Open(dbPath)
+	if err != nil {
+		t.Fatalf("Open after Close, while a child still has the file: %v", err)
 	}
 	if err := second.Close(); err != nil {
 		t.Fatal(err)

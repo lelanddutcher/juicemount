@@ -40,7 +40,7 @@ func (s *SpoolStore) TakeBackDraining(id int64) (newID int64, _ error) {
 	res, err := tx.Exec(
 		`UPDATE spool_entries SET id=?, drain_state=?, updated_at=?, wait_project='', retry_after_ns=0,
 		 base_mtime_ns=CASE WHEN base_ctime_ns=? AND base_mtime_ns=? THEN 0 ELSE base_mtime_ns END
-		 WHERE id=? AND drain_state=? AND punched_end=0
+		 WHERE id=? AND drain_state=? AND `+selfContained+`
 		 AND retired_by=0 AND NOT EXISTS (SELECT 1 FROM spool_bindings WHERE spool_id=?)`,
 		newID, DrainWriting, time.Now().Unix(), spoolBaseCtimeClaim, spoolBaseClaimStaged, id, DrainDraining, id,
 	)

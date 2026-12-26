@@ -59,7 +59,7 @@ func (f *cachedFile) prepareResidentRoute(offset uint64, count uint32) (*nfslib.
 	if f != nil && f.pinGeneration != "" {
 		return f.prepareOwnedPinResidentRead(offset, count)
 	}
-	if f == nil || f.handler == nil || f.cacheReader == nil || !cacheReaderServeEnabled ||
+	if f == nil || f.handler == nil || f.cacheReader == nil || !cacheReaderServeEnabled || f.pathRefused ||
 		f.cacheIdentityConflict || f.snapshotProof != nil || f.sidecarProof != nil ||
 		count == 0 ||
 		offset > math.MaxInt64 || f.cacheIdentity.Path != f.name ||

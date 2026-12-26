@@ -141,6 +141,10 @@ func main() {
 		}
 	}
 
+	if v, err := strconv.ParseInt(os.Getenv("JM_SPOOL_SIZE_MB"), 10, 64); spoolEnabled && err == nil && v > 0 {
+		spoolMaxBytes = v << 20 // for tests: a room that a small file fills
+	}
+
 	engineLevel, engineShadow, levelErr := resolveJMEngineConfig(os.Getenv("JM_ENGINE"), *noFuse)
 	if levelErr != nil {
 		jmlog.Error("refusing to start", "error", levelErr.Error())

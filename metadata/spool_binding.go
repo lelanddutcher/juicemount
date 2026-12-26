@@ -225,22 +225,6 @@ func (s *Store) beginSpoolDurableTxWithDiscard() (*sql.Tx, func(bool), error) {
 	return tx, closeConn, nil
 }
 
-// PendingPunchedSpool identifies private bytes that a hole-punched source
-// cannot reconstruct. Neither boot recovery nor path-derived stage cleanup may
-// proceed until publication has been reconciled.
-type PendingPunchedSpool struct{ Rows []PunchedSpoolRow }
-
-type PunchedSpoolRow struct {
-	ID         int64
-	Path       string
-	SpoolFile  string
-	PunchedEnd int64
-}
-
-func (e *PendingPunchedSpool) Error() string {
-	return fmt.Sprintf("punched spool requires reconciliation for %d row(s)", len(e.Rows))
-}
-
 // No legacy completion interface may retire an operation whose filesystem
 // publication is governed by this protocol.
 func rejectBoundSpool(q versionQuerier, id int64) error {

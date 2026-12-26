@@ -384,8 +384,8 @@ func classifySpool(st jmnfs.SpoolStatusResponse, err error) diagnoseCheck {
 		c.Detail = "write spool not enabled — writes go straight through"
 	case st.OfflineBufferFull:
 		c.Status = diagStatusFail
-		c.Detail = fmt.Sprintf("offline buffer full — %d cop%s paused until the backend is reachable", st.StallWaiters, pluralIes(st.StallWaiters))
-		c.Remedy = "Reconnect to the backend (or go back online); paused copies resume automatically."
+		c.Detail = fmt.Sprintf("offline buffer full — %d cop%s paused; after 3 to 12 minutes without the backend they end with \"no space left\"", st.StallWaiters, pluralIes(st.StallWaiters))
+		c.Remedy = "Reconnect to the backend (or go back online); paused copies go on by themselves. A large copy that ended is in the list of failed saves, with what is safe of it."
 	case st.StalledFiles > 0:
 		c.Status = diagStatusWarn
 		c.Detail = fmt.Sprintf("%d upload%s stalled (no progress without intervention)", st.StalledFiles, plural(st.StalledFiles))

@@ -137,10 +137,20 @@ func (l *lab) launch(o serverOpts) {
 
 // takesPasswordFromEnv: a build from before 2026-12-24 needs the password in its URL,
 // where everybody on the machine can read it. Such builds are used to compare.
+//
+// It asks a program once, before its first start. At a start after a kill this program has
+// files of the volume open, and a new process then waits for ever (starter): that hung
+// every ps on the machine.
 func takesPasswordFromEnv(jm5 string) bool {
+	if known, ok := passwordFromEnv[jm5]; ok {
+		return known
+	}
 	help, _ := exec.Command(jm5, "-h").CombinedOutput()
-	return bytes.Contains(help, []byte("META_PASSWORD"))
+	passwordFromEnv[jm5] = bytes.Contains(help, []byte("META_PASSWORD"))
+	return passwordFromEnv[jm5]
 }
+
+var passwordFromEnv = map[string]bool{}
 
 func (l *lab) run(bin string, args, env []string) {
 	// JuiceFS keeps its cache in /var/jfsCache for root on Linux, and in
