@@ -55,7 +55,9 @@ func TestTheKernelSaysThatTheUnmountRuns(t *testing.T) {
 	m := newSimMac(t)
 	m.launch()
 	old := askNFSState
-	t.Cleanup(func() { askNFSState = old })
+	was := saidLater // a test before this one can have told a call to come again
+	saidLater = func(time.Duration) bool { return false }
+	t.Cleanup(func() { askNFSState, saidLater = old, was })
 	e := volumeEjection{globalMountFlights}
 	r := globalNFSController.Record()
 	for name, c := range map[string]struct {

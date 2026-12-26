@@ -37,6 +37,7 @@ type saveMac struct {
 	mu      sync.Mutex  // macOS: the question comes from the file service's own goroutine
 	goodbye atomic.Bool // the client has sent it
 	waiting atomic.Bool // the kernel: the server does not answer
+	later   atomic.Bool // the service: a call was told to come again
 	leaving atomic.Bool // the kernel: the unmount runs
 	asked   atomic.Int32
 	gone    []mounttable.MountEntry
@@ -68,6 +69,9 @@ func newSaveMacIdle(t *testing.T, idle string) *saveMac {
 	pin.SetAutoOffline(false, "test")
 	t.Cleanup(func() { pin.SetOffline(user); pin.SetAutoOffline(auto, "test") })
 	m := &saveMac{deadMac: newDeadMac(t)}
+	was := saidLater // a test before this one can have told a call to come again
+	saidLater = func(time.Duration) bool { return m.later.Load() }
+	t.Cleanup(func() { saidLater = was })
 	bye, grace, look := volumeSaidGoodbye, goodbyeGrace, goodbyeLook
 	volumeSaidGoodbye, goodbyeGrace, goodbyeLook = m.goodbye.Load, 300*time.Millisecond, 20*time.Millisecond
 	t.Cleanup(func() { volumeSaidGoodbye, goodbyeGrace, goodbyeLook = bye, grace, look })
@@ -472,10 +476,8 @@ func TestASaveWaitsUntilMacOSSays(t *testing.T) {
 // The kernel says "not responding" also while a call of another program is told to come
 // again, which can last for hours when the room for uploads is full.
 func TestASaveEndsWhileAnotherProgramIsToldToComeAgain(t *testing.T) {
-	was := saidLater
-	t.Cleanup(func() { saidLater = was })
-	saidLater = func(time.Duration) bool { return true }
 	m := newSaveMac(t)
+	m.later.Store(true)
 	m.waiting.Store(true)
 	m.over("clip.mov")
 	m.until("the save is on the server", func() bool { return m.open() == 0 && bytes.Equal(m.server("clip.mov"), halfNew) })
