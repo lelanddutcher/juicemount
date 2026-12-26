@@ -7,6 +7,7 @@ import (
 	"math"
 	"os"
 	"syscall"
+	"time"
 
 	"github.com/go-git/go-billy/v5"
 	"github.com/lelanddutcher/juicemount/internal/cache/pin"
@@ -36,6 +37,13 @@ type WriteAnnouncer interface {
 	AnnounceWrite(offset uint64, count uint32)
 }
 
+// PlaceGiver is a filesystem whose WRITE can wait for room on the disk. The WRITE then
+// gives its place among the requests that the server works on back, with leave, and takes
+// one again with back before it goes on. So requests that need no room are not held up.
+type PlaceGiver interface {
+	GivePlace(leave func(), back func() error)
+}
+
 // WriteOrderer is a filesystem in which only one WRITE at a time may change a
 // file. WriteTurn waits for the turn of a WRITE to filename. The turn lasts
 // until done is called: over the open, the write, the close and the attributes
@@ -44,6 +52,30 @@ type WriteAnnouncer interface {
 // connection is gone, because the client sends that one again too.
 type WriteOrderer interface {
 	WriteTurn(ctx context.Context, filename string, waits func()) (done func(), err error)
+}
+
+// DatedWriter is a file that knows which length and date its clients heard before a WRITE.
+//
+// A client takes a new date for its own doing only when the answer to its WRITE names the
+// one before (pre_op_attr, RFC 1813). Else somebody else changed the file: macOS writes out
+// all that it holds of it before it answers `ls`, and forgets what it has read. newest says
+// whether this is the newest request that gets an answer: macOS ignores the date of others.
+type DatedWriter interface {
+	WriteAtDated(p []byte, off int64, newest func() bool) (n int, before Heard, err error)
+}
+
+// Heard is what clients know of a file. The zero value says nothing.
+type Heard struct {
+	Size int64
+	Date time.Time
+}
+
+func (h Heard) wcc() *FileCacheAttribute {
+	if h.Date.IsZero() {
+		return nil
+	}
+	at := ToNFSTime(h.Date)
+	return &FileCacheAttribute{Filesize: uint64(h.Size), Mtime: at, Ctime: at}
 }
 
 // WriteGatherer is a WriteOrderer in which the WRITE that has the turn can take
@@ -138,9 +170,9 @@ func onWrite(ctx context.Context, w *response, userHandle Handler) error {
 				})
 			}
 		}
-		writtenCount, stability, err = writeOnce(w, fs, fs.Join(path...), &req)
+		writtenCount, stability, err = writeOnce(ctx, w, fs, fs.Join(path...), &req)
 		if err != nil && !early && gatherer != nil && gatherer.WriteAlone() && !tryLater(err) {
-			writtenCount, stability, err = writeOnce(w, fs, fs.Join(path...), &req)
+			writtenCount, stability, err = writeOnce(ctx, w, fs, fs.Join(path...), &req)
 		}
 		if early {
 			if err != nil {
@@ -177,12 +209,13 @@ func (req *writeArgs) bytes() []byte {
 
 // writeOnce writes the request's bytes to the file at fullPath, as durable as the
 // request asks.
-func writeOnce(w *response, fs billy.Filesystem, fullPath string, req *writeArgs) (int, writeStability, error) {
-	// Skip pre-op stat for performance — it adds a full stat() per WRITE RPC.
-	// WCC (weak cache consistency) data is optional per RFC 1813 §2.6.
-
+func writeOnce(ctx context.Context, w *response, fs billy.Filesystem, fullPath string, req *writeArgs) (int, writeStability, error) {
 	if a, ok := fs.(WriteAnnouncer); ok {
 		a.AnnounceWrite(req.Offset, min(req.Count, uint32(len(req.Data))))
+	}
+
+	if g, ok := fs.(PlaceGiver); ok && w.slot != nil {
+		g.GivePlace(w.slot.leave, func() error { return w.slot.comeBack(ctx) })
 	}
 
 	// now the actual op.
@@ -232,7 +265,9 @@ func writeOnce(w *response, fs billy.Filesystem, fullPath string, req *writeArgs
 	// nfs/handler.go:1112); billyFile embeds *os.File which has
 	// WriteAt natively. The fallback path covers the contract.
 	var writtenCount int
-	if wa, ok := file.(io.WriterAt); ok {
+	if dw, ok := file.(DatedWriter); ok {
+		writtenCount, w.before, err = dw.WriteAtDated(req.Data[:end], int64(req.Offset), w.newest)
+	} else if wa, ok := file.(io.WriterAt); ok {
 		writtenCount, err = wa.WriteAt(req.Data[:end], int64(req.Offset))
 	} else {
 		// Fallback for billy.File implementations without WriteAt.
@@ -252,7 +287,11 @@ func writeOnce(w *response, fs billy.Filesystem, fullPath string, req *writeArgs
 		writtenCount, err = file.Write(req.Data[:end])
 	}
 	if err != nil {
-		Log.Errorf("Error writing: %v", err)
+		if pin.IsSpoolBusy(err) {
+			recordJukebox(inflightOpName(w.req)) // it waits for room, for minutes perhaps
+		} else {
+			Log.Errorf("Error writing: %v", err)
+		}
 		_ = file.Close() // Phase-1 BUG 2: see Seek-error comment above
 		// nfsStatusErrorFrom instead of a hard NFSStatusIO so a full
 		// write spool (nfs.ErrSpoolFull wraps syscall.ENOSPC) reaches
@@ -309,7 +348,7 @@ func writeReply(w *response, fs billy.Filesystem, path []string, writtenCount in
 		return &NFSStatusError{NFSStatusServerFault, err}
 	}
 
-	if err := WriteWcc(writer, nil, tryStat(fs, path)); err != nil {
+	if err := WriteWcc(writer, w.before.wcc(), tryStat(fs, path)); err != nil {
 		putResponseBuffer(writer)
 		return &NFSStatusError{NFSStatusServerFault, err}
 	}

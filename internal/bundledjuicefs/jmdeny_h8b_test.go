@@ -15,6 +15,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"syscall"
@@ -288,10 +289,12 @@ func TestH8BAuthRequiredMountFailsCleanly(t *testing.T) {
 	}
 	stub := startDenyStub(t, addr)
 	dir := t.TempDir()
-	bin := filepath.Join(dir, "juicefs")
-	build := exec.Command("../../scripts/build-bundled-juicefs.sh", bin)
-	if out, err := build.CombinedOutput(); err != nil {
-		t.Fatalf("build bundled juicefs: %v\n%s", err, out)
+	bin := os.Getenv("JM_TEST_JUICEFS_BIN") // CI builds it once
+	if bin == "" {
+		bin = filepath.Join(dir, "juicefs")
+		if out, err := exec.Command("../../scripts/build-bundled-juicefs.sh", bin).CombinedOutput(); err != nil {
+			t.Fatalf("build bundled juicefs: %v\n%s", err, out)
+		}
 	}
 	mnt := filepath.Join(dir, "mnt")
 	if err := os.Mkdir(mnt, 0700); err != nil {
@@ -300,9 +303,13 @@ func TestH8BAuthRequiredMountFailsCleanly(t *testing.T) {
 	stub.denyAll.Store(true)
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, bin, "mount", fmt.Sprintf("redis://mac-edit2@%s/%d", stub.addr(), db), mnt,
-		"--no-usage-report", "--no-bgjob", "--max-deletes", "0", "-o", "nobrowse",
-		"--cache-dir", filepath.Join(dir, "cache"), "--metrics", "127.0.0.1:0")
+	args := []string{"mount", fmt.Sprintf("redis://mac-edit2@%s/%d", stub.addr(), db), mnt,
+		"--no-usage-report", "--no-bgjob", "--max-deletes", "0",
+		"--cache-dir", filepath.Join(dir, "cache"), "--metrics", "127.0.0.1:0"}
+	if runtime.GOOS == "darwin" {
+		args = append(args, "-o", "nobrowse")
+	}
+	cmd := exec.CommandContext(ctx, bin, args...)
 	cmd.Env = []string{"HOME=" + dir, "PATH=/usr/bin:/bin", "TMPDIR=" + os.TempDir(),
 		"JFS_SUPERVISOR=" + fmt.Sprint(os.Getpid()), "META_PASSWORD=wrong"}
 	start := time.Now()
@@ -316,7 +323,7 @@ func TestH8BAuthRequiredMountFailsCleanly(t *testing.T) {
 	if !strings.Contains(string(out), "JMDENY AUTH_REQUIRED") {
 		t.Fatalf("mount failure does not name the refusal:\n%s", out)
 	}
-	if mounts, _ := exec.Command("/sbin/mount").Output(); strings.Contains(string(mounts), mnt) {
+	if mounts, _ := exec.Command("mount").Output(); strings.Contains(string(mounts), mnt) {
 		t.Fatalf("%s is mounted after an AUTH_REQUIRED refusal", mnt)
 	}
 	if n := stub.refused.Load(); n > 20 {

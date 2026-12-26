@@ -193,7 +193,7 @@ func (e *DirectEngine) lost(err error) bool {
 	if errors.Is(err, errNoHelper) || errors.As(err, &refused) && refused.Op == wire.OpHello {
 		return true
 	}
-	if _, answered := hybridErr(err); answered {
+	if _, answered := hybridErr(err); answered || errors.Is(err, context.DeadlineExceeded) { // which is a net.Error too
 		return false
 	}
 	var socket net.Error
@@ -203,8 +203,7 @@ func (e *DirectEngine) lost(err error) bool {
 
 // steady runs step, again if the helper was lost in it, until helperPatience is over.
 // step can have done its work without an answer, so it must be one that can run twice.
-// A call in it must have no limit of its own: a call that ran into one looks like a lost
-// helper, and the same bytes would go to a helper that still works on the first ones.
+// A call that ran out of time ends it: the helper can still work on the same bytes.
 // What is not known in the end is "try later".
 func (f *inPlaceFile) steady(ctx context.Context, step func() error) error {
 	var since time.Time
@@ -224,7 +223,7 @@ func (f *inPlaceFile) steady(ctx context.Context, step func() error) error {
 			}
 			return fmt.Errorf("%w: the engine helper is not there: %v", errFUSETimeout, err)
 		}
-		if ctxEnd(ctx) != nil || errors.Is(err, syscall.ETIMEDOUT) {
+		if ctxEnd(ctx) != nil || errors.Is(err, context.DeadlineExceeded) {
 			return fmt.Errorf("%w: %v", errFUSETimeout, err)
 		}
 		return err

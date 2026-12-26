@@ -202,6 +202,7 @@ type conn struct {
 	*Server
 	writeSerializer chan []byte
 	net.Conn
+	answered atomic.Uint32 // the newest request that got an answer
 }
 
 func (c *conn) serve(ctx context.Context) {
@@ -262,14 +263,20 @@ func (c *conn) serve(ctx context.Context) {
 		if admission == rpcAdmissionDataRead && c.Server.dataReadSem != nil {
 			select {
 			case c.Server.dataReadSem <- struct{}{}:
+				w.slot = &callSlot{sem: c.Server.dataReadSem, held: true}
 			default:
 				// Never park this TCP reader behind backend data work: the
 				// next frame may be a fully cached Finder navigation request.
-				if err := c.rejectSaturatedRead(connCtx, w); err != nil {
-					c.Close()
-					return
+				// The READ waits for its place in its own goroutine.
+				if c.Server.readsWaiting.Add(1) > DataReadWaiting {
+					c.Server.readsWaiting.Add(-1)
+					if err := c.rejectSaturatedRead(connCtx, w); err != nil {
+						c.Close()
+						return
+					}
+					continue
 				}
-				continue
+				w.slot = &callSlot{sem: c.Server.dataReadSem}
 			}
 		}
 		if admission == rpcAdmissionRead && c.Server.rpcSem != nil {
@@ -337,10 +344,13 @@ func (c *conn) serve(ctx context.Context) {
 				if admission == rpcAdmissionRead && c.Server.rpcSem != nil {
 					<-c.Server.rpcSem
 				}
-				if admission == rpcAdmissionDataRead && c.Server.dataReadSem != nil {
-					<-c.Server.dataReadSem
-				}
 			}()
+			if admission == rpcAdmissionDataRead && w.slot != nil {
+				if !w.slot.held && !c.waitForReadPlace(connCtx, w) {
+					return
+				}
+				defer w.slot.leave()
+			}
 
 			// [JM6] WRITE admission happens HERE, off the reader path. A write
 			// parked on a full writeSem is a cheap goroutine holding NO rpcSem
@@ -352,7 +362,7 @@ func (c *conn) serve(ctx context.Context) {
 				case <-connCtx.Done():
 					return
 				}
-				w.slot = &writeSlot{sem: c.Server.writeSem, held: true}
+				w.slot = &callSlot{sem: c.Server.writeSem, held: true}
 				defer w.slot.leave()
 			}
 			if admission == rpcAdmissionMutation && c.Server.mutationSem != nil {
@@ -371,9 +381,11 @@ func (c *conn) serve(ctx context.Context) {
 			// before the ~40s soft-mount timeout aborts the client's copy with
 			// "error 100060". defer (not an inline call after c.handle) so the
 			// entry is always cleared, even if the handler panics.
-			// A WRITE that waits for its turn does not hang (writeSlot).
+			// A WRITE that waits for its turn does not hang (callSlot).
 			if w.slot != nil {
-				w.slot.track(inflightOpName(w.req))
+				if w.slot.op == "" { // a READ that had to wait for its place is noted
+					w.slot.track(inflightOpName(w.req))
+				}
 			} else {
 				ifid := inflightRegister(inflightOpName(w.req))
 				defer inflightDone(ifid)
@@ -654,21 +666,23 @@ type response struct {
 	resent     bool
 	resentFile uint64
 	noteFile   func(file uint64)
-	slot       *writeSlot // of a WRITE; nil: the server has no limit for them
+	slot       *callSlot // of a WRITE or a READ; nil: the server has no limit for them
+	before     Heard     // of a WRITE: what clients knew of the file until then
 }
 
-// writeSlot is the place of a WRITE among those that run. A WRITE that waits for
-// its turn at a file gives the place to WRITEs of other files.
-type writeSlot struct {
+// callSlot is the place of a WRITE or a READ among those that run. A WRITE that
+// waits for its turn at a file gives the place to WRITEs of other files, and a
+// READ that asks the server about a cached file to other READs.
+type callSlot struct {
 	sem  chan struct{}
 	held bool
 	op   string
 	id   uint64 // in the list of requests that may hang (inflight.go)
 }
 
-func (s *writeSlot) track(op string) { s.op, s.id = op, inflightRegister(op) }
+func (s *callSlot) track(op string) { s.op, s.id = op, inflightRegister(op) }
 
-func (s *writeSlot) leave() {
+func (s *callSlot) leave() {
 	if s != nil && s.held {
 		inflightDone(s.id)
 		s.held = false
@@ -677,7 +691,7 @@ func (s *writeSlot) leave() {
 }
 
 // comeBack waits for a place. It fails when the client has gone.
-func (s *writeSlot) comeBack(ctx context.Context) error {
+func (s *callSlot) comeBack(ctx context.Context) error {
 	if s == nil || s.held {
 		return nil
 	}
@@ -779,6 +793,13 @@ func (w *response) drain(ctx context.Context) error {
 	return io.ErrUnexpectedEOF
 }
 
+// newest reports whether no request after this one has got an answer. The numbers of a
+// client go up by one, and round.
+func (w *response) newest() bool {
+	last := w.conn.answered.Load()
+	return last == 0 || int32(w.req.xid-last) > 0
+}
+
 // answerNow sends the answer that the handler has written, before the handler
 // returns. A WRITE that goes on with the bytes of other WRITEs uses it
 // (nfs/write_rounds.go). What the handler writes after it goes nowhere.
@@ -794,6 +815,11 @@ func (w *response) answerNow(ctx context.Context) error {
 func (w *response) finish(ctx context.Context) error {
 	if w.sent {
 		return nil
+	}
+	for last := w.conn.answered.Load(); last == 0 || int32(w.req.xid-last) > 0; last = w.conn.answered.Load() {
+		if w.conn.answered.CompareAndSwap(last, w.req.xid) {
+			break
+		}
 	}
 	// Copy bytes before returning buffer to pool, since the
 	// writeSerializer consumer reads asynchronously.

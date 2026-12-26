@@ -1,9 +1,7 @@
-//go:build h8_acceptance
-
 package nfs
 
 // Release-blocking assertions. Run explicitly with:
-// go test -tags h8_acceptance ./nfs -run '^TestH8Acceptance' -count=1
+// go test ./nfs -run '^TestH8Acceptance' -count=1
 // These tests must pass before H8 can be closed; the ordinary suite excludes
 // the tag while the durable mutation protocol remains unimplemented.
 

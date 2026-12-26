@@ -260,29 +260,79 @@ func (g *CachePathEligibility) CaptureCachePath(name string) (CachePathObservati
 // It owns no detached work: cancellation returns only after held locks are
 // released and the driver has completed or canceled the synchronous query.
 func (g *CachePathEligibility) CaptureCachePathContext(ctx context.Context, name string) (CachePathObservation, error) {
+	seen, errs := g.CaptureCachePaths(ctx, []string{name})
+	return seen[0], errs[0]
+}
+
+// CaptureCachePaths is CaptureCachePathContext for many paths under one hold of
+// the locks. Each path has its own observation and its own error.
+func (g *CachePathEligibility) CaptureCachePaths(ctx context.Context, names []string) ([]CachePathObservation, []error) {
+	seen, errs := make([]CachePathObservation, len(names)), make([]error, len(names))
+	all := func(err error) ([]CachePathObservation, []error) {
+		for i := range errs {
+			seen[i], errs[i] = CachePathObservation{}, err
+		}
+		return seen, errs
+	}
 	if g == nil || g.store == nil {
-		return CachePathObservation{}, ErrCachePathIneligible
+		return all(ErrCachePathIneligible)
+	}
+	s := g.store
+	if err := cachePathLockContext(ctx, s.writeMu.TryLock, s.writeMu.Unlock); err != nil {
+		return all(err)
+	}
+	defer s.writeMu.Unlock()
+	if err := cachePathLockContext(ctx, s.cachePublicationMu.TryLock, s.cachePublicationMu.Unlock); err != nil {
+		return all(err)
+	}
+	defer s.cachePublicationMu.Unlock()
+	if err := cachePathLockContext(ctx, s.mu.TryRLock, s.mu.RUnlock); err != nil {
+		return all(err)
+	}
+	generation := s.cacheGeneration
+	some := false
+	for i, name := range names {
+		if seen[i], errs[i] = residentCachePathLocked(s, name); errs[i] == nil {
+			some = true
+		}
+	}
+	s.mu.RUnlock()
+	if !some {
+		return seen, errs
+	}
+	// writeMu and cachePublicationMu keep both durable writes and cache-only
+	// publications fenced while SQL runs. No Store RAM lock crosses SQL.
+	epoch, err := captureCachePathEpoch(ctx, s.db, generation)
+	if err != nil {
+		return all(err)
+	}
+	rows := durableCachePathNodes{}
+	for i := range names {
+		if errs[i] != nil {
+			continue
+		}
+		same, err := rows.equal(ctx, s.db, seen[i].Chain)
+		if err != nil {
+			return all(err)
+		}
+		if !same {
+			seen[i], errs[i] = CachePathObservation{}, ErrCachePathIneligible
+			continue
+		}
+		seen[i].Epoch = epoch
 	}
 	if err := ctx.Err(); err != nil {
-		return CachePathObservation{}, err
+		return all(err)
 	}
+	return seen, errs
+}
+
+// residentCachePathLocked is the chain of one path as RAM has it.
+func residentCachePathLocked(s *Store, name string) (CachePathObservation, error) {
 	parts, err := readProofParts(name, makeDummyCachePathIDs(name))
 	if err != nil {
 		return CachePathObservation{}, ErrCachePathIneligible
 	}
-	s := g.store
-	if err := cachePathLockContext(ctx, s.writeMu.TryLock, s.writeMu.Unlock); err != nil {
-		return CachePathObservation{}, err
-	}
-	defer s.writeMu.Unlock()
-	if err := cachePathLockContext(ctx, s.cachePublicationMu.TryLock, s.cachePublicationMu.Unlock); err != nil {
-		return CachePathObservation{}, err
-	}
-	defer s.cachePublicationMu.Unlock()
-	if err := cachePathLockContext(ctx, s.mu.TryRLock, s.mu.RUnlock); err != nil {
-		return CachePathObservation{}, err
-	}
-	generation := s.cacheGeneration
 	out := CachePathObservation{Path: name, Chain: make([]CachePathNode, 0, len(parts))}
 	prefix := ""
 	for _, part := range parts {
@@ -293,35 +343,39 @@ func (g *CachePathEligibility) CaptureCachePathContext(ctx context.Context, name
 		}
 		cached, ok := cachePathNodeFromEntry(s.pathCache[prefix])
 		if !ok {
-			s.mu.RUnlock()
 			return CachePathObservation{}, ErrCachePathIneligible
 		}
 		out.Chain = append(out.Chain, cached)
 	}
-	s.mu.RUnlock()
 	if !validCachePathChain(name, out.Chain) {
 		return CachePathObservation{}, ErrCachePathIneligible
 	}
-	// writeMu and cachePublicationMu keep both durable writes and cache-only
-	// publications fenced while SQL runs. No Store RAM lock crosses SQL.
-	epoch, err := captureCachePathEpoch(ctx, s.db, generation)
-	if err != nil {
-		return CachePathObservation{}, err
-	}
-	for _, cached := range out.Chain {
-		durable, err := durableCachePathNodeContext(ctx, s.db, cached.Path)
-		if ctx.Err() != nil {
-			return CachePathObservation{}, ctx.Err()
-		}
-		if err != nil || !equalCachePathNode(cached, durable) {
-			return CachePathObservation{}, ErrCachePathIneligible
-		}
-	}
-	out.Epoch = epoch
-	if err := ctx.Err(); err != nil {
-		return CachePathObservation{}, err
-	}
 	return out, nil
+}
+
+// durableCachePathNodes keeps the rows that one hold of the write lock has read:
+// files of one folder share every row above them.
+type durableCachePathNodes map[string]*CachePathNode // nil: no row that qualifies
+
+// equal reports whether SQLite has exactly these rows. The error is ctx's.
+func (d durableCachePathNodes) equal(ctx context.Context, q cachePathContextQuerier, chain []CachePathNode) (bool, error) {
+	for _, want := range chain {
+		row, known := d[want.Path]
+		if !known {
+			got, err := durableCachePathNodeContext(ctx, q, want.Path)
+			if ctx.Err() != nil {
+				return false, ctx.Err()
+			}
+			if err == nil {
+				row = &got
+			}
+			d[want.Path] = row
+		}
+		if row == nil || !equalCachePathNode(*row, want) {
+			return false, nil
+		}
+	}
+	return true, nil
 }
 
 // This uses synthetic IDs only to apply the path grammar before reading rows;
@@ -390,36 +444,64 @@ func (g *CachePathEligibility) ConfirmCachePath(b CachePathBinding, o CachePathO
 // settlement is synchronous and may outlast ctx; request callers must own and
 // join that work. A committed row precedes RAM publication. No RAM lock crosses SQL.
 func (g *CachePathEligibility) ConfirmCachePathContext(ctx context.Context, b CachePathBinding, o CachePathObservation, proof RedisPathProof) error {
-	if g == nil || g.store == nil || !proofMatchesCachePath(b, o, proof) {
-		return ErrCachePathIneligible
+	return g.ConfirmCachePaths(ctx, b, []ProvenCachePath{{Observed: o, Proof: proof}})[0]
+}
+
+// ProvenCachePath is one observation and the server's answer to it.
+type ProvenCachePath struct {
+	Observed CachePathObservation
+	Proof    RedisPathProof
+}
+
+// ConfirmCachePaths is ConfirmCachePathContext for many paths in one
+// transaction. Each path is judged by its own answer: one that is refused is
+// left out, and the others are recorded.
+func (g *CachePathEligibility) ConfirmCachePaths(ctx context.Context, b CachePathBinding, proven []ProvenCachePath) []error {
+	errs := make([]error, len(proven))
+	all := func(err error) []error { // nothing was recorded
+		for i := range errs {
+			if errs[i] == nil {
+				errs[i] = err
+			}
+		}
+		return errs
 	}
-	if err := ctx.Err(); err != nil {
-		return err
+	if g == nil || g.store == nil {
+		return all(ErrCachePathIneligible)
+	}
+	some := false
+	for i, p := range proven {
+		if !proofMatchesCachePath(b, p.Observed, p.Proof) {
+			errs[i] = ErrCachePathIneligible
+			continue
+		}
+		some = true
+	}
+	if !some {
+		return errs
 	}
 	s := g.store
 	if err := cachePathLockContext(ctx, s.writeMu.TryLock, s.writeMu.Unlock); err != nil {
-		return err
+		return all(err)
 	}
 	defer s.writeMu.Unlock()
 	if err := cachePathLockContext(ctx, s.cachePublicationMu.TryLock, s.cachePublicationMu.Unlock); err != nil {
-		return err
+		return all(err)
 	}
 	defer s.cachePublicationMu.Unlock()
 	if err := cachePathLockContext(ctx, s.mu.TryRLock, s.mu.RUnlock); err != nil {
-		return err
+		return all(err)
 	}
 	generation := s.cacheGeneration
-	for _, want := range o.Chain {
-		got, ok := cachePathNodeFromEntry(s.pathCache[want.Path])
-		if !ok || !equalCachePathNode(got, want) {
-			s.mu.RUnlock()
-			return ErrCachePathIneligible
+	for i, p := range proven {
+		if errs[i] == nil && !residentCachePathNodesLocked(s, p.Observed.Chain, equalCachePathNode) {
+			errs[i] = ErrCachePathIneligible
 		}
 	}
 	s.mu.RUnlock()
 	conn, err := s.db.Conn(ctx)
 	if err != nil {
-		return err
+		return all(err)
 	}
 	defer conn.Close()
 	// Explicit ownership avoids database/sql's cancellation goroutine winning
@@ -427,46 +509,68 @@ func (g *CachePathEligibility) ConfirmCachePathContext(ctx context.Context, b Ca
 	// Individual queries still use ctx. Commit/Rollback are joined here.
 	tx, err := conn.BeginTx(context.WithoutCancel(ctx), nil)
 	if err != nil {
-		return err
+		return all(err)
 	}
 	defer tx.Rollback()
 	current, err := captureCachePathEpoch(ctx, tx, generation)
 	if err != nil {
-		return err
+		return all(err)
 	}
-	if current.StoreID != o.Epoch.StoreID {
-		return ErrCachePathIneligible
-	}
-	for _, want := range o.Chain {
-		got, err := durableCachePathNodeContext(ctx, tx, want.Path)
-		if ctx.Err() != nil {
-			return ctx.Err()
+	rows := durableCachePathNodes{}
+	var recs []cachePathRecord
+	for i, p := range proven {
+		if errs[i] != nil {
+			continue
 		}
-		if err != nil || !equalCachePathNode(got, want) {
-			return ErrCachePathIneligible
+		o := p.Observed
+		if current.StoreID != o.Epoch.StoreID {
+			errs[i] = ErrCachePathIneligible
+			continue
 		}
+		same, err := rows.equal(ctx, tx, o.Chain)
+		if err != nil {
+			return all(err)
+		}
+		if !same {
+			errs[i] = ErrCachePathIneligible
+			continue
+		}
+		encoded, err := json.Marshal(o.Chain)
+		if err != nil {
+			return all(err)
+		}
+		if _, err = tx.ExecContext(ctx, `INSERT INTO cache_path_eligibility(path,store_id,backend_digest,format_uuid,chain_json) VALUES(?,?,?,?,?) ON CONFLICT(path) DO UPDATE SET store_id=excluded.store_id,backend_digest=excluded.backend_digest,format_uuid=excluded.format_uuid,chain_json=excluded.chain_json`, o.Path, o.Epoch.StoreID, b.Digest, b.FormatUUID, encoded); err != nil {
+			return all(err)
+		}
+		recs = append(recs, cachePathRecord{StoreID: o.Epoch.StoreID, Digest: b.Digest, FormatUUID: b.FormatUUID, Path: o.Path, Chain: slices.Clone(o.Chain)})
 	}
-	encoded, err := json.Marshal(o.Chain)
-	if err != nil {
-		return err
-	}
-	_, err = tx.ExecContext(ctx, `INSERT INTO cache_path_eligibility(path,store_id,backend_digest,format_uuid,chain_json) VALUES(?,?,?,?,?) ON CONFLICT(path) DO UPDATE SET store_id=excluded.store_id,backend_digest=excluded.backend_digest,format_uuid=excluded.format_uuid,chain_json=excluded.chain_json`, o.Path, o.Epoch.StoreID, b.Digest, b.FormatUUID, encoded)
-	if err != nil {
-		return err
+	if len(recs) == 0 {
+		return errs
 	}
 	if err := ctx.Err(); err != nil {
-		return err
+		return all(err)
 	}
 	if err := tx.Commit(); err != nil {
-		return err
+		return all(err)
 	}
-	rec := cachePathRecord{StoreID: o.Epoch.StoreID, Digest: b.Digest, FormatUUID: b.FormatUUID, Path: o.Path, Chain: append([]CachePathNode(nil), o.Chain...)}
 	if err := cachePathLockContext(ctx, g.mu.TryLock, g.mu.Unlock); err != nil {
-		return err
+		return all(err)
 	}
-	g.records[o.Path] = rec
+	for _, rec := range recs {
+		g.records[rec.Path] = rec
+	}
 	g.mu.Unlock()
-	return nil
+	return errs
+}
+
+func residentCachePathNodesLocked(s *Store, chain []CachePathNode, same func(a, b CachePathNode) bool) bool {
+	for _, want := range chain {
+		got, ok := cachePathNodeFromEntry(s.pathCache[want.Path])
+		if !ok || !same(got, want) {
+			return false
+		}
+	}
+	return true
 }
 
 // ForgetCachePath drops the record of a path after the server said that another
@@ -584,11 +688,17 @@ func (g *CachePathEligibility) CachePathObservationCurrent(o CachePathObservatio
 	s := g.store
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	for _, want := range o.Chain {
-		got, ok := cachePathNodeFromEntry(s.pathCache[want.Path])
-		if !ok || !sameCachePathNode(got, want) {
-			return false
-		}
+	return residentCachePathNodesLocked(s, o.Chain, sameCachePathNode)
+}
+
+// CachePathObservationFresh reports whether a new capture would find exactly o:
+// also the dates of the folders are the same. RAM only.
+func (g *CachePathEligibility) CachePathObservationFresh(o CachePathObservation) bool {
+	if g == nil || g.store == nil || !validCachePathChain(o.Path, o.Chain) {
+		return false
 	}
-	return true
+	s := g.store
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return residentCachePathNodesLocked(s, o.Chain, equalCachePathNode)
 }

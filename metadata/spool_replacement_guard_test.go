@@ -34,7 +34,7 @@ func TestAcceptedReplacementGuardsGenericSpoolMutations(t *testing.T) {
 		{"reopen-ready", func() error { _, err := f.spool.ReopenReady(before.ID); return err }},
 		{"mark-draining", func() error { _, err := f.spool.MarkDraining(before.ID); return err }},
 		{"mark-done", func() error { _, err := f.spool.MarkDone(before.ID); return err }},
-		{"punch", func() error { return f.spool.SetPunchedEnd(before.ID, 1) }},
+		{"front", func() error { return f.spool.AnnounceFront(before.ID, before.SpoolFile, "front") }},
 		{"cancel", func() error { _, err := f.spool.DeleteActiveByPath(path); return err }},
 		{"cancel-ancestor", func() error { _, err := f.spool.DeleteActiveByPath("a"); return err }},
 		{"move-exact", func() error { _, err := f.spool.MigrateActivePathsWithBase(path, "other.mov", nil); return err }},
@@ -107,7 +107,7 @@ func TestReplacementGuardLeavesOrdinarySpoolPathsUsable(t *testing.T) {
 	if reopened, err := f.spool.ReopenReady(plain); err != nil || !reopened {
 		t.Fatalf("ordinary reopen=%v err=%v", reopened, err)
 	}
-	if err := f.spool.SetPunchedEnd(plain, 1); err != nil {
+	if err := f.spool.AnnounceFront(plain, filepath.Join(filepath.Dir(f.file), "plain.spool"), "front"); err != nil {
 		t.Fatal(err)
 	}
 	if rows, err := f.spool.DeleteActiveByPath("work/plain.mov"); err != nil || len(rows) != 1 || rows[0].ID != plain {

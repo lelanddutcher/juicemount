@@ -797,6 +797,14 @@ func (e *Entry) overtaken(version MirrorToken, inode uint64, size int64) bool {
 		(e.Inode != inode || e.Size != size)
 }
 
+// undoesOwnDate reports that this client dated the file while e was read from Redis
+// (cp -p, touch), and that e has another date: probably the former one, which every
+// program would see until the next read. row is the mirror's row now.
+func (s *Store) undoesOwnDate(e *Entry, version MirrorToken, row spanPreimage) bool {
+	return e.span != nil && e.span.fenced && !e.IsDir && e.span.from != version &&
+		e.Mtime.UnixNano() != row.mtimeNS && s.own.dated(e.Inode, row.size, row.mtimeNS)
+}
+
 // proven reports that e is known to be newer than this client's last change
 // of the name: the mirror row did not change during the read (a SCAN has its
 // epoch for that). A row that changed and has e's size and file lands too, but

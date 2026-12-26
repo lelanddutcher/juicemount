@@ -10,6 +10,7 @@
 //	edlab hold -arm direct [-seconds 60] start and mount the server, then wait
 //	edlab mv FROM TO                   one rename, with the time it took
 //	edlab peer [-rounds 5]             the teammate of offlinemove -peer (peer.go)
+//	edlab teammate [-seconds 600]      the teammate of offlinefolders -peer
 //	edlab summary RESULTS.jsonl        the table
 //
 // A case prints one JSON line. Exit status 0: the case passed; 1: it failed.
@@ -77,6 +78,7 @@ type options struct {
 	mb, pauses   int      // longcopy: the size in MB, and how often the writer stops
 	part         int      // longcopy: the KB of one WRITE
 	pause        time.Duration
+	later        bool   // opencold, openproject: wait for another link before the server starts
 	over         bool   // longcopy: over a file that the server has
 	way          string // insidespeed: prepare, mac, dd or small
 	atOnce       int    // insidespeed: how many WRITEs wait for an answer at most
@@ -120,9 +122,21 @@ var cases = map[string]caseFunc{
 	"insidekill":  caseInsideKill,
 	"newdatabase": caseNewDatabase,
 	"oldnumber":   caseOldNumber,
+	"openproject": caseOpenProject,
+	"opencold":    caseOpenCold,
+
+	"largesave": caseLargeSave,
+	"largekill": caseLargeKill,
+	"largecut":  caseLargeCut,
+
 	"insidespeed": caseInsideSpeed,
 
 	"cutduringsave": caseCutDuringSave,
+
+	"offlinefolders": caseOfflineFolders,
+	"offlinerandom":  caseOfflineRandom,
+	"onlinecost":     caseOnlineCost,
+
 	"writeaftercut": caseWriteAfterCut,
 
 	"cutduringchanges": caseCutDuringChanges,
@@ -147,6 +161,11 @@ func main() {
 		fmt.Printf("%+v\n", c.stop())
 	case "noio":
 		noIO(os.Args[2:])
+	case "teammate":
+		if err := runTeammate(os.Args[2:]); err != nil {
+			fmt.Fprintln(os.Stderr, "edlab teammate:", err)
+			os.Exit(1)
+		}
 	case "mv":
 		mv(os.Args[2:])
 	case "case":
@@ -154,6 +173,11 @@ func main() {
 	case "peer":
 		if err := runPeer(os.Args[2:]); err != nil {
 			fmt.Fprintln(os.Stderr, "edlab peer:", err)
+			os.Exit(1)
+		}
+	case "stream":
+		if err := streamLarge(os.Args[2:]); err != nil {
+			fmt.Fprintln(os.Stderr, "edlab stream:", err)
 			os.Exit(1)
 		}
 	case "summary":
@@ -201,11 +225,11 @@ func runCase(args []string) int {
 	fs.BoolVar(&o.trace, "trace", false, "renamekinds: print each rename, and wait -settle after it")
 	fs.DurationVar(&o.hangLimit, "hang-limit", retryWindow, "the longest one call may take")
 	fs.IntVar(&o.spoolGB, "spool-gb", 1, "spool: the write buffer; with 3 the file fits, and the case must pass")
-	fs.IntVar(&o.files, "files", 0, "busy, kill: how many files the saves go to in turn (0 = busy: every save another file; kill: 10)")
+	fs.IntVar(&o.files, "files", 0, "busy, kill: how many files the saves go to in turn (0 = busy: every save another file; kill: 10); largesave: small files that wait when each save begins")
 	fs.BoolVar(&o.again, "again", false, "busy: at the end, quit and start the server on the same state; offlinemove: kill the app during each cut and start it without a link")
 	fs.DurationVar(&o.settle, "settle", 0, "replace: wait this long before the first read; reopen: the pause (31s)")
 	fs.BoolVar(&o.peer, "peer", false, "offlinemove: a teammate saves when the link is back; run `edlab peer` in the client of the other arm")
-	fs.StringVar(&o.then, "then", "", "restart: start again at this level (fuse or direct), with the saves that wait")
+	fs.StringVar(&o.then, "then", "", "restart: start again at this level (fuse or direct), with the saves that wait; largesave: the ways to save, with commas between them")
 	fs.StringVar(&o.journal, "journal", "", "powerwrite, powercheck: the journal of calls, outside the server's state")
 	fs.Int64Var(&o.cutNS, "cut", 0, "powercheck: the moment of the cut, in ns since 1970")
 	fs.StringVar(&o.change, "change", "replace", "pinchange: what the teammate does: "+strings.Join(pinChanges, ", "))
@@ -214,6 +238,7 @@ func runCase(args []string) int {
 	fs.IntVar(&o.part, "part", 1024, "longcopy: the KB of one WRITE")
 	fs.IntVar(&o.pauses, "pauses", 2, "longcopy: how often the writer sends a COMMIT and stops")
 	fs.DurationVar(&o.pause, "pause", 6500*time.Millisecond, "longcopy: for how long")
+	fs.BoolVar(&o.later, "link-later", false, "openproject, opencold: make the files, then wait until the link was changed and /var/ed-link-changed is there")
 	fs.BoolVar(&o.over, "over", false, "longcopy: write over a file that the server has")
 	fs.StringVar(&o.way, "way", "mac", "insidespeed: prepare (make -files files), mac (send the WRITEs as macOS does), dd (through the kernel's mount) or small (-rounds small writes)")
 	fs.StringVar(&o.bin, "bin", "", "run the jm5 and juicefs of this folder under /lab/bin, for example a build of before a change")

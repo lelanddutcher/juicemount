@@ -63,6 +63,7 @@ counts = {result: len(re.findall(r'^\s*--- ' + result + r': Test', text, re.M))
 expected = {'nfs-ram': 6, 'nfs-sqlite': 6, 'sql-wire': 12,
             'sql-contention': 7, 'sql-absent-publication': 1,
             'sql-rename': 3, 'sql-mirror': 5, 'sql-intent': 6, 'sql-prune-commit': 1,
+            'pressure-ram': 1, 'pressure-sqlite': 1,
             'catalog-ram': 1, 'catalog-sqlite': 1,
             'catalog-ingest-ram': 1, 'catalog-ingest-sqlite': 1}[gate]
 valid = int(status) == 0 and counts == {'PASS': expected, 'FAIL': 0, 'SKIP': 0}
@@ -85,6 +86,10 @@ if [[ "$mode" == all || "$mode" == ram || "$mode" == sqlite ]]; then
   fi
 fi
 if [[ "$mode" == all || "$mode" == catalog ]]; then
+  require_tests "$out/nfs-latency.test" '^TestMetadataPressureRAMProductionOpenIsolation$' "$out/pressure-ram-tests.txt"
+  require_tests "$out/nfs-latency.test" '^TestMetadataPressureSQLiteProductionOpenIsolation$' "$out/pressure-sqlite-tests.txt"
+  run_gate pressure-ram env JM_METADATA_PRESSURE_ACCEPTANCE=ram-open JM_SERVE_FROM_SQLITE=0 JM_READDIR_PAGINATED=0 "$out/nfs-latency.test" -test.run '^TestMetadataPressureRAMProductionOpenIsolation$' -test.v -test.count=1 -test.timeout=120s
+  run_gate pressure-sqlite env JM_METADATA_PRESSURE_ACCEPTANCE=sqlite-open JM_SERVE_FROM_SQLITE=1 JM_READDIR_PAGINATED=1 "$out/nfs-latency.test" -test.run '^TestMetadataPressureSQLiteProductionOpenIsolation$' -test.v -test.count=1 -test.timeout=120s
   require_tests "$out/nfs-latency.test" '^TestMetadataPressureRAMCatalogProductionOpenIsolation$' "$out/catalog-ram-tests.txt"
   require_tests "$out/nfs-latency.test" '^TestMetadataPressureSQLiteCatalogProductionOpenIsolation$' "$out/catalog-sqlite-tests.txt"
   run_gate catalog-ram env JM_METADATA_PRESSURE_ACCEPTANCE=ram-catalog-open JM_SERVE_FROM_SQLITE=0 JM_READDIR_PAGINATED=0 "$out/nfs-latency.test" -test.run '^TestMetadataPressureRAMCatalogProductionOpenIsolation$' -test.v -test.count=1 -test.timeout=120s

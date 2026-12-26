@@ -152,7 +152,7 @@ func TestOfflineShutdownPreservesReceivedImages(t *testing.T) {
 
 func TestShutdownImageCoverageAndCustody(t *testing.T) {
 	shutdownOffline(t)
-	for _, kind := range []string{"coalesced", "empty", "gap", "preallocated", "failed_write", "live_handle", "replacement", "retired", "unlinked", "replaced", "hardlink", "superseded", "stream", "punched", "pending", "missing_initial", "mirror_replaced", "sync", "hash", "cas"} {
+	for _, kind := range []string{"coalesced", "empty", "gap", "preallocated", "failed_write", "live_handle", "replacement", "retired", "unlinked", "replaced", "hardlink", "superseded", "pending", "missing_initial", "mirror_replaced", "sync", "hash", "cas"} {
 		t.Run(kind, func(t *testing.T) {
 			f := newShutdownFixture(t)
 			e := f.create(t, "image.bin", nil)
@@ -209,10 +209,6 @@ func TestShutdownImageCoverageAndCustody(t *testing.T) {
 				}
 			case "superseded":
 				f.spool.index.Insert("image.bin", &SpoolEntry{closed: true})
-			case "stream":
-				e.streamDest = "remote-stage"
-			case "punched":
-				e.punchedEnd = 1
 			case "pending":
 				f.spool.retainPendingBoundContinuation(e.id, e.nfsPath, e.spoolFile, e.file)
 			case "missing_initial":

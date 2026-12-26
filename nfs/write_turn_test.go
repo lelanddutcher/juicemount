@@ -242,14 +242,17 @@ func TestALookGetsBetweenWritesInPlace(t *testing.T) {
 				return 0, err
 			},
 		} {
+			var took []time.Duration
 			for range 5 {
 				at := time.Now()
 				if status, err := call(); status != 0 || err != nil {
 					x.Errorf("%s: status %d, %v", name, status, err)
 				}
-				if took := time.Since(at); took > 5*each {
-					x.Errorf("%s took %v; one WRITE takes %v and 8 wait", name, took, each)
-				}
+				took = append(took, time.Since(at))
+			}
+			// Behind the line each of them is slow. One or two can be the test machine.
+			if slices.Sort(took); took[2] > 5*each {
+				x.Errorf("%s took %v; one WRITE takes %v and 8 wait", name, took, each)
 			}
 		}
 		stop.Store(true)

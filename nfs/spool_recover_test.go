@@ -713,8 +713,8 @@ func TestRecoverOnBootIdempotent(t *testing.T) {
 
 // A STREAMED (punched) spool file must NEVER be resumed from disk.
 //
-// This is the data-loss case that motivated the punched_end column. The streaming
-// drain punches drained prefixes out of the spool file, and F_PUNCHHOLE leaves
+// This is the case for which there is a punched_end column. An upload can
+// free the parts of the local copy that are on the server, and that leaves
 // the LOGICAL size unchanged — so a half-punched file passes the
 // `diskSize == r.Size` intactness check EXACTLY while its first punchedEnd bytes
 // read as zeros.
@@ -727,7 +727,7 @@ func TestRecoverOnBootIdempotent(t *testing.T) {
 // The fixture deliberately makes the size match, so nothing but punched_end can
 // distinguish this row from an ordinary resumable one.
 func TestRecoverOnBootNeverResumesAPunchedSpoolFile(t *testing.T) {
-	s, root, _ := newSpoolStoreForRecovery(t)
+	s, root, db := newSpoolStoreForRecovery(t)
 
 	content := []byte("0123456789abcdefghijklmnopqrstuvwxyz")
 	f := dropFile(t, root, "streamed-failed", content)
@@ -740,7 +740,7 @@ func TestRecoverOnBootNeverResumesAPunchedSpoolFile(t *testing.T) {
 		t.Fatalf("mark failed: %v", err)
 	}
 	// ...but a prefix was already drained to the backend and punched away.
-	if err := s.Meta().SetPunchedEnd(id, 16); err != nil {
+	if _, err := db.Exec(`UPDATE spool_entries SET punched_end=16 WHERE id=?`, id); err != nil {
 		t.Fatalf("set punched_end: %v", err)
 	}
 

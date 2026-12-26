@@ -1,6 +1,7 @@
 package metadata
 
 import (
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -270,6 +271,20 @@ func (o *ownMarks) exact(inode uint64, size int64, mtime time.Time, sig sliceSig
 		return true
 	}
 	return false
+}
+
+// dated reports that this client gave the file inode, with this size, the date ns
+// itself, in the last two minutes.
+func (o *ownMarks) dated(inode uint64, size, ns int64) bool {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	mk := o.m[inode]
+	if mk == nil || o.clock().Sub(mk.contentAt) > ownContentWindow {
+		return false
+	}
+	return slices.ContainsFunc(mk.writes[:mk.n], func(w ownWrite) bool {
+		return w.size == size && w.fromNS == ns && w.toNS == ns
+	})
 }
 
 func (o *ownMarks) len() int {
