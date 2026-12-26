@@ -143,7 +143,7 @@ func leftCleanly(c nfsMountController, alive bool) bool {
 		if alive && c.LeftCleanly() || volumeSaidGoodbye() {
 			return true
 		}
-		if time.Since(began) >= goodbyeGrace || !saveInPlaceOpen() {
+		if time.Since(began) >= goodbyeGrace || !saveCanBeCut() {
 			return false
 		}
 	}
@@ -158,9 +158,9 @@ func fileService() *jmnfs.JuiceMountHandler {
 	return globalServer.Handler()
 }
 
-func saveInPlaceOpen() bool {
+func saveCanBeCut() bool {
 	h := fileService()
-	return h != nil && h.SavesInPlaceOpen()
+	return h != nil && h.SavesThatCanBeCut()
 }
 
 // tellVolumeLeft tells the file service that its volume is gone, and how. The saves that
