@@ -1005,10 +1005,6 @@ struct MenuPopoverView: View {
                                 Label("\(s.stalledFiles) stalled", systemImage: "exclamationmark.circle.fill")
                                     .foregroundStyle(.orange)
                             }
-                            if s.replacementConflicts > 0 {
-                                Label("\(s.replacementConflicts) need review", systemImage: "exclamationmark.circle.fill")
-                                    .foregroundStyle(.orange)
-                            }
                             if s.failedFiles > 0 {
                                 Label("\(s.failedFiles) failed", systemImage: "exclamationmark.triangle.fill")
                                     .foregroundStyle(.red)
@@ -1036,7 +1032,7 @@ struct MenuPopoverView: View {
                             }
                             // Status detail line for problem entries only:
                             // "writing · 2h — stalled" / "failed · 5m".
-                            if e.stalled || e.drainState == "failed" || e.replacementStatusLabel != nil {
+                            if e.stalled || e.drainState == "failed" {
                                 Text(entryStatusLine(e))
                                     .font(.caption2)
                                     .foregroundStyle(e.drainState == "failed" ? .red : .orange)
@@ -1075,7 +1071,6 @@ struct MenuPopoverView: View {
                             .help("Moves these files, with their names and folders, into a folder in your home folder. Deletes nothing.")
                     }
 
-                    // Generic recovery cannot resolve an accepted replacement.
                     if s.failedFiles > 0 || s.stalledFiles > 0 {
                         HStack(spacing: 8) {
                             if s.failedFiles > 0 {
@@ -1165,21 +1160,18 @@ struct MenuPopoverView: View {
     /// Entry-aware icon: stalled overrides the per-state icon so a stuck
     /// `writing` row stops masquerading as routine activity.
     private func entryIcon(_ e: NFSBridge.SpoolEntryView) -> String {
-        if e.replacementNeedsAttention { return "exclamationmark.circle.fill" }
-        if e.replacementIsWaiting { return "clock" }
-        return e.stalled ? "exclamationmark.circle.fill" : drainStateIcon(e.drainState)
+        e.stalled ? "exclamationmark.circle.fill" : drainStateIcon(e.drainState)
     }
 
     private func entryColor(_ e: NFSBridge.SpoolEntryView) -> Color {
-        if e.replacementNeedsAttention || e.replacementIsWaiting { return .orange }
-        return e.stalled ? .orange : drainStateColor(e.drainState)
+        e.stalled ? .orange : drainStateColor(e.drainState)
     }
 
     /// "writing · 2h — stalled" / "failed · 5m" status detail.
     private func entryStatusLine(_ e: NFSBridge.SpoolEntryView) -> String {
-        var line = "\(e.replacementStatusLabel ?? e.drainState) · \(formatAge(e.ageSec))"
+        var line = "\(e.drainState) · \(formatAge(e.ageSec))"
         if e.stalled { line += " — stalled" }
-        if e.drainState == "failed" || e.replacementNeedsAttention || e.replacementIsWaiting, let err = e.lastError, !err.isEmpty {
+        if e.drainState == "failed", let err = e.lastError, !err.isEmpty {
             line += " — \(err)"
         }
         return line
@@ -1189,7 +1181,7 @@ struct MenuPopoverView: View {
     private func entryTooltip(_ e: NFSBridge.SpoolEntryView) -> String {
         var parts = ["\(e.path)", "state: \(e.drainState)\(e.stalled ? " (stalled)" : "")", "age: \(formatAge(e.ageSec))"]
         if e.drainAttempts > 0 { parts.append("attempts: \(e.drainAttempts)") }
-        if e.drainState == "failed" || e.replacementNeedsAttention || e.replacementIsWaiting,
+        if e.drainState == "failed",
            let err = e.lastError, !err.isEmpty { parts.append("last error: \(err)") }
         return parts.joined(separator: "\n")
     }
@@ -1197,7 +1189,7 @@ struct MenuPopoverView: View {
     /// First error worth surfacing under the entry list: a problem entry's
     /// last_error, else the endpoint-level error string.
     private func firstSpoolError(_ s: NFSBridge.SpoolStatus) -> String? {
-        if let e = s.entries.first(where: { ($0.stalled || $0.drainState == "failed" || $0.replacementNeedsAttention) && !($0.lastError ?? "").isEmpty }) {
+        if let e = s.entries.first(where: { ($0.stalled || $0.drainState == "failed") && !($0.lastError ?? "").isEmpty }) {
             return e.lastError
         }
         if let err = s.error, !err.isEmpty { return err }
@@ -2013,11 +2005,6 @@ struct MenuPopoverView: View {
                     Text("\(sp.pendingSymlinks) links")
                         .font(.caption2)
                         .foregroundStyle(.secondary)
-                }
-                if sp.replacementConflicts > 0 {
-                    Text("\(sp.replacementConflicts) need review")
-                        .font(.caption2)
-                        .foregroundStyle(Self.glanceAmber)
                 }
                 if sp.failedFiles > 0 {
                     Text("\(sp.failedFiles) failed")

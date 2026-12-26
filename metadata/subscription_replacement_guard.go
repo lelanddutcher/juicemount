@@ -4,11 +4,11 @@ import (
 	"database/sql"
 )
 
-// replacementObservation is a read-only ownership snapshot. Its caller holds
-// replacementObservationMu until the whole subscription event has completed;
-// acceptance and settlement cannot change ownership between this read and the
-// event's callbacks or Store mutations. No SQLite transaction remains open
-// while those callbacks execute.
+// replacementObservation is a read-only ownership snapshot of the uploads whose
+// end is not in the file list yet. Its caller holds replacementObservationMu until
+// the whole subscription event has completed; the end of an upload cannot change
+// ownership between this read and the event's callbacks or Store mutations. No
+// SQLite transaction remains open while those callbacks execute.
 type replacementObservation struct {
 	paths  map[string]struct{}
 	inodes map[uint64]struct{}
@@ -21,62 +21,6 @@ func (s *Store) replacementObservationSnapshot() (replacementObservation, error)
 		return out, err
 	}
 	defer tx.Rollback()
-	var schemas int
-	if err := tx.QueryRow(`SELECT count(*) FROM sqlite_master WHERE type='table'
- AND name IN ('spool_entries','spool_replacement_publications')`).Scan(&schemas); err != nil {
-		return out, err
-	}
-	if schemas == 1 {
-		return out, ErrMirrorConflict
-	}
-	if schemas == 2 {
-		rows, err := tx.Query(`SELECT id FROM spool_entries
- WHERE replacement_publication_required=1 OR replacement_witness IS NOT NULL`)
-		if err != nil {
-			return out, err
-		}
-		var ids []int64
-		for rows.Next() {
-			var id int64
-			if err := rows.Scan(&id); err != nil {
-				rows.Close()
-				return out, err
-			}
-			ids = append(ids, id)
-		}
-		if err := rows.Err(); err != nil {
-			rows.Close()
-			return out, err
-		}
-		if err := rows.Close(); err != nil {
-			return out, err
-		}
-		for _, id := range ids {
-			publication, _, row, err := readReplacementPublication(tx, id)
-			if err != nil || (row.required == 1 && publication == nil) {
-				return out, ErrMirrorConflict
-			}
-			w, err := replacementWitnessByID(tx, id)
-			if err != nil || w == nil {
-				return out, ErrMirrorConflict
-			}
-			if publication != nil && (publication.Phase == ReplacementPublicationCleaned || publication.Phase == ReplacementPublicationSuperseded) {
-				continue
-			}
-			// A non-NULL legacy witness without a journal remains owned. Its
-			// absence of a receipt is never evidence that remote events may edit it.
-			out.paths[w.Source.Path] = struct{}{}
-			out.paths[w.Destination.Path] = struct{}{}
-			for _, parent := range w.SourceParents {
-				out.paths[parent.Token.Path] = struct{}{}
-				out.inodes[parent.Inode] = struct{}{}
-			}
-			for _, node := range w.Destination.Chain {
-				out.paths[node.Path] = struct{}{}
-				out.inodes[node.Inode] = struct{}{}
-			}
-		}
-	}
 	if err := s.addCompletionObservation(tx, &out); err != nil {
 		return out, err
 	}

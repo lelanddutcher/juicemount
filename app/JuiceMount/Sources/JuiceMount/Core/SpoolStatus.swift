@@ -7,23 +7,6 @@ public extension NFSBridge {
         public var drainState: String = ""
         public var drainAttempts: Int = 0
         public var lastError: String?
-        /// Scheduling disposition; the accepted save remains local and readable.
-        public var replacementState: String?
-
-        public var replacementNeedsAttention: Bool { replacementState == "writer_changed" }
-        public var replacementIsWaiting: Bool { replacementState == "waiting_writer" }
-        public var replacementStatusLabel: String? {
-            switch replacementState {
-            case "waiting_writer": return "Waiting for writer"
-            case "writer_changed": return "Save needs review"
-            case "recovery_disabled": return "Saved locally · recovery off"
-            case "offline": return "Saved locally · offline"
-            case "provider_unavailable": return "Saved locally · provider unavailable"
-            case "queued": return "Saved locally · waiting to recover"
-            case "finishing": return "Finishing save"
-            default: return nil
-            }
-        }
         public var updatedAtUnix: Int64 = 0
         /// Seconds since the row last made progress (now - updated_at).
         public var ageSec: Int64 = 0
@@ -43,7 +26,6 @@ public extension NFSBridge {
             case drainState = "drain_state"
             case drainAttempts = "drain_attempts"
             case lastError = "last_error"
-            case replacementState = "replacement_state"
             case updatedAtUnix = "updated_at_unix"
             case ageSec = "age_sec"
             case stalled
@@ -63,7 +45,6 @@ public extension NFSBridge {
             self.drainState = try c.decodeIfPresent(String.self, forKey: .drainState) ?? ""
             self.drainAttempts = try c.decodeIfPresent(Int.self, forKey: .drainAttempts) ?? 0
             self.lastError = try c.decodeIfPresent(String.self, forKey: .lastError)
-            self.replacementState = try c.decodeIfPresent(String.self, forKey: .replacementState)
             self.updatedAtUnix = try c.decodeIfPresent(Int64.self, forKey: .updatedAtUnix) ?? 0
             self.ageSec = try c.decodeIfPresent(Int64.self, forKey: .ageSec) ?? 0
             self.stalled = try c.decodeIfPresent(Bool.self, forKey: .stalled) ?? false
@@ -85,9 +66,6 @@ public extension NFSBridge {
         public var stalledFiles: Int = 0
         public var failedFiles: Int = 0
         public var declinedFiles: Int = 0
-        public var replacementConflicts: Int = 0
-        public var replacementWaiting: Int = 0
-        public var recoveryEnabled: Bool?
         public var oldestPendingAgeSec: Int64 = 0
         public var entries: [SpoolEntryView] = []
         var requiredFieldsPresent = false
@@ -96,7 +74,6 @@ public extension NFSBridge {
         public var hasActivity: Bool {
             pendingFiles > 0 || pendingSymlinks > 0 || inProgress > 0 || stalledFiles > 0
                 || failedFiles > 0 || declinedFiles > 0
-                || replacementConflicts > 0 || replacementWaiting > 0
         }
 
         public var safetyState: SpoolSafetyState {
@@ -117,17 +94,8 @@ public extension NFSBridge {
             }
         }
 
-        public var effectiveRecoveryEnabledForCurrentResponse: Bool? {
-            guard requiredFieldsPresent, let recoveryEnabled else { return nil }
-            switch httpStatusCode {
-            case 200 where enabled && (error?.isEmpty ?? true): return recoveryEnabled
-            case 503 where !enabled && !recoveryEnabled: return false
-            default: return nil
-            }
-        }
-
         public var needsAttention: Bool {
-            stalledFiles > 0 || failedFiles > 0 || declinedFiles > 0 || replacementConflicts > 0
+            stalledFiles > 0 || failedFiles > 0 || declinedFiles > 0
         }
 
         enum CodingKeys: String, CodingKey {
@@ -142,9 +110,6 @@ public extension NFSBridge {
             case stalledFiles = "stalled_files"
             case failedFiles = "failed_files"
             case declinedFiles = "declined_files"
-            case replacementConflicts = "replacement_conflicts"
-            case replacementWaiting = "replacement_waiting"
-            case recoveryEnabled = "recovery_enabled"
             case oldestPendingAgeSec = "oldest_pending_age_sec"
             case entries
         }
@@ -171,9 +136,6 @@ public extension NFSBridge {
             self.stalledFiles = try c.decodeIfPresent(Int.self, forKey: .stalledFiles) ?? 0
             self.failedFiles = try c.decodeIfPresent(Int.self, forKey: .failedFiles) ?? 0
             self.declinedFiles = try c.decodeIfPresent(Int.self, forKey: .declinedFiles) ?? 0
-            self.replacementConflicts = try c.decodeIfPresent(Int.self, forKey: .replacementConflicts) ?? 0
-            self.replacementWaiting = try c.decodeIfPresent(Int.self, forKey: .replacementWaiting) ?? 0
-            self.recoveryEnabled = try c.decodeIfPresent(Bool.self, forKey: .recoveryEnabled)
             self.oldestPendingAgeSec = try c.decodeIfPresent(Int64.self, forKey: .oldestPendingAgeSec) ?? 0
             self.entries = try c.decodeIfPresent([SpoolEntryView].self, forKey: .entries) ?? []
         }

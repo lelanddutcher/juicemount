@@ -113,11 +113,7 @@ func (s *Store) addObservationAliases(tx *sql.Tx, out *replacementObservation) e
 }
 
 func (s *Store) scanProtectedObservation(tx *sql.Tx) (replacementObservation, error) {
-	paths, err := scanProtectedReplacementPaths(tx)
-	out := replacementObservation{paths: paths, inodes: make(map[uint64]struct{})}
-	if err != nil {
-		return out, err
-	}
+	out := replacementObservation{paths: make(map[string]struct{}), inodes: make(map[uint64]struct{})}
 	if err := s.addCompletionObservation(tx, &out); err != nil {
 		return out, err
 	}

@@ -125,16 +125,6 @@ public final class ServerController {
     /// The saved toggle is not evidence that the active write path changed.
     /// Prefer the live /spool response; absent proof stays explicitly unknown.
     public private(set) var effectiveSpoolEnabled: Bool?
-    public private(set) var effectiveRecoveryEnabled: Bool?
-    public var recoveryConfigurationStatus: String? {
-        guard isRunningLike else { return nil }
-        guard let effectiveRecoveryEnabled else {
-            return "Current saved-file recovery state is unknown; saved changes may be pending until Stop everything, then Start."
-        }
-        let saved = preferences.spoolEnabled && preferences.replacementRecovery
-        guard effectiveRecoveryEnabled != saved else { return nil }
-        return "Saved recovery: \(saved ? "on" : "off"). Current volume: \(effectiveRecoveryEnabled ? "on" : "off"). Change pending until Stop everything, then Start."
-    }
     public var writeSpoolConfigurationStatus: String? {
         guard let effectiveSpoolEnabled else {
             return isRunningLike ? "Current volume write spool state is unknown; the saved switch change may still be pending." : nil
@@ -264,7 +254,6 @@ public final class ServerController {
         let generation = lifecycleGeneration
         state = .starting
         effectiveSpoolEnabled = nil
-        effectiveRecoveryEnabled = nil
         userStopRequested = false
         // Cache size the daemon will be minted with IF this start spawns a
         // fresh JuiceFS daemon (see appliedSsdCacheGB). Captured on MainActor
@@ -358,7 +347,6 @@ public final class ServerController {
         lifecycleOperationInFlight = true
         userStopRequested = true
         effectiveSpoolEnabled = nil
-        effectiveRecoveryEnabled = nil
         pollTask?.cancel()
         pollTask = nil
         workQueue.async { [weak self] in
@@ -384,7 +372,6 @@ public final class ServerController {
                 self?.appliedSsdCacheGB = nil
                 self?.appliedServerConfig = nil
                 self?.effectiveSpoolEnabled = nil
-                self?.effectiveRecoveryEnabled = nil
                 completion?()
             }
         }
@@ -401,7 +388,6 @@ public final class ServerController {
         lifecycleOperationInFlight = true
         userStopRequested = true
         effectiveSpoolEnabled = nil
-        effectiveRecoveryEnabled = nil
         pollTask?.cancel()
         pollTask = nil
         workQueue.async { [weak self] in
@@ -420,7 +406,6 @@ public final class ServerController {
                 self?.awaitingFirstHealth = false
                 self?.syncInFlight = false
                 self?.effectiveSpoolEnabled = nil
-                self?.effectiveRecoveryEnabled = nil
                 completion?()
             }
         }
@@ -693,8 +678,6 @@ public final class ServerController {
                 let liveSpool = sp?.effectiveEnabledForCurrentResponse
                 self.effectiveSpoolEnabled = (self.isRunningLike || self.awaitingFirstHealth) && !self.userStopRequested
                     ? liveSpool : nil
-                self.effectiveRecoveryEnabled = (self.isRunningLike || self.awaitingFirstHealth) && !self.userStopRequested
-                    ? sp?.effectiveRecoveryEnabledForCurrentResponse : nil
 
                 // NFS-mounted (LB-2). Only the monitor's explicit
                 // "not mounted" verdict flips this off — "stale"/"

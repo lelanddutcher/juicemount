@@ -35,12 +35,12 @@ func runCLIStartup(prepareSpool, prepareFUSE func() error, syncMirror func(), st
 	return serve.RunStartup(prepareSpool, prepareFUSE, syncMirror, startListener, startWorkers, onFailure)
 }
 
-func validateCLIReplacementRecovery(enabled, spoolConfigured bool) error {
-	return serve.ValidateReplacementRecovery(enabled, spoolConfigured)
+func validateCLIProjectLeases(enabled, spoolConfigured bool) error {
+	return serve.ValidateProjectLeases(enabled, spoolConfigured)
 }
 
-func newCLIReplacementLeases(enabled bool, redisURL string, spool *jmnfs.SpoolStore, drainer *jmnfs.Drainer) (*jmnfs.ProjectLeaseClient, error) {
-	return serve.NewReplacementLeases(enabled, redisURL, spool, drainer)
+func newCLIProjectLeases(enabled bool, redisURL string, spool *jmnfs.SpoolStore, drainer *jmnfs.Drainer) (*jmnfs.ProjectLeaseClient, error) {
+	return serve.NewProjectLeases(enabled, redisURL, spool, drainer)
 }
 
 func newHealthConfig(redisURL, minioURL, fusePath, mountPoint string, serverOnly bool) health.Config {

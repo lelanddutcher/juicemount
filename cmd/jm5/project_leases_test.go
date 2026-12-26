@@ -10,26 +10,26 @@ import (
 	"github.com/lelanddutcher/juicemount/nfs"
 )
 
-func TestCLIReplacementRecoveryRequiresSpool(t *testing.T) {
+func TestCLIProjectLeasesRequireSpool(t *testing.T) {
 	for _, tc := range []struct {
-		name                   string
-		recovery, spoolEnabled bool
-		wantError              bool
+		name                 string
+		leases, spoolEnabled bool
+		wantError            bool
 	}{
 		{"default-off", false, false, false},
 		{"ordinary-spool", false, true, false},
-		{"recovery-without-spool", true, false, true},
-		{"recovery-with-spool", true, true, false},
+		{"leases-without-spool", true, false, true},
+		{"leases-with-spool", true, true, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if err := validateCLIReplacementRecovery(tc.recovery, tc.spoolEnabled); (err != nil) != tc.wantError {
+			if err := validateCLIProjectLeases(tc.leases, tc.spoolEnabled); (err != nil) != tc.wantError {
 				t.Fatalf("validation error=%v, want error=%t", err, tc.wantError)
 			}
 		})
 	}
 }
 
-func TestCLIReplacementLeaseAttachmentAndRetainedCleanup(t *testing.T) {
+func TestCLIProjectLeaseAttachmentAndRetainedCleanup(t *testing.T) {
 	store, err := metadata.Open(filepath.Join(t.TempDir(), "metadata.db"))
 	if err != nil {
 		t.Fatal(err)
@@ -43,13 +43,13 @@ func TestCLIReplacementLeaseAttachmentAndRetainedCleanup(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer spool.Stop()
-	drainer, err := nfs.NewDrainer(spool, nfs.DrainerConfig{FuseRoot: t.TempDir(), ReplacementRecovery: true})
+	drainer, err := nfs.NewDrainer(spool, nfs.DrainerConfig{FuseRoot: t.TempDir()})
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer drainer.Stop(5 * time.Second)
-	if leases, err := newCLIReplacementLeases(false, "", spool, drainer); err != nil || leases != nil || drainer.ProjectLeases() != nil {
-		t.Fatalf("disabled recovery created a lease client: %v %v", leases, err)
+	if leases, err := newCLIProjectLeases(false, "", spool, drainer); err != nil || leases != nil || drainer.ProjectLeases() != nil {
+		t.Fatalf("disabled leases created a lease client: %v %v", leases, err)
 	}
 	for _, tc := range []struct {
 		name    string
@@ -59,12 +59,12 @@ func TestCLIReplacementLeaseAttachmentAndRetainedCleanup(t *testing.T) {
 		{"nil-spool", nil, drainer},
 		{"nil-drainer", spool, nil},
 	} {
-		if leases, err := newCLIReplacementLeases(true, "redis://127.0.0.1:1/3", tc.spool, tc.drainer); err == nil || leases != nil {
+		if leases, err := newCLIProjectLeases(true, "redis://127.0.0.1:1/3", tc.spool, tc.drainer); err == nil || leases != nil {
 			t.Fatalf("%s admitted: %v %v", tc.name, leases, err)
 		}
 	}
 	// Constructing and attaching does not dial the deliberately absent endpoint.
-	leases, err := newCLIReplacementLeases(true, "redis://127.0.0.1:1/3", spool, drainer)
+	leases, err := newCLIProjectLeases(true, "redis://127.0.0.1:1/3", spool, drainer)
 	if err != nil || leases == nil || drainer.ProjectLeases() != leases {
 		t.Fatalf("lease client was not attached before Start: %v %v", leases, err)
 	}

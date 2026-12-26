@@ -52,17 +52,17 @@ type Config struct {
 	MinIOURL        string // object-store liveness URL for HealthMonitor
 
 	// Policies.
-	SpoolEnabled        bool
-	SpoolDir            string // "" = platform default
-	SpoolMaxBytes       int64  // 0 = auto-size to free disk
-	ReplacementRecovery bool   // requires SpoolEnabled
-	NoFUSE              bool   // serve an externally owned FUSE mount at FUSEPath
-	ExternalBundled     bool   // with NoFUSE: external mount runs bundled juicefs
-	EngineShadow        bool   // run idle read-only engine helper beside FUSE
-	EngineLevel         string // engine-direct switch (JM_ENGINE): ""/"fuse", "shadow", "reads", "control", "meta", "writes", "direct" (no FUSE mount; FUSEPath unused)
-	SkipNFSMount        bool   // server-only: skip client NFS mount & health probe
-	AutoMountNFS        bool   // mount via Hooks.MountNFS on Start
-	DisableNetWatcher   bool   // skip active-interface polling
+	SpoolEnabled      bool
+	SpoolDir          string // "" = platform default
+	SpoolMaxBytes     int64  // 0 = auto-size to free disk
+	ProjectLeases     bool   // one Mac at a time per project; requires SpoolEnabled
+	NoFUSE            bool   // serve an externally owned FUSE mount at FUSEPath
+	ExternalBundled   bool   // with NoFUSE: external mount runs bundled juicefs
+	EngineShadow      bool   // run idle read-only engine helper beside FUSE
+	EngineLevel       string // engine-direct switch (JM_ENGINE): ""/"fuse", "shadow", "reads", "control", "meta", "writes", "direct" (no FUSE mount; FUSEPath unused)
+	SkipNFSMount      bool   // server-only: skip client NFS mount & health probe
+	AutoMountNFS      bool   // mount via Hooks.MountNFS on Start
+	DisableNetWatcher bool   // skip active-interface polling
 
 	// Timeouts & intervals.
 	BootSyncTimeout time.Duration // 0 = DefaultBootSyncTimeout
@@ -80,10 +80,10 @@ type Hooks struct {
 	BeforeBackendStop    func()
 }
 
-// ValidateReplacementRecovery refuses replacement recovery without an active spool.
-func ValidateReplacementRecovery(enabled, spoolConfigured bool) error {
+// ValidateProjectLeases refuses project leases without an active spool.
+func ValidateProjectLeases(enabled, spoolConfigured bool) error {
 	if enabled && !spoolConfigured {
-		return errors.New("replacement recovery requires JM_SPOOL_ENABLE=1")
+		return errors.New("project leases require JM_SPOOL_ENABLE=1")
 	}
 	return nil
 }
@@ -154,7 +154,7 @@ func (c *Config) Normalize() error {
 	if c.FUSEPath == "" && level != enginehost.LevelDirect {
 		return errors.New("serve: FUSEPath is required")
 	}
-	if err := ValidateReplacementRecovery(c.ReplacementRecovery, c.SpoolEnabled); err != nil {
+	if err := ValidateProjectLeases(c.ProjectLeases, c.SpoolEnabled); err != nil {
 		return err
 	}
 	if c.SpoolEnabled && c.SpoolDir == "" {

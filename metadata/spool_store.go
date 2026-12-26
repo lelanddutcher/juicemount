@@ -84,68 +84,6 @@ func NewSpoolStore(db *sql.DB) *SpoolStore {
 	return &SpoolStore{db: db}
 }
 
-// CheckReplacementUnder refuses generic namespace mutations that would cancel
-// or move a locally accepted replacement carrier. The caller must check this
-// before any physical destination cancellation; the mutation methods below
-// repeat the check while holding writeMu for their own SQL changes.
-func (s *SpoolStore) CheckReplacementUnder(paths ...string) error {
-	s.writeMu.Lock()
-	defer s.writeMu.Unlock()
-	return s.checkReplacementLocked(0, paths...)
-}
-
-// checkReplacementLocked is shared by the path and row-ID guards. A non-NULL
-// witness is fenced even if malformed: generic paths may not discard evidence
-// whose canonicality they have not proved. Caller holds writeMu.
-func (s *SpoolStore) checkReplacementLocked(id int64, paths ...string) error {
-	if id > 0 {
-		var blocked bool
-		if err := s.db.QueryRow(`SELECT EXISTS(SELECT 1 FROM spool_entries
- WHERE id=? AND retired_by=0 AND replacement_witness IS NOT NULL)`, id).Scan(&blocked); err != nil {
-			return err
-		}
-		if blocked {
-			return fmt.Errorf("accepted replacement row %d: %w", id, ErrMirrorConflict)
-		}
-	}
-	for _, name := range paths {
-		var rows *sql.Rows
-		var err error
-		if name == "" || name == "." {
-			rows, err = s.db.Query(`SELECT id FROM spool_entries WHERE retired_by=0 AND replacement_witness IS NOT NULL`)
-		} else {
-			prefix := name + "/"
-			rows, err = s.db.Query(`SELECT id FROM spool_entries WHERE retired_by=0 AND replacement_witness IS NOT NULL AND (nfs_path=? OR substr(nfs_path,1,?)=?)`, name, utf8.RuneCountInString(prefix), prefix)
-		}
-		if err != nil {
-			return err
-		}
-		var ids []int64
-		for rows.Next() {
-			var candidate int64
-			if err := rows.Scan(&candidate); err != nil {
-				_ = rows.Close()
-				return err
-			}
-			ids = append(ids, candidate)
-		}
-		if err := rows.Err(); err != nil {
-			_ = rows.Close()
-			return err
-		}
-		if err := rows.Close(); err != nil {
-			return err
-		}
-		for _, candidate := range ids {
-			p, _, _, err := readReplacementPublication(s.db, candidate)
-			if err != nil || p == nil || p.Phase != ReplacementPublicationCleaned {
-				return fmt.Errorf("accepted replacement under %q: %w", name, ErrMirrorConflict)
-			}
-		}
-	}
-	return nil
-}
-
 // deleteActiveByPathSelectHook, when non-nil, is called by DeleteActiveByPath
 // after its SELECT has collected rows to delete but BEFORE its DELETE runs —
 // the precise "decision made, not yet executed" point the QA-37 cancel↔drain
@@ -247,9 +185,6 @@ func (s *SpoolStore) MarkReady(id int64, size int64, sha []byte) error {
 	now := time.Now().Unix()
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
-	if err := s.checkReplacementLocked(id); err != nil {
-		return err
-	}
 	if err := rejectCompletionHold(s.db, id); err != nil {
 		return err
 	}
@@ -286,9 +221,6 @@ func (s *SpoolStore) ReopenReady(id int64) (bool, error) {
 	now := time.Now().Unix()
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
-	if err := s.checkReplacementLocked(id); err != nil {
-		return false, err
-	}
 	if err := rejectCompletionHold(s.db, id); err != nil {
 		return false, err
 	}
@@ -338,9 +270,6 @@ func (s *SpoolStore) markDraining(id int64, noProjectLease bool) (bool, error) {
 	now := time.Now().Unix()
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
-	if err := s.checkReplacementLocked(id); err != nil {
-		return false, err
-	}
 	if err := rejectCompletionHold(s.db, id); err != nil {
 		return false, err
 	}
@@ -398,9 +327,6 @@ func (s *SpoolStore) SetPunchedEnd(id int64, end int64) error {
 	now := time.Now().Unix()
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
-	if err := s.checkReplacementLocked(id); err != nil {
-		return err
-	}
 	if err := rejectCompletionHold(s.db, id); err != nil {
 		return err
 	}
@@ -450,9 +376,6 @@ func (s *SpoolStore) MarkDone(id int64) (bool, error) {
 	now := time.Now().Unix()
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
-	if err := s.checkReplacementLocked(id); err != nil {
-		return false, err
-	}
 	if err := rejectCompletionHold(s.db, id); err != nil {
 		return false, err
 	}
@@ -510,9 +433,6 @@ func (s *SpoolStore) batchMarkDoneTx(tx *sql.Tx, items []DrainCommitItem) ([]Dra
 func (s *SpoolStore) DeleteActiveByPath(nfsPath string) ([]*SpoolRow, error) {
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
-	if err := s.checkReplacementLocked(0, nfsPath); err != nil {
-		return nil, err
-	}
 	if err := s.refuseLatestFailedUnder(nfsPath, true); err != nil {
 		return nil, err
 	}
@@ -633,9 +553,6 @@ func (s *SpoolStore) migrateActive(oldPath, newPath string, only int64, resolve 
 
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
-	if err := s.checkReplacementLocked(0, oldPath, newPath); err != nil {
-		return nil, err
-	}
 	if err := s.refuseLatestFailedUnder(oldPath, true); err != nil {
 		return nil, err
 	}
@@ -917,9 +834,6 @@ func (s *SpoolStore) MarkFailed(id int64, errMsg string) (bool, error) {
 	now := time.Now().Unix()
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
-	if err := s.checkReplacementLocked(id); err != nil {
-		return false, err
-	}
 	if err := rejectCompletionHold(s.db, id); err != nil {
 		return false, err
 	}
@@ -941,9 +855,6 @@ func (s *SpoolStore) MarkFailed(id int64, errMsg string) (bool, error) {
 func (s *SpoolStore) FailClaimedDrain(id int64, path, file, reason string, integrityFailure bool, moveLocal func() error) (bool, error) {
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
-	if err := s.checkReplacementLocked(id); err != nil {
-		return false, err
-	}
 	if err := rejectCompletionHold(s.db, id); err != nil {
 		return false, err
 	}
@@ -972,9 +883,6 @@ func (s *SpoolStore) FailClaimedDrain(id int64, path, file, reason string, integ
 func (s *SpoolStore) HoldUnqualified(id int64, path, file, reason string) (bool, error) {
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
-	if err := s.checkReplacementLocked(id); err != nil {
-		return false, err
-	}
 	if err := rejectCompletionHold(s.db, id); err != nil {
 		return false, err
 	}
@@ -993,9 +901,6 @@ func (s *SpoolStore) HoldUnqualified(id int64, path, file, reason string) (bool,
 func (s *SpoolStore) RequeueAfter(id int64, reason string, pauseSince, retryAfter time.Time) error {
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
-	if err := s.checkReplacementLocked(id); err != nil {
-		return err
-	}
 	if err := rejectCompletionHold(s.db, id); err != nil {
 		return err
 	}
@@ -1068,9 +973,6 @@ func (s *SpoolStore) IncrementAttempts(id int64, errMsg string) error {
 	now := time.Now().Unix()
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
-	if err := s.checkReplacementLocked(id); err != nil {
-		return err
-	}
 	if err := rejectCompletionHold(s.db, id); err != nil {
 		return err
 	}
@@ -1091,9 +993,6 @@ func (s *SpoolStore) ResetToReady(id int64) error {
 	now := time.Now().Unix()
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
-	if err := s.checkReplacementLocked(id); err != nil {
-		return err
-	}
 	if err := rejectCompletionHold(s.db, id); err != nil {
 		return err
 	}
@@ -1154,9 +1053,6 @@ func (s *SpoolStore) ResetForRetry(id int64) (bool, error) {
 	now := time.Now().Unix()
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
-	if err := s.checkReplacementLocked(id); err != nil {
-		return false, err
-	}
 	if err := rejectCompletionHold(s.db, id); err != nil {
 		return false, err
 	}
@@ -1179,9 +1075,6 @@ func (s *SpoolStore) ResetForRetry(id int64) (bool, error) {
 func (s *SpoolStore) ResumeFailedPaused(id int64) (bool, error) {
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
-	if err := s.checkReplacementLocked(id); err != nil {
-		return false, err
-	}
 	if err := rejectCompletionHold(s.db, id); err != nil {
 		return false, err
 	}
@@ -1535,9 +1428,6 @@ func (s *SpoolStore) PendingStats() (pendingFiles int, pendingBytes int64, err e
 func (s *SpoolStore) Delete(id int64) error {
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
-	if err := s.checkReplacementLocked(id); err != nil {
-		return err
-	}
 	if err := rejectCompletionHold(s.db, id); err != nil {
 		return err
 	}
@@ -1553,9 +1443,6 @@ func (s *SpoolStore) Delete(id int64) error {
 func (s *SpoolStore) DeleteFailed(r *SpoolRow) (bool, error) {
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
-	if err := s.checkReplacementLocked(r.ID); err != nil {
-		return false, err
-	}
 	if err := rejectCompletionHold(s.db, r.ID); err != nil {
 		return false, err
 	}

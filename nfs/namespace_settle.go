@@ -82,8 +82,7 @@ const (
 )
 
 // errHeldByJournal refuses to settle a name whose durable journal (a prepared
-// create, an in-place write, an accepted replacement) is not finished. That
-// journal has its own recovery.
+// create, an in-place write) is not finished. That journal has its own recovery.
 var errHeldByJournal = errors.New("an unfinished change is recorded for this name")
 
 // tryLaterLocked reports whether a caller of a failed operation's name should
@@ -314,11 +313,6 @@ func (h *JuiceMountHandler) journalHolds(name string) error {
 		return err
 	} else if held {
 		return fmt.Errorf("%q: %w", name, errHeldByJournal)
-	}
-	if spool := h.spool.Load(); spool != nil {
-		if err := spool.Meta().CheckReplacementUnder(name); err != nil {
-			return fmt.Errorf("%q: %w: %w", name, errHeldByJournal, err)
-		}
 	}
 	return nil
 }

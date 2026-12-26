@@ -328,7 +328,9 @@ type ServerConfig struct {
 	// it's in the startup snapshot. SpoolSizeGB < 1 means "use default".
 	SpoolEnable bool `json:"spool_enable"`
 	SpoolSizeGB int  `json:"spool_size_gb"`
-	// Explicit opt-in for accepted replacement recovery; absent config stays off.
+	// Not used any more: versions 0.5.0 to 0.5.2 had a switch for a second way of
+	// offline saves. The start records of those versions have the key, and are read
+	// strictly and compared by checksum, so it stays, and the app sends it as before.
 	ReplacementRecovery bool `json:"replacement_recovery,omitempty"`
 	// The app config always supplies a value; absent or null old-app JSON
 	// decodes false. Keep this comparable for retained-FUSE config equality.
@@ -383,13 +385,6 @@ type ServerConfig struct {
 // later spool construction use the same effective setting.
 func (c ServerConfig) spoolConfigured(legacyEnv bool) bool {
 	return c.SpoolEnable || legacyEnv
-}
-
-func (c ServerConfig) validateReplacementRecoveryConfig(spoolConfigured bool) error {
-	if c.ReplacementRecovery && !spoolConfigured {
-		return errors.New("replacement recovery requires an enabled spool")
-	}
-	return nil
 }
 
 // reconcileInterval resolves the config's reconcile cadence; 0 means
@@ -1168,9 +1163,6 @@ func nfsServerStartSerialized(configJSON *C.char, recovery *servingDesiredRecord
 		return C.CString(fmt.Sprintf("error: parse config: %v", err))
 	}
 	spoolConfigured := cfg.spoolConfigured(os.Getenv("JM_SPOOL_ENABLE") == "1")
-	if err := cfg.validateReplacementRecoveryConfig(spoolConfigured); err != nil {
-		return C.CString("error: " + err.Error())
-	}
 	cfg = canonicalServerConfig(cfg)
 	if err := validateIsolatedServerConfig(cfg); err != nil {
 		return C.CString("error: " + err.Error())
@@ -2559,8 +2551,7 @@ func nfsServerStartSerialized(configJSON *C.char, recovery *servingDesiredRecord
 				spoolStartErr = fmt.Errorf("open spool store %q: %w", spoolDir, err)
 			} else {
 				drainerCfg := jmnfs.DrainerConfig{
-					FuseRoot:            startupDrainerFuseRoot(cfg.FUSEPath),
-					ReplacementRecovery: cfg.ReplacementRecovery,
+					FuseRoot: startupDrainerFuseRoot(cfg.FUSEPath),
 				}
 				if directLevel {
 					drainerCfg.Engine = srv.Handler().Engine() // no mount: publish over the helper socket

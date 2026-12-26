@@ -220,14 +220,6 @@ func SameCachePath(a, b CachePathObservation) bool {
 		slices.EqualFunc(a.Chain, b.Chain, sameCachePathNode)
 }
 
-func durableCachePathNode(q versionQuerier, name string) (CachePathNode, error) {
-	cq, ok := q.(cachePathContextQuerier)
-	if !ok {
-		return CachePathNode{}, ErrCachePathIneligible
-	}
-	return durableCachePathNodeContext(context.Background(), cq, name)
-}
-
 func durableCachePathNodeContext(ctx context.Context, q cachePathContextQuerier, name string) (CachePathNode, error) {
 	var n CachePathNode
 	var inode, size, seconds, nanos, mode, revision int64

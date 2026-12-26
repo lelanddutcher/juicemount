@@ -88,14 +88,6 @@ type SpoolStore struct {
 	// dbID: see databaseID.
 	dbIDOnce sync.Once
 	dbID     uint64
-	// Per-store accounting only: a historical cleaned receipt never creates a
-	// refund. Boot reconstructs this alongside used, before serving.
-	replacementCleanupCharges sync.Map // row ID -> replacementCleanupCharge
-	settledDates              sync.Map // spool row id -> settledDate, until the clean-up ends
-	// Test-only interruption seam, assigned before use.
-	replacementCleanupFault func(string) error
-	// Test-only boundary after a canonical replacement phase completes.
-	replacementResumePhase func(string) error
 	// A terminal or unverified latest local save must not fall through to an
 	// older backend version. Read/namespace paths consult this RAM-only map;
 	// RecoverOnBoot rebuilds it from durable failed rows before serving.
@@ -702,11 +694,6 @@ func (s *SpoolStore) OpenWrite(nfsPath string) (*SpoolEntry, error) {
 
 		if existing, ok := s.index.Lookup(nfsPath); ok {
 			existing.mu.Lock()
-			if existing.replacement != nil {
-				existing.mu.Unlock()
-				shard.Unlock()
-				return nil, fmt.Errorf("accepted replacement requires a fresh temp save: %w", metadata.ErrMirrorConflict)
-			}
 			if s.hasPendingBoundContinuation(existing.id) {
 				existing.mu.Unlock()
 				shard.Unlock()
@@ -1532,10 +1519,8 @@ func (s *SpoolStore) RecoverOnBoot(ctx context.Context) (RecoveryReport, error) 
 	if err := s.finishTakeouts(); err != nil {
 		return report, fmt.Errorf("recover: %w", err)
 	}
-	if !keepAcceptedImages {
-		if err := s.meta.EndAcceptedSaves(s.removeUploaded); err != nil {
-			return report, fmt.Errorf("recover: %w", err)
-		}
+	if err := s.meta.EndAcceptedSaves(s.removeUploaded); err != nil {
+		return report, fmt.Errorf("recover: %w", err)
 	}
 	if err := s.setAsidePrivateBirths(); err != nil {
 		return report, fmt.Errorf("recover: %w", err)
@@ -1592,15 +1577,6 @@ func (s *SpoolStore) RecoverOnBoot(ctx context.Context) (RecoveryReport, error) 
 	}
 	proven := make(map[int64]bool)          // rows whose checksum this run compared
 	reopened := make(map[int64]*SpoolEntry) // saves that were open, and are again
-	for _, r := range rows {
-		compared, err := s.checkReplacementRecovery(ctx, r)
-		proven[r.ID] = compared
-		if err != nil {
-			if err := setAside(r, savedReplacementDamaged, err); err != nil {
-				return report, fmt.Errorf("recover: %w", err)
-			}
-		}
-	}
 
 	// Only the highest row ID owns a pathname after restart. Include terminal
 	// rows: a newer failed/done successor must never resurrect an older source.
@@ -1681,7 +1657,6 @@ func (s *SpoolStore) RecoverOnBoot(ctx context.Context) (RecoveryReport, error) 
 	// A failed preparation may have created a file before its intent, and
 	// orphan refusal must preserve the in-memory reservation too.
 	s.used.Store(0)
-	s.replacementCleanupCharges.Clear()
 
 	// Reconcile per-row.
 	for _, r := range rows {
@@ -1702,32 +1677,6 @@ func (s *SpoolStore) RecoverOnBoot(ctx context.Context) (RecoveryReport, error) 
 				return setAside(r, reason, err)
 			}
 			return nil
-		}
-		if witness, err := s.meta.ReplacementWitness(r); err != nil {
-			if err := setAside(r, savedReplacementDamaged, err); err != nil {
-				return report, fmt.Errorf("recover: %w", err)
-			}
-			continue
-		} else if witness != nil && r.DrainState == metadata.DrainDone {
-			journal, err := s.meta.ReplacementPublication(r)
-			phase := ""
-			if err == nil && journal != nil {
-				phase = journal.Phase
-			}
-			switch phase {
-			case metadata.ReplacementPublicationSettled:
-				// checkReplacementRecovery verified exact private custody before
-				// reset, and the cleanup compares the checksum again. Retain capacity; normal cache reads own serving.
-				s.used.Add(r.Size)
-				s.replacementCleanupCharges.Store(r.ID, replacementCleanupCharge{size: r.Size})
-			case metadata.ReplacementPublicationCleaned:
-				// Historical receipt: preserve any unexpected file at this name.
-			default:
-				if err := setAside(r, savedReplacementDamaged, errors.Join(err, metadata.ErrMirrorConflict)); err != nil {
-					return report, fmt.Errorf("recover: %w", err)
-				}
-			}
-			continue // never run generic DONE pathname cleanup
 		}
 		if r.ID != latest[r.NFSPath] && r.DrainState != metadata.DrainDone {
 			// A successor owns this name. Keep the older bytes as operator
@@ -2184,8 +2133,7 @@ func (s *SpoolStore) privateSpoolLeaf(file string) (string, bool) {
 // pruneStaleDerivative retires a regenerable derivative row that failed boot
 // qualification so it cannot brick startup. It reports false, without touching
 // anything, for every non-derivative path, a non-canonical spool file name, a
-// row with a replacement witness, a non-regular leaf, or a symlinked private
-// directory: those keep the fail-closed behavior. The private file is unlinked
+// non-regular leaf, or a symlinked private directory: those keep the fail-closed behavior. The private file is unlinked
 // through pinned directory descriptors before the row is deleted, so a failed
 // unlink leaves the row intact; a crash in between is finished by the
 // missing-file path of the next boot. accounted says whether recovery already
@@ -2197,9 +2145,6 @@ func (s *SpoolStore) pruneStaleDerivative(r *metadata.SpoolRow, report *Recovery
 	}
 	base, ok := s.privateSpoolLeaf(r.SpoolFile)
 	if !ok {
-		return false
-	}
-	if w, err := s.meta.ReplacementWitness(r); err != nil || w != nil {
 		return false
 	}
 	rootFD, err := unix.Open(s.root, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
@@ -2418,9 +2363,6 @@ func (s *SpoolStore) cancelForDelete(nfsPath string) (bool, error) {
 	defer shard.Unlock()
 	if s.hasPendingBoundContinuationPath(nfsPath) {
 		return false, &metadata.PendingSpoolContinuation{Cause: metadata.ErrSpoolContinuationConflict}
-	}
-	if err := s.meta.CheckReplacementUnder(nfsPath); err != nil {
-		return false, err
 	}
 	rows, err := s.meta.DeleteActiveByPath(nfsPath)
 	if err != nil {
@@ -3248,8 +3190,8 @@ type SpoolEntry struct {
 	lastWrite moment
 
 	// date is the save's date, the one its local copy has (save_date.go). nil:
-	// not read yet. wanted is one that the local copy cannot take.
-	date, wanted atomic.Pointer[time.Time]
+	// not read yet.
+	date atomic.Pointer[time.Time]
 
 	// awaited: refused WRITEs that can still be sent again. The file is not
 	// finished while there are any (refused_write.go).
@@ -3261,11 +3203,10 @@ type SpoolEntry struct {
 	// Atomic — read/written from the read path without holding mu.
 	lastJukeboxLogNs atomic.Int64
 
-	mu          sync.RWMutex
-	replacement *metadata.SpoolReplacementWitness // immutable accepted local image; guarded by mu
-	file        *os.File                          // nil after Close
-	writtenEnd  int64
-	shownEnd    atomic.Int64 // the same for those who do not hold mu (WrittenEnd)
+	mu         sync.RWMutex
+	file       *os.File // nil after Close
+	writtenEnd int64
+	shownEnd   atomic.Int64 // the same for those who do not hold mu (WrittenEnd)
 	// contiguousEnd is the end of the contiguously-written prefix from offset
 	// 0 — i.e. the largest N such that bytes [0,N) all actually contain written
 	// data. Distinct from writtenEnd, which is the high-water/allocated size:
@@ -4185,23 +4126,7 @@ func (e *SpoolEntry) Truncate(size int64) (retErr error) {
 func (e *SpoolEntry) OpenForRead() (*os.File, error) {
 	e.mu.RLock()
 	path := e.spoolFile
-	witness := e.replacement
 	e.mu.RUnlock()
-	if witness != nil {
-		image, err := e.store.openReplacementImage(path, nil)
-		if err != nil {
-			return nil, err
-		}
-		defer image.Close()
-		if image.identity != witness.SourceIdentity {
-			return nil, metadata.ErrMirrorConflict
-		}
-		if err := image.VerifyImage(witness.Image); err != nil {
-			return nil, err
-		}
-		image.ownedFile = false
-		return image.file, nil
-	}
 	f, err := os.Open(path)
 	if err != nil {
 		return nil, fmt.Errorf("spool: open read: %w", err)
@@ -4524,10 +4449,6 @@ var testEndHashed func(*SpoolEntry) // tests only: the checksum is made, the row
 // re-inserted at the same path after A was closed.
 func (e *SpoolEntry) CloseAndDelete(reason string) error {
 	e.mu.Lock()
-	if e.replacement != nil {
-		e.mu.Unlock()
-		return metadata.ErrMirrorConflict
-	}
 	if e.store.hasPendingBoundContinuation(e.id) || e.store.hasPendingBoundContinuationPath(e.nfsPath) {
 		e.mu.Unlock()
 		return &metadata.PendingSpoolContinuation{Cause: metadata.ErrSpoolContinuationConflict}

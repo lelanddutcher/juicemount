@@ -71,7 +71,7 @@ func TestCompletionObservationsPreserveCustody(t *testing.T) {
 			} {
 				rc.applyEvent(evt)
 			}
-			if len(callbacks) != 0 || !sameReplacementEntry(s.LookupByPath(item.NFSPath), before) || !sameReplacementEntry(s.LookupByPath("folder"), parent) {
+			if len(callbacks) != 0 || !sameEntry(s.LookupByPath(item.NFSPath), before) || !sameEntry(s.LookupByPath("folder"), parent) {
 				t.Fatalf("subscription changed held image/callbacks=%v", callbacks)
 			}
 			stale := MakeEntry(item.NFSPath, false, 2, time.Unix(1900000000, 0), 999)
@@ -90,7 +90,7 @@ func TestCompletionObservationsPreserveCustody(t *testing.T) {
 				if err != nil {
 					t.Fatalf("%s: %v", ingress, err)
 				}
-				if !sameReplacementEntry(s.LookupByPath(item.NFSPath), before) || s.LookupByPath("alias.mov") != nil {
+				if !sameEntry(s.LookupByPath(item.NFSPath), before) || s.LookupByPath("alias.mov") != nil {
 					t.Fatalf("%s changed held image/alias", ingress)
 				}
 				if got := s.LookupByPath(sibling.Path); got == nil || got.Size != 7 {
@@ -111,7 +111,7 @@ func TestCompletionObservationsPreserveCustody(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if !sameReplacementEntry(s.LookupByPath(item.NFSPath), before) {
+			if !sameEntry(s.LookupByPath(item.NFSPath), before) {
 				t.Fatal("SCAN clear changed hold")
 			}
 			if _, err := s.ScanDeletePathsBatch([]string{item.NFSPath}, next); !errors.Is(err, ErrMirrorConflict) {
@@ -345,9 +345,15 @@ func TestCompletionHighBitAliasAfterRAMEviction(t *testing.T) {
 				s.lookupByPathRAM("scan-alias.mov") != nil || s.lookupByPathSQLite("scan-alias.mov") != nil {
 				t.Fatal("evicted high-bit alias crossed ownership guard")
 			}
-			if got := s.lookupByPathSQLite(item.NFSPath); !sameReplacementEntry(got, before) {
+			if got := s.lookupByPathSQLite(item.NFSPath); !sameEntry(got, before) {
 				t.Fatalf("durable held image changed: %+v", got)
 			}
 		})
 	}
+}
+
+func sameEntry(a, b *Entry) bool {
+	return a != nil && b != nil && a.Path == b.Path && a.Name == b.Name && a.ParentPath == b.ParentPath &&
+		a.IsDir == b.IsDir && a.Size == b.Size && a.Mtime.Unix() == b.Mtime.Unix() && a.MtimeNsecKnown == b.MtimeNsecKnown &&
+		(!a.MtimeNsecKnown || a.Mtime.Nanosecond() == b.Mtime.Nanosecond()) && a.Inode == b.Inode && a.Mode == b.Mode && a.LocalOnly == b.LocalOnly && a.Version == b.Version
 }

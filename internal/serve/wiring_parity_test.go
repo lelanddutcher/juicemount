@@ -224,10 +224,10 @@ func TestConfigNormalizeEnforcesFreeSpaceRatio(t *testing.T) {
 	}
 
 	rrCfg := cfg
-	rrCfg.ReplacementRecovery = true
+	rrCfg.ProjectLeases = true
 	rrCfg.SpoolEnabled = false
 	if err := rrCfg.Normalize(); err == nil {
-		t.Fatal("Normalize accepted ReplacementRecovery without SpoolEnabled")
+		t.Fatal("Normalize accepted ProjectLeases without SpoolEnabled")
 	}
 }
 

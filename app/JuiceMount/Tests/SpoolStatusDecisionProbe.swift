@@ -44,23 +44,6 @@ struct SpoolStatusDecisionProbe {
             }
             print("PASS \(name)")
         }
-        let recoveryCases: [(String, String?, Int?, Bool?)] = [
-            ("complete current recovery on", complete.replacingOccurrences(of: "\"entries\":[]", with: "\"recovery_enabled\":true,\"entries\":[]"), 200, true),
-            ("complete current recovery off", complete.replacingOccurrences(of: "\"entries\":[]", with: "\"recovery_enabled\":false,\"entries\":[]"), 200, false),
-            ("old provider omits recovery", complete, 200, nil),
-            ("disabled spool reports off", disabled.replacingOccurrences(of: "\"entries\":[]", with: "\"recovery_enabled\":false,\"entries\":[]"), 503, false),
-            ("failed recovery response", complete.replacingOccurrences(of: "\"entries\":[]", with: "\"recovery_enabled\":true,\"entries\":[]"), 500, nil),
-            ("malformed recovery Boolean", complete.replacingOccurrences(of: "\"entries\":[]", with: "\"recovery_enabled\":1,\"entries\":[]"), 200, nil),
-            ("unreachable recovery", nil, nil, nil),
-        ]
-        for (name, body, code, expected) in recoveryCases {
-            var status = body.flatMap { try? JSONDecoder().decode(NFSBridge.SpoolStatus.self, from: Data($0.utf8)) }
-            status?.httpStatusCode = code
-            guard status?.effectiveRecoveryEnabledForCurrentResponse == expected else {
-                fatalError("\(name): recovery state was not bounded to the current response")
-            }
-            print("PASS \(name)")
-        }
-        print("RESULT declared=17 executed=17 failures=0")
+        print("RESULT declared=10 executed=10 failures=0")
     }
 }

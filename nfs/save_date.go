@@ -32,9 +32,6 @@ import (
 
 // ModTime is the date of the save.
 func (e *SpoolEntry) ModTime() time.Time {
-	if at := e.wanted.Load(); at != nil {
-		return *at
-	}
 	if at := e.date.Load(); at != nil {
 		return *at
 	}
@@ -54,12 +51,8 @@ func (e *SpoolEntry) readDateLocked() {
 	e.keepDateLocked()
 }
 
-// noteDate: the bytes changed at that time, or the copy says so. It ends a date
-// that an application wanted before.
-func (e *SpoolEntry) noteDate(at time.Time) {
-	e.date.Store(&at)
-	e.wanted.Store(nil)
-}
+// noteDate: the bytes changed at that time, or the copy says so.
+func (e *SpoolEntry) noteDate(at time.Time) { e.date.Store(&at) }
 
 // keepDateLocked gives the local copy the date that the client saw, if
 // something other than a write moved it (punching a hole does).
@@ -94,13 +87,6 @@ func (e *SpoolEntry) setDate(t time.Time, writingOnly bool) (done bool, err erro
 	defer e.mu.Unlock()
 	if writingOnly && (e.closed || e.shutdownSealed || e.file == nil) {
 		return false, nil
-	}
-	if e.replacement != nil {
-		// The accepted image is proven by its date too, so the copy keeps it and
-		// the server's file gets the wanted one at the end (settledDate). A stop
-		// of the app before that loses it.
-		e.wanted.Store(&t)
-		return true, nil
 	}
 	if e.file != nil {
 		err = replacementFDSetMtime(int(e.file.Fd()), t.UnixNano())

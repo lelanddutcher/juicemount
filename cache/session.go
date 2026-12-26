@@ -413,19 +413,6 @@ func (s *Session) MatchesRemoteObservation(epoch uint64) bool {
 	return ready && current == epoch
 }
 
-// TryMatchRemoteObservation is a nonblocking check for callers that already
-// hold metadata publication locks. Session callbacks can wait for those locks;
-// waiting for Session.mu here would invert that order. Contention refuses the
-// observation without changing the session or weakening its identity checks.
-func (s *Session) TryMatchRemoteObservation(epoch uint64, binding VolumeBinding, reader *Reader) bool {
-	if s == nil || !s.mu.TryLock() {
-		return false
-	}
-	defer s.mu.Unlock()
-	return !s.closed && s.online && s.qualified && !s.identityRefused && s.transportResets == 0 &&
-		s.epoch == epoch && s.binding == binding && s.reader == reader && reader != nil
-}
-
 // RefuseIdentity is called when a request positively detects a different
 // volume. TCP reachability cannot clear it; only successful qualification can.
 func (s *Session) RefuseIdentity(err error) {

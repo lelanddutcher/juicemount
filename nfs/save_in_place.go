@@ -282,7 +282,7 @@ func (h *JuiceMountHandler) baseOver(name string, e *metadata.Entry) (base metad
 // the end of an upload that nobody needs any more.
 func (s *SpoolStore) leavesUpload(save *SpoolEntry) bool {
 	save.mu.RLock()
-	closed := save.closed && save.replacement == nil && !save.shutdownSealed && save.streamDest == ""
+	closed := save.closed && !save.shutdownSealed && save.streamDest == ""
 	id := save.id
 	save.mu.RUnlock()
 	if !closed || s.hasPendingBoundContinuation(id) {

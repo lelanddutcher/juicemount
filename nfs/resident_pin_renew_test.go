@@ -20,8 +20,8 @@ import (
 	"github.com/lelanddutcher/juicemount/metadata"
 )
 
-// saveMayReplace reports whether a save made offline may replace the clip: it
-// needs the strict record (acceptOfflineReplacement).
+// saveMayReplace reports whether the clip has the strict record, which says that
+// its blocks here are those of the server's file.
 func saveMayReplace(t *testing.T, x *boundCacheFixture) bool {
 	t.Helper()
 	binding, valid := x.session.SnapshotBinding()

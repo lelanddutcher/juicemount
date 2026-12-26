@@ -12,7 +12,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/lelanddutcher/juicemount/internal/cache/pin"
 	"github.com/lelanddutcher/juicemount/internal/enginehost"
 	"github.com/lelanddutcher/juicemount/metadata"
 
@@ -254,10 +253,6 @@ func runDirectE2E(t *testing.T, root string) {
 	if h.metadataPrepareDone != nil {
 		t.Fatal("metadata preparation started on a DirectEngine handler")
 	}
-	// The offline replacement publish is FUSE-only.
-	if _, _, err := openReplacementFUSE("", metadata.SpoolReplacementWitness{}); !errors.Is(err, syscall.EIO) {
-		t.Fatalf("openReplacementFUSE with no root = %v, want EIO", err)
-	}
 
 	// The read pool keeps one idle handle for w/new.bin until the handler stops.
 	if open := cl.openCount(); open > 1 {
@@ -307,20 +302,5 @@ func TestDirectE2EMemBufServeNeverReadsWorkingDirectory(t *testing.T) {
 			t.Fatalf("read %d = %q, want the engine's bytes (a host file in the working directory was served)", i, got)
 		}
 		time.Sleep(50 * time.Millisecond)
-	}
-}
-
-// A mount-less engine never accepts an offline replacement: its publish is
-// FUSE-only, so the queued row could never be published.
-func TestDirectE2EOfflineReplacementNotAccepted(t *testing.T) {
-	f := newPubDirectFixture(t, "")
-	pin.SetOffline(true)
-	t.Cleanup(func() { pin.SetOffline(false) })
-	src := metadata.MakeEntry("w/new.tmp", false, 4, time.Now(), 901)
-	src.LocalOnly = true
-	dst := metadata.MakeEntry("w/doc", false, 4, time.Now(), 902)
-	handled, err := (&juiceFS{handler: f.h}).acceptOfflineReplacement(src, dst, nil)
-	if handled || err != nil {
-		t.Fatalf("acceptOfflineReplacement = %v, %v; want not handled, no error", handled, err)
 	}
 }

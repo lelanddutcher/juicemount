@@ -10,7 +10,6 @@ struct PreviewConfigProbe {
         }
         let preferences = Preferences.load()
         precondition(!preferences.nativePreviewWarm, "missing preference must default off")
-        precondition(preferences.replacementRecovery, "missing recovery override must default on")
 
         let initial = preferences.toServerConfig()
         let encoded = try JSONEncoder().encode(initial)
@@ -41,21 +40,10 @@ struct PreviewConfigProbe {
         precondition((try? JSONDecoder().decode(NFSBridge.ServerConfig.self, from: wrongTypeData)) == nil,
                      "recovery config accepted a non-Boolean")
 
-        preferences.replacementRecovery = true
-        let recoveryOn = Preferences.load()
-        precondition(recoveryOn.replacementRecovery, "enabled recovery preference did not persist")
-        let recoveryConfig = recoveryOn.toServerConfig()
-        let recoveryJSON = try JSONEncoder().encode(recoveryConfig)
-        let recoveryRoundTrip = try JSONDecoder().decode(NFSBridge.ServerConfig.self, from: recoveryJSON)
-        precondition(recoveryRoundTrip == recoveryConfig,
-                     "enabled recovery config did not round trip")
-        recoveryOn.spoolEnabled = false
-        precondition(!recoveryOn.toServerConfig().replacementRecovery,
+        preferences.spoolEnabled = false
+        precondition(!preferences.toServerConfig().replacementRecovery,
                      "spool-off config emitted recovery enabled")
-        recoveryOn.spoolEnabled = true
-        recoveryOn.replacementRecovery = false
-        precondition(!Preferences.load().toServerConfig().replacementRecovery,
-                     "disabled recovery preference did not persist")
+        preferences.spoolEnabled = true
 
         preferences.nativePreviewWarm = true
         let reloadedOn = Preferences.load()

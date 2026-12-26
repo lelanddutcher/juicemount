@@ -2440,8 +2440,7 @@ func (s *Store) bulkInsertBatchWithEpoch(batch []*Entry, incremental bool, expec
 			}
 		}
 	}
-	// A directory content callback drops the path-keyed read caches below it,
-	// also those of an accepted replacement in that tree.
+	// A directory content callback drops the path-keyed read caches below it.
 	// Refuse an admitted directory before any row or callback in this batch can
 	// change; a later reconciliation can retry after the publication is cleaned.
 	// A folder this mirror never held has nothing cached below it: it lands

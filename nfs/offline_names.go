@@ -139,9 +139,6 @@ func (h *JuiceMountHandler) removeOffline(name string, save localSave) (local bo
 	if _, ok := spool.pendingDir(name); ok {
 		return false, undo, nil // remove has the rule for it
 	}
-	if err := spool.meta.CheckReplacementUnder(name); err != nil {
-		return false, undo, err
-	}
 	if alone, back, err := h.deleteAlone(name, h.store.LookupByPath(name), save, false); alone || err != nil {
 		return alone, back, err
 	}

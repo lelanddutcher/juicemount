@@ -43,9 +43,6 @@ func (s *SpoolStore) TakeOut(t Takeout, row *SpoolRow, move func() (moved bool, 
 		if t.SpoolID != row.ID {
 			return false, fmt.Errorf("take out row %d: the record names row %d", row.ID, t.SpoolID)
 		}
-		if err := s.checkReplacementLocked(row.ID); err != nil {
-			return false, err
-		}
 		if err := rejectCompletionHold(s.db, row.ID); err != nil {
 			return false, err
 		}

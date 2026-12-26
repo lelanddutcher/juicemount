@@ -306,7 +306,7 @@ func TestCachePathEligibilityRejectsNonRegularLeafModes(t *testing.T) {
 			if _, err := gate.CaptureCachePath(leaf.Path); !errors.Is(err, ErrCachePathIneligible) {
 				t.Fatalf("non-regular RAM leaf admitted: %v", err)
 			}
-			if _, err := durableCachePathNode(s.db, leaf.Path); !errors.Is(err, ErrCachePathIneligible) {
+			if _, err := durableCachePathNodeContext(t.Context(), s.db, leaf.Path); !errors.Is(err, ErrCachePathIneligible) {
 				t.Fatalf("non-regular durable leaf admitted: %v", err)
 			}
 		})
