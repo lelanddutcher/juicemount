@@ -77,6 +77,38 @@ func (m *macDate) look(when string) {
 	m.answered(when, r, false)
 }
 
+// newMacDate makes clip.mov on the volume, as macOS does.
+func newMacDate(t *testing.T, c *macClient) *macDate {
+	t.Helper()
+	_, root, err := c.v.Lookup("/")
+	if err != nil {
+		t.Fatal(err)
+	}
+	st, r := c.call("CREATE", &struct {
+		rpc.Header
+		Where nfsc.Diropargs3
+		HW    uint32
+		Attrs nfsc.Sattr3
+	}{hdr(nfsc.NFSProc3Create), nfsc.Diropargs3{FH: root, Filename: "clip.mov"}, 0, nfsc.Sattr3{Mode: nfsc.SetMode{SetIt: true, Mode: 0o644}}})
+	if st != stOK {
+		t.Fatal("CREATE: ", st)
+	}
+	if follows, err := xdr.ReadUint32(r); err != nil || follows != 1 {
+		t.Fatal("CREATE: no handle", err)
+	}
+	fh, err := xdr.ReadOpaque(r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if follows, err := xdr.ReadUint32(r); err != nil || follows != 1 {
+		t.Fatal("CREATE: no attributes", err)
+	}
+	m := &macDate{c: c, fh: fh}
+	m.answered("CREATE", r, false)
+	m.flush = nil
+	return m
+}
+
 // A Mac writes a file, and somebody looks at it after each WRITE and each COMMIT. No look
 // may show a date that macOS did not get from a WRITE: it would write out all that it holds.
 func TestTheMacKnowsTheDatesOfItsOwnWrites(t *testing.T) {
@@ -85,33 +117,8 @@ func TestTheMacKnowsTheDatesOfItsOwnWrites(t *testing.T) {
 		t.Run(fmt.Sprint(size/mb, " MB"), func(t *testing.T) {
 			a := startTimeoutApp(t, t.TempDir())
 			defer a.stop()
-			c := a.dial()
-			_, root, err := c.v.Lookup("/")
-			if err != nil {
-				t.Fatal(err)
-			}
-			st, r := c.call("CREATE", &struct {
-				rpc.Header
-				Where nfsc.Diropargs3
-				HW    uint32
-				Attrs nfsc.Sattr3
-			}{hdr(nfsc.NFSProc3Create), nfsc.Diropargs3{FH: root, Filename: "clip.mov"}, 0, nfsc.Sattr3{Mode: nfsc.SetMode{SetIt: true, Mode: 0o644}}})
-			if st != stOK {
-				t.Fatal("CREATE: ", st)
-			}
-			if follows, err := xdr.ReadUint32(r); err != nil || follows != 1 {
-				t.Fatal("CREATE: no handle", err)
-			}
-			fh, err := xdr.ReadOpaque(r)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if follows, err := xdr.ReadUint32(r); err != nil || follows != 1 {
-				t.Fatal("CREATE: no attributes", err)
-			}
-			m := &macDate{c: c, fh: fh}
-			m.answered("CREATE", r, false)
-			m.flush = nil
+			m := newMacDate(t, a.dial())
+			c, fh := m.c, m.fh
 			first := m.known
 			for off := 0; off < size; off += mb {
 				m.write(off, mb)
@@ -139,6 +146,30 @@ func TestTheMacKnowsTheDatesOfItsOwnWrites(t *testing.T) {
 				t.Errorf("macOS writes out and forgets what it holds: %s", f)
 			}
 		})
+	}
+}
+
+// A program writes and pauses with the file open, and somebody looks at the file (`ls`, Finder,
+// the question of Quit which programs hold files). When that look shows a date that macOS did
+// not get from a WRITE, macOS sends a COMMIT for the file, and that looks like its close: 5 s
+// later half of the file is on the server.
+func TestALookInAPauseShowsTheDateThatMacOSKnows(t *testing.T) {
+	const mb = 1 << 20
+	a := startTimeoutApp(t, t.TempDir())
+	defer a.stop()
+	m := newMacDate(t, a.dial())
+	for off := 0; off < 24*mb; off += mb {
+		m.write(off, mb)
+	}
+	m.flush = nil
+	for _, pause := range []time.Duration{time.Second, 1500 * time.Millisecond, 2 * time.Second} {
+		time.Sleep(pause)
+		m.look(fmt.Sprintf("%v after the last look", pause))
+	}
+	m.write(24*mb, mb)
+	m.look("the program goes on")
+	for _, f := range m.flush {
+		t.Errorf("macOS writes out what it holds, with a COMMIT: %s", f)
 	}
 }
 
@@ -245,7 +276,9 @@ func TestWhenTheDateOfASaveMoves(t *testing.T) {
 	past := time.Now().Add(-time.Minute)
 	e.lastWrite.Store(past)
 	e.date.Store(&past)
-	moved("nothing comes any more")
+	stays("a long pause of the program")
+	must(e.Sync())
+	moved("a COMMIT after it")
 
 	chosen := time.Date(2019, 3, 4, 5, 6, 7, 89012345, time.UTC)
 	if done, err := e.setDate(chosen, true); !done || err != nil {
