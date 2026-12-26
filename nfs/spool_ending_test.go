@@ -84,6 +84,10 @@ func TestAStopAnswersTheWritesThatWaitForRoom(t *testing.T) {
 			if n := s.StallWaiters(); n != 1 {
 				t.Fatalf("%d calls wait, want the one that comes again", n)
 			}
+			// The answer to another WRITE says nothing about that one.
+			if _, err := e.WriteAt(make([]byte, 10), 70); !errors.Is(err, ErrVolumeEnds) || s.StallWaiters() != 1 {
+				t.Fatalf("another WRITE: %v, and %d wait, want 1", err, s.StallWaiters())
+			}
 			if err := next(); !errors.Is(err, ErrVolumeEnds) || s.StallWaiters() != 0 {
 				t.Fatalf("it came again: %v, and %d wait", err, s.StallWaiters())
 			}

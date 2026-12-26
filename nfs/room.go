@@ -74,6 +74,56 @@ type roomClock struct {
 	asked    time.Time // the last one
 	offline  bool
 	put, bad int64 // what JuiceFS had sent, and how many requests had failed, at the last look
+
+	told  map[roomCall]time.Time // the calls that were told to come later, and did not come yet
+	telln atomic.Int32           // how many, to spare each WRITE the lock
+}
+
+// roomCall is a call that needs room: a WRITE at off of the save id, or the start of a save.
+type roomCall struct {
+	id, off int64
+	name    string
+}
+
+func (c *roomClock) toldLater(call roomCall) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.told == nil {
+		c.told = make(map[roomCall]time.Time)
+	}
+	c.told[call] = time.Now()
+	c.telln.Store(int32(len(c.told)))
+}
+
+// came: it is here again, or it needs no room any more.
+func (c *roomClock) came(call roomCall) {
+	if c.telln.Load() == 0 {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	delete(c.told, call)
+	c.telln.Store(int32(len(c.told)))
+}
+
+// away counts the calls that come again: macOS sleeps up to 30 s before that. When room got
+// free after their answer, nothing holds them.
+func (c *roomClock) away() (n int64) {
+	if c.telln.Load() == 0 {
+		return 0
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	freed := c.freed.Load()
+	for call, at := range c.told {
+		if time.Since(at) >= refusedWriteGap {
+			delete(c.told, call)
+		} else if freed == nil || freed.Before(at) {
+			n++
+		}
+	}
+	c.telln.Store(int32(len(c.told)))
+	return n
 }
 
 // roomMoves says that an upload brought bytes to the server.
@@ -96,14 +146,6 @@ func (s *SpoolStore) stoodStill() time.Duration {
 	return now.Sub(c.since)
 }
 
-// answered says that a call which waited has got its last word, so nobody comes again
-// (StallWaiters). An eject waits for that.
-func (c *roomClock) answered() {
-	c.mu.Lock()
-	c.asked = time.Time{}
-	c.mu.Unlock()
-}
-
 // sentMore looks at the counters of JuiceFS. On a link that became slow, one flush can take
 // longer than the limit while bytes go up all the time.
 func (s *SpoolStore) sentMore() bool {
@@ -122,7 +164,8 @@ func (s *SpoolStore) sentMore() bool {
 // waitForRoom blocks until try has succeeded, but not longer than roomPatience after began.
 // ErrSpoolFull: nothing went up for the whole limit. The caller holds no shard and no
 // e.mu. touch, which can be nil, runs at each look: a save whose WRITE waits is not idle.
-func (s *SpoolStore) waitForRoom(began time.Time, try func() bool, touch func()) error {
+func (s *SpoolStore) waitForRoom(call roomCall, began time.Time, try func() bool, touch func()) error {
+	s.clock.came(call)
 	if try() {
 		return nil
 	}
@@ -131,7 +174,6 @@ func (s *SpoolStore) waitForRoom(began time.Time, try func() bool, touch func())
 	s.wakeFronts()
 	for ; ; time.Sleep(capacityWaitPoll) {
 		if !s.mayWait() {
-			s.clock.answered()
 			return ErrVolumeEnds // the app quits, or the volume goes: no room is not the reason
 		}
 		if touch != nil {
@@ -156,14 +198,15 @@ func (s *SpoolStore) waitForRoom(began time.Time, try func() bool, touch func())
 			return ErrSpoolFull
 		}
 		if time.Since(began) >= roomPatience {
+			s.clock.toldLater(call)
 			return errRoomLater
 		}
 	}
 }
 
 // waitForHeadroom is waitForRoom for a new save.
-func (s *SpoolStore) waitForHeadroom() error {
-	return s.waitForRoom(time.Now(), func() bool {
+func (s *SpoolStore) waitForHeadroom(name string) error {
+	return s.waitForRoom(roomCall{name: name}, time.Now(), func() bool {
 		ec := s.effectiveCapacity()
 		return ec <= 0 || s.used.Load() < ec
 	}, nil)
@@ -171,18 +214,7 @@ func (s *SpoolStore) waitForHeadroom() error {
 
 // StallWaiters returns the number of calls that wait for room, also those that were just
 // told to come later.
-func (s *SpoolStore) StallWaiters() int64 {
-	n := s.stallWaiters.Load()
-	if n == 0 {
-		s.clock.mu.Lock()
-		defer s.clock.mu.Unlock()
-		if last := s.clock.freed.Load(); !s.clock.asked.IsZero() && time.Since(s.clock.asked) < refusedWriteGap &&
-			(last == nil || last.Before(s.clock.asked)) {
-			return 1
-		}
-	}
-	return n
-}
+func (s *SpoolStore) StallWaiters() int64 { return s.stallWaiters.Load() + s.clock.away() }
 
 // roomFor reports whether delta bytes of the room are free. leave: the save leaves the last
 // part to small ones (leavesRoom).
