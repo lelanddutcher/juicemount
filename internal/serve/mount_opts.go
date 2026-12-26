@@ -82,8 +82,8 @@ func NFSMountOptsWithReadahead(port string, readahead int) string {
 		ac = "actimeo=3600"
 	}
 	return fmt.Sprintf(
-		"port=%s,mountport=%s,hard,intr,timeo=400,retrans=2,mutejukebox,nonegnamecache,nordirplus,locallocks,rsize=1048576,wsize=1048576,dsize=1048576,readahead=%d,%s,vers=3,tcp",
-		port, port, readahead, ac)
+		"port=%s,mountport=%s,hard,intr,timeo=400,retrans=2,mutejukebox,nonegnamecache,nordirplus,locallocks,rsize=1048576,wsize=%d,dsize=1048576,readahead=%d,%s,vers=3,tcp",
+		port, port, writeSizeFor(networkBuffers()), readahead, ac)
 }
 
 func parseACRegWindow(v string) (lo, hi int, ok bool) {

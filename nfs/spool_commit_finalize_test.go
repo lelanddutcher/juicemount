@@ -9,9 +9,8 @@ import (
 // TestSpoolCommittedLargeFinalizesOnShortIdle is the #105 regression: a LARGE
 // (>16MiB) entry that received an NFS COMMIT finalizes on the SHORT idle (a
 // Premiere export closes ~seconds after its close-COMMIT), while an
-// UNcommitted large entry still waits the full window. Safe because a
-// continuation write during the resulting drain defers to the in-place fdPool
-// path (TestReopenDuringDrainDefersToFuse), not a destructive fresh entry.
+// UNcommitted large entry still waits the full window. A write that comes after
+// all stops the upload (take_back.go).
 func TestSpoolCommittedLargeFinalizesOnShortIdle(t *testing.T) {
 	s := newTestSpoolStore(t, 0)
 	const fullWindow = 30 * time.Second
@@ -29,7 +28,7 @@ func TestSpoolCommittedLargeFinalizesOnShortIdle(t *testing.T) {
 		if commit {
 			e.MarkCommitted()
 		}
-		e.lastWrite.Store(time.Now().Add(-quiescent).UnixNano())
+		e.lastWrite.Store(time.Now().Add(-quiescent))
 		return e
 	}
 
@@ -46,7 +45,7 @@ func TestSpoolCommittedLargeFinalizesOnShortIdle(t *testing.T) {
 		t.Fatalf("uncommitted large entry finalized on the short idle — should wait the full window")
 	}
 	// …but it DOES finalize once quiescent past the full window.
-	uncommitted.lastWrite.Store(time.Now().Add(-(fullWindow + time.Second)).UnixNano())
+	uncommitted.lastWrite.Store(time.Now().Add(-(fullWindow + time.Second)))
 	if !uncommitted.finalizeIfIdle(fullWindow) {
 		t.Fatalf("uncommitted large entry did not finalize even past the full window")
 	}

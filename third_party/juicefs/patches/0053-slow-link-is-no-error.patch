@@ -1,0 +1,80 @@
+--- a/pkg/chunk/cached_store.go
++++ b/pkg/chunk/cached_store.go
+@@ -17,7 +17,6 @@
+ package chunk
+ 
+ import (
+-	"bytes"
+ 	"context"
+ 	"errors"
+ 	"fmt"
+@@ -402,10 +401,10 @@
+ 		reqID string
+ 		sc    = object.DefaultStorageClass
+ 	)
+-	return utils.WithTimeout(func() error {
++	return store.jmPut(p.Data, store.putTimeout(), func(in io.Reader) error { // JuiceMount patch 0053
+ 		defer p.Release()
+ 		st := time.Now()
+-		err := store.storage.Put(key, bytes.NewReader(p.Data), object.WithRequestID(&reqID), object.WithStorageClass(&sc))
++		err := store.storage.Put(key, in, object.WithRequestID(&reqID), object.WithStorageClass(&sc))
+ 		used := time.Since(st)
+ 		logRequest("PUT", key, "", reqID, err, used)
+ 		store.objectDataBytes.WithLabelValues("PUT", sc).Add(float64(len(p.Data)))
+@@ -414,7 +413,7 @@
+ 			store.objectReqErrors.Add(1)
+ 		}
+ 		return err
+-	}, store.putTimeout())
++	})
+ }
+ 
+ func (store *cachedStore) delete(key string) error {
+@@ -758,6 +757,7 @@
+ 	seekable      bool
+ 	spans         *spanCache   // JuiceMount: --demand-first (demand_spans.go)
+ 	link          jmLinkPolicy // JuiceMount patch 0027: live link policy (jm_link_policy.go)
++	sent          jmMoving     // JuiceMount patch 0053: the last bytes that left (jm_upload_moves.go)
+ 	upLimit       *ratelimit.Bucket
+ 	downLimit     *ratelimit.Bucket
+ 
+--- a/pkg/object/encrypt.go
++++ b/pkg/object/encrypt.go
+@@ -266,6 +266,9 @@
+ 	if err != nil {
+ 		return err
+ 	}
++	if again, ok := in.(interface{ Again([]byte) io.ReadSeeker }); ok { // JuiceMount patch 0053
++		return e.ObjectStorage.Put(key, again.Again(ciphertext), getters...)
++	}
+ 	return e.ObjectStorage.Put(key, bytes.NewReader(ciphertext), getters...)
+ }
+ 
+--- a/pkg/vfs/writer.go
++++ b/pkg/vfs/writer.go
+@@ -393,8 +393,8 @@
+ 	var err syscall.Errno
+ 	retries := jmLiveRetries(f.w.store, f.w.maxRetries) // JuiceMount patch 0027
+ 	var wait = time.Second * time.Duration((retries+2)*(retries+2)/2)
+-	if wait < time.Minute*5 {
+-		wait = time.Minute * 5
++	if wait < jmFlushWait { // JuiceMount patch 0053
++		wait = jmFlushWait
+ 	}
+ 	var deadline = time.Now().Add(wait)
+ 	for len(f.chunks) > 0 && err == 0 {
+@@ -416,11 +416,12 @@
+ 			err = syscall.EINTR
+ 			break
+ 		}
+-		if time.Now().After(deadline) {
++		if deadline = jmFlushDeadline(f.w.store, deadline, wait); time.Now().After(deadline) { // JuiceMount patch 0053
+ 			logger.Errorf("flush %d timeout after waited %s", f.inode, wait)
+ 			for _, c := range f.chunks {
+ 				for _, s := range c.slices {
+-					logger.Errorf("pending slice %d-%d: %+v", f.inode, c.indx, *s)
++					// JuiceMount patch 0053: not *s, whose locks other goroutines use
++					logger.Errorf("pending slice %d-%d: id %d off %d len %d freezed %v done %v started %s", f.inode, c.indx, s.id, s.off, s.slen, s.freezed, s.done, s.started)
+ 				}
+ 			}
+ 			buf := make([]byte, 1<<20)

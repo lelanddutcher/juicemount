@@ -1,0 +1,261 @@
+--- a/cmd/mount.go
++++ b/cmd/mount.go
+@@ -38,6 +38,7 @@
+ 	"github.com/urfave/cli/v2"
+ 
+ 	"github.com/juicedata/juicefs/pkg/chunk"
++	"github.com/juicedata/juicefs/pkg/jmlink"
+ 	"github.com/juicedata/juicefs/pkg/meta"
+ 	"github.com/juicedata/juicefs/pkg/metric"
+ 	"github.com/juicedata/juicefs/pkg/usage"
+@@ -574,6 +575,7 @@
+ 	// stage 2: need the volume name to check if it's already mounted
+ 	// stage 3: the real service process
+ 	if stage != 1 {
++		jmlink.Prepare(os.Getenv(jmlink.Env)) // JuiceMount patch 0051
+ 		metaCli = meta.NewClient(addr, metaConf)
+ 		format, err = metaCli.Load(true)
+ 		if err != nil {
+@@ -656,6 +658,7 @@
+ 		logger.Fatalf("new session: %s", err)
+ 	}
+ 
++	defer jmlink.Start()() // JuiceMount patch 0051
+ 	metaCli.OnReload(func(fmt *meta.Format) {
+ 		updateFormat(c)(fmt)
+ 		store.UpdateLimit(fmt.UploadLimit, fmt.DownloadLimit)
+--- a/pkg/chunk/cached_store.go
++++ b/pkg/chunk/cached_store.go
+@@ -31,6 +31,7 @@
+ 	"time"
+ 
+ 	"github.com/juicedata/juicefs/pkg/compress"
++	"github.com/juicedata/juicefs/pkg/jmlink"
+ 	"github.com/juicedata/juicefs/pkg/object"
+ 	"github.com/juicedata/juicefs/pkg/utils"
+ 	"github.com/juju/ratelimit"
+@@ -148,6 +149,7 @@
+ 		}
+ 	}
+ 
++	jmlink.NotHere(ctx) // JuiceMount patch 0051
+ 	s.store.cacheMiss.Add(1)
+ 	s.store.cacheMissBytes.Add(float64(len(p)))
+ 
+--- a/pkg/meta/redis.go
++++ b/pkg/meta/redis.go
+@@ -98,6 +98,8 @@
+ 	jmAhead jmAhead
+ 	// JuiceMount (patch 0048): what a rename may replace.
+ 	jmExpect jmRenameExpects
++	// JuiceMount (patch 0051): the client that waits for a dead link (jm_link.go).
++	jmWaiting redis.UniversalClient
+ }
+ 
+ var _ Meta = &redisMeta{}
+@@ -221,6 +223,7 @@
+ 	} else {
+ 		if !strings.Contains(hosts, ",") {
+ 			c := redis.NewClient(opt)
++			c.AddHook(jmLinkHook{cut: true}) // JuiceMount patch 0051, before the first connection
+ 			info, err := c.ClusterInfo(Background()).Result()
+ 			if err != nil && strings.Contains(err.Error(), "cluster mode") || err == nil && strings.Contains(info, "cluster_state:") {
+ 				logger.Infof("redis %s is in cluster mode", hosts)
+@@ -272,11 +275,15 @@
+ 		prefix:   prefix,
+ 	}
+ 	m.en = m
++	m.jmWatchLink(opt) // JuiceMount patch 0051
+ 	m.checkServerConfig()
+ 	return m, nil
+ }
+ 
+ func (m *redisMeta) Shutdown() error {
++	if m.jmWaiting != nil { // JuiceMount patch 0051
++		_ = m.jmWaiting.Close()
++	}
+ 	return m.rdb.Close()
+ }
+ 
+--- a/pkg/meta/utils.go
++++ b/pkg/meta/utils.go
+@@ -18,6 +18,7 @@
+ 
+ import (
+ 	"context"
++	"errors"
+ 	"fmt"
+ 	"net/url"
+ 	"path"
+@@ -31,6 +32,7 @@
+ 	"syscall"
+ 	"time"
+ 
++	"github.com/juicedata/juicefs/pkg/jmlink"
+ 	"github.com/juicedata/juicefs/pkg/utils"
+ 	"github.com/redis/go-redis/v9"
+ )
+@@ -136,6 +138,9 @@
+ 	// retry token).
+ 	if strings.HasPrefix(err.Error(), "JMDENY") {
+ 		return syscall.EROFS
++	}
++	if errors.Is(err, jmlink.ErrDown) { // JuiceMount patch 0051: no fault, and the outcome is not known
++		return syscall.EIO
+ 	}
+ 	logger.Errorf("error: %s\n%s", err, debug.Stack())
+ 	return syscall.EIO
+--- a/pkg/vfs/reader.go
++++ b/pkg/vfs/reader.go
+@@ -105,6 +105,7 @@
+ 	// jmSlices is the slice list this buffer was read from, nil until the
+ 	// current run has it (JuiceMount patch 0032, jm_refresh.go).
+ 	jmSlices []meta.Slice
++	jmDisk   atomic.Bool // JuiceMount patch 0051: this Mac's own disk gives the block
+ }
+ 
+ func (s *sliceReader) delay(delay time.Duration) {
+@@ -209,8 +210,9 @@
+ 	p := s.page.Slice(0, int(need))
+ 	defer p.Release()
+ 	var n int
+-	ctx := context.WithValue(context.TODO(), meta.CtxKey("inode"), inode) // Output inode in log for debugging
+-	n = f.r.Read(ctx, p, slices, (uint32(s.block.off))%meta.ChunkSize)
++	ctx := context.WithValue(context.TODO(), meta.CtxKey("inode"), inode)                     // Output inode in log for debugging
++	n = f.r.Read(jmFromDisk(ctx, &s.jmDisk), p, slices, (uint32(s.block.off))%meta.ChunkSize) // JuiceMount patch 0051
++	s.jmDisk.Store(false)
+ 
+ 	f.Lock()
+ 	if s.state != BUSY || f.shouldStop() {
+@@ -598,7 +600,10 @@
+ 	for _, req := range reqs {
+ 		s := req.s
+ 		for s.state != READY && uint64(s.currentPos) < s.block.len {
+-			if s.cond.WaitWithTimeout(time.Second) {
++			if s.cond.WaitWithTimeout(jmLinkLook) {
++				if s.jmReadEnds() { // JuiceMount patch 0051
++					return 0, syscall.EIO
++				}
+ 				if ctx.Canceled() {
+ 					logger.Warnf("read %d interrupted after %s", f.inode, time.Since(start))
+ 					return 0, syscall.EINTR
+--- a/pkg/vfs/writer.go
++++ b/pkg/vfs/writer.go
+@@ -20,6 +20,7 @@
+ 	"math/rand"
+ 	"runtime"
+ 	"sync"
++	"sync/atomic"
+ 	"syscall"
+ 	"time"
+ 
+@@ -196,18 +197,22 @@
+ 	// the slices should be committed in the order that are created
+ 	for len(c.slices) > 0 {
+ 		s := c.slices[0]
+-		for !s.done {
++		for !s.done && !f.jmGaveUp.Load() { // JuiceMount patch 0051
+ 			if s.notify.WaitWithTimeout(time.Millisecond*100) && !s.freezed && time.Since(s.started) > flushDuration*2 {
+ 				s.freezed = true
+ 				go s.flushData()
+ 			}
+ 		}
+ 		err := s.err
++		if f.jmGaveUp.Load() { // JuiceMount patch 0051: its caller has an error, and these bytes may not come later
++			err = syscall.EIO
++		}
++		ctx := f.jmCommitContext()
+ 		f.Unlock()
+ 
+ 		if err == 0 {
+ 			var ss = meta.Slice{Id: s.id, Size: s.length, Off: s.soff, Len: s.slen}
+-			err = f.w.m.Write(meta.Background(), f.inode, c.indx, s.off, ss, s.lastMod)
++			err = f.w.m.Write(ctx, f.inode, c.indx, s.off, ss, s.lastMod)
+ 			f.w.reader.Invalidate(f.inode, uint64(c.indx)*meta.ChunkSize+uint64(s.off), uint64(ss.Len))
+ 		}
+ 
+@@ -225,9 +230,12 @@
+ 			} else {
+ 				logger.Warnf("write inode:%d error: %s", f.inode, err)
+ 				err = syscall.EIO
++				f.jmEnd() // JuiceMount patch 0051
+ 			}
+ 			f.err = err
+ 			logger.Errorf("write inode:%d indx:%d %s", f.inode, c.indx, err)
++		} else {
++			f.jmCommitted += uint64(s.slen) // JuiceMount patch 0051
+ 		}
+ 		c.slices = c.slices[1:]
+ 	}
+@@ -244,7 +252,10 @@
+ 	flushwaiting uint16
+ 	writewaiting uint16
+ 	refs         uint16
+-	jmChanges    uint64 // JuiceMount patch 0045: writes and truncates so far
++	jmChanges    uint64      // JuiceMount patch 0045: writes and truncates so far
++	jmCommitted  uint64      // JuiceMount patch 0051 (jm_link.go)
++	jmGaveUp     atomic.Bool // the same
++	jmDone       atomic.Bool // the same
+ 	chunks       map[uint32]*chunkWriter
+ 
+ 	flushcond *utils.Cond // wait for chunks==nil (flush)
+@@ -264,6 +275,9 @@
+ // protected by file
+ func (f *fileWriter) freeChunk(c *chunkWriter) {
+ 	delete(f.chunks, c.indx)
++	if f.jmGaveUp.Load() { // JuiceMount patch 0051
++		f.jmEnd()
++	}
+ 	if len(f.chunks) == 0 && f.flushwaiting > 0 {
+ 		f.flushcond.Broadcast()
+ 	}
+@@ -318,6 +332,9 @@
+ 		// slow down
+ 		time.Sleep(time.Millisecond * 10)
+ 		for f.w.usedBufferSize() > f.w.bufferSize*2 {
++			if f.jmGiveUp() { // JuiceMount patch 0051
++				return syscall.EIO
++			}
+ 			time.Sleep(time.Millisecond * 100)
+ 		}
+ 	}
+@@ -390,7 +407,11 @@
+ 				}
+ 			}
+ 		}
+-		if f.flushcond.WaitWithTimeout(time.Second*3) && ctx.Canceled() && time.Since(s) > jmLivePutTimeout(f.w.store, f.w.conf.Chunk.PutTimeout)*2 { // JuiceMount patch 0027
++		if f.jmGiveUpLocked() { // JuiceMount patch 0051
++			err = syscall.EIO
++			break
++		}
++		if f.flushcond.WaitWithTimeout(jmLinkLook) && ctx.Canceled() && time.Since(s) > jmLivePutTimeout(f.w.store, f.w.conf.Chunk.PutTimeout)*2 { // JuiceMount patch 0027
+ 			logger.Warnf("flush %d interrupted after %d", f.inode, time.Since(s))
+ 			err = syscall.EINTR
+ 			break
+@@ -503,7 +524,7 @@
+ 	w.Lock()
+ 	defer w.Unlock()
+ 	f, ok := w.files[inode]
+-	if !ok {
++	if !ok || f.jmReplaced() { // JuiceMount patch 0051
+ 		f = &fileWriter{
+ 			w:      w,
+ 			inode:  inode,
+@@ -528,7 +549,7 @@
+ 	w.Lock()
+ 	defer w.Unlock()
+ 	f.refs--
+-	if f.refs == 0 {
++	if f.refs == 0 && w.files[f.inode] == f { // JuiceMount patch 0051: a new writer can have taken its place
+ 		delete(w.files, f.inode)
+ 	}
+ }
+@@ -544,7 +565,7 @@
+ func (w *dataWriter) GetLength(inode Ino) uint64 {
+ 	f := w.find(inode)
+ 	if f != nil {
+-		return f.GetLength()
++		return f.jmLength() // JuiceMount patch 0051
+ 	}
+ 	return 0
+ }

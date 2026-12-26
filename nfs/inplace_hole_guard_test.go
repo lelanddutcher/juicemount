@@ -7,6 +7,8 @@ import (
 	"time"
 
 	"github.com/lelanddutcher/juicemount/internal/cache/pin"
+	"github.com/willscott/go-nfs-client/nfs/rpc"
+	"github.com/willscott/go-nfs-client/nfs/xdr"
 )
 
 // inplace_hole_guard_test.go — the NEGATIVE half of task #6.
@@ -377,4 +379,49 @@ func BenchmarkInPlaceGuardThisFileHasAHole(b *testing.B) {
 	for i := 0; i < b.N; i++ {
 		tr.inPlaceReadPlan("some/reel.mov", 64<<10)
 	}
+}
+
+// SQLite reserves the "-shm" file of a database with the last byte of each page, and reads
+// the pages at once. A read that waits for the rest would wait for 90 s.
+func TestThePagesThatSQLiteReservesAreRead(t *testing.T) {
+	const page, size = 4096, 8 * 4096
+	eachEngine(t, func(t *testing.T, a *offlineApp) {
+		for name, held := range map[string]bool{"new.db-shm": false, "new.mov": true} {
+			reserve := func(fh []byte) {
+				for end := page; end <= size; end += page {
+					if st := a.c.writeOnceAt(fh, uint64(end-1), []byte{0}); st != stOK {
+						t.Fatalf("%s: reserve %d: %d", name, end, st)
+					}
+				}
+			}
+			look := func(when string) {
+				t.Helper()
+				_, fh := a.c.lookup("/" + name)
+				r, err := a.c.v.Call(&struct {
+					rpc.Header
+					FH     []byte
+					Offset uint64
+					Count  uint32
+				}{hdr(6), fh, page, page})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if st, _ := xdr.ReadUint32(r); (st == stJukebox) != held || (st != stOK && !held) {
+					t.Errorf("%s %s: the READ got %d; held: %v", when, name, st, held)
+				}
+			}
+			a.uploads(false)
+			if !a.c.save("/"+name, nil) {
+				t.Fatal(a.c.log)
+			}
+			_, fh := a.c.lookup("/" + name)
+			reserve(fh)
+			look("in the local copy,")
+			a.srv.Handler().inPlaceHoles.noteWrite("server-"+name, 0, size-1, size)
+			if _, hold := a.srv.Handler().inPlaceHoles.inPlaceReadBound("server-"+name, page, page); hold != held {
+				t.Errorf("on the server, %s: held %v, want %v", name, hold, held)
+			}
+			a.srv.Handler().inPlaceHoles.forget("server-" + name)
+		}
+	})
 }

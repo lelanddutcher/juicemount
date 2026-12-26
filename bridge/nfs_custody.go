@@ -22,6 +22,7 @@ type nfsMountController interface {
 	Record() *mountbroker.Record
 	Path() string
 	Active() bool
+	LeftCleanly() bool
 }
 
 // Protected by globalMu. A timeout never removes this owner.
@@ -173,12 +174,26 @@ func stopOwnedNFSMount(path string) bool {
 		}
 	}
 	globalMu.Lock()
-	defer globalMu.Unlock()
 	if globalNFSController != c {
+		globalMu.Unlock()
 		return false
 	}
 	globalNFSController = nil
+	clean := c.LeftCleanly()
+	globalMu.Unlock()
+	tellVolumeLeft(clean)
 	return true
+}
+
+// tellVolumeLeft tells the file service that its volume is gone, and how. The saves that
+// are still open are judged by that.
+var tellVolumeLeft = func(clean bool) {
+	globalMu.Lock()
+	server := globalServer
+	globalMu.Unlock()
+	if server != nil {
+		server.Handler().VolumeLeft(clean)
+	}
 }
 
 // orphanNFSRetireWait bounds one orphan retirement. It is below the

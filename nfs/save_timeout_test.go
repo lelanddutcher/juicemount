@@ -43,10 +43,17 @@ type timeoutApp struct {
 
 func init() { rpc.DefaultReadTimeout = 5 * time.Minute } // the client must not send a call again by itself
 
-func startTimeoutApp(t *testing.T, dir string) *timeoutApp { return startTimeoutAppOn(t, dir, nil) }
+func startTimeoutApp(t *testing.T, dir string) *timeoutApp {
+	t.Helper()
+	return startTimeoutAppOn(t, dir, folderEngine(t, filepath.Join(dir, "nas")))
+}
 
 // startTimeoutAppOn runs over eng, or over the plain folder (nil).
 func startTimeoutAppOn(t *testing.T, dir string, eng Engine) *timeoutApp {
+	return startTimeoutAppWith(t, dir, eng, Config{})
+}
+
+func startTimeoutAppWith(t *testing.T, dir string, eng Engine, cfg Config) *timeoutApp {
 	t.Helper()
 	nas := filepath.Join(dir, "nas")
 	if err := os.MkdirAll(nas, 0o755); err != nil {
@@ -62,7 +69,8 @@ func startTimeoutAppOn(t *testing.T, dir string, eng Engine) *timeoutApp {
 	if eng != nil {
 		nas, opts = "", []HandlerOption{WithEngine(eng)}
 	}
-	a.srv = NewServerWithOptions(Config{ListenAddr: "127.0.0.1:0", FUSEPath: nas}, store, opts...)
+	cfg.ListenAddr, cfg.FUSEPath = "127.0.0.1:0", nas
+	a.srv = NewServerWithOptions(cfg, store, opts...)
 	a.atPhase.Store(func(string, string) {})
 	a.srv.Handler().namespace.phase = func(phase, name string) { a.atPhase.Load().(func(string, string))(phase, name) }
 	meta := metadata.NewSpoolStore(store.DB())
@@ -140,6 +148,7 @@ func (a *timeoutApp) dial() *macClient {
 	if err != nil {
 		a.t.Fatal(err)
 	}
+	a.t.Cleanup(c.Close) // or its goroutines stay until the last test
 	v, err := (&nfsc.Mount{Client: c}).Mount(a.srv.Handler().ExportPath(), rpc.NewAuthUnix("t", 0, 0).Auth())
 	if err != nil {
 		a.t.Fatal(err)
@@ -261,10 +270,17 @@ func (c *macClient) save(name string, body []byte) bool {
 	return st == stOK
 }
 
-// cut sets the size to 0.
+// cut sets the size to 0. Like call, it comes again after "try later".
 func (c *macClient) cut(fh []byte) bool {
-	_, err := c.v.SetAttr(fh, nfsc.Sattr3{Size: nfsc.SetSize{SetIt: true}})
-	return err == nil
+	for n := 0; ; n++ {
+		_, err := c.v.SetAttr(fh, nfsc.Sattr3{Size: nfsc.SetSize{SetIt: true}})
+		c.log = append(c.log, fmt.Sprintf("%s cut -> %v", time.Now().Format("05.000"), err))
+		// The library does not know the answer "try later", and says "invalid argument".
+		if !errors.Is(err, os.ErrInvalid) || n == 100 {
+			return err == nil
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
 }
 
 // rename reports whether the app is told that the rename is done.

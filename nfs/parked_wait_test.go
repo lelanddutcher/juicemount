@@ -14,7 +14,12 @@ func waitForParked(t *testing.T, state, frame string) {
 	t.Helper()
 	buf := make([]byte, 4<<20)
 	for end := time.Now().Add(20 * time.Second); time.Now().Before(end); time.Sleep(time.Millisecond) {
-		for _, g := range bytes.Split(buf[:runtime.Stack(buf, true)], []byte("\n\n")) {
+		n := runtime.Stack(buf, true)
+		for n == len(buf) { // cut off: earlier tests of this package left many goroutines
+			buf = make([]byte, 2*len(buf))
+			n = runtime.Stack(buf, true)
+		}
+		for _, g := range bytes.Split(buf[:n], []byte("\n\n")) {
 			header, stack, _ := bytes.Cut(g, []byte("\n"))
 			if bytes.Contains(header, []byte("["+state)) && bytes.Contains(stack, []byte(frame)) {
 				return

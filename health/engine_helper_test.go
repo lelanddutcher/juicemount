@@ -49,6 +49,17 @@ func TestEngineHelperArgsKeepSecretsOut(t *testing.T) {
 	}
 }
 
+func TestDirectHelperKnowsWhenTheServerIsGone(t *testing.T) {
+	if env := DirectHelperEnvironment("/data/server-gone"); !slices.Contains(env, "JM_LINK_STATE=/data/server-gone") {
+		t.Errorf("the helper has no file to look at: %q", env)
+	}
+	for _, kv := range DirectHelperEnvironment("") {
+		if strings.HasPrefix(kv, "JM_LINK_STATE") {
+			t.Errorf("%s without a file", kv)
+		}
+	}
+}
+
 // The test binary doubles as a `juicefs mount` that serves the engine socket
 // (JM_HEALTH_FAKEDOOR=1): the start pipe and the socket are the descriptors
 // the --jm-door-* flags name, and it stops when the pipe ends.

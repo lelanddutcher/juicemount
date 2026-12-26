@@ -553,16 +553,22 @@ func (jfs *juiceFS) spoolMkdir(dirname string, perm os.FileMode, op *namespaceOp
 	if spool.loadPendingDirs() != nil {
 		return false, nil
 	}
-	// Half the mutation deadline: a refill is one round trip; if it takes
-	// longer, the synchronous create would not be faster.
-	ino, ok := drainer.dirInodes.take(mutationOpTimeout() / 2)
-	if !ok {
-		return false, nil
-	}
 	// Durable before visible, as for an offline symlink: a crash between the
-	// two leaves a row to create, never a folder that vanishes on restart.
-	if err := spool.addPendingDir(dirname, ino); err != nil {
-		return true, err
+	// two leaves a row to create, never a folder that vanishes on restart. The
+	// client sends the MKDIR again after such a crash, and it goes on with that
+	// row: a second one is refused.
+	var ino uint64
+	if cut, ok := spool.pendingDir(dirname); ok {
+		ino = cut.Inode
+	} else {
+		// Half the mutation deadline: a refill is one round trip; if it takes
+		// longer, the synchronous create would not be faster.
+		if ino, ok = drainer.dirInodes.take(mutationOpTimeout() / 2); !ok {
+			return false, nil
+		}
+		if err := spool.addPendingDir(dirname, ino); err != nil {
+			return true, err
+		}
 	}
 	op.mutated = true
 	e := metadata.MakeEntry(dirname, true, 0, time.Now(), ino)
@@ -690,7 +696,8 @@ func (b *dirRetryBackoff) due(id int64) bool {
 	return !ok || !time.Now().Before(st.nextAt)
 }
 
-func (b *dirRetryBackoff) failed(id int64) {
+// failed notes a failure and returns how many there are.
+func (b *dirRetryBackoff) failed(id int64) int {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if b.rows == nil {
@@ -707,6 +714,7 @@ func (b *dirRetryBackoff) failed(id int64) {
 	}
 	st.nextAt = time.Now().Add(wait)
 	b.rows[id] = st
+	return st.failures
 }
 
 func (b *dirRetryBackoff) clear(id int64) {
@@ -824,6 +832,12 @@ func (d *Drainer) materializeDirOwned(rt drainRoute, p metadata.PendingDir, op *
 			mode = e.Mode.Perm()
 		}
 	}
+	rights, rightsWait := metadata.FolderRights{}, false
+	if store != nil {
+		if rights, rightsWait = store.WaitingFolderRights(p.Inode); rightsWait {
+			mode = rights.Open // its files come after it (folder_rights.go)
+		}
+	}
 	name := path.Base(p.Path)
 	err := error(syscall.ESRCH)
 	if !syntheticInode(p.Inode) && d.dirInodes != nil {
@@ -880,6 +894,10 @@ func (d *Drainer) materializeDirOwned(rt drainRoute, p metadata.PendingDir, op *
 			}
 			err = d.nsMkdir(rt, p.Path, mode)
 		}
+		if err == nil && rightsWait {
+			// The process's umask took a part of the mode.
+			err = d.nsChmodNoFollow(rt, p.Path, uint16(mode))
+		}
 		if err == nil {
 			if fi, lerr := d.nsLstat(rt, p.Path); lerr == nil {
 				if st, ok := fi.Sys().(*syscall.Stat_t); ok && st.Ino != 0 {
@@ -918,6 +936,11 @@ func (d *Drainer) materializeDirOwned(rt drainRoute, p metadata.PendingDir, op *
 	}
 	if op != nil {
 		op.mutated = true
+	}
+	if rightsWait {
+		if err := store.MoveFolderRights(rights.Inode, realIno); err != nil {
+			return err
+		}
 	}
 	if err := d.spool.removePendingDir(p); err != nil {
 		return err

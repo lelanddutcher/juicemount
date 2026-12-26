@@ -10,7 +10,6 @@ import (
 	"time"
 
 	"github.com/lelanddutcher/juicemount/metadata"
-	"golang.org/x/sys/unix"
 )
 
 func unicodeLookupFixture(t *testing.T) (*juiceFS, *metadata.Store) {
@@ -78,7 +77,7 @@ func TestUnicodeLookupRecordsSyntheticStoredName(t *testing.T) {
 }
 
 func TestUnicodeLookupAmbiguityIncludesLocalReservations(t *testing.T) {
-	for _, kind := range []string{"durable", "active", "pending", "symlink", "conflict", "continuation", "failed", "private-birth"} {
+	for _, kind := range []string{"durable", "active", "pending", "symlink", "continuation", "failed", "private-birth"} {
 		t.Run(kind, func(t *testing.T) {
 			fs, s := unicodeLookupFixture(t)
 			s.InsertToCache(metadata.MakeEntry("d/A\u030a", false, 1, time.Now(), 42))
@@ -103,8 +102,6 @@ func TestUnicodeLookupAmbiguityIncludesLocalReservations(t *testing.T) {
 				if err := sp.meta.PutPendingSymlink("d/Å", "target"); err != nil {
 					t.Fatal(err)
 				}
-			case "conflict":
-				sp.conflictByPath = map[string]*conflictReadView{"d/Å": {name: "d/Å"}}
 			case "continuation":
 				sp.pendingContinuationPaths = map[string]int64{"d/Å": 1}
 			case "failed":
@@ -116,28 +113,6 @@ func TestUnicodeLookupAmbiguityIncludesLocalReservations(t *testing.T) {
 				t.Fatalf("ambiguous %s resolved %+v %v", kind, got, err)
 			}
 		})
-	}
-}
-
-func TestUnicodeLookupConflictStoredIdentity(t *testing.T) {
-	fs, s := unicodeLookupFixture(t)
-	initServerTestSpoolSchema(t, s)
-	sp := &SpoolStore{meta: metadata.NewSpoolStore(s.DB()), index: NewSpoolIndex()}
-	name := "d/cafe\u0301.mov"
-	file := filepath.Join(t.TempDir(), "accepted")
-	if err := os.WriteFile(file, []byte("save"), 0600); err != nil {
-		t.Fatal(err)
-	}
-	v := &conflictReadView{name: name, file: file, size: 4, inode: 52, store: sp}
-	if err := unix.Stat(file, &v.source); err != nil {
-		t.Fatal(err)
-	}
-	sp.conflictByPath = map[string]*conflictReadView{name: v}
-	fs.handler.spool.Store(sp)
-	defer fs.handler.spool.Store(nil)
-	got, err := fs.ResolveLookupAlias("d", "café.mov")
-	if err != nil || got == nil || got.Name != path.Base(name) || !bytes.Equal(got.Handle, fs.handler.export.handle(52)) {
-		t.Fatalf("conflict alias %+v %v", got, err)
 	}
 }
 
@@ -215,7 +190,7 @@ func TestUnicodeLookupPendingAndStickyAttrsMatchExact(t *testing.T) {
 }
 
 func TestUnicodeLookupRefusesChangedSnapshot(t *testing.T) {
-	for _, change := range []string{"conflict-published", "active-replaced", "mirror-replaced", "namespace-blocked"} {
+	for _, change := range []string{"active-replaced", "mirror-replaced", "namespace-blocked"} {
 		t.Run(change, func(t *testing.T) {
 			fs, s := unicodeLookupFixture(t)
 			const stored = "d/cafe\u0301.mov"
@@ -231,10 +206,6 @@ func TestUnicodeLookupRefusesChangedSnapshot(t *testing.T) {
 			}()
 			got, err := fs.boundLookupAliasSnapshot(stored, func() {
 				switch change {
-				case "conflict-published":
-					sp.conflictMu.Lock()
-					sp.conflictByPath = map[string]*conflictReadView{stored: {name: stored, inode: 52}}
-					sp.conflictMu.Unlock()
 				case "active-replaced":
 					e := &SpoolEntry{}
 					e.SetInode(42)

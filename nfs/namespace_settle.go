@@ -32,7 +32,46 @@ import (
 // settleGrace is how long a caller that needs such a name is told to try
 // later. After it the answer is an I/O error, so no call waits without end;
 // the loop goes on and the name comes back when the volume answers.
+//
+// Without a link nobody can settle a name. When the link is back the grace begins again:
+// a write that came during a long outage must not hear of an I/O error in the seconds
+// that the look needs.
+//
+// A time without the engine helper does not count either: nobody can settle a name then,
+// and an error would make macOS throw away the bytes of a WRITE that the next helper
+// takes. The limit of refusedRunLimit holds all the same, so no program hangs for ever.
 const settleGrace = 20 * time.Second
+
+// graceLeftLocked is how much of settleGrace is left.
+func (op *namespaceOperation) graceLeftLocked() time.Duration {
+	from := op.failedAt
+	if back := op.owner.linkBackLocked(); back.After(from) {
+		from = back
+	}
+	if time.Since(from) >= refusedRunLimit {
+		return 0
+	}
+	if away := op.owner.away; away != nil && away() {
+		op.noHelper, op.backAt = true, time.Time{}
+		return settleGrace
+	}
+	if op.noHelper {
+		if op.backAt.IsZero() {
+			op.backAt = time.Now()
+		}
+		if op.backAt.After(from) {
+			from = op.backAt
+		}
+	}
+	return settleGrace - time.Since(from)
+}
+
+func (c *namespaceCoordinator) linkBackLocked() time.Time {
+	if c.linkBack != nil {
+		return c.linkBack()
+	}
+	return pin.OfflineEnded()
+}
 
 const (
 	// settleFirstWait is how long the failed operation itself waits for the
@@ -48,9 +87,11 @@ const (
 var errHeldByJournal = errors.New("an unfinished change is recorded for this name")
 
 // tryLaterLocked reports whether a caller of a failed operation's name should
-// come back: the names are being settled, and not for too long yet.
+// come back: the names are being settled, and not for too long yet. The settle loop does
+// it, or the drainer (settles) as soon as the link is back.
 func (op *namespaceOperation) tryLaterLocked() bool {
-	return op.settling && time.Since(op.failedAt) < settleGrace
+	drainer := op.settles && !pin.IsOffline() && op.owner.linkBackLocked().After(op.failedAt)
+	return (op.settling || op.settles && op.noHelper || drainer) && op.graceLeftLocked() > 0
 }
 
 // refusal is the answer to a caller whose begin was refused: try later while
@@ -60,12 +101,18 @@ func (c *namespaceCoordinator) refusal(names ...string) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	for op, held := range c.active {
-		if !op.failed || op.tryLaterLocked() {
+		// Without a link a write inside a file of the server is refused, also behind one
+		// whose outcome nobody knows until the link is back.
+		alone := op.failed && op.settles && pin.IsOffline()
+		if !alone && (!op.failed || op.tryLaterLocked()) {
 			continue
 		}
 		for _, name := range names {
 			for _, other := range held {
 				if namespaceConflict(cleanNamespaceName(name), false, other, op.shallow) {
+					if alone {
+						return pin.ErrOfflineNotAvailable
+					}
 					return syscall.EIO
 				}
 			}
@@ -77,7 +124,8 @@ func (c *namespaceCoordinator) refusal(names ...string) error {
 // heldUploads answers a change of a name whose last upload step is still
 // repeated (spool_set_aside.go): try later at first, because that normally ends
 // within seconds, and an I/O error once the same upload refused for longer than
-// the grace.
+// the grace. Without a link nobody repeats the step, so the answer is "not available
+// offline" at once, and the grace begins when the link is back.
 type heldUploads struct {
 	mu    sync.Mutex
 	since map[string]time.Time // completion ID -> first refusal
@@ -89,6 +137,9 @@ func (u *heldUploads) refusal(err error) error {
 		return err
 	}
 	id, now := held.Rows[0].CompletionID, time.Now()
+	if pin.IsOffline() {
+		return fmt.Errorf("%w: %w", pin.ErrOfflineNotAvailable, err)
+	}
 	u.mu.Lock()
 	defer u.mu.Unlock()
 	if len(u.since) >= 1024 {
@@ -248,7 +299,10 @@ func (h *JuiceMountHandler) waitsHere(name string) bool {
 	if _, ok := spool.pendingDir(name); ok || spool.HasPending(name) {
 		return true
 	}
-	if row, err := spool.Meta().LookupUndrainedByPath(name); err == nil && row != nil && row.RetiredBy == 0 {
+	if _, moved := spool.movedTo(name); moved {
+		return true // the server does not have it under this name yet
+	}
+	if row, err := spool.Meta().LookupUndrainedByPath(name); err == nil && row != nil && row.RetiredBy == 0 && row.QualificationHold == "" {
 		return true // a save without an open entry, also one whose upload failed
 	}
 	target, err := spool.Meta().GetPendingSymlink(name)
@@ -299,8 +353,21 @@ func (h *JuiceMountHandler) settleName(name string) error {
 			e.LocalOnly = true
 			return h.settledRow(e)
 		}
+		if m, moved := spool.movedTo(name); moved && !spool.waitsForUpload(name) {
+			return h.showMoved(name, m)
+		}
 		if h.waitsHere(name) {
 			return nil // a link, or a save from before the start: its row stands
+		}
+		if spool.movedFrom(name) {
+			if err := h.store.Delete(name); err != nil { // the server's file has another name here
+				return err
+			}
+			if row != nil {
+				h.dropNameCaches(name)
+				h.clearWriteSize(name)
+			}
+			return nil
 		}
 	}
 	fi, err := h.volumeLstat(name)
@@ -329,7 +396,10 @@ func (h *JuiceMountHandler) settleName(name string) error {
 		return nil
 	}
 	inode := statInode(fi)
-	if row != nil && row.IsDir == fi.IsDir() && row.Mode&os.ModeSymlink == fi.Mode()&os.ModeSymlink &&
+	// A half-written file is known by its number, so its row must have that one.
+	spool := h.spool.Load()
+	renumber := spool != nil && !fi.IsDir() && spool.stillHalfWritten(name, fi) && row != nil && row.Inode != inode
+	if row != nil && !renumber && row.IsDir == fi.IsDir() && row.Mode&os.ModeSymlink == fi.Mode()&os.ModeSymlink &&
 		(syntheticInode(row.Inode) || row.Inode == inode) &&
 		(row.IsDir || row.Size == fi.Size() && row.Mtime.Unix() == fi.ModTime().Unix()) {
 		return h.keepRow(row)
@@ -415,7 +485,12 @@ func (h *JuiceMountHandler) settleRename(row *metadata.Entry, oldpath, newpath s
 		return false, err
 	}
 	if oldInfo != nil && localMoved && !h.waitsHere(oldpath) && *source != 0 && statInode(oldInfo) == *source {
-		if err := h.fsRename(oldpath, newpath); err != nil && !os.IsNotExist(err) {
+		err := h.renameKnown(oldpath, newpath, shownFile{entry: h.store.LookupByPath(newpath)}, renameGuess{src: *source})
+		if errors.Is(err, errTheirs) {
+			err = h.leaveUploaded(oldpath, newpath, h.localSave(newpath))
+			*source = 0
+		}
+		if err != nil && !os.IsNotExist(err) {
 			return false, err
 		}
 		if oldInfo, err = h.volumeLstat(oldpath); err != nil {

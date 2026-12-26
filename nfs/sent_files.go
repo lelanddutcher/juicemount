@@ -346,13 +346,26 @@ func (d *Drainer) ownReplaced(rt drainRoute, row *metadata.SpoolRow, base metada
 
 var errSuperseded = errors.New("a newer save took the place of this upload")
 
-// supersededWriter ends an upload after the first checkpoint at which its row is gone.
+// supersededWriter ends an upload after the first checkpoint at which its row is gone, or
+// before the next write when a WRITE of the program took the save back (take_back.go): the
+// local copy changes then, and each block costs the link's time.
 type supersededWriter struct {
 	durableSyncWriter
-	claimed func() (bool, error)
+	takenBack func() bool
+	claimed   func() (bool, error)
+}
+
+func (w supersededWriter) Write(p []byte) (int, error) {
+	if w.takenBack() {
+		return 0, errSuperseded
+	}
+	return w.durableSyncWriter.Write(p)
 }
 
 func (w supersededWriter) Sync() error {
+	if w.takenBack() {
+		return errSuperseded
+	}
 	if err := w.durableSyncWriter.Sync(); err != nil {
 		return err
 	}

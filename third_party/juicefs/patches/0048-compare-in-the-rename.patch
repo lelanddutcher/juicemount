@@ -1,0 +1,99 @@
+--- a/pkg/meta/interface.go
++++ b/pkg/meta/interface.go
+@@ -79,6 +79,9 @@
+ 	// kernel is about to look up for a rename (JuiceMount patch 0046,
+ 	// pkg/vfs/jm_ask_ahead.go). Only a mount takes it.
+ 	JMAskAhead = 1108
++	// JMRenameExpect says what the file that a rename replaces must still be
++	// (JuiceMount patch 0048, pkg/vfs/jm_rename_expect.go).
++	JMRenameExpect = 1109
+ )
+ 
+ const (
+--- a/pkg/meta/redis.go
++++ b/pkg/meta/redis.go
+@@ -96,6 +96,8 @@
+ 	shaResolve string // The SHA returned by Redis for the loaded `scriptResolve`
+ 	// JuiceMount (patch 0046): answers asked ahead and rename guesses.
+ 	jmAhead jmAhead
++	// JuiceMount (patch 0048): what a rename may replace.
++	jmExpect jmRenameExpects
+ }
+ 
+ var _ Meta = &redisMeta{}
+@@ -1830,6 +1832,9 @@
+ 	var tattr Attr
+ 	var newSpace, newInode int64
+ 	var noNote bool // JuiceMount (patch 0047)
++	// JuiceMount (patch 0048): what the caller said ends with this rename.
++	var expected Ino
++	defer func() { m.jmExpect.forget(expected) }()
+ 	keys := []string{m.inodeKey(parentSrc), m.entryKey(parentSrc), m.inodeKey(parentDst), m.entryKey(parentDst)}
+ 	if isTrash(parentSrc) {
+ 		// lock the parentDst
+@@ -2052,6 +2057,16 @@
+ 			return syscall.EACCES
+ 		}
+ 
++		if flags&(RenameNoReplace|RenameExchange) == 0 { // JuiceMount (patch 0048)
++			var there interface{}
++			if dino > 0 {
++				there = rs[3]
++			}
++			expected = ino
++			if !m.jmMayReplace(ino, nameSrc, dino, there) {
++				return syscall.EBUSY
++			}
++		}
+ 		var supdate, dupdate bool
+ 		now := time.Now()
+ 		if dino > 0 {
+@@ -2158,6 +2173,9 @@
+ 		}
+ 
+ 		noted := false
++		if jmBeforeExec != nil { // JuiceMount (patch 0048): tests
++			jmBeforeExec()
++		}
+ 		_, err = tx.TxPipelined(ctx, func(pipe redis.Pipeliner) error {
+ 			if exchange { // dbuf, tattr are valid
+ 				pipe.Set(ctx, m.inodeKey(dino), m.marshal(&tattr), 0)
+--- a/pkg/vfs/internal.go
++++ b/pkg/vfs/internal.go
+@@ -321,7 +321,7 @@
+ func IsAllowedJMControlCmd(cmd uint32) bool {
+ 	switch cmd {
+ 	case meta.JMReserveInodes, meta.JMMkdirInode, meta.JMReleaseInodes, meta.JMCreateFiles,
+-		meta.JMPinCache, meta.JMLinkPolicy, meta.JMRefreshInode:
++		meta.JMPinCache, meta.JMLinkPolicy, meta.JMRefreshInode, meta.JMRenameExpect:
+ 		return true
+ 	}
+ 	return false
+@@ -398,6 +398,8 @@
+ 		if IsBadJMMetaInode(ino) {
+ 			return syscall.EINVAL
+ 		}
++	case meta.JMRenameExpect:
++		return validateJMRenameExpect(payload)
+ 	}
+ 	return 0
+ }
+@@ -447,7 +449,7 @@
+ 	return 0
+ }
+ 
+-// HandleJMControl runs an allowlisted control message (1101..1107) and
++// HandleJMControl runs an allowlisted control message (1101..1109) and
+ // returns its raw reply bytes, propagating ctx cancellation to meta.Context.
+ func (v *VFS) HandleJMControl(ctx context.Context, cmd uint32, payload []byte) ([]byte, syscall.Errno) {
+ 	if ctx != nil && ctx.Err() != nil {
+@@ -726,6 +728,9 @@
+ 	case meta.JMAskAhead:
+ 		// JuiceMount patch 0046 (jm_ask_ahead.go).
+ 		v.jmAskAheadMsg(ctx, r, out)
++	case meta.JMRenameExpect:
++		// JuiceMount patch 0048 (jm_rename_expect.go).
++		v.jmRenameExpectMsg(r, out)
+ 	case meta.JMReleaseInodes:
+ 		// JuiceMount patch 0022. Reply: errno (1 byte), released count (4).
+ 		first := Ino(r.Get64())

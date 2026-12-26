@@ -192,7 +192,11 @@ stalled, suspect_zero_tail, suspect_zero_tail_detail? }`
 `drain_state ∈ {writing, ready, draining, done, failed}`. `pending_symlinks` counts accepted offline
 link work that must finish before ordinary quit. `pending_folders` counts folders created by MKDIR that are not on
 the server yet. `folder_conflicts[] { path, conflict_path, at_unix }` (optional, newest first, at most 20)
-lists pending folders renamed to a conflict name because the server had a file with their name. `drain_paused`
+lists pending folders renamed to a conflict name because the server had a file with their name.
+`file_conflicts[] { path, conflict_path, at_unix, unread }` (optional, newest first, at most 20) lists the saves of this
+Mac that went to a conflict copy because a teammate's version had the name. Such a save uploads like any other one and is
+never in `failed_files`. `unread`: no program on this Mac has read the teammate's version yet, so the next save goes to
+the conflict copy too. `drain_paused`
 (optional string) is set while the mount check has kept the drainer parked for over 2 minutes. Backs the "uploading to NAS" badge. Schema:
 [`spool-status.schema.json`](schema/spool-status.schema.json).
 

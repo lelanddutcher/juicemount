@@ -297,7 +297,7 @@ func openPinned(full string, flag int, pre EngineMetaAttr) (*os.File, error) {
 	}
 	fi, err := f.Stat()
 	if err == nil {
-		if st, _ := fi.Sys().(*syscall.Stat_t); st == nil || uint64(st.Ino) != pre.Ino || fi.Mode().Type() != pre.Mode.Type() { //nolint:unconvert
+		if st, _ := fi.Sys().(*syscall.Stat_t); st == nil || uint64(st.Ino) != pre.Ino || pre.Dev != 0 && uint64(st.Dev) != pre.Dev || fi.Mode().Type() != pre.Mode.Type() { //nolint:unconvert
 			err = syscall.ESTALE
 		} else {
 			err = pin.FUSEIdentityCheckDev(uint64(st.Dev)) //nolint:unconvert // int32 on Darwin
@@ -859,5 +859,7 @@ func (h *doorWriteHandle) Close() error {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), doorWriteCloseTimeout)
 	defer cancel()
-	return mapErr(h.cl.Release(ctx, h.ino, h.fh))
+	// A lane that is taken sent nothing: the helper would keep the file open for good.
+	_, err := onLane(ctx, func() (struct{}, error) { return struct{}{}, h.cl.Release(ctx, h.ino, h.fh) })
+	return mapErr(err)
 }

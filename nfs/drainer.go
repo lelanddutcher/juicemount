@@ -56,6 +56,13 @@ type Drainer struct {
 	// positive. Zero selects the live link-class policy for every drain.
 	syncIntervalBytes int64
 
+	// namesLooked is when this Mac last looked for lost names, in nanoseconds (aside_names.go).
+	namesLooked atomic.Int64
+	// movesTold is when the log last said which names wait (dispatch loop only).
+	movesTold time.Time
+
+	lost lostStages // stages that may be on the server without an upload
+
 	sem chan struct{}
 
 	// smallSem is a SEPARATE admission lane for tiny rows (<= smallBytes).
@@ -163,6 +170,7 @@ type Drainer struct {
 	onPendingDirNameTaken     func(string) (string, error) // spooled_mkdir.go
 	mediaGateWaiters          atomic.Int32                 // media-lane drains waiting for a gate slot
 	mediaGateHeld             atomic.Int32                 // media-lane drains holding a gate slot
+	besideNext                sync.Map                     // row id -> the claimed row of the conflict copy that its save became
 	smallReserveHeld          atomic.Int32                 // small-lane drains holding a reserved slot
 	onDrainEffects            func(metadata.DrainCommitItem, metadata.DrainCommitResult, *os.File, []byte) error
 	onDrainSucceeded          func(string)
@@ -192,6 +200,9 @@ type Drainer struct {
 	// handler's write engine (engine_writepath.go); nil: the mount.
 	ns          *JuiceMountHandler
 	symlinkWake atomic.Bool
+	// The rights of folders that wait for uploads (folder_rights.go).
+	closingFolders atomic.Bool
+	rightsRetry    dirRetryBackoff
 
 	// onSidecarSkip is retained for compatibility with diagnostic fixtures.
 	// Completion never invokes the former unqualified elision hook.
@@ -244,9 +255,12 @@ type Drainer struct {
 	streamer *streamer
 
 	// Uploads whose last step failed (spool_set_aside.go).
-	heldOnce sync.Once
-	heldMu   sync.Mutex
-	held     map[int64]*heldCompletion
+	heldOnce  sync.Once
+	sweep     stageSweep // stages of earlier processes (stage_sweep.go)
+	showNames sideJob    // names of set-aside saves (held_names.go)
+
+	heldMu sync.Mutex
+	held   map[int64]*heldCompletion
 }
 
 // DrainerConfig controls drainer behavior. Zero values fall back to
@@ -480,20 +494,9 @@ func (d *Drainer) Start() {
 	// waiting_project (a previous run had a client; this one does not). Clear
 	// the waits so those changes drain the pre-lease way.
 	d.releaseHoldsWithoutLeases()
-	// H-8: remove drain stages a crash left behind. Only stages created before
-	// this instant can be swept, so a drain this process starts is never
-	// touched. Runs beside dispatch so a slow readdir cannot delay draining;
-	// counted in inFlight (before the dispatcher exists) so Stop joins it.
-	sweepCutoff := time.Now()
-	d.inFlight.Add(1)
-	go func() {
-		defer d.inFlight.Done()
-		if n, err := d.SweepDrainStages(sweepCutoff); err != nil {
-			log.Printf("drainer: %v", err)
-		} else if n > 0 {
-			log.Printf("drainer: removed %d orphan drain stage(s) left by a crash", n)
-		}
-	}()
+	// H-8: the dispatcher sweeps the stages that an earlier process left
+	// (stage_sweep.go). Only stages made before this instant can be swept.
+	d.sweep.started = time.Now()
 	d.inFlight.Add(1)
 	go func() {
 		defer d.inFlight.Done()
@@ -781,6 +784,7 @@ func (d *Drainer) dispatchLoop() {
 	symlinkCheckNeeded := true
 	dirsRemaining := false
 	unsettled := false
+	foldersOpen := false
 	var nextSymlinkAttempt time.Time
 	for {
 		// When offline, poll at a tighter cadence than pollFallback so we
@@ -789,7 +793,7 @@ func (d *Drainer) dispatchLoop() {
 		// us and pollFallback is just a missed-signal backstop.
 		wait := d.pollFallback
 		rt := d.nsRoute()
-		if ok, _ := rt.canDrain(); pin.IsOffline() || !ok || symlinkCheckNeeded || dirsRemaining || unsettled {
+		if ok, _ := rt.canDrain(); pin.IsOffline() || !ok || symlinkCheckNeeded || dirsRemaining || unsettled || foldersOpen {
 			wait = drainOfflineRecheck
 		}
 		select {
@@ -814,6 +818,7 @@ func (d *Drainer) dispatchLoop() {
 			// backend is still reachable and never spans the offline boundary.
 			// (In-flight stragglers are still backstopped by the batch timer.)
 			d.flushBatch()
+			d.spool.forgetMoveFails()
 			wasOffline = true
 			symlinkCheckNeeded = true
 			continue
@@ -855,9 +860,15 @@ func (d *Drainer) dispatchLoop() {
 				log.Printf("drainer: reconnect requeued %d failed spool row(s)", n)
 			}
 		}
+		d.startStageSweep()
+		if !d.spool.namesToShow.empty() {
+			d.runBeside(&d.showNames, d.showServerNames)
+		}
+		d.startLostStages(rt)
 		unsettled = d.finishHeldWork(rt)
 		sentWait := d.settleSentFiles(rt)
 		unsettled = unsettled || len(sentWait) > 0
+		movesWait := d.settleWaitingMoves(rt, sentWait)
 		// The initial online wake must also recover symlinks persisted by a
 		// prior process. Only retry while unresolved; busy file-drain wakes
 		// must not issue an unbounded SQLite query for an empty link queue.
@@ -865,7 +876,12 @@ func (d *Drainer) dispatchLoop() {
 		// The spooled MKDIR row is created before any file in it, and each
 		// round creates parents before children (spooled_mkdir.go).
 		dirsRemaining = d.materializePendingDirs()
+		if movesWait { // for a folder, for example
+			movesWait = d.settleWaitingMoves(rt, sentWait)
+		}
+		unsettled = unsettled || movesWait
 		d.dirInodes.topUp()
+		foldersOpen = d.closeFolders(rt)
 		if d.symlinkWake.Swap(false) {
 			symlinkCheckNeeded = true
 			nextSymlinkAttempt = time.Time{}
@@ -909,6 +925,10 @@ func (d *Drainer) dispatchLoop() {
 				// A file waits for its pending folder (created above, or
 				// on a later round when a lease or the link blocks it).
 				if d.spool.pendingAncestor(row.NFSPath) || sentWait[row.NFSPath] {
+					continue
+				}
+				if d.spool.waitsForServer(row.NFSPath) {
+					unsettled = true // the names first (waiting_moves_settle.go)
 					continue
 				}
 				if _, unread := d.spool.isUnread(row.ID); unread {
@@ -1068,10 +1088,9 @@ func (d *Drainer) dispatchRow(row *metadata.SpoolRow) bool {
 	return d.dispatchRowRoute(d.nsRoute(), row)
 }
 
-func (d *Drainer) dispatchRowRoute(rt drainRoute, row *metadata.SpoolRow) bool {
-	if ok, _ := rt.canDrain(); pin.IsOffline() || !ok {
-		return true
-	}
+// claimRow makes a ready row this worker's, and returns it as it is then. nil:
+// it is not ready any more.
+func (d *Drainer) claimRow(id int64) *metadata.SpoolRow {
 	// The inclusive list is valid only while no lease client is wired. Sample
 	// the current client again at claim time; a newly installed client keeps
 	// the ordinary wait guard. The worker checks the live lease gate again
@@ -1079,18 +1098,18 @@ func (d *Drainer) dispatchRowRoute(rt drainRoute, row *metadata.SpoolRow) bool {
 	var claimed bool
 	var err error
 	if d.ProjectLeases() == nil {
-		claimed, err = d.spool.Meta().MarkDrainingWithoutProjectLease(row.ID)
+		claimed, err = d.spool.Meta().MarkDrainingWithoutProjectLease(id)
 	} else {
-		claimed, err = d.spool.Meta().MarkDraining(row.ID)
+		claimed, err = d.spool.Meta().MarkDraining(id)
 	}
 	if err != nil {
-		log.Printf("drainer: claim %d: %v", row.ID, err)
-		return true
+		log.Printf("drainer: claim %d: %v", id, err)
+		return nil
 	}
 	if !claimed {
 		// Another worker beat us (unlikely with one dispatcher, but
 		// defensive — could happen after recovery).
-		return true
+		return nil
 	}
 
 	// Re-read the row AFTER the claim and drain from the fresh copy, never
@@ -1103,19 +1122,29 @@ func (d *Drainer) dispatchRowRoute(rt drainRoute, row *metadata.SpoolRow) bool {
 	// `draining`, so any later migration takes the DELETE+requeue path and
 	// this drain's MarkDone observes done=false and undoes itself (QA-37
 	// contract) — making the re-read stable.
-	fresh, err := d.spool.Meta().Get(row.ID)
+	fresh, err := d.spool.Meta().Get(id)
 	if errors.Is(err, sql.ErrNoRows) {
 		// Row deleted between claim and re-read (CancelForDelete) — nothing
 		// to drain; the cancel path owns file + capacity cleanup.
-		return true
+		return nil
 	}
 	if err != nil {
 		// Transient read failure: surrender the claim so the row is retried.
-		log.Printf("drainer: post-claim re-read %d: %v — returning to ready", row.ID, err)
-		_ = d.spool.Meta().ResetToReady(row.ID)
+		log.Printf("drainer: post-claim re-read %d: %v — returning to ready", id, err)
+		_ = d.spool.Meta().ResetToReady(id)
+		return nil
+	}
+	return fresh
+}
+
+func (d *Drainer) dispatchRowRoute(rt drainRoute, row *metadata.SpoolRow) bool {
+	if ok, _ := rt.canDrain(); pin.IsOffline() || !ok {
 		return true
 	}
-	row = fresh
+	row = d.claimRow(row.ID)
+	if row == nil {
+		return true
+	}
 
 	// WaitGroup Add happens BEFORE sem to satisfy Stop's invariant
 	// (see fn doc above). The InFlight metric, by contrast, tracks
@@ -1557,11 +1586,23 @@ func (d *Drainer) drainOne(row *metadata.SpoolRow) {
 	d.drainOneRoute(d.nsRoute(), row)
 }
 
+// drainOneRoute drains row, and then the conflict copy that its save became
+// (saveBeside). An upload holds a slot of the data gate, and a metered link has one
+// for all: a copy that is sent from inside the upload would wait for it for ever.
 func (d *Drainer) drainOneRoute(rt drainRoute, row *metadata.SpoolRow) {
+	for row != nil {
+		d.drainRow(rt, row)
+		next, _ := d.besideNext.LoadAndDelete(row.ID)
+		row, _ = next.(*metadata.SpoolRow)
+	}
+}
+
+func (d *Drainer) drainRow(rt drainRoute, row *metadata.SpoolRow) {
 	if d.onDrainCommit == nil && (d.batch == nil || d.onBatchDrainComplete == nil) {
 		d.holdCompletion(row, errors.New("exact-size completion hook not wired"))
 		return
 	}
+	uploadStep("begin", row)
 	ph := &drainPhases{t0: time.Now()}
 	if v, ok := pendingLaneWait.Load(row.ID); ok {
 		ph.dispatchWait, _ = v.(time.Duration)
@@ -1650,6 +1691,10 @@ func (d *Drainer) drainOneRoute(rt drainRoute, row *metadata.SpoolRow) {
 	// on 2026-08-11 this was 14 uploads that would each have replaced a
 	// full-resolution farm waveform with a 2,000-pixel preview.
 	if cerr := d.checkDerivClobberRoute(rt, row.NFSPath, dest, row.SpoolFile, row.Size); cerr != nil {
+		if errors.Is(cerr, errOwnerUnknown) {
+			d.failTransient(row, cerr)
+			return
+		}
 		d.failPermanent(row, cerr.Error())
 		return
 	}
@@ -1758,9 +1803,11 @@ func (d *Drainer) drainOneRoute(rt drainRoute, row *metadata.SpoolRow) {
 	if tgt.keep > 0 {
 		copyDst = &resumeWriter{durableSyncWriter: copyDst, skip: tgt.keep}
 	}
-	copyDst = supersededWriter{copyDst, func() (bool, error) { return d.drainStillClaimed(row) }}
+	takenBack := func() bool { return d.spool.isTakenBack(row.ID) }
+	copyDst = supersededWriter{copyDst, func() bool { uploadStep("send", row); return takenBack() }, func() (bool, error) { return d.drainStillClaimed(row) }}
 	copyResult, copyErr := copyWithDurableCheckpoints(copyDst, src, syncInterval, buf)
 	n := copyResult.Bytes
+	uploadStep("sent", row)
 	ph.mark_(&ph.copy)
 	// copyWithDurableCheckpoints includes every destination Sync. With JuiceFS
 	// writeback disabled, each call waits for the corresponding backend PUT;
@@ -1801,6 +1848,7 @@ func (d *Drainer) drainOneRoute(rt drainRoute, row *metadata.SpoolRow) {
 	ph.mark_(&ph.close_)
 	if errors.Is(copyErr, errSuperseded) {
 		tgt.abandon()
+		d.takenBackInPlace(rt, row, tgt, dest, destIno, max(n, tgt.keep))
 		jmlog.Info("drain: stopped the upload of a save that a newer one replaced, or that has another name now", "path", row.NFSPath, "sent", n)
 		return
 	}
@@ -1954,6 +2002,11 @@ func (d *Drainer) drainOneRoute(rt drainRoute, row *metadata.SpoolRow) {
 	} else if mtimeApplied {
 		tgt.stage.mtime = drainedMtime // recorded once it has its name
 	}
+	uploadStep("dated", row)
+	if tgt.stage == nil && takenBack() {
+		d.takenBackInPlace(rt, row, tgt, dest, destIno, n)
+		return
+	}
 	ph.mark_(&ph.chtimes)
 	// Read a bounded complete metadata body from the exact source FD while it
 	// is still owned by this worker. Never rediscover it by public pathname.
@@ -1974,18 +2027,13 @@ func (d *Drainer) drainOneRoute(rt drainRoute, row *metadata.SpoolRow) {
 		sidecarBody = body
 	}
 
-	// H-8B: the destination holds a file this save did not expect. Publish
-	// the verified bytes beside it; the original is never touched.
-	if tgt.stage != nil && tgt.conflict != "" {
-		d.publishConflictCopy(rt, row, tgt.stage, dest, tgt.conflict)
-		return
-	}
 	// H-8: a new name is published by one no-replace rename under the
 	// namespace lease, after rechecking that the row was not canceled.
 	if tgt.stage != nil && !d.installNewName(rt, row, tgt.stage, dest, tainted) {
 		return
 	}
 
+	uploadStep("named", row)
 	var engFD drainEffectFile
 	if !isOS {
 		var err error
@@ -2008,6 +2056,9 @@ func (d *Drainer) drainOneRoute(rt drainRoute, row *metadata.SpoolRow) {
 	ph.mark_(&ph.mark)
 	ph.report(row.NFSPath, row.Size)
 }
+
+// refusedForRights is what the list of failed saves says about such a refusal.
+const refusedForRights = "the file or its folder is read-only on the server; make it writable, then use Retry (this Mac keeps the save)"
 
 // failTransient: retryable failure path. Bumps attempts, schedules a
 // delayed wake (so the dispatcher re-picks the row after backoff), and
@@ -2055,12 +2106,21 @@ func (d *Drainer) failTransient(row *metadata.SpoolRow, err error) {
 	}
 	// F2: a row that already changed the server copy must not run out its
 	// attempt budget and leave that copy damaged with nothing retrying it.
-	if d.pauseIfServerCopyAtRisk(row, err) {
+	// Waiting does not end a refusal for the rights (a file or folder that
+	// somebody made read-only): after the usual attempts the person sees it
+	// in the list of failed saves. That is EACCES alone. JuiceFS says EPERM
+	// for what cannot be now: a save that is being installed, a file in the trash.
+	refused := errors.Is(err, syscall.EACCES)
+	if !refused && d.pauseIfServerCopyAtRisk(row, err) {
 		return
 	}
 	nextAttempts := row.DrainAttempts + 1
 	if nextAttempts >= d.maxAttempts {
-		d.failPermanent(row, err.Error())
+		why := err.Error()
+		if refused {
+			why = refusedForRights + ": " + why
+		}
+		d.failPermanent(row, why)
 		return
 	}
 	delay := d.backoffDuration(nextAttempts)
@@ -2137,12 +2197,6 @@ func (d *Drainer) scheduleDelayedWake(delay time.Duration) {
 // file-already-missing case (reservation never held) cannot drive the
 // counter negative.
 func (d *Drainer) failPermanent(row *metadata.SpoolRow, reason string) {
-	var liveInode uint64
-	if isConflictCopyFailure(reason) {
-		if entry, ok := d.spool.LookupActive(row.NFSPath); ok && entry.ID() == row.ID {
-			liveInode = entry.Inode()
-		}
-	}
 	transitioned, err := d.spool.Meta().FailClaimedDrain(row.ID, row.NFSPath, row.SpoolFile, reason, false, func() error {
 		d.spool.afterClaimedFailure(row.ID, row.NFSPath, row.Size)
 		return nil
@@ -2157,16 +2211,6 @@ func (d *Drainer) failPermanent(row *metadata.SpoolRow, reason string) {
 	// The callback completed RAM, capacity and index changes under the same
 	// metadata write lock as the exact draining-row CAS.
 	d.metrics.DrainsFailed.Add(1)
-	if isConflictCopyFailure(reason) {
-		if d.ns != nil {
-			d.ns.clearWriteSize(row.NFSPath) // the name now belongs to the other file
-		}
-		if failed, err := d.spool.Meta().Get(row.ID); err == nil {
-			// Hash and SQL qualification happen after FailClaimedDrain releases
-			// its write lock. A failed proof leaves the normal EIO fault in place.
-			d.spool.qualifyConflictRead(failed, liveInode)
-		}
-	}
 }
 
 // quarantine: SHA-mismatch path. Moves the spool file aside, marks the
@@ -2200,6 +2244,7 @@ func (d *Drainer) quarantine(row *metadata.SpoolRow, reason string) {
 //
 // Returns the number of rows processed (claimed + handed to workers).
 func (d *Drainer) DrainOnceForTest(ctx context.Context) int {
+	d.showServerNames()
 	d.finishHeldWork(d.nsRoute())
 	rows, _ := d.listDispatchable(d.workers * 2)
 	count := 0

@@ -15,6 +15,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -58,14 +59,20 @@ func logf(format string, args ...any) {
 
 type lab struct {
 	options
-	rec     *recorder
-	dir     string // this run's folder, relative to the volume root
-	server  *exec.Cmd
-	exited  chan struct{}
-	cut     bool          // the link is cut
-	early   int           // reads that failed at the last start before one was good
-	uploads time.Duration // how long uploads may take after the case (0 = drainLimit decides)
-	planted string        // the file a planted fault changed or removed on the server
+	rec       *recorder
+	dir       string // this run's folder, relative to the volume root
+	server    *exec.Cmd
+	exited    chan struct{}
+	cut       bool          // the link is cut
+	away      bool          // the server starts without a link: no file has to read
+	early     int           // reads that failed at the last start before one was good
+	uploads   time.Duration // how long uploads may take after the case (0 = drainLimit decides)
+	starter   *starter      // starts the server for the cases that kill it (cases_crash.go)
+	pid       int           // the server that the starter started
+	worstExit time.Duration // the longest that a killed server took to end
+	export    string        // the name of the server's NFS export
+	planted   string        // the file a planted fault changed or removed on the server
+	outside   *outside      // cuts the link, when set (cutduringsave.go)
 }
 
 func newLab(o options, name string) *lab {
@@ -142,13 +149,28 @@ func (l *lab) run(bin string, args, env []string) {
 	if err := os.Symlink(state+"/.juicefs/cache", "/var/jfsCache"); err != nil && !errors.Is(err, os.ErrExist) {
 		must(err, "cache folder")
 	}
+	_ = os.Rename(state+"/server-1.log", fmt.Sprintf("%s/server-old-%d.log", state, time.Now().UnixMilli()))
 	_ = os.Rename(state+"/server.log", state+"/server-1.log") // an earlier start
 	log, err := os.OpenFile(state+"/server.log", os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
 	must(err, "server log")
 	defer log.Close()
-	cmd := exec.Command(bin, args...)
+	self, err := os.Executable()
+	must(err, "the lab's own program")
+	cmd := exec.Command(self, append([]string{"noio", bin}, args...)...)
 	cmd.Env = append(append([]string{"HOME=" + state, "PATH=/usr/sbin:/usr/bin:/sbin:/bin"}, env...), l.env...)
 	cmd.Stdout, cmd.Stderr, cmd.Dir = log, log, state
+	if l.starter != nil {
+		l.pid = l.starter.start(cmd, state+"/server.log")
+		done := make(chan struct{})
+		l.server, l.exited = nil, done
+		go func(pid int) {
+			for alive(pid) {
+				time.Sleep(20 * time.Millisecond)
+			}
+			close(done)
+		}(l.pid)
+		return
+	}
 	must(cmd.Start(), "start "+filepath.Base(bin))
 	done := make(chan struct{})
 	l.server, l.exited = cmd, done
@@ -178,6 +200,7 @@ func (l *lab) mount(extra ...string) {
 			fail("the server was not up after 120 s: %s", lastLine(log))
 		}
 	}
+	l.export = export
 	must(os.MkdirAll(vol, 0o755), "mount folder")
 	opts := fmt.Sprintf("vers=3,addr=127.0.0.1,proto=tcp,port=%d,mountport=%d,mountproto=tcp,nolock,hard,timeo=400,retrans=2,"+
 		"rsize=%d,wsize=%d,acregmin=1,acregmax=3,acdirmin=1,acdirmax=2", nfsPort, nfsPort, mib, mib)
@@ -196,6 +219,9 @@ func (l *lab) mount(extra ...string) {
 	l.early = 0
 	for {
 		_, err := os.ReadFile(vol + "/fixture/ready.txt")
+		if l.away {
+			_, err = os.ReadDir(filepath.Join(vol, l.dir))
+		}
 		if err == nil {
 			break
 		}
@@ -216,20 +242,29 @@ func lastLine(log []byte) string {
 
 // stop ends the server as a quit does. It reports whether it stopped by itself.
 func (l *lab) stop() bool {
-	if l.server == nil {
+	pid := l.serverPid()
+	if pid == 0 {
 		return true
 	}
-	_ = l.server.Process.Signal(syscall.SIGTERM)
+	_ = syscall.Kill(pid, syscall.SIGTERM)
 	select {
 	case <-l.exited:
-		l.server = nil
+		l.server, l.pid = nil, 0
 		return true
 	case <-time.After(60 * time.Second):
-		_ = l.server.Process.Kill()
+		_ = syscall.Kill(pid, syscall.SIGKILL)
 		<-l.exited
-		l.server = nil
+		l.server, l.pid = nil, 0
 		return false
 	}
+}
+
+// serverPid is the process of the server, or 0.
+func (l *lab) serverPid() int {
+	if l.server != nil && l.server.Process != nil {
+		return l.server.Process.Pid
+	}
+	return l.pid
 }
 
 func unmountVol() {
@@ -251,10 +286,11 @@ func (l *lab) teardown() {
 	}
 	unmountVol()
 	l.saveLogs()
-	if l.server != nil {
-		_ = l.server.Process.Kill()
+	if pid := l.serverPid(); pid != 0 {
+		_ = syscall.Kill(pid, syscall.SIGKILL)
 		<-l.exited
 	}
+	l.starter.close()
 	cleanProcesses()
 }
 
@@ -263,7 +299,13 @@ func (l *lab) teardown() {
 func (l *lab) saveLogs() {
 	_ = os.RemoveAll("/var/ed-logs")
 	_ = os.MkdirAll("/var/ed-logs", 0o755)
-	for src, dst := range map[string]string{"server-1.log": "server-1.log", "server.log": "server.log", "juicefs-engine.log": "engine.log", ".juicefs/juicefs-engine.log": "engine.log", ".juicefs/juicefs.log": "mount.log"} {
+	names := map[string]string{"server-1.log": "server-1.log", "server.log": "server.log", "juicefs-engine.log": "engine.log", ".juicefs/juicefs-engine.log": "engine.log", ".juicefs/juicefs.log": "mount.log"}
+	if old, _ := filepath.Glob(state + "/server-old-*.log"); len(old) > 0 {
+		for _, f := range old {
+			names[filepath.Base(f)] = filepath.Base(f)
+		}
+	}
+	for src, dst := range names {
 		if b, err := os.ReadFile(filepath.Join(state, src)); err == nil {
 			_ = os.WriteFile(filepath.Join("/var/ed-logs", dst), b, 0o644)
 		}
@@ -314,6 +356,15 @@ func (l *lab) cleanSlate() {
 	must(os.MkdirAll(filepath.Join(mate, l.dir), 0o755), "run folder")
 }
 
+// keptSlate is cleanSlate without the wipe: the server's state stays.
+func (l *lab) keptSlate() {
+	l.link(true)
+	unmountVol()
+	cleanProcesses()
+	_ = os.RemoveAll("/var/jfsCache")
+	mountMate()
+}
+
 func mountMate() {
 	if _, err := os.Stat(mate + "/.config"); err == nil {
 		return
@@ -331,12 +382,21 @@ func mountMate() {
 // link cuts (false) or restores (true) this client's way to the NAS. Packets
 // vanish, as on a dead Wi-Fi: no reset, no unreachable.
 func (l *lab) link(up bool) {
-	if up == !l.cut && l.server != nil {
+	if up == !l.cut && l.serverPid() != 0 {
 		return
 	}
 	op := "-I"
 	if up {
 		op = "-D"
+	}
+	if l.outside != nil {
+		n := os.Getenv("ED_NAS_SUBNET")
+		// Both directions in one step: on a busy computer a step can take seconds.
+		if err := l.outside.run(fmt.Sprintf(`printf '*filter\n%s INPUT -s %s -j DROP\n%s OUTPUT -d %s -j DROP\nCOMMIT\n' | iptables-restore -n`, op, n, op, n)); err != nil && !up {
+			fail("cut the link: %v", err)
+		}
+		l.cut = !up
+		return
 	}
 	for _, rule := range [][]string{{"INPUT", "-s"}, {"OUTPUT", "-d"}} {
 		cmd := exec.Command("iptables", op, rule[0], rule[1], os.Getenv("ED_NAS_SUBNET"), "-j", "DROP")
@@ -373,11 +433,12 @@ func eachProcess(f func(pid, ppid int, name, exe string)) {
 // engine is the process that does the JuiceFS work of this arm: the helper
 // (direct) or the FUSE mount (fuse). 0: there is none now.
 func (l *lab) engine() (found int) {
-	if l.server == nil || l.server.Process == nil {
+	server := l.serverPid()
+	if server == 0 {
 		return 0
 	}
 	eachProcess(func(pid, ppid int, name, _ string) {
-		if ppid == l.server.Process.Pid && name == "juicefs" {
+		if ppid == server && name == "juicefs" {
 			found = pid
 		}
 	})
@@ -775,4 +836,28 @@ func (l *lab) visible(rel string, size int64) {
 		}
 	}
 	fail("%s never showed through the server", rel)
+}
+
+// noIO becomes the program of args, marked as one that the kernel's own file
+// systems wait for (PR_SET_IO_FLUSHER). The lab's NFS client is the kernel of
+// the machine, and the server is a process on it. When the machine is short of
+// memory, a process that asks for memory is made to wait until blocks of the
+// volume are safe on the server. When that process is the server, it waits for
+// itself, for ever, and with it every other process of the machine that asks
+// for memory (seen on 2026-12-24 in a speed run of the build before this
+// work: the whole machine stood still until the server was killed). With the
+// mark the server's requests for memory never wait for the volume. Threads and
+// child processes inherit it. A Mac has another NFS client; this is the lab's.
+func noIO(args []string) {
+	if len(args) == 0 {
+		fmt.Fprintln(os.Stderr, "usage: edlab noio PROGRAM [ARG...]")
+		os.Exit(2)
+	}
+	runtime.LockOSThread()
+	if err := unix.Prctl(unix.PR_SET_IO_FLUSHER, 1, 0, 0, 0); err != nil {
+		fmt.Fprintln(os.Stderr, "edlab noio: the server runs without the mark:", err)
+	}
+	err := syscall.Exec(args[0], args, os.Environ())
+	fmt.Fprintln(os.Stderr, "edlab noio:", err)
+	os.Exit(1)
 }

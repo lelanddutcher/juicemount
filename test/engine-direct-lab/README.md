@@ -68,6 +68,12 @@ programs that they replace.
 
 The volume keeps deleted files in the trash for one day, as a real server does.
 
+`edlab` starts the server through `edlab noio`, which marks it as a process that the kernel's file systems wait for
+(`PR_SET_IO_FLUSHER`; the client containers have `SYS_RESOURCE` for it). The NFS client here is the kernel of the
+machine that also runs the server. Without the mark, a server that asks for memory on a machine short of it can be
+made to wait for blocks of its own volume, which only it can make safe. Then it stands still, and so does every other
+process of the machine that asks for memory. If `ps` hangs during a run, kill the lab's `jm5` first.
+
 ## The cases
 
 | Case | What happens | Passes when |
@@ -77,8 +83,10 @@ The volume keeps deleted files in the trash for one day, as a real server does.
 | `busy` | List a folder of 5,000 files in a loop, save 200 times and read a clip at the same time. | 0 errors. The helper's count of open handles returns to its start value. |
 | `flags` | Start the FUSE mount and the helper for each of the four link classes. | The arguments are equal, except those that only a mount or only a helper has. |
 | `pins` | Set the cache to 250 MiB, pin 300 MiB, read 400 MiB of other data. Then kill and start the app, and do it again. | Reading the pinned files downloads nothing. |
+| `stages` | Run the app's library (`jmapp`) and stop everything at once in the middle of uploads, 5 times. Then ask it to save the set-aside files to this machine. Only `direct`; not a part of `all`. | A minute after each start no half-uploaded file of the stopped process is on the server, and no name is listed with 0 bytes. The app lists each set-aside file with its size. At the end every finished copy is whole, on the server or in the folder of kept files. |
 | `replace` | A teammate replaces a file. Open and read it at once. 100 files. | New bytes, 100 of 100. A retry that ends in new bytes is good. |
 | `rename` | Rename files in a folder eight levels deep, 5 runs. | `direct` takes at most 1.5 times the fuse time (the table compares the medians). |
+| `renamekinds` | The same folder, five kinds of rename, 5 runs of 4 each: a file to a free name (`plain`), over a file (`over`), a new file over a file as an app saves (`save`), into another folder (`into`), a folder (`folder`). Not in `all`: `./run.sh case renamekinds abroad`. | Every call succeeds, every save is on the server, every name is right on the teammate's mount. The numbers `s_<kind>` are the medians. With `-trace`: two renames of each kind, one by one, each printed with its start time, for a count of round trips. |
 | `spool` | Copy 1.5 GiB with a write buffer of 1 GiB. | No error, equal SHA-256. |
 | `freeze` | Stop the helper with SIGSTOP while reading, saving and listing. | No call takes longer than 90 s. No accepted save is lost. |
 | `linkdown` | Drop every packet for 60 s during the same work. | The same. |
@@ -86,9 +94,61 @@ The volume keeps deleted files in the trash for one day, as a real server does.
 | `folders` | Read a 4 GiB file that stays open and 100 small files once a second, all from the local disk, while the teammate makes a folder every second elsewhere. | Every read gives the right bytes. The numbers are what counts: the times of the reads, and `from_unix` and `to_unix` to count the questions in the log of Redis (`MONITOR`). |
 | `reopen` | Read 100 small files from the local disk, one after the other, again after a pause (`-settle`, 31 s) in which the server's lists of their blocks got too old to trust. `-rounds` times. | Every read gives the right bytes. The numbers are what counts: the seconds for the 100 files. |
 | `offlinesave` | Cut the link. Save by rename over files of the server, as macOS does: with "._" files, with a file that is open, twice, and `cp` over a file. First before the app knows that it is offline, then offline. Bring the link back. | Offline each call works in less than 1 s. The server ends with the last save of each file and no other name. |
-| `begunupload` | Save three files in place offline. Bring the link back until their uploads have begun, and cut it: the server has empty or half files. Offline, save over one by rename, rename one, and do both with one. Bring the link back. Use `abroad`, else the uploads are too fast. | The server ends with the last saves under the last names, and no other name. |
-| `manysaves` | Save by rename 200 times over ten files, with short pauses, and 50 times offline. | No conflict copy, and the last save of each file is on the server. `own_number_after_*` counts the files that the app's list still has under its own number after the uploads. |
+| `offlinemove` | Cut the link for 40 s, `-rounds` times (at most 5; `-seconds` for a longer cut). Meanwhile three programs save as TextEdit, Preview and Blender do: they move the old file away, give its name to the new one, and delete the old one or keep it as a backup. The first save is before the app knows that it is offline. With `-again` the app is killed during each cut and starts without a link. With `-peer` a teammate saves over a file just when the app gives it another name on the server (start `edlab peer` in the client of the other arm first, and clear `/mate/peer`). | Every save works, and each one after the first takes less than 0.5 s. A minute after the link is back the server has the last saves, the backup, and no other name. With `-peer`: every file that the program or the teammate saved is there, and no file has a technical name. |
+| `cutduringsave` | Seven programs save in seven ways without a pause (a new file, `cp` in two ways, by rename, TextEdit, macOS with the old file open, inside the file). The link is cut 0, 0.2, 1 and 2.5 s after they began, `-rounds` times each, for `-seconds` (25), and they go on. A file that is not on this Mac is read at the same time. `-files N` takes only the first N cuts. With `-again` the app ends offline and starts without a link; an app that sets saves aside when it stops before they are complete fails the last check then. | No program waits longer than 10 s, and every save works (one inside a file is refused offline, and works again when the app is online). The read ends within 2 s after the app knows that it is offline. The server has the last save of each file, no other name and no conflict copy. |
+| `writeaftercut` | A program has a file of the server open and writes inside it, with fsync. The link dies during that write, for `-seconds` (25). When the app is online again the program calls fsync once with nothing written, because the kernel can still have errors of the WRITEs before (the notes say so, and how many WRITEs were refused since). Then it writes again: with the same open file, and with a new one. Five files, `-files N` takes only the first N. On `abroad` they have at most 2 MiB. | Both writes work at the first try and are on the server. No read gives bytes that nobody wrote, also behind the end of the file that was to grow. |
+| `cutduringchanges` | Programs that do not save: they make and remove folders, change modes, lengths and dates, make links and delete files. The link is cut for `-seconds` (25), `-rounds` times (at most 4). | The server has what the programs were told, and nobody hears "file exists" about its own new folder or link. Modes, dates and folders of the time offline do not all reach the server later. That is an older fault, and only counted. |
+| `begunupload` | Save three files with a second name (hard link) in place offline: such a file is written over by its upload. Bring the link back until their uploads have begun, and cut it: the server has empty or half files. Offline, save over one by rename, rename one, and do both with one. Bring the link back. Use `abroad`, else the uploads are too fast. | The server ends with the last saves under the last names, and no other name. |
+| `manysaves` | Save by rename 200 times over ten files, with short pauses, and 50 times offline. | No conflict copy, and the last save of each file is on the server. `online_save_median_s` is the time of one save online, to compare two builds under the same load. `own_number_after_*` counts the files that the app's list still has under its own number after the uploads. |
+| `saveinplace` | Programs that empty a file of the server and write it again (`cat > x`): 50 MB once, 1 MB many times, 20 files that a teammate changes at the same moment, a file with a mode and an attribute. The server's file is looked at every 100 ms. For the times: a line added to a file and a change in its middle. | The 50 MB take the program less than 2 s, with no error. Each look sees a whole old or a whole new file. The teammate's change stays, 20 of 20, and the save is beside it as a conflict copy. Mode and attribute stay. |
+| `longcopy` | Copy a file of `-mb` MB (60) as macOS does: up to 16 WRITEs at once, and after "try later" the same call comes again after 4, 8, 16 and 30 s. `-pauses` times (2) the writer sends a COMMIT and stops for 6.5 s, so that the app takes the file for complete. Meanwhile ask for the root, the folder, its list and other files twice a second, and write small files. `-over` copies over a file of the server. Use `thin-far` (10 Mbit/s, 200 ms). | The copy takes as long as the same copy without a pause. No WRITE takes longer than 2 s, and no question about another file. The server ends with the whole file, a teammate never sees a half one, and no other name is left. `sent_on_the_link_percent` shows what the wrong guesses cost. On `lan` the first part is on the server before the writer goes on, and the rest goes into that file, so a teammate sees a file that grows. |
+| `killsave` | `kill -9` the server and its helper at a random moment 0 to 7 s after a save in place, and start it again. `-rounds` times, 30 by default. On `direct` only: a start after a kill needs macOS for the mount. | The server has the whole old file or the whole new one. The save is not lost. |
+| `killhalf` | `kill -9` the server and its helper in the middle of a save in place over a file of 50 MB that the server has, and start it again. 20 files, `-rounds`. In turn: no COMMIT was sent, one after each 4 MiB, and the kill comes at once after one that ends in the middle of a block. On `direct` only. | A while after the last start each file is the whole old one, on the server and through this Mac, and the app lists every cut save. |
+| `inside` | Programs that change a part of a file of the server: 200 lines with `echo >>`, 200 changes in the middle (each read back at once through another open file), shorter and longer, 60 MB written over a part of a film, and an export that pauses for 60 s and then writes its header. On a far link 20 and 6 MB. | No error, and the server has exactly the bytes that the program wrote. The numbers are the times, and the WRITEs that got "try later". |
+| `insidekill` | A database (SQLite, 500 transactions) while the helper is killed five times. Then lines are added to a log for two minutes with a kill every 5 s. On `fuse` without the kills. | No error. The database is whole and has every transaction. No line is lost or there twice. |
+| `newdatabase` | Programs make 10 databases (SQLite) with each of the two kinds of journal, and keep them open. They write in 5 groups of ten transactions, with a pause (`-pause 20s`) in which the files are uploaded. `-files`, `-rounds`: other counts. `-again`: the server is killed in the middle, and the mount stays (on `direct` only: a start after a kill needs macOS for the mount). | No transaction is refused. Each file has its first number by its name, by the open file and in the list. After each pause the server's file is whole and has every row. |
+| `oldnumber` | A program has a file open that it made. The file is uploaded and renamed, another file is made at its first name, and a teammate replaces or deletes the renamed one. The program reads for a minute. Four rounds: opened when it was made, or after the rename. | The open file gives its own bytes, the file that took its name, or an error. It never gives the other file at the first name. |
 | `restart` | Save 30 times, quit at once, start again. | All 30 are there. No error, no call longer than 90 s. |
+| `crash` | `kill -9` the server itself (`jm5`) every 30 s, and start it again 2 s later, during a copy of 40 files, 40 project saves in four ways of real programs, and a render that writes one file the whole time. The kernel's mount stays. `-long`: 10 minutes, 200 files up to 1 GiB, 100 saves. `-again`: the same work without a kill, to compare. | 0 application errors, every file with the right bytes in its folder and on the server, no conflict copy, nothing set aside, the volume back within 10 s each time. |
+| `crashdone` | Four copies of 100 MiB, a new folder and a rename end. Two seconds later the server is killed. `-again`: the mount goes too, as after a start of the machine. | All four are in their folders with the right bytes, and on the server. Nothing is set aside. |
+| `speed` | Five rounds: 300 small files, 50 saves, one file of 1 GiB. | It measures; compare two builds with `ED_BIN`. |
+
+`crash`, `crashdone` and `speed` are not part of `run.sh all`.
+
+`run.sh power [ROUNDS]` is the power cut. The server's state is on a disk
+that logs every write (the kernel's `dm-log-writes`). Three writers copy,
+save, rename, delete and set dates and modes, and note in a journal outside
+that disk when each call began and returned. At a moment of chance the log
+gets a mark. `powercut` then builds the disk as a cut at the mark leaves it:
+with every write up to the last flush before the mark and none after it. The
+server starts on that disk with another boot id, and `powercheck` looks for
+every call that had returned before the mark. A round passes when nothing
+that a program was told is missing or different, no file holds bytes that no
+program wrote under its name, and the files reach the server. A file whose
+program had not returned must not be on the server with only a part of its
+bytes. Two things are allowed and counted: a date that was younger than 2 s
+(`dates_younger_than_2s_lost`), and a finished file that nothing but a COMMIT
+of whole blocks speaks for, set aside and named to the person
+(`told_and_set_aside_in_doubt`). It needs
+`sudo` without a password for `losetup`, `dmsetup`, `mkfs.ext4` and `mount`,
+and up to 10 GB of disk for a round, in `ED_POWER_DIR`. The disk is ext4; a
+Mac has APFS.
+
+A cut at a moment of chance comes after some other flush nearly always. So
+`run.sh power last [CALL...]` has one writer and cuts at once after its last
+call: `file`, `save`, `mkdir`, `rename`, `remove`, `date` or `mode` (without
+a name, one round for each). That call is the one that must be there.
+
+`run.sh power alone [ROUNDS]` has one writer that copies 8 GiB and asks for a
+COMMIT after each 64 MiB, as macOS does by itself in a large copy. No other
+call flushes the disk. The cut comes in the middle, soon after a COMMIT. Half
+the file must not be on the server.
+
+`run.sh power half [ROUNDS]` is `killhalf` with a power cut: the cut comes in the
+middle of a save in place over a file of 50 MB that the server has. After the
+start the server must have the whole old file. `half` rounds send their NFS calls
+themselves (`edlab/savehalf.go`): a program with unsent bytes for a dead server
+cannot end, and the kernel's client can then stop the whole machine.
 
 90 s is how long the server lets a read wait for a lost backend
 (`pin.OfflineReadStallWindow`).
@@ -108,7 +168,7 @@ Most cases take one to two minutes. `pins` takes up to four: the app makes its
 cache larger for a pinned set on a pass that runs once a minute. A case that
 fails can take longer, because it waits 60 s for uploads and 90 s for a call.
 
-`pinchange`, `folders`, `reopen`, `offlinesave`, `begunupload` and `manysaves` are not part of `all` and `selfcheck`; run them with `case`.
+`pinchange`, `folders`, `reopen`, `offlinesave`, `offlinemove`, `cutduringsave`, `writeaftercut`, `cutduringchanges`, `begunupload`, `manysaves`, `longcopy`, `inside`, `insidekill`, `newdatabase` and `oldnumber` are not part of `all` and `selfcheck`; run them with `case`.
 `pinchange` asks for one
 change at a time: `./run.sh case pinchange lan fuse -change add`. With `folder`
 it passes when no file is ready under the old name. On `abroad` its files are 1 MiB
@@ -123,13 +183,14 @@ Flags after the arm change a case, for example
 |---|---|
 | `-seconds N` | The length of `kill`, `busy`, `freeze`, `linkdown`, or of the pause in `rewrite`. |
 | `-files N` | `kill`, `busy`: the saves go to N files in turn. `folders`: pin N more files; they must stay ready. |
-| `-again` | `busy`: at the end, stop the server and start it on the same state. |
+| `-again` | `busy`: at the end, stop the server and start it on the same state. `crash`: no kill. `crashdone`: take the mount away too. |
 | `-then LEVEL` | `restart`: start again at this level. With `-then fuse` on the direct arm, the saves that wait must survive the change of level. |
 | `-settle D` | `replace`: wait before the first read, to see if the new bytes come at all. `reopen`: the pause. |
 | `-spool-gb N` | `spool`: the write buffer. With `3` the file fits, and the case must pass. |
 | `-hang-limit D` | The longest that one call may take. |
 | `-change WHAT` | `pinchange`: `replace` (the default), `add`, `rename` or `delete` one file, `storm` (small new files for 10 s), `folder` (rename the pinned folder), `none`, or `fresh` (no change, but the folder was filled a moment ago). |
-| `-rounds N` | `pinchange`: how many folders. `reopen`: how many pauses. |
+| `-rounds N` | `pinchange`: how many folders. `reopen`: how many pauses. `killsave`: how many kills. |
+| `-trace` | `renamekinds`: one rename at a time, printed, with a pause of `-settle` after each. |
 | `-env NAME=VALUE` | One more variable for the server. |
 | `-break` | Plant the fault of `selfcheck`. |
 

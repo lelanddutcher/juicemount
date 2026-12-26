@@ -3,6 +3,7 @@ package metadata
 import (
 	"context"
 	"database/sql"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"os"
@@ -80,9 +81,14 @@ func (rc *RedisClient) OnVolume(ctx context.Context, inode uint64) (exists bool,
 // FileNow is a file as Redis has it at this moment. No cache is in between.
 type FileNow struct {
 	Inode            uint64
+	Mode             uint32 // the permission bits
+	Nlink            uint64
 	Regular          bool
 	Size             int64
 	MtimeNs, CtimeNs int64
+	// Owner is the number of the owner in the volume. The macFUSE mount shows
+	// every file as this Mac's user's (juicefs patch 0049).
+	Owner uint32
 }
 
 // FileAt asks Redis which file folder has at name, and for its attributes.
@@ -126,7 +132,25 @@ func (rc *RedisClient) FileAt(ctx context.Context, folder uint64, name string, e
 		return FileNow{}, ErrMirrorConflict
 	}
 	const typeFile = 1 // meta.TypeFile, the upper 4 bits of the mode
-	return FileNow{Inode: inode, Regular: raw[1]>>4 == typeFile, Size: size, MtimeNs: mtime.UnixNano(), CtimeNs: ctime.UnixNano()}, nil
+	return FileNow{Inode: inode, Regular: raw[1]>>4 == typeFile, Size: size, MtimeNs: mtime.UnixNano(), CtimeNs: ctime.UnixNano(),
+		Mode: uint32(raw[1]&0xf)<<8 | uint32(raw[2]), Owner: binary.BigEndian.Uint32(raw[3:7]), Nlink: decodeInodeNlink(raw)}, nil // meta.Attr.Marshal
+}
+
+// FileAttrs returns the extended attributes of the file inode.
+func (rc *RedisClient) FileAttrs(ctx context.Context, inode uint64) (map[string][]byte, error) {
+	db := rc.redisDB()
+	if db == nil {
+		return nil, errors.New("no connection to the metadata server")
+	}
+	have, err := db.HGetAll(ctx, "x"+strconv.FormatUint(inode, 10)).Result()
+	if err != nil {
+		return nil, err
+	}
+	attrs := make(map[string][]byte, len(have))
+	for name, value := range have {
+		attrs[name] = []byte(value)
+	}
+	return attrs, nil
 }
 
 // IsRefusal reports whether err is Redis's own error reply, and one that waiting

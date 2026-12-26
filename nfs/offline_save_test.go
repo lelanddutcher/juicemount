@@ -19,6 +19,7 @@ import (
 
 	"github.com/lelanddutcher/juicemount/internal/cache/pin"
 	"github.com/lelanddutcher/juicemount/internal/enginehost"
+	"github.com/lelanddutcher/juicemount/internal/liveness"
 	"github.com/lelanddutcher/juicemount/metadata"
 )
 
@@ -37,8 +38,35 @@ type offlineApp struct {
 	// late, when set, is what the engine without a mount says to a rename at the
 	// deadline of the call.
 	late error
+	// didIt: a change that is sent to the dead server takes effect, and the answer is
+	// lost.
+	didIt atomic.Bool
+	// looksWork: the link dies between the look and the change (the engine without a
+	// mount).
+	looksWork atomic.Bool
+	// busy: so many calls find no free place in the helper, and are not sent.
+	busy atomic.Int32
+	// callsEnd: as juicefs does it, a call without an answer ends when the app is offline,
+	// and a new one at once.
+	callsEnd atomic.Bool
+	// bytesDie: writes into a file of the helper get no answer either. On the mount an
+	// open file goes on.
+	bytesDie atomic.Bool
+	// onBytes, when set, runs inside each write ("write") and flush ("fsync") of the helper.
+	onBytes atomic.Pointer[func(op string)]
 	// onRename, when set, is the mount's rename.
 	onRename atomic.Pointer[func(from, to string) error]
+	// onRemove, when set, runs before each delete that reaches the server.
+	onRemove atomic.Pointer[func(name string)]
+	cfg      Config // of the next start
+	forced   bool   // a restart ejects the volume by force
+	untold   bool   // a restart does not say how the volume went away
+}
+
+func (a *offlineApp) removes(name string) {
+	if f := a.onRemove.Load(); f != nil && !a.cut.Load() {
+		(*f)(name)
+	}
 }
 
 // cutClient is the helper of the engine without a mount, behind the same link.
@@ -54,12 +82,26 @@ func (c *cutClient) dead(change bool) bool {
 	if change {
 		return c.a.dead()
 	}
-	time.Sleep(c.a.hang)
+	if c.a.looksWork.Load() {
+		return false
+	}
+	c.a.noAnswer()
 	return true
 }
 
+// Control makes the folders that the app asks for.
+func (c *cutClient) Control(ctx context.Context, cmd uint32, p []byte) ([]byte, error) {
+	return (&pinDoorClient{pubDoorClient: c.pubDoorClient}).Control(ctx, cmd, p)
+}
+
 func (c *cutClient) Lookup(ctx context.Context, parent uint64, name string) (wire.Attr, error) {
+	if c.a.busy.Add(-1) >= 0 {
+		return wire.Attr{}, enginehost.ErrNoPlace
+	}
 	if c.dead(false) {
+		if ctx.Err() != nil {
+			return wire.Attr{}, ctx.Err()
+		}
 		return wire.Attr{}, syscall.EIO
 	}
 	return c.pubDoorClient.Lookup(ctx, parent, name)
@@ -79,18 +121,73 @@ func (c *cutClient) GetAttr(ino uint64, d time.Duration) (wire.Attr, error) {
 	return c.pubDoorClient.GetAttr(ino, d)
 }
 
+func (c *cutClient) bytesDead() bool { return c.a.bytesDie.Load() && c.dead(true) }
+
+func (c *cutClient) OpenWrite(ctx context.Context, ino uint64, flags uint32) (uint64, wire.Attr, error) {
+	if c.bytesDead() {
+		return 0, wire.Attr{}, syscall.EIO
+	}
+	return c.pubDoorClient.OpenWrite(ctx, ino, flags)
+}
+
+func (c *cutClient) Create(ctx context.Context, parent uint64, name string, mode, umask uint16, flags uint32) (uint64, wire.Attr, error) {
+	if c.a.bytesDie.Load() && c.a.cut.Load() && c.a.didIt.Load() {
+		_, _, _ = c.pubDoorClient.Create(ctx, parent, name, mode, umask, flags)
+	}
+	if c.bytesDead() {
+		return 0, wire.Attr{}, syscall.EIO
+	}
+	return c.pubDoorClient.Create(ctx, parent, name, mode, umask, flags)
+}
+
+func (c *cutClient) Write(ctx context.Context, fh, off uint64, data []byte) (uint32, error) {
+	if at := c.a.onBytes.Load(); at != nil {
+		(*at)("write")
+	}
+	if c.bytesDead() {
+		return 0, syscall.EIO
+	}
+	return c.pubDoorClient.Write(ctx, fh, off, data)
+}
+
+// Fsync: the bytes can be on the server without an answer.
+func (c *cutClient) Fsync(ctx context.Context, fh, ino uint64, data bool) error {
+	if at := c.a.onBytes.Load(); at != nil {
+		(*at)("fsync")
+	}
+	if c.bytesDead() {
+		return syscall.EIO
+	}
+	return c.pubDoorClient.Fsync(ctx, fh, ino, data)
+}
+
 func (c *cutClient) Unlink(ctx context.Context, parent uint64, name string) error {
+	if c.a.busy.Add(-1) >= 0 {
+		return enginehost.ErrNoPlace
+	}
+	if c.a.cut.Load() && c.a.didIt.Load() {
+		c.a.behindTheLink(func() error { return c.pubDoorClient.Unlink(ctx, parent, name) })
+	}
 	if c.dead(true) {
 		return syscall.EIO
 	}
+	c.a.removes(name)
 	return c.pubDoorClient.Unlink(ctx, parent, name)
 }
 
 func (c *cutClient) Rename(ctx context.Context, parent uint64, name string, newParent uint64, newName string, flags uint32) error {
+	if c.a.busy.Add(-1) >= 0 {
+		return enginehost.ErrNoPlace
+	}
 	if c.a.cut.Load() && c.a.late != nil {
 		c.a.calls.Add(1)
 		<-ctx.Done()
 		return c.a.late
+	}
+	if c.a.cut.Load() && c.a.didIt.Load() {
+		c.a.behindTheLink(func() error {
+			return c.pubDoorClient.Rename(ctx, parent, name, newParent, newName, flags)
+		})
 	}
 	if c.dead(true) {
 		return syscall.EIO
@@ -105,8 +202,13 @@ func (a *offlineApp) run() {
 		direct := newDirectEngine(newDSource(a.cl, enginehost.Status{State: enginehost.StateReady}))
 		a.t.Cleanup(func() { _ = direct.Close() })
 		eng = direct
+	} else {
+		eng = folderEngine(a.t, a.nas)
 	}
-	a.timeoutApp = startTimeoutAppOn(a.t, a.dir, eng)
+	a.timeoutApp = startTimeoutAppWith(a.t, a.dir, eng, a.cfg)
+	// The app keeps 10 GiB of its disk free, and the memory of a CI runner has less.
+	a.spool.capCeiling.Store(1 << 50)
+	a.spool.diskAvailAt.Store(time.Now().Add(time.Hour).UnixNano())
 	a.c = a.dial()
 }
 
@@ -129,7 +231,7 @@ func init() {
 		if change {
 			return a.dead()
 		}
-		time.Sleep(a.hang)
+		a.noAnswer()
 		return true
 	}
 	ren, rem, opn, lst := mountRename, mountRemove, mountOpen, kernelLstat
@@ -151,14 +253,56 @@ func init() {
 				return (*f)(from, to)
 			}
 		}
+		if a := offlineAppNow.Load(); a != nil && a.cut.Load() && a.didIt.Load() {
+			a.behindTheLink(func() error { return ren(from, to) })
+		}
 		if hangs(true) {
 			return &os.LinkError{Op: "rename", Old: from, New: to, Err: syscall.EIO}
 		}
 		return ren(from, to)
 	}
+	mkd, sym := mountMkdirAll, mountSymlink
+	made := func(change func() error) error { // a folder or a link
+		if a := offlineAppNow.Load(); a != nil && a.cut.Load() && a.didIt.Load() {
+			a.behindTheLink(change)
+		}
+		if hangs(true) {
+			return syscall.EIO
+		}
+		return change()
+	}
+	mountMkdirAll = func(name string, perm os.FileMode) error {
+		return made(func() error { return mkd(name, perm) })
+	}
+	mountSymlink = func(target, name string) error {
+		return made(func() error { return sym(target, name) })
+	}
+	// The two renames of the uploader, and of a rename to a free name.
+	dead := func(rename func(from, to string) error) func(from, to string) error {
+		return func(from, to string) error {
+			a := offlineAppNow.Load()
+			if a == nil || !a.cut.Load() || a.cl != nil {
+				return rename(from, to)
+			}
+			if a.didIt.Load() {
+				a.behindTheLink(func() error { return rename(from, to) })
+			}
+			if hangs(true) {
+				return &os.LinkError{Op: "rename", Old: from, New: to, Err: syscall.EIO}
+			}
+			return rename(from, to)
+		}
+	}
+	drainRenameNoReplace, drainRenameReplace = dead(drainRenameNoReplace), dead(drainRenameReplace)
 	mountRemove = func(name string) error {
+		if a := offlineAppNow.Load(); a != nil && a.cut.Load() && a.didIt.Load() {
+			a.behindTheLink(func() error { return rem(name) })
+		}
 		if hangs(true) {
 			return &os.PathError{Op: "remove", Path: name, Err: syscall.EIO}
+		}
+		if a := offlineAppNow.Load(); a != nil {
+			a.removes(filepath.Base(name))
 		}
 		return rem(name)
 	}
@@ -171,7 +315,8 @@ func startOfflineAppOn(t *testing.T, direct bool) *offlineApp {
 	}
 	t.Setenv("JM_SPOOL_SWEEP_IDLE_SEC", "1")
 	was := pin.IsUserOffline()
-	a := &offlineApp{timeoutApp: &timeoutApp{t: t, dir: t.TempDir()}, hang: 1500 * time.Millisecond}
+	liveness.Reset() // an answer that the test before got says nothing about this link
+	a := &offlineApp{timeoutApp: &timeoutApp{t: t, dir: memoryDir(t)}, hang: 1500 * time.Millisecond}
 	a.nas = filepath.Join(a.dir, "nas")
 	if direct {
 		a.cl = &cutClient{newPubDoorClient(), a}
@@ -188,13 +333,61 @@ func startOfflineAppOn(t *testing.T, direct bool) *offlineApp {
 	return a
 }
 
+// memoryDir is a new folder in memory, if there is one with room, or else on the disk.
+//
+// The offline tests say that no call takes a second (quick). That is about waits for the
+// server. A rename also flushes the app's databases 3 to 5 times, and the disk of a busy
+// CI runner took 1.2 s for them once.
+func memoryDir(t *testing.T) string {
+	t.Helper()
+	const memory = "/dev/shm" // Linux
+	var fs unix.Statfs_t
+	if unix.Statfs(memory, &fs) != nil || uint64(fs.Bavail)*uint64(fs.Bsize) < 2<<30 {
+		return t.TempDir()
+	}
+	dir, err := os.MkdirTemp(memory, "jm-offline-")
+	if err != nil {
+		return t.TempDir()
+	}
+	if unix.Setxattr(dir, "user.jm.probe", []byte("1"), 0) != nil { // before Linux 6.6
+		_ = os.Remove(dir)
+		return t.TempDir()
+	}
+	t.Cleanup(func() {
+		if err := os.RemoveAll(dir); err != nil {
+			t.Error(err)
+		}
+	})
+	return dir
+}
+
+// noAnswer is the time that a call waits for the dead server.
+func (a *offlineApp) noAnswer() {
+	for end := time.Now().Add(a.hang); time.Now().Before(end) && !(a.callsEnd.Load() && pin.IsOffline()); {
+		time.Sleep(min(10*time.Millisecond, time.Until(end)))
+	}
+}
+
 func (a *offlineApp) dead() bool {
 	if !a.cut.Load() {
 		return false
 	}
 	a.calls.Add(1)
-	time.Sleep(a.hang)
+	a.noAnswer()
 	return true
+}
+
+// behindTheLink is what the server does while nobody hears of it.
+func (a *offlineApp) behindTheLink(change func() error) {
+	if err := os.Chmod(a.nas, 0o755); err != nil {
+		a.t.Error(err)
+	}
+	if err := change(); err != nil && !os.IsNotExist(err) {
+		a.t.Error(err)
+	}
+	if err := os.Chmod(a.nas, 0); err != nil {
+		a.t.Error(err)
+	}
 }
 
 // link cuts the link, or brings it back. The app knows it only through offline.
@@ -223,6 +416,9 @@ func (a *offlineApp) online() {
 
 func (a *offlineApp) restart() {
 	a.t.Helper()
+	if !a.untold {
+		a.srv.Handler().VolumeLeft(!a.forced)
+	}
 	a.stop()
 	mode, cut := os.FileMode(0o755), a.cut.Load()
 	if cut { // startTimeoutApp makes the folder
@@ -277,7 +473,12 @@ func (a *offlineApp) ends(want map[string][]byte) {
 	if n := a.uploaded(100 * time.Millisecond); n != 0 {
 		a.t.Errorf("%d uploads left: %s", n, a.rows())
 	}
+	// An upload that is canceled gives the name free first and then removes its own file.
 	names, read := a.server()
+	for end := time.Now().Add(5 * time.Second); slices.ContainsFunc(names, drainStageName.MatchString) && time.Now().Before(end); {
+		time.Sleep(5 * time.Millisecond)
+		names, read = a.server()
+	}
 	for _, name := range names {
 		if _, ok := want[name]; !ok {
 			a.t.Errorf("the server also has %q", name)
@@ -305,10 +506,11 @@ func (a *offlineApp) server() (names []string, read func(name string) []byte) {
 	return names, func(name string) []byte { b, _ := os.ReadFile(filepath.Join(a.nas, name)); return b }
 }
 
-// waiting counts the saves whose upload is still tried.
+// waiting counts the saves whose upload is still tried, and the names that the server
+// still has to change.
 func (a *offlineApp) waiting() (n int) {
 	if err := a.store.DB().QueryRow(`SELECT (SELECT count(*) FROM spool_entries WHERE drain_state NOT IN ('done','failed') AND retired_by=0)+
- (SELECT count(*) FROM spool_completion_holds)`).Scan(&n); err != nil {
+ (SELECT count(*) FROM spool_completion_holds) + (SELECT count(*) FROM waiting_moves)`).Scan(&n); err != nil {
 		a.t.Fatal(err)
 	}
 	return n
@@ -460,16 +662,24 @@ func offlineSaves(t *testing.T, start func(t *testing.T) *offlineApp) {
 	}
 }
 
-// held are the names of failed operations.
+// held are the names of failed operations. An upload gives its name back a moment
+// after its row says "done", so operations that still run have five seconds to end.
 func (a *offlineApp) held() (names []string) {
 	c := &a.srv.Handler().namespace
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	for _, held := range c.active {
-		names = append(names, held...)
+	for end := time.Now().Add(5 * time.Second); ; time.Sleep(5 * time.Millisecond) {
+		names = nil
+		running := false
+		c.mu.Lock()
+		for op, held := range c.active {
+			names = append(names, held...)
+			running = running || !op.failed
+		}
+		c.mu.Unlock()
+		if !running || time.Now().After(end) {
+			slices.Sort(names)
+			return names
+		}
 	}
-	slices.Sort(names)
-	return names
 }
 
 // A teammate changes the file while this Mac is offline. The save never goes over
@@ -516,8 +726,9 @@ func TestOfflineSaveKeepsATeammatesChange(t *testing.T) {
 	}
 }
 
-// What is on the server only cannot change without it. The answer comes at once,
-// is not "try later", and nothing has changed.
+// A delete of a file that is on the server, and any change of a folder there, needs
+// the link. The answer comes at once, is not "try later", and nothing has changed. A
+// new name for a file needs no link (offline_moves_test.go).
 func TestOfflineChangeOfAServersFileIsRefused(t *testing.T) {
 	a := startOfflineApp(t)
 	body := patternedPayload(5000, 1)
@@ -538,17 +749,17 @@ func TestOfflineChangeOfAServersFileIsRefused(t *testing.T) {
 		return true
 	}
 	a.quick("remove", func() bool { return a.c.remove("/x") == stNxio })
-	a.quick("rename", func() bool { return a.c.renameStatus("/x", "/y") == stNxio })
 	a.quick("rmdir", func() bool { return refused("rmdir", jfs.RemoveDirectory("d")) })
 	a.quick("rename of a folder", func() bool { return refused("rename d", jfs.Rename("d", "e")) })
 	a.quick("remove of a name that is not there", func() bool { return a.c.remove("/z") == stNoEnt })
 	a.quick("rename of a name that is not there", func() bool { return a.c.renameStatus("/z", "/y") == stNoEnt })
 	a.quick("hidden name", func() bool { return a.c.renameStatus("/x", "/.nfs.2005111e.4617") == stNoEnt })
-	a.quick("another name that begins like it", func() bool { return a.c.renameStatus("/x", "/.nfs.x") == stNxio })
+	a.quick("another name that begins like it", func() bool {
+		return a.c.renameStatus("/x", "/.nfs.x") == stOK && a.c.renameStatus("/.nfs.x", "/x") == stOK
+	})
 	// The same for a save that waits over it: the server's file would stay.
 	a.quick("save", func() bool { return a.c.save("/x.tmp", mine) && a.c.rename("/x.tmp", "/x") })
 	a.quick("remove a save over it", func() bool { return a.c.remove("/x") == stNxio })
-	a.quick("rename a save over it", func() bool { return a.c.renameStatus("/x", "/y") == stNxio })
 	want := map[string][]byte{"x": mine, "d": nil}
 	delete(want, "d")
 	a.holds(a.c, "offline", "/x", mine, false)

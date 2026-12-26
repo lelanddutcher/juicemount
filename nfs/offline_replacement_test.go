@@ -381,6 +381,33 @@ func TestOfflineSaveThatIsNoAcceptedImage(t *testing.T) {
 	}
 }
 
+// Offline, over a teammate's version that nobody here has read: the save is not
+// accepted as its replacement. It waits for a place beside it.
+func TestOfflineSaveOverAVersionThatNobodyRead(t *testing.T) {
+	const target, temp = "media/clip.mov", "media/.clip-unread.tmp"
+	x, spool, _ := newOfflineReplacementFixture(t, true)
+	if err := spool.Meta().NoteFileConflict(metadata.FileConflict{Path: target, Copy: "media/clip (conflict).mov", There: x.store.LookupByPath(target).Inode, Unseen: true}); err != nil {
+		t.Fatal(err)
+	}
+	spool.conflicts.reload(spool.Meta())
+	x.session.SetOnline(false)
+	pin.SetOffline(true)
+	simulateNFSCreateThenWrite(t, x.jfs, temp, []byte("my next save"), 100)
+	if err := x.jfs.Rename(temp, target); err != nil {
+		t.Fatal(err)
+	}
+	row, err := spool.Meta().LookupByPath(target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if w, err := spool.Meta().ReplacementWitness(row); err != nil || w != nil {
+		t.Fatalf("the save would replace the version that nobody read: %+v, %v", w, err)
+	}
+	if base, _, err := spool.Meta().DrainBase(row.ID); err != nil || base.Kind != metadata.SpoolBaseAtomicConflict {
+		t.Fatalf("the save does not go beside it: %+v, %v", base, err)
+	}
+}
+
 // A save of which the volume has a part already is never accepted as an image: the
 // local copy has holes there.
 func TestOfflineSaveOfAnUploadThatBegan(t *testing.T) {

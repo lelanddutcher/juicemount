@@ -14,7 +14,6 @@ The first upstream source change is `patches/0001-synchronize-upload-failure.pat
 
 `patches/0004-preflight-link-counters.patch` validates each hard-link parent counter under WATCH before queuing namespace effects. Wrong-type, noncanonical, negative and overflowing counters are refused; same-parent increments are checked together, and the inode link count cannot wrap. A concurrent counter mutation aborts EXEC and is checked again. Actual Redis/SDK tests cover retained bytes, collisions, ordinary links and a held-EXEC mutation. This prevents the diagnosed counter failures from partially publishing a link; it does not provide rollback for other Redis runtime errors, resolve ambiguous EXEC replies, or authorize media receipts or local spool retirement.
 
-
 The fourth patch also supplies optional `PublishNewName` and `RecoverNewName`
 Redis methods. Publication guards a captured root-to-parent chain and exact
 private stage identity, rejects an occupied target and configured quotas, and
@@ -354,6 +353,70 @@ In the pinned `github.com/juicedata/go-fuse/v2` fork, `Server.Shutdown` does not
 - **Gates.** `pkg/vfs/jm_writer_length_test.go`, run with `-race`; check 17 of the Mac run.
 - **Version.** The build suffix moved to `-jm31`. The app works with an older juicefs; the fault is then still there.
 
+## Patch 0046
+
+`patches/0046-rename-on-a-far-link.patch` lets a rename read what it needs in one round trip, and answers the kernel's questions before a rename in one more. A rename in a folder eight levels deep, on a link with 200 ms, took 16 round trips through the mount and 23 through the engine socket. It now takes 3.
+- **A rename with a guess** (`pkg/meta/redis_jm_ahead.go`, used in `doRename`). When the caller says which inode it expects at the old name and at the new name, the transaction sends every WATCH and every read in one pipeline: the old name, the replace guard, the new name, the attributes of both folders and both inodes, and the entry count of a folder that is replaced. The second round trip is the MULTI/EXEC of before, unchanged. Every key is watched before it is read, and the checks run on what the server answered. A guess that the server does not confirm (another inode at the old name, another or no inode at the new one) is dropped, and the transaction reads as before, in the same attempt. The guess comes from the engine socket (`RenameRequest.Guess`, `RenameGuessBackend`), or from what the server said about the two names when they were asked ahead: also where that was not what the app expected, and however often the kernel has asked since.
+- **Ask ahead: message 1108, `JMAskAhead`** (`pkg/vfs/jm_ask_ahead.go`). The app names the folders and the two names that the kernel is about to ask for, with the inode it has for each. JuiceFS asks the server for all of them in one pipeline and keeps the answers that fit. `doGetAttr` gives the kernel the attributes of a folder asked ahead, `doLookup` a name asked ahead, also the answer "no such name". An answer lives 2 s and serves eight questions. A name that the server has otherwise than the app expected answers no question. A write of this client takes away the answers that it makes old, before it is sent (`watchBatch.onWrite`, `jmDropsOf`): the name that it sets or deletes in a folder, and the attributes of an inode that it writes, with every name that leads to that inode. A question that was on its way during the write stores nothing that the write made old. So no answer outlives a change that this client makes, and an upload beside the rename, also in the same folder, leaves the other answers alone. Only a mount takes the message; the engine socket refuses it (`IsAllowedJMControlCmd` does not list it).
+- **A whole path in one request** (`OpResolve`, `PathBackend`, `cmd/jm_engine_door.go`). The engine socket resolves a path with the engine's own server-side script (`Meta.Resolve`). Every name passes the checks of a single lookup. A symbolic link on the way, a refusal by the mode bits and an engine without the script answer ENOTSUP, and the caller walks the path as before.
+- **No walk for quotas that do not exist** (`jmNoDirQuotas` in `pkg/meta/quota.go`). `getQuotaParent`, `checkDirQuota` and `updateDirQuota` walked to the root and asked the server for every folder on the way that no lookup had passed, to find a quota in a map that was empty. With `OpResolve` no lookup passes the folders, and the first rename in a folder cost ten more round trips.
+- **A script stays in use after a link error** (`handleLuaResult` in `pkg/meta/redis.go`). Upstream turned the lookup script, and the resolve script, off for good at any error it did not know, a timeout too. From then on every lookup took two round trips until the next mount. Now only an error that the server answered turns a script off. After a link error a lookup goes the plain way once, and a resolve returns the error.
+- **What the proxy sees.** Plain reads, WATCH, the script `scriptResolve` by its checksum, and the MULTI/EXEC of a rename as before. Nothing in the proxy changed; `internal/respproxy/rename_ahead_test.go` runs every new form through the enforcing proxy.
+- **Gates.** `pkg/meta/redis_jm_ahead_test.go` (`TestJMRename*`, `TestJMAskAhead*`, `TestJMNoDirQuotas`, `TestJMScriptStaysAfterALinkError`), `pkg/vfs/jm_ask_ahead_test.go` (`TestJMAskAhead*`), `pkg/jmengine/server_path_test.go` (`TestJMResolve*`, `TestJMRenameGuess*`), `cmd/jm_engine_door_path_test.go` (`TestJMDoorResolve`), run with `-race`; `test/engine-direct-lab`, case `renamekinds`.
+- **Version.** The build suffix moved to `-jm32`. The app works with an older juicefs: it asks once, gets EINVAL, and renames as before. The Manager still requires only `-jm3` or later, `-jm29` for SFTP and WebDAV destinations with a password.
+
+## Patch 0047
+
+`patches/0047-former-name-of-a-hidden-file.patch` keeps the name of a file that a program hides, for the version history (`docs/HISTORY.md`).
+- **Why.** When a program replaces or deletes a file that is still open, an NFS client (macOS, Linux) renames the old one to `.nfs.<number>` and deletes that some seconds later. The server then sees only the deletion of `.nfs.<number>`, and nobody can say which file it was.
+- **What.** `doRename` calls `jmNoteFormerName` (`pkg/meta/redis_jm_former_name.go`) while it builds its transaction. A rename to a hidden name in the same folder adds one `HSET` of the attribute `user.juicemount.former-name` with `<number of the folder>/<name>` (`internal/historypath`). A rename from a hidden name to a normal one adds one `HDEL`: a stale name could later name the wrong file. All other renames are unchanged.
+- **Why here and not in the NFS server.** The transaction has read the number of the file, its links and its folder already, and has the name in the bytes of the volume. So the attribute costs no round trip and has no time limit to run into, the file never has the hidden name without it, and both engine levels (`fuse`, `direct`) use the same code.
+- **Not written** for a file with several names (the attribute belongs to the file, not to the name), a folder, a name that starts with `.` (hidden files, `._` files, stages of uploads), a rename into another folder, and an exchange.
+- **Refused.** When the server refuses the transaction (`EXECABORT`, `JMDENY`: nothing of it was done), the rename runs again without the attribute. The log counts these at the 1st, 2nd, 4th, 8th time and so on.
+- **Gates.** `pkg/meta/redis_jm_former_name_test.go` (`TestJMFormerName*`), `internal/voltrash` (`TestJuiceFSWritesTheFormerName`), `test/history-lab` (part `names`).
+- **Version.** The patch has no build suffix of its own (`-jm36` is the first with it). The Manager requires no newer one than before.
+
+## Patch 0048
+
+`patches/0048-compare-in-the-rename.patch` lets a rename replace only the file that its caller looked at.
+- **The fault.** The app looks at the server's file, and then renames its upload over the name. Another client's file could take the name in between. The rename then removed a version that nobody had seen. `rename(2)` cannot say which file it expects.
+- **The message.** 1109 `JMRenameExpect` (`pkg/vfs/jm_rename_expect.go`) says, for the inode that the next rename moves, what the file at the new name must be: its inode, mtime, ctime (0: not known) and length. It asks the server nothing.
+- **The comparison** is inside the transaction of the rename (`doRename`, `pkg/meta/redis_jm_rename_expect.go`), which has read and WATCHed the name and that file already, so it costs no round trip. Another file, another state of it, or no file: `EBUSY`, and nothing has changed. An expectation ends with its rename. At most 1024 wait, and old ones go after an hour.
+- **Uploads fail closed.** A source whose name starts like the app's upload stages (`._.juicemount-streaming-drain-`) replaces nothing when this process has no expectation for it. So a juicefs that started again between the message and the rename does not replace blindly.
+- **Gates.** `pkg/meta/redis_jm_rename_expect_test.go` (`TestJMRenameExpect*`, against Redis, with another client's change inside the transaction) and `pkg/vfs/jm_rename_expect_test.go` (`TestJMControlRenameExpect`), run with `-race`; `test/two-macs`, case `rename`/`same`.
+- **Version.** The build suffix moved to `-jm34` (0046 and 0047 belong to other changes). The app works with an older juicefs, and then has the short moment again; it says so once in its log.
+
+## Patch 0049
+
+`patches/0049-one-owner.patch` adds the option `--one-owner`: every file and folder counts as owned by the user who runs the client.
+- **The fault.** JuiceFS and the kernel compare the user number of the caller with that of the file. The first account of a Mac has the number 501, the second 502, and a server program is user 0. So a Mac could not add to a folder that another Mac or the server had made (rights 755), and could not change its files (644). The app had taken the save already, and it waited on that Mac.
+- **Where the numbers decide.** `Access` in `pkg/meta/base.go` (only the engine without a mount: it asks JuiceFS), `mergeAttr` in the same file (mode, dates; on both engines), the sticky bit in `pkg/meta/redis.go`, and the kernel of a macFUSE mount (`default_permissions`).
+- **What changes with the option.** `jmOwns` (`pkg/meta/jm_one_owner.go`) says yes for every file, `Access` uses the owner's part of the mode, and the mount tells the kernel the number of the user who runs it as the owner (`replyAttr`). The kernel then checks as it does for the user's own files, with no more questions than before. A mount without `default_permissions` would ask for each access.
+- **What does not change.** The numbers in the volume: a changed file keeps its owner, a new one belongs to the user who made it, and nobody but root gives a file another owner (`jmSetOwner`). A chown to the caller's own number is taken and changes nothing: `cp -p` sends one, and through a mount every file looks like the caller's own. The owner's own rights still count, so a file with 0444 stays read-only. The trash and the immutable flag stay protected.
+- **Reading the real owner.** A program that looks through a mount with this option sees its own number everywhere. The app asks Redis where the real one matters (`nfs/deriv_clobber_guard.go`); the engine socket tells the real one.
+- **Gates.** `pkg/meta/jm_one_owner_test.go` (`TestJMOneOwner`, needs `JM_WATCH_BATCH_TEST_REDIS_URL`), `pkg/fuse/jm_one_owner_test.go`, and the case `users` of `test/two-macs`.
+- **Version.** The build suffix moved to `-jm35`. The app needs it: an older juicefs does not know the option.
+
+## Patch 0050
+
+`patches/0050-trash-folder-before-the-rename.patch` keeps a rename from waiting for itself. The trash has one folder for each hour, and the first client that throws something away in an hour makes it. Upstream's `doRename` makes it inside the transaction of the rename that replaces a file. A transaction holds one of 1,024 locks, chosen by a hash of its first key. Where the folder of the rename and the trash have the same lock, the rename waited for ever, and with it every later change in all folders with that lock, until the mount or the helper started again. 1 of 1,024 folders is such a folder.
+- **The cure** (`pkg/meta/jm_trash_hour.go`, used in `doRename`). The rename uses the folder of this hour when this client knows it. If not, the transaction ends before it wrote anything, the folder is found or made, and the rename starts again. The name of the folder is taken once for a rename, so the turn of an hour changes nothing. `doUnlink` and `doRmdir` always asked before their transaction.
+- **Cost.** The first replacing rename of an hour takes a few round trips more. A rename that replaces nothing asks for no trash folder, as before.
+- **Gates.** `pkg/meta/jm_trash_hour_test.go`: `TestJMFirstReplaceOfAnHour` (does not end without the patch), `TestJMTrashFolderOnlyForAReplace`.
+- **Version.** The build suffix moved to `-jm36`. Nothing asks for it.
+
+## Patch 0051
+
+`patches/0051-calls-end-when-the-server-is-gone.patch` ends the calls that wait for a server that is gone.
+- **The fault.** A dead link gives no error. A metadata call that is on its way waits for the read timeout of the Redis client (30 s), its repeats and their pauses, and a FUSE call cannot be taken back. A program that saved in the moment the link died stood still for up to four minutes, long after the app knew that it was offline.
+- **The app decides.** The app writes the file that `JM_LINK_STATE` names while the server is gone, and touches it every 2 s (`health/server_gone.go`). Gone means: for about 5 s no answer to the app came within 1.7 s. It is not the same as silence: a server that answers each question after 2.5 s is gone too, and its calls end although it does them. juicefs looks every 200 ms (`pkg/jmlink`). It ignores a file older than 10 s, so an app that crashed stops nothing, and it ignores the file while bytes of the server arrive. It is a file and no control message, because those go through the mount, and a call that waits can hold them up. Without the variable nothing changes.
+- **What ends.** Redis calls (`pkg/meta/jm_link.go`): the connection is reset, so that bytes that were not sent are thrown away and do not reach the server later. (Over Link the tunnel in the app can have taken them. A transaction that arrives late is refused by its WATCH when somebody changed the names meanwhile.) The wait for a connection or before a repeat ends too, and new calls fail at once. READ, WRITE, FLUSH and FSYNC (`pkg/vfs/jm_link.go`). The error is EIO, and it does not say whether the server did the change. Nothing is sent again after it, and slices of an open file that were not committed by then never are. A READ ends only when it needs the server: while the cache of this machine gives the block, it goes on however slow the disk is, and the app's own limits decide.
+- **The file afterwards.** JuiceFS has one writer for all descriptors of a file and keeps its first error until the last one is closed. A writer that has ended keeps giving that error to the descriptors that were open, because their bytes are lost. A descriptor that is opened later gets a new writer, once nothing of the old one can reach the server any more. The length that the old writer counted is not shown: it has bytes that never came.
+- **What goes on waiting, as before.** A file that has sent 64 MiB or more: JuiceFS keeps the first error of an open file, so its upload would begin again. Its commits have a Redis client of their own that is not cut.
+- **Not covered.** Redis Cluster and Sentinel, and the other metadata engines.
+- **Gates.** `pkg/jmlink/link_test.go`, `pkg/meta/jm_link_test.go` (a link that dies at the EXEC, once after Redis has it and once before) and `pkg/vfs/jm_link_test.go`, all run with `-race`; the case `cutduringsave` of `test/engine-direct-lab`.
+- **Version.** The patch has no build suffix of its own (`-jm38` is the first with it). The app works with an older juicefs mount; calls then wait as before.
+
 ## Patch 0052
 
 `patches/0052-free-ratio-atomic.patch` makes the disk cache's `freeRatio` an atomic value (`pkg/chunk/jm_free_ratio.go`).
@@ -362,3 +425,16 @@ In the pinned `github.com/juicedata/go-fuse/v2` fork, `Server.Shutdown` does not
 - **What does not change.** The values, and when they change.
 - **Gates.** `pkg/chunk/jm_free_ratio_test.go` (`TestJMFreeRatio*`), run with `-race`.
 - **Version.** The build suffix does not move: a program cannot tell the two builds apart.
+
+## Patch 0053
+
+`patches/0053-slow-link-is-no-error.patch` keeps an upload that makes progress from ending with an error. Upstream gives one object PUT `--put-timeout` and one flush of a file five minutes, both from their start. On a slow link that other transfers use too, a checkpoint of 16 MiB took longer. The flush then failed with EIO, and the app sent the whole file again.
+- **The cure** (`pkg/chunk/jm_upload_moves.go`, `pkg/vfs/jm_flush_moves.go`). Both limits count from the last bytes that left. A PUT ends when nothing of its own body went out, and no answer came, for `--put-timeout`. A flush ends when no PUT of this mount sent anything for five minutes, because its blocks can wait behind those of another file. On an encrypted volume the encrypted bytes count (`pkg/object/encrypt.go`).
+- **What stays.** A link that is gone ends both. A PUT that fails at once counts as a sign of life for the flush, so a flush then ends when its own blocks have used their tries (`--io-retries`), or at once when the app says that the server is gone (patch 0051). A large upload waits for the link then, and has the whole five minutes again when the link is back. Patch 0029 ends a connection whose bytes nobody confirms.
+- **Gates.** `pkg/chunk/jm_upload_moves_test.go`: `TestJMSlowPutThatMovesIsNoError`, `TestJMPutThatStandsStillEnds`. `pkg/vfs/jm_flush_moves_test.go`: `TestJMFlushWaitsWhileBytesLeave`, `TestJMFlushThatMovesAndTheLink`.
+- **Version.** The build suffix moved to `-jm38`. Nothing asks for it.
+
+## Patch 0054
+
+`patches/0054-checksum-test-by-chance.patch` changes a test only. `TestChecksumRead` damages random bytes by writing an `a` over the first one. One time in 256 that byte is an `a`, nothing is damaged, and the test fails. Now one bit of that byte changes.
+- **Version.** The build suffix does not move: the program is the same.

@@ -1,0 +1,91 @@
+# Two Macs, one volume
+
+This test answers one question: when two people work on the same volume, does a
+version of a file ever vanish? It needs two Macs, or two simulated ones.
+
+## The parts
+
+| Part | Where it runs | What it does |
+|---|---|---|
+| `agent.py` | on each Mac, and once near the server | Saves, reads, renames and deletes files when it is told to, with plain file calls, in one folder of the volume. |
+| `drive.py` | on the lab's Linux machine | Tells the agents what to do, at the same moment if need be, and judges the result. |
+| `linux.sh` | on the lab's Linux machine | Two simulated Macs in containers, to try the test and to find faults without a Mac. |
+
+Python 3.9 or later is enough. Nothing is installed, and no part needs
+administrator rights.
+
+Each file describes itself: every 4 KiB block names the save that it belongs to
+and the version that this save was made from. So the test knows of each byte who
+wrote it, and sees a mix of two saves.
+
+## The rule
+
+A save that ended without an error must be on the server at the end, under its
+own name or as a conflict copy beside it. There is one exception: somebody read
+this version and saved a newer one. The test also reports a file that shows an
+older version than it did, a damaged file, and two Macs that do not show the
+same in the end.
+
+## The cases
+
+| Case | What happens |
+|---|---|
+| `see` | One saves, deletes or renames; how long until the other one sees it? |
+| `same` | Both read 20 files and save them at the same moment, in five ways of saving. |
+| `again` | Both save the same 20 files at the same moment. Then one saves again, first without a look at the file, then after one. |
+| `behind` | One Mac saves a file, the other one saves the version it read before `--gaps` seconds later. Both versions are kept. |
+| `users` | One changes everything in folders that belong to the user of the other Mac, or to user 0 of the server, with the usual rights (755, 644) and with private ones (700, 600). Then both try to write into read-only files and folders. |
+| `open` | One has a file open. The other replaces, moves or deletes it. |
+| `folder` | One copies 200 files into a folder that the other renames or deletes meanwhile. |
+| `offline` | One loses its link. Both go on with the same files. The link returns. |
+| `far` | One Mac is 200 ms away, and one folder has 5,000 files. |
+| `mix` | Both work at random on 24 files for `--minutes`, with `--cuts` if you like. No save is lost, and a Mac that has its server takes every save. |
+
+## With simulated Macs
+
+```sh
+cd test/two-macs
+./linux.sh up                          # a few minutes
+./linux.sh run --out /srv/x see same open folder offline far
+./linux.sh run --out /srv/x --minutes 10 --cuts mix
+./linux.sh logs /srv/x && ./linux.sh down
+python3 two_macs_test.py               # the test's own judgement
+```
+
+The two servers run as the users 501 and 502, as the first and the second account
+of a Mac. `TWO_USERS="0 0"` runs both as root, who may do everything.
+
+Several labs on one machine replace each other's images. Give each one its own
+name for them: `JMLAB_TAG=mine`.
+
+These clients use the Linux kernel's NFS client. A fault here is a fault. A pass
+here says nothing about what a Mac keeps in its memory.
+
+## With two real Macs
+
+1. On the Linux machine: start the server with a door (see "Real Macs through
+   the door" in `../remote-lab/README.md`) and name both Macs `near`.
+2. On each Mac: mount the lab's volume with JuiceMount. Use a test volume, never
+   one with real files.
+3. On the Linux machine, with a file that holds a random word (or the line
+   `sha256:HEX` of a word that only the Mac knows):
+
+   ```sh
+   ./drive.py --listen 192.0.2.10:47100 --token word.txt --out results \
+     --link ./door-link.sh see same open folder offline far mix
+   ```
+
+   `--link` is a command of your own. It gets `a` or `b` and `near`, `far` or
+   `cut`, and calls `../remote-lab/lab.sh door STATE ADDRESS`.
+4. On each Mac, with the same word in a file:
+   `python3 agent.py a /Volumes/NAME/two-macs 192.0.2.10:47100 word.txt` (`b` on
+   the second one). A Mac at the engine level `direct` cannot write inside a file
+   yet: `--not-inside b` for the driver.
+5. Near the server, on a plain JuiceFS mount:
+   `python3 agent.py server /mnt/two-macs 192.0.2.10:47100 word.txt`.
+
+`results/results.json` has a line for each check, and `events.jsonl` every step.
+The connection between the parts is not encrypted, and the agent cannot know who
+the driver is. Use it in your own network. The agent touches only its folder on the
+volume and one temporary folder; on a Mac with other work on it, let macOS hold it
+to that, with `sandbox-exec` and a profile that allows writes in these two only.

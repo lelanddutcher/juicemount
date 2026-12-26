@@ -153,6 +153,7 @@ func NewServerWithOptions(config Config, store *metadata.Store, opts ...HandlerO
 	}
 	allOpts := append([]HandlerOption{
 		WithExportName(exportName),
+		WithExportState(s.config),
 		WithNativePreviewWarm(s.config.NativePreviewWarm),
 		WithMemBufLimits(
 			int64(s.config.MemBufFileLimitMB)<<20,
@@ -280,13 +281,14 @@ func (e *HybridEngine) Control(ctx context.Context, class ControlClass, msg []by
 		if cmd == jfsMsgCreateFiles {
 			send, limit = hybridClient.ControlBulk, wire.MaxBulkControlBody-wire.ControlHeaderLen
 		}
-		if cmd >= jfsMsgReserveInodes && cmd <= jfsMsgCreateFiles && int(binary.BigEndian.Uint32(msg[4:8])) == len(payload) && len(payload) <= limit {
+		// 1109 goes where the rename goes that it is about.
+		if (cmd >= jfsMsgReserveInodes && cmd <= jfsMsgCreateFiles || cmd == jfsMsgRenameExpect) && int(binary.BigEndian.Uint32(msg[4:8])) == len(payload) && len(payload) <= limit {
 			if cl := e.door.Client(); cl != nil && cl.SupportsControl() && cl.SupportsWrites() {
 				reply, err := send(cl, ctx, cmd, payload)
 				if err == nil {
 					return reply, nil
 				}
-				// 1101-1104 mutate: only ENOSYS (refused unrun) may run again on FUSE.
+				// They mutate: only ENOSYS (refused unrun) may run again on FUSE.
 				if cerr := ctxEnd(ctx); cerr != nil || !errors.Is(err, syscall.ENOSYS) {
 					return nil, writeErr(ctx, err)
 				}
@@ -427,7 +429,7 @@ func (e *HybridEngine) Prefetch(ctx context.Context, ref NodeRef, off, length in
 	}
 	fail := func(err error) (error, bool) {
 		out, done := answered(ctx, err)
-		if out == syscall.EBUSY {
+		if errors.Is(out, syscall.EBUSY) {
 			out = syscall.EAGAIN
 		}
 		return out, done

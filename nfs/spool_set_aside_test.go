@@ -346,6 +346,13 @@ func TestDrainerSettlesFailedInPlaceWrite(t *testing.T) {
 	if !d.finishHeldWork(d.nsRoute()) {
 		t.Fatal("the write was settled without the database")
 	}
+	// A try of the program meanwhile: JuiceFS keeps the error of the write in it.
+	full := filepath.Join(root, "reel.mov")
+	tried, err := jfs.handler.fdPool.GetWrite(full, os.O_RDWR, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	jfs.handler.fdPool.ReleaseWrite(full)
 	if _, err := store.DB().Exec(`DROP TRIGGER no_size`); err != nil {
 		t.Fatal(err)
 	}
@@ -356,6 +363,9 @@ func TestDrainerSettlesFailedInPlaceWrite(t *testing.T) {
 		if fi, err := jfs.Stat(name); err != nil || fi.Size() != size {
 			t.Fatalf("%s = (%v, %v), want the server's %d bytes", name, fi, err, size)
 		}
+	}
+	if _, err := tried.Stat(); !errors.Is(err, os.ErrClosed) {
+		t.Errorf("the descriptor from before is still open: %v", err)
 	}
 	if err := write("reel.mov"); err != nil {
 		t.Fatalf("the next write was refused: %v", err)

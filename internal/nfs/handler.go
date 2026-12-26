@@ -75,6 +75,25 @@ type MutationPrincipalSetter interface {
 	SetMutationPrincipal(principal string)
 }
 
+// LateFolderMaker is a filesystem that remembers a MKDIR which finished after
+// its RPC was answered JUKEBOX. It answers true once for the request that comes
+// again.
+type LateFolderMaker interface {
+	FolderMadeLate(name string) (bool, error)
+}
+
+// ResendProver answers what a request that comes again after a crash needs to
+// know before it is called done (resend_log.go).
+type ResendProver interface {
+	// FileNumber is the number of the file at name, 0 if there is none.
+	FileNumber(name string) uint64
+	// IsFile reports that the file at name is the one with that number.
+	IsFile(name string, number uint64) bool
+	// IsEmptyNewSave reports that name is a save of this client that waits for
+	// its first byte.
+	IsEmptyNewSave(name string) bool
+}
+
 // UnixChange extends the billy `Change` interface with support for special files.
 type UnixChange interface {
 	billy.Change
@@ -86,8 +105,9 @@ type UnixChange interface {
 // CachingHandler represents the optional caching work that a user may wish to over-ride with
 // their own implementations, but which can be otherwise provided through defaults.
 type CachingHandler interface {
+	// VerifierFor is a hash of a folder list: another list, another verifier.
 	VerifierFor(path string, contents []fs.FileInfo) uint64
 
-	// fs.FileInfo needs to be sorted by Name(), nil in case of a cache-miss
-	DataForVerifier(path string, verifier uint64) []fs.FileInfo
+	// DirLists is where the handler keeps its folder lists. Always the same one.
+	DirLists() *DirLists
 }

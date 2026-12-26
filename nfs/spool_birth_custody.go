@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"os"
 	pathpkg "path"
 	"path/filepath"
@@ -362,7 +363,9 @@ func (s *SpoolStore) setAsidePrivateBirths() error {
 	}
 	entries, err := os.ReadDir(dir)
 	if err != nil {
-		return fmt.Errorf("birth intent scan: %w", err)
+		// Its files cannot be named now. Nothing else in the start needs them.
+		log.Printf("spool recover: the folder of unfinished records cannot be read: %v", err)
+		return s.recordAside(asideFile(dir, dir, "", reason))
 	}
 	var found []metadata.SetAsideFile
 	for _, e := range entries {

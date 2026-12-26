@@ -2060,6 +2060,7 @@ func nfsServerStartSerialized(configJSON *C.char, recovery *servingDesiredRecord
 			}))
 		}
 		globalReach = health.NewReachability(reachAddr, reachOpts...)
+		globalReach.EndCallsWhenGone(health.ServerGonePath(cfg.DBPath)) // before the first OnChange
 		globalReach.OnChange(cacheOwner.reachChanged)
 		if directLevel {
 			attachEngineDirectReach()
@@ -4527,6 +4528,12 @@ func nfsServerConfig(cfg ServerConfig) jmnfs.Config {
 		MemBufBudgetMB:    cfg.MemoryBufferMB,
 		MemBufFileLimitMB: cfg.MemBufFileLimitMB,
 		NativePreviewWarm: &cfg.NativePreviewWarm,
+		// After a crash the app does not take its old mount over: the mount
+		// helper, or the next start (retireOrphanNFS), forces it away. So
+		// ExportMounted stays nil, each start has a new export, and the state
+		// folder only says how the last run ended.
+		ExportStateDir: jmnfs.ExportStateDirFor(cfg.DBPath),
+		ExportVolume:   jmnfs.ExportVolume(cfg.RedisURL),
 	}
 }
 
@@ -5914,7 +5921,7 @@ func handleResidencyHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	resp.Exists = true
-	in := entry.Inode
+	in := volumeInode(entry.Inode) // the row can still have the number from before the upload
 	resp.Inode = &in
 	resp.Total = entry.Size
 
@@ -5999,7 +6006,7 @@ func handleLookupHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	resp.Exists = true
-	in := entry.Inode
+	in := volumeInode(entry.Inode) // the row can still have the number from before the upload
 	resp.Inode = &in
 	resp.NASRelPath = &rel
 	isDir := entry.IsDir
@@ -6111,6 +6118,20 @@ func parseInodeQuery(w http.ResponseWriter, r *http.Request) (uint64, bool) {
 	return inode, true
 }
 
+// volumeInode is the volume's inode of the file that programs on this Mac see as
+// inode. A file that was made here keeps its local number for them after the upload
+// (metadata.Store.ShownInode), and what is kept for a file has the volume's inode.
+func volumeInode(inode uint64) uint64 {
+	globalMu.Lock()
+	store := globalStore
+	globalMu.Unlock()
+	if store == nil || inode&(1<<63) == 0 {
+		return inode
+	}
+	now, _ := store.FileOnVolume(inode)
+	return now
+}
+
 // handleDerivativesHTTP serves GET /derivatives?inode=N (contract JM-14): the
 // derivative MANIFEST for one asset — which machine-derived artifacts exist,
 // their status/producer/version/integrity-hash, and (for blob kinds) the
@@ -6127,6 +6148,7 @@ func handleDerivativesHTTP(w http.ResponseWriter, r *http.Request) {
 	globalMu.Unlock()
 
 	resp := derivativesResponse{Inode: inode, Derivatives: []derivatives.DerivRow{}}
+	inode = volumeInode(inode)
 	if ds == nil {
 		// No index wired (pre-Start / post-Stop / open failed) ⇒ fail closed.
 		writeContractJSON(w, resp)
@@ -6276,9 +6298,10 @@ func handleDerivativesBatchHTTP(w http.ResponseWriter, r *http.Request) {
 		// ds == nil is pre-Start / post-Stop / open-failed ⇒ fail closed with
 		// the same empty shape an unknown inode gets, never a guess or a 500.
 		if ds != nil {
-			if known, srcHash := ds.Known(inode); known {
+			at := volumeInode(inode)
+			if known, srcHash := ds.Known(at); known {
 				entry.SourceHash = srcHash
-				rows, err := ds.Manifest(inode)
+				rows, err := ds.Manifest(at)
 				if err != nil {
 					jmlog.Warn("derivatives batch manifest query failed",
 						"inode", inode, "error", err.Error())
@@ -6365,7 +6388,7 @@ func handleMetadataHTTP(w http.ResponseWriter, r *http.Request) {
 		writeContractJSON(w, resp) // fail closed ⇒ exists:false, tech:null
 		return
 	}
-	tm, err := ds.Metadata(inode, kind)
+	tm, err := ds.Metadata(volumeInode(inode), kind)
 	if err != nil {
 		jmlog.Warn("metadata query failed", "inode", inode, "kind", kind, "error", err.Error())
 		writeContractJSON(w, resp)
@@ -6783,8 +6806,11 @@ func handleDerivativesRegisterHTTP(w http.ResponseWriter, r *http.Request) {
 				srcPath = e.Path
 			}
 		}
-		var realInode uint64
-		if srcPath != "" {
+		realInode, uploaded := store.FileOnVolume(req.Inode)
+		if !uploaded {
+			realInode = 0
+		}
+		if realInode == 0 && srcPath != "" {
 			if e := store.LookupByPath(srcPath); e != nil && e.Inode&(1<<63) == 0 {
 				realInode = e.Inode
 			}
@@ -6795,13 +6821,14 @@ func handleDerivativesRegisterHTTP(w http.ResponseWriter, r *http.Request) {
 			Inode:     req.Inode,
 			RealInode: realInode,
 			Path:      srcPath,
-			Message: "inode is a transient pre-drain identifier, not a backend inode " +
-				"(high bit set). Registering under it would key the derivative to an " +
-				"identifier that ceases to exist. If real_inode is set, rewrite the blob " +
-				"under that inode's derivative directory and register with it. If it is " +
-				"absent the source has not reconciled yet: re-list the parent directory " +
-				"to force a fresh READDIR — a cached stat can hold a stale identifier " +
-				"indefinitely — then take the inode again.",
+			Message: "inode is a local number of this Mac, not a backend inode " +
+				"(high bit set). A file that was made here keeps it on the mount, also " +
+				"after its upload, until the volume is mounted again. Registering under " +
+				"it would key the derivative to an identifier that ceases to exist. If " +
+				"real_inode is set, rewrite the blob under that inode's derivative " +
+				"directory and register with it. If it is 0 the file is not uploaded " +
+				"yet: ask again after the upload; stat and READDIR give the same local " +
+				"number then, and this answer has real_inode.",
 		})
 		return
 	}
@@ -7148,6 +7175,7 @@ func handleBlobHTTP(w http.ResponseWriter, r *http.Request) {
 	if kind == "" {
 		kind = "proxy" // the only blob kind /blob serves today.
 	}
+	inode = volumeInode(inode)
 	globalMu.Lock()
 	ds := globalDerivStore
 	tc := globalThumbCache
@@ -7402,7 +7430,7 @@ func handleAssertionsGet(w http.ResponseWriter, r *http.Request) {
 	// inode/path → asset_key via the accelerator column.
 	if assetKey == "" && inode != 0 {
 		resp.Inode = inode
-		if k, err := ds.AssetKeyForInode(inode); err == nil {
+		if k, err := ds.AssetKeyForInode(volumeInode(inode)); err == nil {
 			assetKey = k
 		}
 	}
@@ -7777,6 +7805,12 @@ func handleActivityHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Write(data)
 }
 
+func spoolRecoverError(w http.ResponseWriter, code int, err error) {
+	w.WriteHeader(code)
+	data, _ := json.Marshal(map[string]any{"ok": false, "error": err.Error()})
+	w.Write(data)
+}
+
 // handleSpoolRecoverHTTP is the operator-facing recovery action behind the
 // LB-5 stuck-spool UI affordance. Mutations require POST with X-JM-Control.
 //
@@ -7784,6 +7818,17 @@ func handleActivityHTTP(w http.ResponseWriter, r *http.Request) {
 //	    ResetForRetry every `failed` row whose spool file still exists on
 //	    disk (state→ready, fresh attempt budget) and wake the drainer.
 //	    Rows with no surviving data are skipped — never deletes user bytes.
+//
+//	POST /spool-recover?action=save-kept
+//	    Move every save that cannot be uploaded to a folder in the user's home
+//	    (SpoolStore.TakeOutKept) and end its entry. It never deletes a save.
+//
+//	GET /spool-recover?action=clear-failed
+//	    List the failed saves with their true sizes. Changes nothing.
+//
+//	POST /spool-recover?action=clear-failed&confirm=true&list_id=ID
+//	    DELETE the listed saves. ID is the list_id of the GET; with any other
+//	    list nothing is deleted and the answer is 409.
 //
 //	POST /spool-recover?action=clear-stalled
 //	    Force-finalize stalled `writing` entries NOW via the Phase-1
@@ -7794,7 +7839,8 @@ func handleActivityHTTP(w http.ResponseWriter, r *http.Request) {
 //
 //	200 {"ok":true,"action":"retry-failed","recovered":N}
 //	400 {"ok":false,"error":"…"}   — missing/unknown action
-//	500 {"ok":false,"error":"…"}   — SQL failure during retry
+//	409 {"ok":false,"error":"…"}   — the list changed, or save-kept runs already
+//	500 {"ok":false,"error":"…"}   — SQL or file failure
 //	503 {"ok":false,"error":"…"}   — spool not enabled / not wired
 func handleSpoolRecoverHTTP(w http.ResponseWriter, r *http.Request) {
 	if r.URL.Query().Get("action") == "clear-failed" && r.URL.Query().Get("confirm") != "true" {
@@ -7823,50 +7869,82 @@ func handleSpoolRecoverHTTP(w http.ResponseWriter, r *http.Request) {
 			fmt.Fprintf(w, `{"ok":false,"error":%q}`, err.Error())
 			return
 		}
-		jmlog.Info("spool-recover: retry-failed", "requeued", n)
-		fmt.Fprintf(w, `{"ok":true,"action":"retry-failed","recovered":%d}`, n)
+		saves, err := spool.FailedSaves()
+		if err != nil {
+			spoolRecoverError(w, http.StatusInternalServerError, err)
+			return
+		}
+		kept := 0
+		for _, f := range saves {
+			if f.Kind == jmnfs.FailedKept {
+				kept++
+			}
+		}
+		jmlog.Info("spool-recover: retry-failed", "requeued", n, "cannot_upload", kept)
+		fmt.Fprintf(w, `{"ok":true,"action":"retry-failed","recovered":%d,"cannot_upload":%d}`, n, kept)
+	case "save-kept":
+		home, err := os.UserHomeDir()
+		if err != nil {
+			spoolRecoverError(w, http.StatusInternalServerError, err)
+			return
+		}
+		globalMu.Lock()
+		volume := globalVolumeName
+		if globalWantMountPoint != "" { // the name of the folder in /Volumes
+			volume = filepath.Base(globalWantMountPoint)
+		}
+		globalMu.Unlock()
+		// On another disk this copies, which can take long. It goes on when the
+		// caller stops waiting.
+		res, err := spool.TakeOutKept(home, volume, time.Now())
+		if err != nil {
+			code := http.StatusInternalServerError
+			if errors.Is(err, jmnfs.ErrTakeoutRuns) {
+				code = http.StatusConflict
+			}
+			spoolRecoverError(w, code, err)
+			return
+		}
+		jmlog.Info("spool-recover: save-kept", "saved", len(res.Saved), "left", len(res.Left), "folder", res.Folder)
+		data, _ := json.Marshal(struct {
+			OK     bool   `json:"ok"`
+			Action string `json:"action"`
+			jmnfs.KeptResult
+		}{true, "save-kept", res})
+		w.Write(data)
 	case "clear-stalled":
 		n := spool.RecoverStalled()
 		jmlog.Info("spool-recover: clear-stalled", "finalized", n)
 		fmt.Fprintf(w, `{"ok":true,"action":"clear-stalled","recovered":%d}`, n)
 	case "clear-failed":
-		// DESTRUCTIVE: discards the un-drained local bytes of permanently-failed
-		// rows. Two-phase for safety: without &confirm=true it returns a PREVIEW
-		// (no mutation) so the UI can warn before the user commits; with
-		// &confirm=true it deletes the spool files + rows. See ClearFailed.
-		confirm := r.URL.Query().Get("confirm") == "true"
-		items, cleared, bytes, err := spool.ClearFailed(confirm)
-		if err != nil {
-			w.WriteHeader(http.StatusInternalServerError)
-			fmt.Fprintf(w, `{"ok":false,"error":%q}`, err.Error())
+		// DESTRUCTIVE with confirm=true. Without it, only the list (FailedSaves).
+		if r.URL.Query().Get("confirm") == "true" {
+			deleted, bytes, err := spool.DiscardFailed(r.URL.Query().Get("list_id"))
+			if errors.Is(err, jmnfs.ErrFailedListChanged) || errors.Is(err, jmnfs.ErrTakeoutRuns) {
+				spoolRecoverError(w, http.StatusConflict, err)
+				return
+			} else if err != nil {
+				spoolRecoverError(w, http.StatusInternalServerError, err)
+				return
+			}
+			jmlog.Warn("spool-recover: clear-failed confirmed", "cleared", deleted, "bytes", bytes)
+			fmt.Fprintf(w, `{"ok":true,"action":"clear-failed","preview":false,"cleared":%d,"freed_bytes":%d}`, deleted, bytes)
 			return
 		}
-		var totalBytes int64
-		for _, it := range items {
-			totalBytes += it.Size
+		saves, err := spool.FailedSaves()
+		if err != nil {
+			spoolRecoverError(w, http.StatusInternalServerError, err)
+			return
 		}
-		resp := map[string]any{
-			"ok":     true,
-			"action": "clear-failed",
-		}
-		if !confirm {
-			resp["preview"] = true
-			resp["would_clear"] = len(items)
-			resp["would_free_bytes"] = totalBytes
-			resp["items"] = items
-			resp["note"] = "no changes made — these files never reached the backend; re-call with &confirm=true to discard them"
-			jmlog.Info("spool-recover: clear-failed PREVIEW", "would_clear", len(items), "bytes", totalBytes)
-		} else {
-			resp["preview"] = false
-			resp["cleared"] = cleared
-			resp["freed_bytes"] = bytes
-			jmlog.Warn("spool-recover: clear-failed CONFIRMED — discarded un-drained files", "cleared", cleared, "bytes", bytes)
-		}
-		data, _ := json.Marshal(resp)
+		data, _ := json.Marshal(map[string]any{
+			"ok": true, "action": "clear-failed", "preview": true,
+			"list_id": jmnfs.FailedListID(saves), "items": saves,
+			"note": "nothing was changed; items of the kinds retry and kept are the only copy of a save",
+		})
 		w.Write(data)
 	default:
 		w.WriteHeader(http.StatusBadRequest)
-		msg := fmt.Sprintf("unknown action %q (want retry-failed | clear-stalled | clear-failed)", action)
+		msg := fmt.Sprintf("unknown action %q (want retry-failed | save-kept | clear-stalled | clear-failed)", action)
 		fmt.Fprintf(w, `{"ok":false,"error":%q}`, msg)
 	}
 }

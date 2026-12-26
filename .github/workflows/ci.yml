@@ -107,23 +107,30 @@ jobs:
           # before a drop is not an EIO. Patch 0031: the open-file refresh message.
           # Patch 0033: the control lane. Patch 0044: one exchange on a control
           # file never sees another. Patch 0045: the length of an idle writer.
-          go test -count=1 -race -run 'TestInodeSliceAllocationSerializesInitialAndFlush|TestJMUploadLane|TestJMPin|TestJMLinkPolicy|TestReadError|TestJMWaited|TestJMRefresh|TestJMWriterMark|TestJMControl' ./pkg/vfs
+          # Patch 0048: what a rename may replace. Patch 0046: the ask-ahead message.
+          # Patch 0051: a wait for a server that is gone ends.
+          # Patch 0053: a flush that moves does not end.
+          go test -count=1 -race -run 'TestInodeSliceAllocationSerializesInitialAndFlush|TestJMUploadLane|TestJMPin|TestJMLink|TestReadError|TestJMWaited|TestJMRefresh|TestJMWriterMark|TestJMControl|TestJMAskAhead|TestJMFlush' ./pkg/vfs
           # Fork-owned packages (replacement guards, slice graph, engine helper,
-          # signal policy) plus the non-Darwin FUSE rename-flag check.
-          go test -count=1 -race ./pkg/replaceguard ./pkg/slicegraph ./pkg/jmengine/... ./pkg/jmsignal/...
+          # signal policy, link state) plus the non-Darwin FUSE rename-flag check.
+          go test -count=1 -race ./pkg/replaceguard ./pkg/slicegraph ./pkg/jmengine/... ./pkg/jmsignal/... ./pkg/jmlink
           # Patch 0038: the engine socket inside juicefs mount (reads, prefetch).
           # -vet=off: upstream cmd/debug.go fails go vet's printf check.
           # Patch 0043: the login of an sftp or webdav sync from the environment.
           go test -count=1 -race -vet=off -run 'TestJMDoor|TestJMSyncLogin' ./cmd
+          # Patch 0049: the owner that the kernel is told.
           go test -count=1 -race -run TestNonDarwin ./pkg/fuse
       - name: Vendored juicefs Redis metadata tests
         working-directory: third_party/juicefs
         # Patch 0019 (batched WATCH), the birth/replace guards, patch 0022
         # (reserved folder inodes), 0023 (batched rename) and 0025
         # (JMCreateFiles), 0028 (open round trips), 0031 (open-file refresh),
-        # 0036 (read compaction gate) and etcd TLS with -race; then upstream's
-        # whole Redis metadata suite, which uses DB 10 (the smart-folder tests
-        # below flush it before use).
+        # 0036 (read compaction gate), 0046 (a rename with a guess, answers asked
+        # ahead, no quota walk), 0047 (former names), 0048 (what a rename may replace),
+        # 0049 (one owner), 0050 (the trash folder of the hour), 0051 (calls end when the
+        # server is gone) and etcd TLS with -race; then upstream's whole Redis
+        # metadata suite, which uses DB 10 (the smart-folder tests below flush it
+        # before use).
         env:
           JM_WATCH_BATCH_TEST_REDIS_URL: redis://127.0.0.1:6379/6
           JM_WATCH_BATCH_STRESS_REDIS_URL: redis://127.0.0.1:6379/5
@@ -132,7 +139,7 @@ jobs:
           # uses this Redis while the step runs.
           JM_WATCH_BATCH_CHAOS_REDIS_URL: redis://127.0.0.1:6379/4
         run: |
-          go test -count=1 -race -run 'TestJMWatchBatch|TestBirth|Rename|TestCommittedRecord|TestJMMkdirInode|TestJMReserveInodes|TestJMReleaseInodes|TestJMCreateFile|TestJMOpen|TestJMGetAttr|TestJMRefresh|TestJMReadCompactionGate|TestEtcdTLS' ./pkg/meta
+          go test -count=1 -race -run 'TestJMWatchBatch|TestBirth|Rename|TestCommittedRecord|TestJMMkdirInode|TestJMReserveInodes|TestJMReleaseInodes|TestJMCreateFile|TestJMOpen|TestJMGetAttr|TestJMRefresh|TestJMReadCompactionGate|TestJMOneOwner|TestJMAskAhead|TestJMNoDirQuotas|TestJMScript|TestJMFirstReplace|TestJMTrashFolder|TestJMFormerName|TestJMCallEnds|TestJMCommitOf|TestEtcdTLS' ./pkg/meta
           go test -count=1 -race -run 'TestJMCreateFiles' ./pkg/vfs
           go test -count=1 -run 'TestRedisClient$' ./pkg/meta
       - name: Unit and integration-safe tests
@@ -156,7 +163,8 @@ jobs:
           JM_TEST_METADATA_REDIS: redis://127.0.0.1:6379/14
           JM_TEST_REDIS: redis://127.0.0.1:6379/15
           JM_RESPPROXY_TEST_REDIS: 127.0.0.1:6380
-        run: go test -count=1 -timeout=25m ./...  # ./nfs alone needs about 10 minutes
+        # The nfs package alone takes 22 to 26 minutes here.
+        run: go test -count=1 -timeout=40m ./...
       - name: Proxy rules with real juicefs mounts
         # The bundled juicefs, as root: the volume's folders belong to root, and
         # only root may take something out of the trash.
@@ -299,7 +307,7 @@ jobs:
                       raise RuntimeError("Redis readiness did not match owned child")
                   env = dict(os.environ, JM_RESPPROXY_TEST_REDIS="127.0.0.1:6380")
                   proc = subprocess.Popen(
-                      ["go", "test", "-count=1", "-timeout=25m", "./..."],
+                      ["go", "test", "-count=1", "-timeout=40m", "./..."],
                       env=env,
                       stdout=subprocess.PIPE,
                       stderr=subprocess.STDOUT,
@@ -404,6 +412,9 @@ jobs:
           swiftc -parse-as-library -o "$scratch/search-navigation-probe" \
             app/JuiceMount/Tests/SearchNavigationProbe.swift app/JuiceMount/Sources/JuiceMount/Core/SearchNavigation.swift
           "$scratch/search-navigation-probe"
+          swiftc -parse-as-library -o "$scratch/failed-saves-probe" \
+            app/JuiceMount/Tests/FailedSavesProbe.swift app/JuiceMount/Sources/JuiceMount/Core/FailedSaves.swift
+          "$scratch/failed-saves-probe"
           export P96_PRIVATE_TMPDIR="$scratch"
           python3 scripts/test_verify_codesign_runtime.py
           python3 scripts/test_verify_macos26_artifact.py

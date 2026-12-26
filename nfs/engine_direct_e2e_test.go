@@ -68,8 +68,9 @@ func assertDirEmpty(t *testing.T, dir string) {
 // TestDirectE2EZeroFUSELifecycle is the boundary gate for the standalone
 // engine: a handler, a spool and a drainer on a DirectEngine run a whole
 // lifecycle (reads, namespace changes, a spooled write drained over the
-// engine, the 1101..1105 control messages, and the non-spooled write opens that
-// fail closed) while neither FuseRoot nor the working directory is touched.
+// engine, a change inside a file of the server, the 1101..1105 control messages,
+// and an open that would make a file without the spool, which fails closed) while
+// neither FuseRoot nor the working directory is touched.
 func TestDirectE2EZeroFUSELifecycle(t *testing.T) {
 	t.Setenv("JM_DRAIN_ATREST_VERIFY", "1")
 	for _, tc := range []struct {
@@ -216,15 +217,24 @@ func runDirectE2E(t *testing.T, root string) {
 		t.Fatalf("pin Start = %v (pins %d)", err, cl.pins())
 	}
 
-	// A write open of a path with no spool entry fails closed, never on a path.
-	for name, open := range map[string]func() (any, error){
-		"open O_CREATE": func() (any, error) { return jfs.OpenFile("w/direct.bin", os.O_RDWR|os.O_CREATE, 0o644) },
-		"open in place": func() (any, error) { return jfs.OpenFile("w/new.bin", os.O_WRONLY, 0) },
-		"open O_TRUNC":  func() (any, error) { return jfs.OpenFile("w/new.bin", os.O_RDWR|os.O_TRUNC, 0) },
-	} {
-		if f, err := open(); !errors.Is(err, syscall.EIO) {
-			t.Fatalf("%s = %v, %v; want EIO", name, f, err)
-		}
+	// A change inside a file of the server goes to the engine, never to a path.
+	in, err := jfs.OpenFile("w/new.bin", os.O_RDWR, 0)
+	if err != nil {
+		t.Fatalf("open in place: %v", err)
+	}
+	if n, err := in.(io.WriterAt).WriteAt([]byte("in place"), 100); n != 8 || err != nil {
+		t.Fatalf("write in place = %d, %v", n, err)
+	}
+	if err := errors.Join(in.Truncate(2000), in.Close()); err != nil {
+		t.Fatalf("make shorter: %v", err)
+	}
+	copy(body[100:], "in place")
+	if got, ok := cl.fileBytes("w/new.bin"); !ok || !bytes.Equal(got, body[:2000]) {
+		t.Fatalf("the file has %d bytes after the changes in place", len(got))
+	}
+	// A write open that makes a file, with no spool entry, fails closed.
+	if f, err := jfs.OpenFile("w/direct.bin", os.O_RDWR|os.O_CREATE, 0o644); !errors.Is(err, syscall.EIO) {
+		t.Fatalf("open O_CREATE = %v, %v; want EIO", f, err)
 	}
 	// No spool at all: the same.
 	bare := NewHandler(newMetaPathStore(t), root, WithEngine(eng))
@@ -236,8 +246,8 @@ func runDirectE2E(t *testing.T, root string) {
 	if _, err := (&juiceFS{handler: bare}).CreateMode("y", how); !errors.Is(err, syscall.EIO) {
 		t.Fatalf("CreateMode without a spool = %v, want EIO", err)
 	}
-	if _, err := (&juiceFS{handler: bare}).OpenFile("x", os.O_WRONLY, 0); !errors.Is(err, syscall.EIO) {
-		t.Fatalf("OpenFile without a spool = %v, want EIO", err)
+	if _, err := (&juiceFS{handler: bare}).OpenFile("x", os.O_WRONLY, 0); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("OpenFile of a name that nobody has = %v", err)
 	}
 	// The FUSE source-read preparation never starts on a mount-less engine.
 	h.StartMetadataPreparation(make(chan metadata.CacheCandidate))

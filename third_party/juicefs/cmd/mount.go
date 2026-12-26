@@ -38,6 +38,7 @@ import (
 	"github.com/urfave/cli/v2"
 
 	"github.com/juicedata/juicefs/pkg/chunk"
+	"github.com/juicedata/juicefs/pkg/jmlink"
 	"github.com/juicedata/juicefs/pkg/meta"
 	"github.com/juicedata/juicefs/pkg/metric"
 	"github.com/juicedata/juicefs/pkg/usage"
@@ -331,6 +332,7 @@ func getMetaConf(c *cli.Context, mp string, readOnly bool) *meta.Config {
 	conf.Sid, _ = strconv.ParseUint(os.Getenv("_JFS_META_SID"), 10, 64)
 	conf.SortDir = c.Bool("sort-dir")
 	conf.FastStatfs = c.Bool("fast-statfs")
+	conf.OneOwner = c.Bool("one-owner")
 
 	atimeMode := c.String("atime-mode")
 	if atimeMode != meta.RelAtime && atimeMode != meta.StrictAtime && atimeMode != meta.NoAtime {
@@ -573,6 +575,7 @@ func mount(c *cli.Context) error {
 	// stage 2: need the volume name to check if it's already mounted
 	// stage 3: the real service process
 	if stage != 1 {
+		jmlink.Prepare(os.Getenv(jmlink.Env)) // JuiceMount patch 0051
 		metaCli = meta.NewClient(addr, metaConf)
 		format, err = metaCli.Load(true)
 		if err != nil {
@@ -655,6 +658,7 @@ func mount(c *cli.Context) error {
 		logger.Fatalf("new session: %s", err)
 	}
 
+	defer jmlink.Start()() // JuiceMount patch 0051
 	metaCli.OnReload(func(fmt *meta.Format) {
 		updateFormat(c)(fmt)
 		store.UpdateLimit(fmt.UploadLimit, fmt.DownloadLimit)

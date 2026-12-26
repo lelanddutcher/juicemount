@@ -235,7 +235,7 @@ func engineUnixTimespec(t time.Time) unix.Timespec {
 func engineUnixStat(a EngineMetaAttr) unix.Stat_t {
 	s := engineStatT(a)
 	return unix.Stat_t{
-		Dev: s.Dev, Ino: s.Ino, Mode: s.Mode, Uid: s.Uid, Gid: s.Gid, Size: s.Size,
+		Dev: s.Dev, Ino: s.Ino, Mode: s.Mode, Nlink: s.Nlink, Uid: s.Uid, Gid: s.Gid, Size: s.Size,
 		Atim: engineUnixTimespec(a.Atime), Mtim: engineUnixTimespec(a.Mtime), Ctim: engineUnixTimespec(a.Ctime),
 	}
 }
@@ -346,19 +346,21 @@ func (d *Drainer) nsRename(rt drainRoute, oldPath, newPath string, flags uint32)
 	}
 	ctx, cancel := writeCtx()
 	defer cancel()
-	op, ob, err := d.ns.writeParent(ctx, rt.me, oldRel)
-	if err != nil {
-		return err
-	}
-	np, nb, err := d.ns.writeParent(ctx, rt.me, newRel)
-	if err != nil {
-		return err
-	}
-	return rt.we.Rename(ctx, op, ob, np, nb, flags)
+	return whenFree(ctx, func() error {
+		op, ob, err := d.ns.writeParent(ctx, rt.me, oldRel)
+		if err != nil {
+			return err
+		}
+		np, nb, err := d.ns.writeParent(ctx, rt.me, newRel)
+		if err != nil {
+			return err
+		}
+		return rt.we.Rename(ctx, op, ob, np, nb, flags)
+	})
 }
 func (d *Drainer) nsChmodNoFollow(rt drainRoute, name string, mode uint16) error {
 	if !rt.active() {
-		return chmodNoFollow(d.backendPath(name), uint32(mode&0o7777))
+		return chmodNoFollow(d.backendPath(name), uint32(mode&0o7777), nil)
 	}
 	ctx, cancel := writeCtx()
 	defer cancel()

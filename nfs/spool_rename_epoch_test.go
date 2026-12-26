@@ -152,7 +152,7 @@ func assertRenameConflictBytes(t *testing.T, spool *SpoolStore, d *Drainer, name
 		t.Fatalf("accepted save not preserved in conflict copy: %q err=%v", got, err)
 	}
 	rows, err := spool.Meta().ListAll()
-	if err != nil || len(rows) != 1 || rows[0].DrainState != metadata.DrainFailed || !isConflictCopyFailure(rows[0].LastError) {
+	if err != nil || len(rows) != 1 || rows[0].DrainState != metadata.DrainDone {
 		t.Fatalf("conflict disposition: %+v err=%v", rows, err)
 	}
 }

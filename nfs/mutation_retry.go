@@ -1,6 +1,7 @@
 package nfs
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"strings"
@@ -9,6 +10,7 @@ import (
 	"time"
 
 	"github.com/go-git/go-billy/v5"
+	"github.com/lelanddutcher/juicemount/internal/jmlog"
 	nfslib "github.com/lelanddutcher/juicemount/internal/nfs"
 	"github.com/lelanddutcher/juicemount/metadata"
 )
@@ -23,11 +25,16 @@ import (
 //     destination's spool entry before discovering that, discarding the bytes
 //     of the file just renamed there. With the source recreated by someone
 //     else, it replaced the file the first attempt moved.
+//
 //   - REMOVE/RMDIR: a file or folder recreated at the name is deleted.
+//
 //   - CREATE: unchecked truncates a file someone has already written to;
 //     GUARDED fails NFS3ERR_EXIST on the file it created. (EXCLUSIVE is also
 //     recognised by its stored verifier, which outlives a restart; see
 //     exclusiveResend.)
+//
+//   - MKDIR: the folder of the first request is there, and the second one failed
+//     NFS3ERR_EXIST (2 of 1,742 calls in a copy on a slow disk).
 //
 // completedMutations remembers each such late success briefly, so the resend
 // of exactly that request is answered success without running it again. There
@@ -81,6 +88,7 @@ type completedMutationKey struct {
 type completedMutations struct {
 	mu      sync.Mutex
 	entries map[completedMutationKey]time.Time // completion time
+	making  map[completedMutationKey]int       // folders and links that are made now
 	now     func() time.Time                   // tests only
 }
 
@@ -94,6 +102,10 @@ func (c *completedMutations) clock() time.Time {
 func (c *completedMutations) record(key completedMutationKey) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	c.recordLocked(key)
+}
+
+func (c *completedMutations) recordLocked(key completedMutationKey) {
 	now := c.clock()
 	if c.entries == nil {
 		c.entries = make(map[completedMutationKey]time.Time)
@@ -170,12 +182,82 @@ func (jfs *juiceFS) replayOrRun(op *namespaceOperation, key completedMutationKey
 	return nil
 }
 
+// makes runs work, which makes a folder, or a link to target. A client that was told to
+// try later finds it at its next try, and must not hear "file exists" about its own folder
+// (MadeBefore). A try that ended without an answer can have made it too.
+func (jfs *juiceFS) makes(name, target string, work func(*namespaceOperation) error) error {
+	c, key := &jfs.handler.completedMutations, jfs.mutationKey("make", name, target)
+	err := jfs.namespaceMutation([]string{name}, func(op *namespaceOperation) error {
+		c.mu.Lock()
+		if c.making == nil {
+			c.making = make(map[completedMutationKey]int)
+		}
+		c.making[key]++
+		c.mu.Unlock()
+		err := work(op)
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		if c.making[key]--; c.making[key] == 0 {
+			delete(c.making, key)
+		}
+		if err == nil || noAnswer(err) || errors.Is(err, errFUSETimeout) {
+			c.recordLocked(key)
+		}
+		return err
+	})
+	if err == nil {
+		c.take(key) // the client hears of it now
+	}
+	return err
+}
+
+// MadeBefore implements internal/nfs.EarlierTry: what is at name was made by an earlier
+// try of this request. An error: that try is not over, or the server does not answer.
+func (jfs *juiceFS) MadeBefore(name, target string) (bool, error) {
+	name = strings.TrimPrefix(name, "/")
+	c, key := &jfs.handler.completedMutations, jfs.mutationKey("make", name, target)
+	c.mu.Lock()
+	running := c.making[key] > 0
+	c.mu.Unlock()
+	if running {
+		return false, errFUSETimeout
+	}
+	return jfs.madeByATry(name, target)
+}
+
+// madeByATry is MadeBefore when no try runs, or for the try that runs. A folder that a
+// teammate made meanwhile counts as well, and so does a link to target.
+func (jfs *juiceFS) madeByATry(name, target string) (bool, error) {
+	c, key := &jfs.handler.completedMutations, jfs.mutationKey("make", name, target)
+	c.mu.Lock()
+	at, tried := c.entries[key]
+	c.mu.Unlock()
+	if !tried || c.clock().Sub(at) >= completedMutationTTL {
+		return false, nil
+	}
+	if target != "" {
+		there, err := jfs.Readlink(name)
+		switch {
+		case err == nil && there == target:
+		case err == nil, os.IsNotExist(err), errors.Is(err, syscall.EINVAL): // no link
+			c.take(key)
+			return false, nil
+		default:
+			return false, errFUSETimeout // no answer; the memory of that try ends this
+		}
+	}
+	return c.take(key), nil
+}
+
 // renameOnce is rename with replay of a late success.
 func (jfs *juiceFS) renameOnce(oldpath, newpath string, op *namespaceOperation) error {
 	return jfs.replayOrRun(op, jfs.mutationKey("rename", oldpath, newpath), nil, func() error {
+		source := jfs.handler.store.LookupByPath(strings.TrimPrefix(oldpath, "/"))
+		waits := source != nil && source.IsDir && jfs.waitsHere(oldpath) // rename flushes for a single save
 		if err := jfs.rename(oldpath, newpath, op); err != nil {
 			return err
 		}
+		jfs.flushNames(waits || jfs.handler.spool.Load().waitsForServer(cleanNamespaceName(newpath)), newpath)
 		jfs.handler.clearExclusiveCreate(oldpath)
 		jfs.handler.clearExclusiveCreate(newpath)
 		return nil
@@ -187,12 +269,104 @@ func (jfs *juiceFS) renameOnce(oldpath, newpath string, op *namespaceOperation) 
 // a late REMOVE must not answer an RMDIR of the same name (or the reverse).
 func (jfs *juiceFS) removeOnce(proc, filename string, op *namespaceOperation) error {
 	return jfs.replayOrRun(op, jfs.mutationKey(proc, filename, ""), nil, func() error {
+		name, spool := cleanNamespaceName(filename), jfs.handler.spool.Load()
+		waits := jfs.waitsHere(filename) || spool.waitsForServer(name)
 		if err := jfs.remove(filename, proc == "rmdir", op); err != nil {
 			return err
 		}
+		jfs.flushNames(waits || spool.waitsForServer(name), filename)
 		jfs.handler.clearExclusiveCreate(filename)
 		return nil
 	})
+}
+
+// mkdirOnce is mkdirAll with replay of a late success.
+func (jfs *juiceFS) mkdirOnce(dirname string, perm os.FileMode, op *namespaceOperation) error {
+	there := func() bool {
+		e := jfs.handler.store.LookupByPath(dirname)
+		return e != nil && e.IsDir
+	}
+	return jfs.replayOrRun(op, jfs.mutationKey("mkdir", dirname, ""), there, func() error {
+		err := jfs.mkdirAll(dirname, perm, op)
+		if err == nil {
+			jfs.flushNames(jfs.waitsHere(dirname), dirname)
+		}
+		return err
+	})
+}
+
+// waitsHere reports that what has this name is only on this Mac yet: a save, or
+// a folder that is new or holds one.
+func (jfs *juiceFS) waitsHere(name string) bool {
+	name = strings.TrimPrefix(name, "/")
+	spool := jfs.handler.spool.Load()
+	if spool == nil {
+		return false
+	}
+	if _, folder := spool.pendingDir(name); folder || spool.HasPending(name) {
+		return true
+	}
+	if row := jfs.handler.store.LookupByPath(name); row == nil || !row.IsDir {
+		return false
+	}
+	for _, e := range spool.index.Snapshot() {
+		if strings.HasPrefix(e.NFSPath(), name+"/") {
+			return true
+		}
+	}
+	return false
+}
+
+// testFlushLog is the flush of flushNames (tests count it).
+var testFlushLog = (*metadata.Store).FlushLog
+
+// flushNames: a change of a name that only this Mac has is answered when it is on
+// disk, and so is one that the server still has to make (waiting_moves.go). The change is made, so an error of the flush is no error of the request.
+func (jfs *juiceFS) flushNames(waits bool, name string) {
+	if !waits {
+		return
+	}
+	if err := testFlushLog(jfs.handler.store); err != nil {
+		jmlog.Warn("the database's log could not be flushed; a power cut now can undo the last change of a name", "path", name, "error", err.Error())
+	}
+}
+
+// FolderMadeLate reports, once, that a MKDIR of name finished after its answer
+// was JUKEBOX. It waits for a request that still holds the name.
+func (jfs *juiceFS) FolderMadeLate(name string) (bool, error) {
+	name = strings.TrimPrefix(name, "/")
+	return runNamespaceOperation(jfs.handler, []string{name}, func(op *namespaceOperation) (bool, error) {
+		op.what = "look for a folder that was made late"
+		key := jfs.mutationKey("mkdir", name, "")
+		if !jfs.handler.completedMutations.take(key) {
+			return false, nil
+		}
+		op.completed = func() { jfs.handler.completedMutations.record(key) }
+		return true, nil
+	}, nil)
+}
+
+// FileNumber, IsFile and IsEmptyNewSave are the proofs for a request that comes
+// again after a crash (internal/nfs/resend_log.go).
+func (jfs *juiceFS) FileNumber(name string) uint64 {
+	if e := jfs.handler.store.LookupByPath(strings.TrimPrefix(name, "/")); e != nil {
+		return e.Inode
+	}
+	return 0
+}
+
+func (jfs *juiceFS) IsFile(name string, number uint64) bool {
+	now := jfs.FileNumber(name)
+	return now != 0 && jfs.handler.store.SameFile(now, number)
+}
+
+func (jfs *juiceFS) IsEmptyNewSave(name string) bool {
+	spool := jfs.handler.spool.Load()
+	if spool == nil {
+		return false
+	}
+	save, ok := spool.LookupActive(strings.TrimPrefix(name, "/"))
+	return ok && !save.IsClosed() && save.WrittenEnd() == 0
 }
 
 // createOnce is create with replay of a late success. The replay answers with
@@ -233,6 +407,8 @@ func (jfs *juiceFS) createOnce(filename string, how nfslib.CreateHow, op *namesp
 	}
 	if file == nil {
 		file = replayedCreate{name: filename}
+	} else if f, ok := file.(*spoolWriteFile); ok {
+		f.entry.holdForAnswer(true) // CreateMode takes it back, unless it gave up waiting
 	}
 	return file, nil
 }

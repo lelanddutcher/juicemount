@@ -29,6 +29,7 @@ type pubDoorClient struct {
 	openFH      map[uint64]uint64
 	fsyncCount  atomic.Int64
 	onOpenWrite func(ino uint64) (uint64, error) // optional race injection
+	expects     map[uint64][]uint64              // 1109: what the next rename of a file may replace
 }
 
 func newPubDoorClient() *pubDoorClient {
@@ -335,6 +336,14 @@ func (c *pubDoorClient) Rename(ctx context.Context, parent uint64, name string, 
 			return syscall.EEXIST
 		}
 	}
+	if want, known := c.expects[c.children[parent][name]]; known && flags == 0 {
+		delete(c.expects, c.children[parent][name])
+		at := c.attrs[c.children[newParent][newName]]
+		if at.Inode != want[0] || uint64(at.Mtime) != want[1] || want[2] != 0 && uint64(at.Ctime) != want[2] || at.Size != want[3] {
+			c.mu.Unlock()
+			return syscall.EBUSY
+		}
+	}
 	c.mu.Unlock()
 	return c.mutClient.Rename(ctx, parent, name, newParent, newName, flags)
 }
@@ -372,6 +381,21 @@ func (c *pubDoorClient) ReadDir(_ context.Context, ino uint64, plus bool, _ uint
 }
 
 func (c *pubDoorClient) Control(ctx context.Context, cmd uint32, p []byte) ([]byte, error) {
+	if cmd == jfsMsgRenameExpect {
+		var fields []uint64
+		for at := 1; at < len(p); at += 8 {
+			fields = append(fields, binary.BigEndian.Uint64(p[at:]))
+		}
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		if delete(c.expects, fields[0]); p[0] == renameExpectSet {
+			if c.expects == nil {
+				c.expects = make(map[uint64][]uint64)
+			}
+			c.expects[fields[0]] = fields[1:]
+		}
+		return []byte{0}, nil
+	}
 	c.rpcCount.Add(1)
 	if c.controlErr != nil {
 		return nil, c.controlErr
@@ -651,7 +675,7 @@ func TestPublishPathDirectStagedOverwriteAndConflictCopy(t *testing.T) {
 				t.Fatalf("original clobbered: got=%q want=%q", gotOrig, serverV2)
 			}
 			row, err := f.spool.Meta().Get(e.ID())
-			if err != nil || row.DrainState != metadata.DrainFailed || !isConflictCopyFailure(row.LastError) {
+			if err != nil || row.DrainState != metadata.DrainDone {
 				t.Fatalf("row=%+v err=%v, want conflict copy failure", row, err)
 			}
 			foundConflict := false
@@ -697,6 +721,58 @@ func TestPublishPathDirectStagedOverwriteAndConflictCopy(t *testing.T) {
 			}
 			assertFuseRootUntouched(t, root)
 		})
+	}
+}
+
+// Without a mount the message and the rename both go to the helper. A teammate's
+// version that arrives between the look and the rename stays.
+func TestPublishPathDirectComparesInTheRename(t *testing.T) {
+	t.Setenv("JM_DRAIN_DIRECT_CREATE", "0")
+	fixConflictClock(t)
+	f := newPubDirectFixture(t, "")
+	f.cl.mu.Lock()
+	a := f.cl.add(60, "doc.txt", wire.Attr{Type: 1, Mode: 0o644, Uid: uint32(os.Geteuid()), Gid: uint32(os.Getegid()),
+		Nlink: 1, Size: 8, Mtime: 3000 * 1e9, Ctime: 3000 * 1e9})
+	f.cl.data[a.Inode] = []byte("original")
+	f.cl.mu.Unlock()
+	if err := f.h.store.Insert(metadata.MakeEntry("w/doc.txt", false, 8, time.Unix(3000, 0), a.Inode)); err != nil {
+		t.Fatal(err)
+	}
+	ours, theirs := []byte("this Mac's version"), []byte("the teammate's version")
+	f.createSpooledFile(t, "w/doc.tmp", ours, 0o644)
+	if err := (&juiceFS{handler: f.h}).Rename("w/doc.tmp", "w/doc.txt"); err != nil {
+		t.Fatal(err)
+	}
+	changed := false
+	betweenLookAndRename = func(over metadata.FileNow) {
+		if changed {
+			return
+		}
+		changed = true
+		f.cl.mu.Lock()
+		defer f.cl.mu.Unlock()
+		delete(f.cl.children[60], "doc.txt")
+		b := f.cl.add(60, "doc.txt", wire.Attr{Type: 1, Mode: 0o644, Uid: uint32(os.Geteuid()), Gid: uint32(os.Getegid()),
+			Nlink: 1, Size: uint64(len(theirs)), Mtime: 4000 * 1e9, Ctime: 4000 * 1e9})
+		f.cl.data[b.Inode] = theirs
+	}
+	defer func() { betweenLookAndRename = nil }()
+	drainAllForTest(t, f.drainer)
+	if !changed {
+		t.Fatal("the test did not reach the moment before the rename")
+	}
+	if got, _ := f.cl.fileBytes("w/doc.txt"); !bytes.Equal(got, theirs) {
+		t.Errorf("the name has %q", got)
+	}
+	copied := wentBeside(t, f.spool, "w/doc.txt").Copy
+	if got, _ := f.cl.fileBytes(copied); !bytes.Equal(got, ours) {
+		t.Errorf("the conflict copy %s has %q", copied, got)
+	}
+	if e := f.h.store.LookupByPath("w/doc.txt"); e == nil || e.Size != int64(len(theirs)) || e.LocalOnly {
+		t.Errorf("this Mac shows %+v at the name", e)
+	}
+	if e := f.h.store.LookupByPath(copied); e == nil || e.Size != int64(len(ours)) {
+		t.Errorf("this Mac shows %+v for its own version", e)
 	}
 }
 
@@ -763,29 +839,29 @@ func TestPublishPathDirectInPlaceAndRefusals(t *testing.T) {
 		t.Fatalf("mismatched inode was truncated: %q", got)
 	}
 
-	// 4. Read-only own file: openOwnReadOnlyInPlace restores write bit, truncates, restores 0444.
+	// 4. Read-only file of another user number: openOwnReadOnlyInPlace restores write bit, truncates, restores 0444.
 	roOrig := []byte("readonly-v1")
 	f.cl.mu.Lock()
-	roAttr := f.cl.add(60, "ro.sidecar", wire.Attr{
-		Type: 1, Mode: 0o444, Uid: uint32(os.Geteuid()), Gid: uint32(os.Getegid()),
+	roAttr := f.cl.add(60, "._ro", wire.Attr{
+		Type: 1, Mode: 0o444, Uid: uint32(os.Geteuid()) + 1, Gid: uint32(os.Getegid()),
 		Nlink: 1, Size: uint64(len(roOrig)), Mtime: 1600 * 1e9, Ctime: 1600 * 1e9,
 	})
 	f.cl.data[roAttr.Inode] = append([]byte(nil), roOrig...)
 	f.cl.mu.Unlock()
-	if err := f.h.store.Insert(metadata.MakeEntry("w/ro.sidecar", false, int64(len(roOrig)), time.Unix(1600, 0), roAttr.Inode)); err != nil {
+	if err := f.h.store.Insert(metadata.MakeEntry("w/._ro", false, int64(len(roOrig)), time.Unix(1600, 0), roAttr.Inode)); err != nil {
 		t.Fatal(err)
 	}
 	roV2 := []byte("readonly-v2-rewritten")
-	eRO := f.createSpooledFile(t, "w/ro.sidecar", roV2, 0o444)
+	eRO := f.createSpooledFile(t, "w/._ro", roV2, 0o444)
 	drainOnce(t, f.drainer)
 	if row, _ := f.spool.Meta().Get(eRO.ID()); row == nil || row.DrainState != metadata.DrainDone {
 		t.Fatalf("read-only in-place row=%+v, want done", row)
 	}
-	roAfter, ok := f.cl.fileAttr("w/ro.sidecar")
+	roAfter, ok := f.cl.fileAttr("w/._ro")
 	if !ok || roAfter.Inode != roAttr.Inode || os.FileMode(roAfter.Mode).Perm() != 0o444 {
 		t.Fatalf("read-only after = %+v, want ino=%d mode=0444", roAfter, roAttr.Inode)
 	}
-	if got, _ := f.cl.fileBytes("w/ro.sidecar"); !bytes.Equal(got, roV2) {
+	if got, _ := f.cl.fileBytes("w/._ro"); !bytes.Equal(got, roV2) {
 		t.Fatalf("read-only bytes=%q want=%q", got, roV2)
 	}
 	if open := f.cl.openCount(); open != 0 {

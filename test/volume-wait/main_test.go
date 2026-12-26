@@ -1,0 +1,60 @@
+package main
+
+import (
+	"bytes"
+	"io"
+	"net"
+	"testing"
+
+	nfsc "github.com/willscott/go-nfs-client/nfs"
+	"github.com/willscott/go-nfs-client/nfs/rpc"
+
+	nfs "github.com/lelanddutcher/juicemount/internal/nfs"
+)
+
+// What a mount asks first, and a file: a Mac in CI is too slow a place to find out that the
+// server has no root folder.
+func TestTheServerCanBeMounted(t *testing.T) {
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	go func() { _ = nfs.Serve(l, newHandler("none", 0)) }()
+	c, err := rpc.DialTCP("tcp", l.Addr().String(), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	v, err := (&nfsc.Mount{Client: c}).Mount("/mount", rpc.AuthNull)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fi, _, err := v.Lookup("/"); err != nil || !fi.IsDir() {
+		t.Fatalf("the root folder: %v, %v", fi, err)
+	}
+	if _, err := v.FSInfo(); err != nil {
+		t.Fatal(err)
+	}
+	w, err := v.OpenFile("held.bin", 0o644)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body := bytes.Repeat([]byte("held"), 1000)
+	if _, err := w.Write(body); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	r, err := v.Open("held.bin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, err := io.ReadAll(r); err != nil || !bytes.Equal(got, body) {
+		t.Fatalf("%d bytes, %v", len(got), err)
+	}
+	if list, err := v.ReadDirPlus("/"); err != nil || len(list) == 0 {
+		t.Fatalf("%d names, %v", len(list), err)
+	}
+}

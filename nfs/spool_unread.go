@@ -235,6 +235,8 @@ func (s *SpoolStore) settleUnread(id int64) error {
 			return err
 		}
 		s.blockHeld(r.NFSPath, r.ID)
+		s.namesToShow.add(r.NFSPath, r.ID)
+		s.signalReady()
 		s.unread.Delete(id)
 		return nil
 	}
@@ -242,10 +244,7 @@ func (s *SpoolStore) settleUnread(id int64) error {
 		return hold(savedButDifferent, fmt.Errorf("size %d, want %d: %w", size, r.Size, err))
 	}
 	if isConflictCopyFailure(r.LastError) {
-		if !s.qualifyConflictRead(r, 0) {
-			return hold(savedButUnproved, errors.New("the failed upload's local copy is not verified"))
-		}
-		s.unread.Delete(id)
+		s.unread.Delete(id) // it is on the server
 		return nil
 	}
 	if !queued && !r.PauseSince.IsZero() && drainPauseNow().Sub(r.PauseSince) >= drainPauseCap {
@@ -297,6 +296,16 @@ func (s *SpoolStore) waitingEntry(r *metadata.SpoolRow) (_ *SpoolEntry, reason s
 	if mirror == nil && strings.HasPrefix(r.NFSPath, "/") {
 		mirror = owner.LookupByPath(strings.TrimPrefix(r.NFSPath, "/"))
 	}
+	if mirror == nil {
+		// The app stopped between the two steps of a move to a conflict copy.
+		if c, err := s.meta.FileConflictOfRow(r.ID); err == nil && c != nil && c.Copy == r.NFSPath {
+			mirror = metadata.MakeEntry(r.NFSPath, false, r.Size, r.CreatedAt, metadata.NewSyntheticInode())
+			mirror.LocalOnly = true
+			if err := owner.Insert(mirror); err != nil {
+				return nil, savedButNameless, err
+			}
+		}
+	}
 	if mirror == nil || mirror.Inode == 0 || mirror.IsDir {
 		return nil, savedButNameless, errors.New("no mirror entry")
 	}
@@ -305,10 +314,14 @@ func (s *SpoolStore) waitingEntry(r *metadata.SpoolRow) (_ *SpoolEntry, reason s
 		return nil, savedButUnproved, err
 	}
 	e := &SpoolEntry{id: r.ID, nfsPath: r.NFSPath, spoolFile: r.SpoolFile,
-		writtenEnd: r.Size, contiguousEnd: r.Size, closed: true, store: s, replacement: witness}
+		contiguousEnd: r.Size, closed: true, store: s, replacement: witness}
+	e.setEndLocked(r.Size)
 	e.cohortID.Store(r.ID)
 	e.SetInode(mirror.Inode)
-	e.lastWrite.Store(r.UpdatedAt.UnixNano())
+	e.lastWrite.Store(r.UpdatedAt)
+	if witness == nil {
+		s.applyNotedDate(r.SpoolFile)
+	}
 	e.restoreDate()
 	return e, "", nil
 }

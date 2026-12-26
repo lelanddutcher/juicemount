@@ -77,6 +77,11 @@ type lateApp struct {
 
 func startLateApp(t *testing.T, dir string) *lateApp {
 	t.Helper()
+	return startLateAppWith(t, dir, Config{})
+}
+
+func startLateAppWith(t *testing.T, dir string, cfg Config, opts ...HandlerOption) *lateApp {
+	t.Helper()
 	a := &lateApp{nas: filepath.Join(dir, "nas")}
 	err := os.MkdirAll(a.nas, 0o755)
 	if err == nil {
@@ -86,7 +91,8 @@ func startLateApp(t *testing.T, dir string) *lateApp {
 		t.Fatal(err)
 	}
 	initServerTestSpoolSchema(t, a.store)
-	a.srv = NewServer(Config{ListenAddr: "127.0.0.1:0", FUSEPath: a.nas}, a.store)
+	cfg.ListenAddr, cfg.FUSEPath = "127.0.0.1:0", a.nas
+	a.srv = NewServerWithOptions(cfg, a.store, opts...)
 	meta := metadata.NewSpoolStore(a.store.DB())
 	a.store.SetSpoolStore(meta)
 	if a.spool, err = NewSpoolStore(filepath.Join(dir, "spool"), 0, meta); err != nil {
@@ -128,6 +134,7 @@ func (a *lateApp) dial(t *testing.T) *nfsc.Target {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(c.Close)
 	v, err := (&nfsc.Mount{Client: c}).Mount(a.srv.Handler().ExportPath(), rpc.NewAuthUnix("t", 0, 0).Auth())
 	if err != nil {
 		t.Fatal(err)
@@ -341,6 +348,11 @@ func lateWrites(t *testing.T, restart bool) {
 		}
 	})
 	if restart {
+		// These copies are complete, and the app has to know it before it stops: their client
+		// sends no COMMIT, and a last WRITE can have stopped an upload (take_back.go).
+		for n := range files {
+			untilTrue(t, name(n)+" has ended", func() bool { return cut(n) || a.state(name(n)) != string(metadata.DrainWriting) })
+		}
 		// The first half of the other copies, without a pause: the app stops
 		// while saves are open, wait for their upload or are being uploaded.
 		run(func(n int, v *nfsc.Target) {

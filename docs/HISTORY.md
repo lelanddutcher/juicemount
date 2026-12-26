@@ -37,7 +37,7 @@ the page of the file. A version that had another name than the page says so:
 | `NAME.blend1` to `NAME.blend32` | Blender |
 | `NAME.sb-XXXXXXXX-YYYYYY` | programs that use Apple's document classes |
 | `NAME.bak`, `NAME~` | several. A file `x.bak` without an `x` is a file of its own. |
-| `.nfs.<number>` | macOS, when a program saves while it still has the old file open. The real name is lost, unless JuiceMount on that Mac writes it down first. It counts only in the folder that the hidden file was deleted from. |
+| `.nfs.<number>` | macOS, when a program saves while it still has the old file open. JuiceMount on that Mac writes the real name down with the rename; without that it is lost. It counts only in the folder that the hidden file was deleted from. |
 
 A former save that is beside the file now, such as `proj.blend1`, is an ordinary file. The page shows it as such.
 
@@ -52,9 +52,11 @@ other.
 |---|---|---|
 | Blender 4.3.2, 5.2.3, 5.3.0 | moves the old file to `NAME.blend1`, over the one before | yes; the newest former save is the file `NAME.blend1` itself |
 | TextEdit 1.21 | moves the old file to `NAME.sb-...`, then deletes it | yes |
-| Preview 11.0 | moves the old file to `.nfs.<number>`, deletes it 7 to 16 seconds later | only when JuiceMount on that Mac writes the name down; the page counts the others |
+| Preview 11.0 | moves the old file to `.nfs.<number>`, deletes it 7 to 16 seconds later | yes; from a Mac with an older JuiceMount no, the page counts those |
 | Any program that writes a new file and renames it over the old one | | yes |
-| Any program that writes over its file in place | | **no** |
+| Any program that empties its file and writes it again, on a Mac with this version of JuiceMount | | yes |
+| The same on a Mac with an older JuiceMount, or on a machine without JuiceMount | | **no** |
+| Any program that changes a part of its file in place | | **no** |
 
 The first three were measured on a Mac. Other programs are not measured yet. To test yours: save a file twice, press **Check
 for new versions now**, and look at the file on the page.
@@ -68,9 +70,12 @@ for new versions now**, and look at the file on the page.
 
 There is **no history** for:
 
-- **A program that writes over its file in place.** The server gets the new bytes into the same file, so there is no old one.
+- **A program that changes its file in place**, or that empties it and writes it again on a machine without this version of
+  JuiceMount. The server gets the new bytes into the same file, so there is no old one.
   The page says so when it can see it: "Written over in place at ...".
+  JuiceMount also writes into the same file when the file belongs to another user of the server, or has several names.
 - **A save that hides the old file** (`.nfs.<number>`, see above) from a Mac with an older JuiceMount. The page says how many.
+  It counts there too what was uploaded only after the program had hidden it: that is one of the saves in quick succession below.
 - **Saves in quick succession.** JuiceMount uploads a save after some seconds of quiet. Of several saves before that, only the
   last one reaches the server.
 - Projects that are folders, such as Final Cut Pro libraries, and projects in a database.
@@ -131,7 +136,8 @@ disk never waits for it.
 - The history is part of the volume: `df` counts it, a dump of the metadata has it, and a backup of the whole volume copies each version
   as a full file. To leave it out, exclude `.juicemount/history/`.
 - It does not count in the size limit (quota) of a project folder. A restored copy does.
-- Do not change anything in `/.juicemount/history`. The folder is closed for normal users of a Mac (owner root, mode 0700). That is no
+- Do not change anything in `/.juicemount/history`. The folder is closed for normal users of a Mac (owner root, mode 0700, and
+  JuiceMount itself lets no program in). That is no
   protection against somebody who has the login of a Mac and means harm.
 - **Do not switch it on for a volume where other people have Mac logins**, until the server keeps Macs out of the history folder.
 - The settings are in `history.json` in the Manager's state folder.
@@ -140,7 +146,10 @@ disk never waits for it.
   `POST /api/history/restore {"id":"","zone":60}`, `POST /api/history/remove {"folder":"","key":"","count":0}`, `POST /api/history/back`,
   with the admin key. `key` is the file's name in base64url, as the list gives it. While a folder is switched off, these calls take
   nothing out of the trash for it, and with no folder switched on they do not make `/.juicemount/history`.
-- A client that hides a file writes its name into the attribute `user.juicemount.former-name` first (`internal/historypath`). Any login
+- A client that hides a file writes its name into the attribute `user.juicemount.former-name`, in the transaction of the rename
+  (`internal/historypath`). It does so on every volume, also with the history off: it cannot know. That is about 100 bytes until the
+  hidden file is gone. Programs on a Mac do not see the attribute: the volume that JuiceMount shows has no attributes of its own, macOS
+  keeps them in `._` files. Only a direct mount of the volume with attributes on (`--enable-xattr`) shows it. Any login
   can write such an attribute. So it counts only when the folder in it is the one that the hidden file was deleted from: nobody can
   add versions to a file in a folder where they cannot save.
 

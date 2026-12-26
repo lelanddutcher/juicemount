@@ -23,6 +23,7 @@ import (
 	"time"
 
 	nfsc "github.com/willscott/go-nfs-client/nfs"
+	"golang.org/x/sys/unix"
 
 	"github.com/lelanddutcher/juicemount/metadata"
 )
@@ -133,6 +134,12 @@ func (m *volumeRedis) serve(c net.Conn) {
 		case "HGETALL":
 			var out []string
 			for _, f := range m.files() {
+				if args[1] == fmt.Sprint("x", f.ino) { // a file has the one attribute that a test gives it
+					value := make([]byte, 100)
+					if n, err := unix.Getxattr(f.path, "user.tag", value); err == nil {
+						out = append(out, "user.tag", string(value[:n]))
+					}
+				}
 				if "d"+f.parent == args[1] {
 					val := make([]byte, 9)
 					val[0] = f.kind()
@@ -260,7 +267,12 @@ func (f volumeFile) kind() byte {
 // attr is JuiceFS's Attr.Marshal, as far as the feeds read it.
 func (f volumeFile) attr() string {
 	b, ctime := make([]byte, 71), ctimeOf(f.FileInfo)
-	b[1] = f.kind() << 4 // the file type is in the upper bits of the mode
+	mode := uint16(f.Mode().Perm())
+	b[1], b[2] = f.kind()<<4|byte(mode>>8), byte(mode) // the file type is in the upper bits
+	if st, ok := f.Sys().(*syscall.Stat_t); ok {
+		binary.BigEndian.PutUint32(b[3:], st.Uid)
+		binary.BigEndian.PutUint32(b[47:], uint32(st.Nlink)) //nolint:unconvert // int types differ on Darwin
+	}
 	binary.BigEndian.PutUint64(b[23:], uint64(f.ModTime().Unix()))
 	binary.BigEndian.PutUint32(b[31:], uint32(f.ModTime().Nanosecond()))
 	binary.BigEndian.PutUint64(b[35:], uint64(ctime.Sec))

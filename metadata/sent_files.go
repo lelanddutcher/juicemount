@@ -61,9 +61,38 @@ func (s *SpoolStore) NoteSentFile(f SentFile) (formerCopy string, _ error) {
 	}
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
+	return noteSentFile(s.db, f)
+}
+
+// noteReplacingSave records what a save that replaces a file of the server has now, before
+// the program changes it. An upload of it can have ended without an answer, and the name
+// then has these bytes. It is part of the change that opens the save again.
+func noteReplacingSave(tx *sql.Tx, id int64) error {
+	var name string
+	var ino, mtime, ctime, length, replaced, size int64
+	var sum []byte
+	if err := tx.QueryRow(`SELECT nfs_path, base_ino, base_mtime_ns, base_ctime_ns, base_len, claim_ctime_ns, sha256, size
+	 FROM spool_entries WHERE id=?`, id).Scan(&name, &ino, &mtime, &ctime, &length, &replaced, &sum, &size); err != nil {
+		return fmt.Errorf("spool sent file of row %d: %w", id, err)
+	}
+	base := spoolBaseFromColumns(ino, mtime, ctime, length)
+	if base.Kind != SpoolBaseReplace {
+		return nil
+	}
+	base.CtimeNs = replaced
+	base.AddSent(sum, size)
+	_, err := noteSentFile(tx, SentFile{Name: name, Claim: base})
+	return err
+}
+
+// Called with writeMu.
+func noteSentFile(db interface {
+	QueryRow(string, ...any) *sql.Row
+	Exec(string, ...any) (sql.Result, error)
+}, f SentFile) (formerCopy string, _ error) {
 	f.Claim.AddSent([]byte(f.Claim.SentSHA), f.Claim.SentLen)
 	earlier := f.Claim.Earlier
-	if was, err := s.SentFile(f.Claim.Ino); err != nil {
+	if was, err := sentFile(db.QueryRow, f.Claim.Ino); err != nil {
 		return "", err
 	} else if was != nil {
 		earlier = was.Claim.Earlier + earlier
@@ -77,7 +106,7 @@ func (s *SpoolStore) NoteSentFile(f SentFile) (formerCopy string, _ error) {
 			formerCopy = was.Copy
 		}
 	}
-	_, err := s.db.Exec(`INSERT OR REPLACE INTO spool_sent_files(inode, name, moved, mtime_ns, ctime_ns, size, earlier, copy)
+	_, err := db.Exec(`INSERT OR REPLACE INTO spool_sent_files(inode, name, moved, mtime_ns, ctime_ns, size, earlier, copy)
 	 VALUES(?,?,?,?,?,?,?,?)`, int64(f.Claim.Ino), f.Name, f.Moved, f.Claim.MtimeNs, f.Claim.CtimeNs, f.Claim.Len, []byte(earlier), f.Copy)
 	if err != nil {
 		return "", fmt.Errorf("spool sent file %q: %w", f.Name, err)
@@ -100,7 +129,11 @@ func scanSentFile(scan func(...any) error) (*SentFile, error) {
 
 // SentFile returns the record of the server's file ino, or nil.
 func (s *SpoolStore) SentFile(ino uint64) (*SentFile, error) {
-	f, err := scanSentFile(s.db.QueryRow(sentFileColumns+` WHERE inode=?`, int64(ino)).Scan)
+	return sentFile(s.db.QueryRow, ino)
+}
+
+func sentFile(query func(string, ...any) *sql.Row, ino uint64) (*SentFile, error) {
+	f, err := scanSentFile(query(sentFileColumns+` WHERE inode=?`, int64(ino)).Scan)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}

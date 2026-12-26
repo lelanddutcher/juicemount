@@ -218,7 +218,7 @@ func (b *drainBatcher) commitExactCohort(batch []pendingDrain) {
 	ready := make([]admitted, 0, len(batch))
 	items := make([]metadata.DrainCommitItem, 0, len(batch))
 	for _, p := range batch {
-		op := d.onDrainAdmission(p.row.NFSPath)
+		op := d.admit(p.row.NFSPath)
 		if op == nil {
 			d.requeueUnadmitted(&p)
 			continue
@@ -371,7 +371,7 @@ func (d *Drainer) completeInline(p pendingDrain) {
 	}
 	var op *namespaceOperation
 	if d.onDrainAdmission != nil {
-		op = d.onDrainAdmission(p.row.NFSPath)
+		op = d.admit(p.row.NFSPath)
 		if op == nil {
 			d.requeueUnadmitted(&p)
 			return
@@ -485,6 +485,7 @@ func (d *Drainer) finishAcknowledged(p *pendingDrain, result metadata.DrainCommi
 		d.retryCompletionLater(p.row.ID, err)
 		return
 	}
+	d.noteConflictCopySent(p)
 	d.metrics.DrainsSucceeded.Add(1)
 	d.metrics.BytesDrained.Add(p.n)
 	d.lastDrainSuccessNanos.Store(time.Now().UnixNano())

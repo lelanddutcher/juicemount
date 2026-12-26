@@ -242,6 +242,7 @@ type Store struct {
 	// attrObs: what the Redis publications last saw of each file
 	// (mtime_span.go).
 	attrObs                     attrObservations
+	folderRights                folderRights // folder_rights.go
 	own                         ownMarks     // this process's own changes (own_marks.go)
 	evictionMu                  sync.Mutex   // serializes bounded pressure passes; never acquired under mu/publication
 	nextCacheIdentity           uint64       // fresh RAM publication identity, guarded by mu
@@ -276,6 +277,9 @@ type Store struct {
 	// serve accessors then use the local SQLite-WAL mirror as a miss/completeness
 	// fallback. It is monotonic for the Store lifetime.
 	cacheEvicted atomic.Bool
+
+	// How many modes changed, and how many of these are on disk (UpdateMode).
+	modeChanges, modesOnDisk atomic.Int64
 
 	// spoolStore is the sibling SpoolStore over the SAME *sql.DB (both created
 	// from store.DB(); see the shared-DB note on Open). Wired via
@@ -328,6 +332,7 @@ type Store struct {
 	// The save guard (RedisClient.SetSpoolGuard), and the inodes whose handles
 	// belong to a save of this client, by its path (saved_names.go).
 	spoolPending atomic.Pointer[spoolGuardFunc]
+	movedHere    atomic.Pointer[func(name string, inode uint64) bool]
 	savedMu      sync.Mutex
 	savedOver    map[uint64]string
 
@@ -432,6 +437,21 @@ type Store struct {
 
 	// fileInodes: the numbers one file has had (file_identity.go).
 	fileInodes fileIdentities
+	// clientsKept: this start serves the NFS export of the start before, which
+	// ended without a stop. A client of that time can still hold open files.
+	clientsKept atomic.Bool
+	// The database's log, for FlushLog; no path for a database in memory.
+	logPath string
+	logRun  sync.Mutex // one flush at a time; guards logFile
+	logFile *os.File
+	logMu   sync.Mutex
+	logNext *logFlush // the flush that has not begun
+	// openCreates: see SetOpenCreates.
+	openCreates atomic.Pointer[func(path string) bool]
+	// clientBack: when the first NFS request of this start came.
+	clientBack atomic.Pointer[time.Time]
+	// handles: the log of the maps above and of syntheticHandles (handle_log.go).
+	handles *handleLog
 
 	// serve holds the lazily-prepared SQLite serve statements used by the
 	// SQLite-direct serve path (JM_SERVE_FROM_SQLITE / JM_READDIR_PAGINATED,
@@ -470,14 +490,22 @@ func (s *Store) RecordSyntheticHandle(inode uint64, path string) {
 	if inode&(1<<63) == 0 {
 		return
 	}
+	// Most handles are known, and a file that was made here has a local number for
+	// good (ShownInode): no writer lock for each name of a listing.
+	if was, ok := s.SyntheticHandlePath(inode); ok && was == path {
+		return
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.recordSyntheticHandleLocked(inode, path)
 }
 
 func (s *Store) recordSyntheticHandleLocked(inode uint64, path string) {
-	if _, ok := s.syntheticHandles[inode]; ok {
+	if was, ok := s.syntheticHandles[inode]; ok {
 		s.syntheticHandles[inode] = path // refresh (e.g. delete + re-create)
+		if was != path {
+			s.logHandleLocked(logHandleSet, inode, 0, path)
+		}
 		return
 	}
 	if s.syntheticHandles == nil {
@@ -485,6 +513,7 @@ func (s *Store) recordSyntheticHandleLocked(inode uint64, path string) {
 	}
 	s.syntheticHandles[inode] = path
 	s.syntheticOrder = append(s.syntheticOrder, inode)
+	s.logHandleLocked(logHandleSet, inode, 0, path)
 	// Over the limit the oldest go, a few with each new one: no long pause. One
 	// that RAM still leads to its file stays, and its file identity with it.
 	for n := 0; n < 4 && len(s.syntheticOrder) > maxSyntheticHandles; n++ {
@@ -496,6 +525,9 @@ func (s *Store) recordSyntheticHandleLocked(inode uint64, path string) {
 		}
 		delete(s.syntheticHandles, oldest)
 		s.fileInodes.forget(oldest)
+		s.logHandleLocked(logHandleDrop, oldest, 0, "")
+		s.logHandleLocked(logLocalDrop, oldest, 0, "")
+		s.logHandleLocked(logApartDrop, oldest, 0, "")
 	}
 }
 
@@ -1204,6 +1236,9 @@ func OpenWithMaxCacheSize(dbPath string, maxCacheSize int) (*Store, error) {
 		ftsDefer:         ftsDeferEnabled(),
 		subtreeOn:        subtreeSizesEnabled(),
 	}
+	if dbPath != ":memory:" {
+		s.logPath = dbPath + "-wal"
+	}
 	// Allocate the subtree-aggregate maps only when the gate is on: flag-off
 	// leaves them nil and untouched forever (every maintenance helper checks
 	// subtreeOn first), so the off path is byte-identical to pre-feature
@@ -1213,6 +1248,10 @@ func OpenWithMaxCacheSize(dbPath string, maxCacheSize int) (*Store, error) {
 		s.subtreeFiles = make(map[string]int64)
 	}
 	s.own.init()
+	if err := s.loadFolderRights(); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("load the rights that wait for folders: %w", err)
+	}
 	if err := s.loadNFSOverlays(); err != nil {
 		db.Close()
 		return nil, fmt.Errorf("load nfs mtime overlays: %w", err)
@@ -1401,6 +1440,12 @@ func (s *Store) Close() error {
 	if err := s.db.Close(); err != nil {
 		return err
 	}
+	s.logRun.Lock()
+	if s.logFile != nil {
+		_ = s.logFile.Close()
+		s.logFile = nil
+	}
+	s.logRun.Unlock()
 	if s.fileLock != nil {
 		return s.fileLock.Close()
 	}
@@ -1766,6 +1811,18 @@ func (s *Store) evictPathOrphanLocked(old, new *Entry) {
 // eviction, a RAM miss falls back to SQLite because the durable mirror is still
 // complete; JM_DURABLE_SERVE_FALLBACK=0 restores strict RAM-only misses.
 func (s *Store) LookupByInode(inode uint64) *Entry {
+	e := s.lookupByOneInode(inode)
+	if e == nil {
+		// The row left the cache, and what led there from the number that
+		// programs know went with it (ShownInode).
+		if now := s.volumeInodeOf(inode); now != inode {
+			return s.lookupByOneInode(now)
+		}
+	}
+	return e
+}
+
+func (s *Store) lookupByOneInode(inode uint64) *Entry {
 	if serveFromSQLite() {
 		return s.lookupByInodeSQLite(inode)
 	}
@@ -1787,11 +1844,24 @@ func (s *Store) lookupByInodeRAM(inode uint64) *Entry {
 		if at := s.inodeCache[e.Inode]; at != nil && (at.Inode == e.Inode || at.Path == e.Path) {
 			e = at
 		}
+		// Each new number takes over from the one before it only. After several saves
+		// the first number, which programs still have, leads to a row of the past.
+		if now, _ := s.fileInodes.onVolume(inode); now != inode && inode&localInode == 0 {
+			if at := s.inodeCache[now]; at != nil && at.Inode == now && s.pathCache[at.Path] == at {
+				e = at
+			}
+		}
 	}
 	if syntheticInode(inode) {
 		if at := s.volumeRowLocked(inode, e); at != nil {
 			e = at
 		}
+	}
+	// A former number whose entry no name has any more leads nowhere: the entry keeps
+	// the name that the file had when the number changed, and another file can have
+	// that name by now.
+	if e != nil && e.Inode != inode && s.pathCache[e.Path] != e {
+		return nil
 	}
 	return e.snapshot()
 }
@@ -2998,21 +3068,51 @@ func (s *Store) setSizeExact(entryPath string, size int64, mtime time.Time, publ
 // the FUSE chmod alone is lost on a spool-pending file (not yet on FUSE) and
 // can be clobbered by os.Create's 0644 on drain. Mirrors UpdateSize's
 // write-then-cache shape (writeMu for SQLite, mu for the cache map).
+//
+// It returns when the mode is on disk: the mode of a save that waits is nowhere
+// else, and the upload takes it from here.
 func (s *Store) UpdateMode(entryPath string, mode fs.FileMode) error {
+	changed, err := s.updateMode(entryPath, mode)
+	if err != nil {
+		return err
+	}
+	// A mode that the row has already can be of a request whose flush failed, or
+	// still runs.
+	last := s.modeChanges.Load()
+	if !changed && s.modesOnDisk.Load() >= last {
+		return nil
+	}
+	if err := s.FlushLog(); err != nil {
+		return fmt.Errorf("the mode of %q is not on disk: %w", entryPath, err)
+	}
+	for on := s.modesOnDisk.Load(); on < last && !s.modesOnDisk.CompareAndSwap(on, last); on = s.modesOnDisk.Load() {
+	}
+	return nil
+}
+
+func (s *Store) updateMode(entryPath string, mode fs.FileMode) (changed bool, err error) {
 	perm := uint32(mode & fs.ModePerm)
 
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
 	if handled, err := s.updateBoundSidecarModeLocked(entryPath, mode); handled {
-		return err
+		return false, err
 	}
-	_, err := s.db.Exec(
+	s.mu.RLock()
+	e, known := s.pathCache[entryPath]
+	same := known && uint32(e.Mode&fs.ModePerm) == perm
+	s.mu.RUnlock()
+	if same {
+		return false, nil // each CREATE brings the mode that its row has already
+	}
+	_, err = s.db.Exec(
 		`UPDATE entries SET mode = (mode & ~511) | ? WHERE path = ?`,
 		perm, entryPath,
 	)
 	if err != nil {
-		return fmt.Errorf("update mode %q: %w", entryPath, err)
+		return false, fmt.Errorf("update mode %q: %w", entryPath, err)
 	}
+	s.modeChanges.Add(1)
 
 	s.mu.Lock()
 	if e, ok := s.pathCache[entryPath]; ok {
@@ -3025,7 +3125,60 @@ func (s *Store) UpdateMode(entryPath string, mode fs.FileMode) error {
 	}
 	s.mu.Unlock()
 
-	return nil
+	return true, nil
+}
+
+// FlushLog puts every change that the database has answered on disk. A request that
+// is several transactions calls it at its end.
+//
+// The pool's own commits are not enough for that. One connection answers before its
+// log is on disk (synchronous=NORMAL), which keeps copies of small files fast. The
+// others call fsync, and on macOS that leaves the bytes in the cache of the disk. This
+// is Go's Sync, which empties that cache (F_FULLFSYNC) and is slow. So calls that come
+// while a flush runs share the next one: it begins after their changes were made.
+func (s *Store) FlushLog() error {
+	if s.logPath == "" {
+		return nil
+	}
+	s.logMu.Lock()
+	f := s.logNext
+	if f == nil {
+		f = &logFlush{done: make(chan struct{})}
+		s.logNext = f
+		go func() {
+			s.logRun.Lock() // the flush that runs ends
+			defer s.logRun.Unlock()
+			s.logMu.Lock()
+			s.logNext = nil // from here on a change may come too late for this one
+			s.logMu.Unlock()
+			f.err = s.syncLog()
+			close(f.done)
+		}()
+	}
+	s.logMu.Unlock()
+	<-f.done
+	return f.err
+}
+
+// logFlush is one flush of the log and all who wait for it.
+type logFlush struct {
+	done chan struct{}
+	err  error
+}
+
+// testLogSync is the flush of the log (tests count and hold it).
+var testLogSync = (*os.File).Sync
+
+// syncLog flushes the log. The caller holds logRun.
+func (s *Store) syncLog() error {
+	if s.logFile == nil {
+		f, err := os.OpenFile(s.logPath, os.O_RDWR, 0)
+		if err != nil {
+			return err
+		}
+		s.logFile = f
+	}
+	return testLogSync(s.logFile)
 }
 
 // ClearLocalOnly marks an entry as no longer local-only (confirmed in Redis).

@@ -373,11 +373,26 @@ func TestClientReadLaneFullIsEBUSY(t *testing.T) {
 	done := make(chan struct{})
 	go func() { _, _ = cl.ReadInto(ctx, 11, fh, 0, make([]byte, 64)); close(done) }()
 	<-eng.entered
-	if _, err := cl.ReadInto(bg, 11, fh, 0, make([]byte, 64)); err != syscall.EBUSY {
+	if _, err := cl.ReadInto(bg, 11, fh, 0, make([]byte, 64)); !errors.Is(err, ErrNoPlace) {
 		t.Fatalf("second read on a full lane = %v, want EBUSY", err)
 	}
 	cancel()
 	<-done
+}
+
+// EBUSY of a rename has two meanings: another file has the name, or there was no place for
+// the call. Only the second one may be sent again.
+func TestClientTellsTheTwoKindsOfBusyApart(t *testing.T) {
+	var flags uint16
+	cl, _ := startSpy(t, func(wire.Request) wire.Reply { return wire.Reply{Status: uint32(syscall.EBUSY), Flags: flags} })
+	rename := func() error { return cl.Rename(context.Background(), 1, "a", 1, "b", 0) }
+	if err := rename(); !errors.Is(err, syscall.EBUSY) || errors.Is(err, ErrNoPlace) {
+		t.Errorf("another file has the name: %v", err)
+	}
+	flags = wire.ReplyFlagNoPlace
+	if err := rename(); !errors.Is(err, ErrNoPlace) {
+		t.Errorf("no place in the helper: %v", err)
+	}
 }
 
 func TestClientPrefetchWireAndBounds(t *testing.T) {
@@ -480,7 +495,7 @@ func TestClientPrefetchDoesNotStarveReads(t *testing.T) {
 		time.Sleep(5 * time.Millisecond)
 	}
 	// The bulk lane is full: one more fails at once, and demand reads are not slowed.
-	if err := cl.Prefetch(bg, 7, 1<<30, 4<<20); err != syscall.EBUSY {
+	if err := cl.Prefetch(bg, 7, 1<<30, 4<<20); !errors.Is(err, ErrNoPlace) {
 		t.Fatalf("prefetch on a full bulk lane = %v, want EBUSY", err)
 	}
 	start := time.Now()
@@ -641,7 +656,7 @@ func TestClientControlRoundTripAndCapabilities(t *testing.T) {
 		res <- err
 	}()
 	<-eng.ctlEnter
-	if _, err := cl.Control(ctx, 1106, []byte{1}); err != syscall.EBUSY {
+	if _, err := cl.Control(ctx, 1106, []byte{1}); !errors.Is(err, ErrNoPlace) {
 		t.Fatalf("second Control on full ClassCtl lane = %v, want EBUSY", err)
 	}
 	cancel()
@@ -848,7 +863,7 @@ func TestClientMetaRoundTripAndCapabilities(t *testing.T) {
 		res <- err
 	}()
 	<-eng.metaEnter
-	if _, err := cl.StatFS(ctx); err != syscall.EBUSY {
+	if _, err := cl.StatFS(ctx); !errors.Is(err, ErrNoPlace) {
 		t.Fatalf("StatFS on full ClassMeta lane = %v, want EBUSY", err)
 	}
 	cancel()
@@ -1247,7 +1262,7 @@ func TestClientWritesRoundTripAndCapabilities(t *testing.T) {
 		res <- err
 	}()
 	<-eng.writeEnter
-	if _, err := cl.Write(ctx, fh3, 0, []byte("busy")); err != syscall.EBUSY {
+	if _, err := cl.Write(ctx, fh3, 0, []byte("busy")); !errors.Is(err, ErrNoPlace) {
 		t.Fatalf("Write on full ClassWrite lane = %v, want EBUSY", err)
 	}
 	cancel()

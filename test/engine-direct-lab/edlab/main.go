@@ -8,6 +8,8 @@
 //	edlab fixture                      write the shared files (once per lab)
 //	edlab case -name rewrite -arm direct -profile lan [-long] [-break]
 //	edlab hold -arm direct [-seconds 60] start and mount the server, then wait
+//	edlab mv FROM TO                   one rename, with the time it took
+//	edlab peer [-rounds 5]             the teammate of offlinemove -peer (peer.go)
 //	edlab summary RESULTS.jsonl        the table
 //
 // A case prints one JSON line. Exit status 0: the case passed; 1: it failed.
@@ -58,39 +60,68 @@ type options struct {
 	arm, profile string
 	run          int
 	long, broken bool
+	trace        bool // renamekinds: print each rename and wait -settle after it
 	seconds      int
 	hangLimit    time.Duration
 	spoolGB      int
 	files        int
 	again        bool
+	peer         bool
 	settle       time.Duration
 	then         string
 	change       string
 	rounds       int
 	env          []string // added to the server's environment
+	journal      string   // powerwrite, powercheck: the journal of calls
+	cutNS        int64    // powercheck: the moment of the mark (UnixNano)
+	mb, pauses   int      // longcopy: the size in MB, and how often the writer stops
+	part         int      // longcopy: the KB of one WRITE
+	pause        time.Duration
+	over         bool // longcopy: over a file that the server has
 }
 
 type caseFunc func(*lab, *result)
 
 var cases = map[string]caseFunc{
-	"rewrite":  caseRewrite,
-	"kill":     caseKill,
-	"busy":     caseBusy,
-	"flags":    caseFlags,
-	"pins":     casePins,
-	"replace":  caseReplace,
-	"rename":   caseRename,
-	"spool":    caseSpool,
-	"freeze":   caseFreeze,
-	"linkdown": caseLinkDown,
-	"restart":  caseRestart,
+	"rewrite":    caseRewrite,
+	"kill":       caseKill,
+	"busy":       caseBusy,
+	"flags":      caseFlags,
+	"pins":       casePins,
+	"replace":    caseReplace,
+	"rename":     caseRename,
+	"spool":      caseSpool,
+	"freeze":     caseFreeze,
+	"linkdown":   caseLinkDown,
+	"restart":    caseRestart,
+	"crash":      caseCrash,
+	"crashdone":  caseCrashDone,
+	"speed":      caseSpeed,
+	"powerwrite": casePowerWrite,
+	"powercheck": casePowerCheck,
 
 	"pinchange":   casePinChange,
 	"folders":     caseFolders,
 	"reopen":      caseReopen,
 	"offlinesave": caseOfflineSave,
+	"offlinemove": caseOfflineMove,
 	"begunupload": caseBegunUpload,
+	"renamekinds": caseRenameKinds,
 	"manysaves":   caseManySaves,
+	"saveinplace": caseSaveInPlace,
+	"killsave":    caseKillSave,
+	"killhalf":    caseKillHalf,
+	"stages":      caseStages,
+	"longcopy":    caseLongCopy,
+	"inside":      caseInside,
+	"insidekill":  caseInsideKill,
+	"newdatabase": caseNewDatabase,
+	"oldnumber":   caseOldNumber,
+
+	"cutduringsave": caseCutDuringSave,
+	"writeaftercut": caseWriteAfterCut,
+
+	"cutduringchanges": caseCutDuringChanges,
 }
 
 func main() {
@@ -107,8 +138,17 @@ func main() {
 		}
 	case "hold":
 		hold(os.Args[2:])
+	case "noio":
+		noIO(os.Args[2:])
+	case "mv":
+		mv(os.Args[2:])
 	case "case":
 		os.Exit(runCase(os.Args[2:]))
+	case "peer":
+		if err := runPeer(os.Args[2:]); err != nil {
+			fmt.Fprintln(os.Stderr, "edlab peer:", err)
+			os.Exit(1)
+		}
 	case "summary":
 		if err := summary(os.Args[2:]); err != nil {
 			fmt.Fprintln(os.Stderr, "edlab summary:", err)
@@ -128,6 +168,10 @@ func hold(args []string) {
 	fs.StringVar(&o.arm, "arm", "direct", "JM_ENGINE: fuse or direct")
 	fs.StringVar(&o.profile, "profile", "lan", "the link profile run.sh applied")
 	seconds := fs.Int("seconds", 60, "how long to serve")
+	fs.Func("env", "NAME=VALUE for the server (repeatable)", func(v string) error {
+		o.env = append(o.env, v)
+		return nil
+	})
 	_ = fs.Parse(args)
 	l := newLab(o, "hold")
 	l.cleanSlate()
@@ -146,15 +190,24 @@ func runCase(args []string) int {
 	fs.IntVar(&o.run, "run", 1, "run number, kept in the result")
 	fs.BoolVar(&o.long, "long", false, "the long version (kill: 10 minutes and 20 GB; rename: 100 per run)")
 	fs.BoolVar(&o.broken, "break", false, "plant a fault this case must catch")
-	fs.IntVar(&o.seconds, "seconds", 0, "length of a timed case (0 = its default)")
+	fs.IntVar(&o.seconds, "seconds", 0, "length of a timed case (0 = its default); offlinemove: of each cut (40)")
+	fs.BoolVar(&o.trace, "trace", false, "renamekinds: print each rename, and wait -settle after it")
 	fs.DurationVar(&o.hangLimit, "hang-limit", retryWindow, "the longest one call may take")
 	fs.IntVar(&o.spoolGB, "spool-gb", 1, "spool: the write buffer; with 3 the file fits, and the case must pass")
 	fs.IntVar(&o.files, "files", 0, "busy, kill: how many files the saves go to in turn (0 = busy: every save another file; kill: 10)")
-	fs.BoolVar(&o.again, "again", false, "busy: at the end, quit and start the server on the same state")
+	fs.BoolVar(&o.again, "again", false, "busy: at the end, quit and start the server on the same state; offlinemove: kill the app during each cut and start it without a link")
 	fs.DurationVar(&o.settle, "settle", 0, "replace: wait this long before the first read; reopen: the pause (31s)")
+	fs.BoolVar(&o.peer, "peer", false, "offlinemove: a teammate saves when the link is back; run `edlab peer` in the client of the other arm")
 	fs.StringVar(&o.then, "then", "", "restart: start again at this level (fuse or direct), with the saves that wait")
+	fs.StringVar(&o.journal, "journal", "", "powerwrite, powercheck: the journal of calls, outside the server's state")
+	fs.Int64Var(&o.cutNS, "cut", 0, "powercheck: the moment of the cut, in ns since 1970")
 	fs.StringVar(&o.change, "change", "replace", "pinchange: what the teammate does: "+strings.Join(pinChanges, ", "))
-	fs.IntVar(&o.rounds, "rounds", 10, "pinchange: how many folders are pinned; reopen: how many pauses")
+	fs.IntVar(&o.rounds, "rounds", 10, "pinchange: how many folders are pinned; reopen: how many pauses; offlinemove: how many cuts (at most 5)")
+	fs.IntVar(&o.mb, "mb", 60, "longcopy: the size of the file in MB")
+	fs.IntVar(&o.part, "part", 1024, "longcopy: the KB of one WRITE")
+	fs.IntVar(&o.pauses, "pauses", 2, "longcopy: how often the writer sends a COMMIT and stops")
+	fs.DurationVar(&o.pause, "pause", 6500*time.Millisecond, "longcopy: for how long")
+	fs.BoolVar(&o.over, "over", false, "longcopy: write over a file that the server has")
 	fs.Func("env", "NAME=VALUE for the server (repeatable), for example JM_NFS_TRACE=1", func(v string) error {
 		o.env = append(o.env, v)
 		return nil
@@ -173,7 +226,11 @@ func runCase(args []string) int {
 	r := &result{Case: *name, Arm: o.arm, Profile: o.profile, Run: o.run, Long: o.long, Broken: o.broken, Numbers: map[string]any{}}
 	start := time.Now()
 	l := newLab(o, *name)
-	l.cleanSlate()
+	if *name == "powercheck" {
+		l.keptSlate() // the state is what the cut left
+	} else {
+		l.cleanSlate()
+	}
 	func() {
 		defer func() {
 			if p := recover(); p != nil {

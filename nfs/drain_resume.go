@@ -27,7 +27,9 @@ import (
 //	                                            nothing, or a rewrite when the
 //	                                            application saved again since
 //	a start of this Mac's copy                  continue after it
-//	a version that an upload of this row sent   rewrite from the start
+//	a whole version that an upload of this row sent
+//	                                            the whole new one takes its place
+//	                                            (replacesOwn), or a rewrite
 //	anything else                               conflict copy; not one byte changes
 //
 // Only the last three cases read from the server: at most what an earlier
@@ -42,6 +44,7 @@ type ownBytes struct {
 	landed bool   // an atomic save that already has its name
 	sent   bool   // the file is an earlier save of this Mac, which an atomic save replaces
 	keep   int64  // the server's bytes [0,keep) are this row's
+	whole  bool   // the file is a whole version that an upload of this row sent
 	why    string // not this row's bytes: the reason for the conflict copy
 	// changing: no comparison ended before the file changed again. Then why
 	// holds for the file as it is at any time.
@@ -100,6 +103,13 @@ func (d *Drainer) proveOwnBytes(rt drainRoute, row *metadata.SpoolRow, base meta
 		}
 		if same {
 			own.keep = st.Size
+			if base.Carried(st.Size, nil) { // these bytes are here too
+				sum, err := hashStart(row.SpoolFile, st.Size)
+				if err != nil {
+					return ownBytes{}, err
+				}
+				own.whole = base.Carried(st.Size, sum)
+			}
 			return own, nil
 		}
 	}
@@ -111,6 +121,7 @@ func (d *Drainer) proveOwnBytes(rt drainRoute, row *metadata.SpoolRow, base meta
 			return ownBytes{}, err
 		}
 		if base.Carried(st.Size, sum) {
+			own.whole = true
 			return own, nil
 		}
 	}

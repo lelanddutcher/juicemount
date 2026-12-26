@@ -1,13 +1,17 @@
 package nfs
 
 import (
+	"errors"
 	"path"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
 	"github.com/go-git/go-billy/v5"
+	"github.com/lelanddutcher/juicemount/internal/cache/pin"
+	"github.com/lelanddutcher/juicemount/internal/jmlog"
 	"github.com/lelanddutcher/juicemount/internal/metrics"
 )
 
@@ -25,7 +29,12 @@ type namespaceCoordinator struct {
 	// settle makes the mirror agree with the volume at names whose operation
 	// ended failed (namespace_settle.go). nil: such names stay held.
 	settle func(names []string) error
-	turns  *continuationGate // of the WRITEs in place; nil: no request waits (write_turn.go)
+	// away reports that nobody can ask the server now, because the engine helper is
+	// not there. nil: with a mount that cannot be.
+	away  func() bool
+	turns *continuationGate // of the WRITEs in place; nil: no request waits (write_turn.go)
+	// linkBack is when the app was last offline; nil: pin.OfflineEnded. Guarded by mu.
+	linkBack func() time.Time
 	// Tests install immutable phase barriers before starting any operations.
 	phase func(string, string)
 }
@@ -164,8 +173,14 @@ type namespaceOperation struct {
 	failed   bool      // guarded by owner.mu
 	settling bool      // guarded by owner.mu; a settle loop works on the names
 	failedAt time.Time // the first time: the drainer can fail to settle it, and try again
+	// noHelper: the engine helper was not there when it failed, or later. backAt is
+	// when a caller first saw the next one (graceLeftLocked). Guarded by owner.mu.
+	noHelper bool
+	backAt   time.Time
 	// what names the operation in the log.
 	what string
+	// step is what the worker does now, for the log of a call that takes too long.
+	step atomic.Pointer[string]
 	// settle, set by the worker, replaces the coordinator's settle for this
 	// operation.
 	settle      func() error
@@ -196,6 +211,9 @@ func (op *namespaceOperation) blockReadsOf(keepsSize bool) {
 
 func (c *namespaceCoordinator) servingError(name string) error {
 	name = cleanNamespaceName(name)
+	if err := closedToPrograms(name); err != nil {
+		return err
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return c.readErrorLocked(name, false)
@@ -379,6 +397,7 @@ func (c *namespaceCoordinator) reclaim(name string) *namespaceOperation {
 }
 
 func (op *namespaceOperation) checkpoint(phase, name string) {
+	op.step.Store(&phase)
 	if op.owner.phase != nil {
 		op.owner.phase(phase, name)
 	}
@@ -396,6 +415,9 @@ func (op *namespaceOperation) finish(err error) {
 		op.failed = true
 		if op.failedAt.IsZero() {
 			op.failedAt = time.Now()
+		}
+		if c.away != nil && c.away() {
+			op.noHelper = true
 		}
 		if settle = op.settle; settle == nil && c.settle != nil {
 			settle = func() error { return c.settle(names) }
@@ -470,18 +492,43 @@ func (c *namespaceCoordinator) stop(timeout time.Duration) bool {
 // The result channel transfers ownership of a returned file only if the RPC
 // is still waiting. A late file is closed while the namespace is still owned.
 func runNamespaceOperation[T any](h *JuiceMountHandler, names []string, work func(*namespaceOperation) (T, error), abandon func(T) error) (T, error) {
-	return runNamespaceOperationUntil(h, names, time.Now().Add(mutationOpTimeout()), work, abandon)
+	return runNamespaceOperationUntil(h, names, time.Now().Add(nameChangeTimeout()), work, abandon)
+}
+
+// offlineChangeTimeout: without a link a change of a name is done on this Mac alone, and
+// only its disk can be slow. A client that is told to try later comes back after 4 to 5
+// seconds, so a shorter limit makes a call of one second a call of six.
+const offlineChangeTimeout = 4 * time.Second
+
+func nameChangeTimeout() time.Duration {
+	if pin.IsOffline() {
+		return max(offlineChangeTimeout, mutationOpTimeout())
+	}
+	return mutationOpTimeout()
 }
 
 func runNamespaceOperationUntil[T any](h *JuiceMountHandler, names []string, deadline time.Time, work func(*namespaceOperation) (T, error), abandon func(T) error) (T, error) {
 	var zero T
+	for _, name := range names {
+		if err := closedToPrograms(cleanNamespaceName(name)); err != nil {
+			return zero, err
+		}
+	}
 	if time.Until(deadline) <= 0 {
 		metrics.Default().IncAdmissionRefusal(metrics.AdmissionNamespacePreDeadline)
 		return zero, errFUSETimeout
 	}
+	hold := h.holdAnswer()
+	defer hold.end()
 	op := h.namespace.begin(names)
-	if op == nil {
-		return zero, h.namespace.refusal(names...)
+	for op == nil {
+		err := h.namespace.refusal(names...)
+		if !errors.Is(err, errFUSETimeout) || !hold.wait() {
+			return zero, err
+		}
+		if op = h.namespace.begin(names); op != nil {
+			deadline = time.Now().Add(max(time.Until(deadline), nameChangeTimeout()))
+		}
 	}
 	if time.Until(deadline) <= 0 {
 		op.finish(nil)
@@ -517,12 +564,29 @@ func runNamespaceOperationUntil[T any](h *JuiceMountHandler, names []string, dea
 	select {
 	case result := <-results:
 		<-done
+		if hold.lostAnswer(result.err) {
+			return result.value, errFUSETimeout
+		}
 		return result.value, h.heldUploads.refusal(result.err)
 	case <-timer.C:
 		close(abandoned)
+		op.tellLateOffline(names)
 		metrics.Default().IncAdmissionRefusal(metrics.AdmissionNamespaceWorkerDeadline)
 		return zero, errFUSETimeout
 	}
+}
+
+// tellLateOffline writes down a call that is told to try later without a link. Nothing
+// of it needs the server, so something on this Mac was slow; step says what.
+func (op *namespaceOperation) tellLateOffline(names []string) {
+	if !pin.IsOffline() {
+		return
+	}
+	step := "start"
+	if s := op.step.Load(); s != nil {
+		step = *s
+	}
+	jmlog.Warn("offline: a change of a name took too long and is told to try later", "path", strings.Join(names, " to "), "step", step)
 }
 
 func closeNamespaceFile(f billy.File) error {
@@ -539,6 +603,9 @@ func closeNamespaceFile(f billy.File) error {
 }
 
 func (jfs *juiceFS) namespaceMutation(names []string, work func(*namespaceOperation) error) error {
+	if err := jfs.handler.movesFirst(names...); err != nil {
+		return err
+	}
 	_, err := runNamespaceOperation(jfs.handler, names, func(op *namespaceOperation) (struct{}, error) {
 		return struct{}{}, work(op)
 	}, nil)

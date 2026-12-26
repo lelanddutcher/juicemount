@@ -133,6 +133,22 @@ CREATE TABLE IF NOT EXISTS set_aside_files (
     reason      TEXT NOT NULL,
     created_at  INTEGER NOT NULL
 );
+-- Moves of local copies to a folder of the user (spool_takeout.go).
+CREATE TABLE IF NOT EXISTS spool_takeouts (
+    source      TEXT PRIMARY KEY,
+    dest        TEXT NOT NULL,
+    path        TEXT NOT NULL,
+    spool_id    INTEGER NOT NULL
+);
+-- Folders of the user that such moves fill now (NoteTakeoutFolder).
+CREATE TABLE IF NOT EXISTS spool_takeout_folders (
+    folder      TEXT PRIMARY KEY
+);
+-- Folders of the volume in which uploads made stages (drain_stage_dirs.go).
+CREATE TABLE IF NOT EXISTS drain_stage_dirs (
+    dir         TEXT PRIMARY KEY,
+    noted_ns    INTEGER NOT NULL
+);
 -- Additive, opt-in operation custody. A legacy spool row has no custody row
 -- and must never be inferred to own a stage or a public destination.
 CREATE TABLE IF NOT EXISTS spool_custody (
@@ -405,8 +421,19 @@ END;
 	if _, err := db.Exec(`CREATE UNIQUE INDEX IF NOT EXISTS idx_spool_birth_file ON spool_bindings(birth_file) WHERE birth_file<>''`); err != nil {
 		return fmt.Errorf("init spool schema (birth file index): %w", err)
 	}
+	if err := initHalfWritten(db); err != nil {
+		return fmt.Errorf("init spool schema (half-written files): %w", err)
+	}
 	if _, err := db.Exec(sentFilesSchema); err != nil {
 		return fmt.Errorf("init spool schema (sent files): %w", err)
+	}
+	if _, err := db.Exec(fileConflictsSchema); err != nil {
+		return fmt.Errorf("init spool schema (file conflicts): %w", err)
+	}
+	// An older app does not know this table. It then shows each file under the name
+	// that the server has, and a save at that name becomes a conflict copy.
+	if _, err := db.Exec(waitingMovesSchema); err != nil {
+		return fmt.Errorf("init spool schema (waiting moves): %w", err)
 	}
 	if _, err := db.Exec(pendingSymlinkSchema); err != nil {
 		return fmt.Errorf("init pending-symlink schema: %w", err)
