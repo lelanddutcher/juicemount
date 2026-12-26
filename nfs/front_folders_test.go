@@ -66,3 +66,45 @@ func TestLargeSaveIntoAFolderThatWasChangedOffline(t *testing.T) {
 		})
 	}
 }
+
+// A large new file goes up in parts, and somebody ejects the volume by force in its middle.
+// Nobody sees half a file under its name. The person can take the part that came, with
+// what the server has of it, and after an ordinary unmount the file goes up.
+func TestForcedEjectOfALargeNewFileInParts(t *testing.T) {
+	for _, clean := range []bool{false, true} {
+		t.Run(map[bool]string{false: "by force", true: "in the usual way"}[clean], func(t *testing.T) {
+			eachSmallRoom(t, func(t *testing.T, a *offlineApp) {
+				body := patternedPayload(testLarge, 1)
+				fh := a.created("x.mov")
+				var stop func()
+				if clean {
+					stop = a.watched("x.mov", body)
+				} else {
+					stop = a.watched("x.mov")
+				}
+				a.put(fh, 0, body)
+				a.movedAlready("x.mov")
+				a.srv.Handler().VolumeLeft(clean)
+				if clean {
+					a.allSent(map[string][]byte{"x.mov": body})
+					stop()
+					return
+				}
+				untilTrue(t, "it is set aside", func() bool { a.send(); f, _ := a.spool.FailedSaves(); return len(f) == 1 })
+				time.Sleep(3 * frontPoll)
+				stop()
+				if f, _ := a.spool.FailedSaves(); f[0].Path != "x.mov" || f[0].LastError != cutNotFinished || f[0].Size != testLarge || f[0].OnServer == 0 {
+					t.Errorf("set aside: %+v", f[0])
+				}
+				res, err := a.spool.TakeOutKept(t.TempDir(), "Studio", keptAt)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if got, err := os.ReadFile(filepath.Join(res.Folder, "x.mov")); err != nil || !bytes.Equal(got, body) {
+					t.Errorf("taken out: %d bytes, %v; %+v", len(got), err, res)
+				}
+				a.allSent(map[string][]byte{})
+			})
+		})
+	}
+}
