@@ -15,9 +15,10 @@ import (
 // silent: Force Eject in Finder, `umount -f`, a mount that macOS gave up or dropped.
 // Nobody tells the service, or it hears of it later than those seconds.
 //
-// For a new file that is no harm: the server gets what its program left. A save into a
-// whole file of the server would replace that file with a half one. So before the
-// silence ends such a save, the kernel is asked:
+// For a small new file that is no harm: the server gets what its program left. A save into
+// a whole file of the server would replace that file with a half one, and half of a large
+// new file looks like a whole one to everybody else. So before the silence ends such a
+// save (halfDoesHarm), the kernel is asked:
 //
 //	the volume is there      the silence counts, as for any save. The question must have
 //	                         begun after the silence had lasted long enough
@@ -81,8 +82,8 @@ func (h *JuiceMountHandler) VolumeMounted() {
 }
 
 // VolumeLeft tells that the volume went away. clean: an unmount without force did it, so
-// no program had a file open. Otherwise a save into a whole file of the server can be cut
-// in its middle, and nobody can send the rest. It is set aside at once, unless it has a
+// no program had a file open. Otherwise a save can be cut in its middle (halfDoesHarm), and
+// nobody can send the rest. It is set aside at once, unless it has a
 // sign of its end: the app can live on, and after the idle time the part would be uploaded.
 func (h *JuiceMountHandler) VolumeLeft(clean bool) { h.volumeLeft(clean, time.Now()) }
 
@@ -106,16 +107,16 @@ func (h *JuiceMountHandler) volumeLeft(clean bool, by time.Time) {
 	}
 }
 
-// SavesInPlaceOpen reports that a save into a file of the server is open, and nobody has
-// said yet that its program is done.
-func (h *JuiceMountHandler) SavesInPlaceOpen() bool {
+// SavesThatCanBeCut reports that a save is open whose half does harm (halfDoesHarm), and
+// nobody has said yet that its program is done.
+func (h *JuiceMountHandler) SavesThatCanBeCut() bool {
 	s := h.spool.Load()
 	if s == nil {
 		return false
 	}
 	for _, e := range s.index.Snapshot() {
 		e.mu.RLock()
-		open := !e.closed && e.inPlace() && !e.programDone
+		open := !e.closed && e.halfDoesHarm() && !e.programDone
 		e.mu.RUnlock()
 		if open {
 			return true
@@ -128,10 +129,18 @@ func (h *JuiceMountHandler) SavesInPlaceOpen() bool {
 // e.mu. It asks no database, so a copy of many small files pays nothing.
 func (e *SpoolEntry) inPlace() bool { return e.over || intoServerFile(e.base) }
 
+// halfDoesHarm: an upload of this save needs more than silence, because half of it would
+// replace a whole file of the server, or stand there as a large new file that nothing
+// marks as half. A small new file goes up as its program left it: many are made at once,
+// and a program writes them in one piece. The caller holds e.mu.
+func (e *SpoolEntry) halfDoesHarm() bool {
+	return e.inPlace() || e.writtenEnd > smallSpoolFinalizeBytes
+}
+
 // unsureLocked: the save was silent for `quiet`, and it is not known whether the volume
 // was still there at the end of that. The next look asks. The caller holds e.mu.
 func (e *SpoolEntry) unsureLocked(quiet time.Duration) bool {
-	if e.programDone || e.rec.adopt || !e.inPlace() || e.store == nil {
+	if e.programDone || e.rec.adopt || !e.halfDoesHarm() || e.store == nil {
 		return false // adopt: it was closed, and no byte came since
 	}
 	h := e.store.handler.Load()
@@ -188,7 +197,7 @@ func (s *SpoolStore) volumeAnswered(state VolumeState, began time.Time) {
 			v.silent = now
 		} else if now.Sub(v.silent) >= volumeAskWarn {
 			v.silent = now // once a minute
-			jmlog.Warn("macOS does not say whether the volume is still there; saves over files of the server wait on this Mac")
+			jmlog.Warn("macOS does not say whether the volume is still there; saves that can be cut wait on this Mac")
 		}
 		return
 	}
@@ -238,16 +247,16 @@ func (s *SpoolStore) setAsideCut(e *SpoolEntry, by time.Time) {
 }
 
 // endedForQuit reports that a save that is still open when the volume is gone may be
-// uploaded as it is. A new file is what its program left. That is not enough for a save
-// into a whole file of the server: the volume can have left by force, and half a file
-// would replace that one. Unless it left cleanly, the save needs a sign of its end, as
-// after a crash (endedBefore). The caller holds e.mu.
+// uploaded as it is. A small new file is what its program left. The volume can have left
+// by force, so a save whose half does harm (halfDoesHarm) needs a sign of its end, as
+// after a crash (endedBefore), unless the volume left cleanly. The caller holds e.mu.
 func (e *SpoolEntry) endedForQuit() bool {
 	base, _, err := e.store.meta.DrainBase(e.id)
 	if err != nil {
 		return false
 	}
-	if !e.over && !intoServerFile(base) || e.rec.adopt {
+	inPlace := e.over || intoServerFile(base)
+	if !inPlace && !e.halfDoesHarm() || e.rec.adopt {
 		return true // adopt: it was closed, and no byte came since
 	}
 	if e.cut || e.lost.some.Load() || e.parked > 0 {
@@ -264,7 +273,7 @@ func (e *SpoolEntry) endedForQuit() bool {
 		return false
 	}
 	note, noted := e.endedLog().noteOf(e.spoolFile)
-	return endedBefore(rec, e.nfsPath, noted, note, true)
+	return endedBefore(rec, e.nfsPath, noted, note, inPlace)
 }
 
 // intoServerFile: the save writes into a file that the server has, or it emptied that

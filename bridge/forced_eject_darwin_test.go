@@ -171,12 +171,12 @@ func saveAndEject(t *testing.T, cmd []string, force, other bool) {
 		}
 	}
 	write("old take ", 300_000, false)()
-	until("the old file is on the server", func() bool { return bytes.Equal(server(), wholeOld) && !h.SavesInPlaceOpen() })
+	until("the old file is on the server", func() bool { return bytes.Equal(server(), wholeOld) && !h.SavesThatCanBeCut() })
 	end := write("new take ", 100_000, force)
 	if !force {
 		end()
 	}
-	if !h.SavesInPlaceOpen() {
+	if !h.SavesThatCanBeCut() {
 		t.Fatal("the save is not open; the test does not reach its case")
 	}
 	if other {
