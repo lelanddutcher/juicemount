@@ -403,9 +403,10 @@ func TestMkdirCutInTwo(t *testing.T) {
 		t.Fatal(err)
 	}
 	a.die(t)
-	a = startKept(t, dir)
+	a = startLateAppAs(t, dir, Config{ExportStateDir: dir, ExportMounted: mounted}, func(d *Drainer) {
+		d.dirInodes = &dirInodePool{ctl: newJFSControl(d.fuseRoot), ranges: []inodeRange{{next: 2 * number, end: 2*number + 100}}}
+	})
 	defer a.stop(t)
-	a.drainer.dirInodes = &dirInodePool{ctl: newJFSControl(a.nas), ranges: []inodeRange{{next: 2 * number, end: 2*number + 100}}}
 	v := a.dial(t)
 	status := wireMkdir(t, v, "d")
 	// The drainer can have the name just then: the client asks again.
