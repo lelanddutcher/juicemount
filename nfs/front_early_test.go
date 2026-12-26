@@ -257,7 +257,14 @@ func TestLargeSaveThatPausedEndsWithASign(t *testing.T) {
 		silentFor(e, early)
 		a.allUp(e)
 		a.committed(fh, testHalf, body[testHalf:]) // the last block is not full
+		// The usual silence is twice as long after a pause, as it was after a wrong end
+		// (quietTime): 10 s.
 		silentFor(e, early)
+		a.spool.sweepOnce(usualIdle)
+		if e.IsClosed() {
+			t.Error("the save ended 6 s after its COMMIT, though it had paused once")
+		}
+		silentFor(e, 2*early)
 		untilTrue(t, "the save ends after the usual silence", e.IsClosed)
 		a.allSent(map[string][]byte{"x.mov": body})
 		stop()
