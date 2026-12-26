@@ -637,7 +637,6 @@ func TestScatteredWritesAfterAPauseDoNotWait(t *testing.T) {
 		a.allUp(e)
 		page := patternedPayload(4096, 9)
 		var longest time.Duration
-		a.link(false) // the mover can close no gap now: a WRITE that waits for it waits long
 		for n := 0; n < 3*frontMaxParts; n++ {
 			off := 8192 + n*(64<<10)
 			copy(body[off:], page)
@@ -647,10 +646,12 @@ func TestScatteredWritesAfterAPauseDoNotWait(t *testing.T) {
 			}
 			longest = max(longest, time.Since(began))
 		}
-		a.link(true)
 		if longest > time.Second {
 			t.Errorf("a WRITE took %v", longest)
 		}
+		// A WRITE that waits for the mover counts as one that waits for room, and then
+		// every kept block leaves this Mac.
+		a.wholeHere(e)
 		e.mu.RLock()
 		parts := len(e.front.moved)
 		e.mu.RUnlock()
