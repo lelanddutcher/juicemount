@@ -540,6 +540,25 @@ func TestAnAnnouncedEjectDoesNotEndASave(t *testing.T) {
 			t.Errorf("the list has %+v, %v", saves, err)
 		}
 	})
+	t.Run("macOS refuses it, because the file is open", func(t *testing.T) {
+		m := newSaveMac(t)
+		fh := m.file("new.mov", first, false)
+		ejectAsked(m.cfg.MountPoint)
+		t.Cleanup(func() { ejectAskedAt.Store(nil) })
+		m.commit(fh) // macOS writes all out before it refuses
+		before := m.asked.Load()
+		m.until("it is asked twice", func() bool { return m.asked.Load() >= before+2 || m.open() == 0 })
+		if m.open() != 1 || m.server("new.mov") != nil {
+			t.Fatal("a part of the file is on the server")
+		}
+		if st := m.write(fh, all[len(first):], len(first)); st != 0 {
+			t.Fatalf("WRITE: %d", st)
+		}
+		m.commit(fh)
+		long := time.Now().Add(-ejectTakes)
+		ejectAskedAt.Store(&long)
+		m.until("the whole save is on the server", func() bool { return m.open() == 0 && bytes.Equal(m.server("new.mov"), all) })
+	})
 	t.Run("another program objects", func(t *testing.T) {
 		m, _ := begin(t)
 		long := time.Now().Add(-ejectTakes)

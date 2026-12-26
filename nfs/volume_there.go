@@ -119,7 +119,7 @@ func (h *JuiceMountHandler) SavesThatCanBeCut() bool {
 	}
 	for _, e := range s.index.Snapshot() {
 		e.mu.RLock()
-		open := !e.closed && (e.halfDoesHarm() || e.bytesFollow()) && !e.programDone
+		open := !e.closed && (e.halfDoesHarm() || e.bytesFollow() || e.openAtEject && !e.dated) && !e.programDone
 		e.mu.RUnlock()
 		if open {
 			return true
@@ -146,10 +146,24 @@ func (e *SpoolEntry) bytesFollow() bool {
 	return e.parked > 0 || e.rec.open || len(e.rec.fresh) != 0
 }
 
-// stillOpen: its program had not closed it. A "._" file is whole after each step of the
-// system. The caller holds e.mu.
+// EjectAsked: somebody ejects the volume, and macOS has not begun yet. Before macOS refuses
+// an eject because a file is open, it writes out all that it holds and sends a COMMIT for
+// each file. So for a save that is open now, a COMMIT no longer shows that its program
+// closed the file. The save asks for the volume then, and ends when that stays.
+func (s *SpoolStore) EjectAsked() {
+	for _, e := range s.index.Snapshot() {
+		e.mu.Lock()
+		if !e.closed && !e.programDone && !e.rec.adopt && (!e.committed || e.bytesFollow()) {
+			e.openAtEject = true
+		}
+		e.mu.Unlock()
+	}
+}
+
+// stillOpen: its program had not closed it, or nobody can say so. A date is what programs
+// set last. A "._" file is whole after each step of the system. The caller holds e.mu.
 func (e *SpoolEntry) stillOpen() bool {
-	return e.bytesFollow() && !e.rec.adopt && !isAppleDoubleNFSPath(e.nfsPath)
+	return (e.bytesFollow() || e.openAtEject && !e.dated) && !e.rec.adopt && !isAppleDoubleNFSPath(e.nfsPath)
 }
 
 // unsureLocked: the save was silent for `quiet`, and it is not known whether the volume
