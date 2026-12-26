@@ -145,7 +145,11 @@ func (s *SpoolStore) savesToMove() []*SpoolEntry {
 		scattered := e.front != nil && len(e.front.moved) >= frontMaxParts/2 && len(e.front.away) != 0
 		// What has a front goes up in any case, so the link need not stand still. But a
 		// program that writes the same places again and again would send them each time.
-		steady := e.front != nil && here >= frontAlign && e.front.again <= extentBytes(e.front.moved)/8
+		// Not a save that only went up ahead and has every block here (away is empty): the
+		// room does not need its bytes on the server, and each piece flushes the local copy
+		// under the lock of the save, which holds the WRITEs of a program that goes on after
+		// its pause. Its bytes go up when it is silent again (goesAheadLocked).
+		steady := e.front != nil && len(e.front.away) != 0 && here >= frontAlign && e.front.again <= extentBytes(e.front.moved)/8
 		can := !e.closed && (e.front != nil || e.mayGetFrontLocked()) && e.staysHere == "" && here > 0 &&
 			(scattered || steady || short && (e.front != nil || here >= least) || e.goesAheadLocked(idle))
 		e.mu.RUnlock()

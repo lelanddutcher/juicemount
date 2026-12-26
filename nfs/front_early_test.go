@@ -211,7 +211,14 @@ func pauseInALargeSave(t *testing.T, testHalf int) {
 
 		a.committed(fh, testHalf, body[testHalf:]) // the program goes on
 		a.holds(a.c, "after the pause", "/x.mov", body, false)
+		// Nothing goes up while it writes, or before the usual silence: the mover would flush
+		// the local copy under the WRITEs. After a pause that silence is twice as long.
 		silentFor(e, early)
+		time.Sleep(3 * frontPoll)
+		if n := e.MovedBytes(); n != int64(testHalf) {
+			t.Errorf("%d bytes are up 6 s after the program went on, want the %d of the pause", n, testHalf)
+		}
+		silentFor(e, 2*early)
 		a.allUp(e)
 		a.wholeHere(e)
 		if names, _ := a.server(); slices.Contains(names, "x.mov") {
