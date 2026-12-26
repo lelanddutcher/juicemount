@@ -1,11 +1,14 @@
 package metadata
 
 import (
+	"context"
 	"path/filepath"
 	"strconv"
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/redis/go-redis/v9"
 
 	"github.com/lelanddutcher/juicemount/internal/cache/pin"
 )
@@ -155,4 +158,38 @@ func TestLastHeardFollowsTheFeed(t *testing.T) {
 	if disk, h := l.lastHeardOnDisk(), l.lastHeard(); !disk.Equal(h) {
 		t.Errorf("the app stopped, and the disk has %v instead of %v", disk, h)
 	}
+}
+
+// An answer says that every change from before its question has arrived, and nothing about
+// the time that it needed itself.
+func TestAnswerCountsFromItsQuestion(t *testing.T) {
+	old := testFeedPing
+	testFeedPing = 30 * time.Millisecond
+	defer func() { testFeedPing = old }()
+	s := newFeedServer(t)
+	s.slow = 80 * time.Millisecond // several questions are open at once
+	rdb := redis.NewClient(&redis.Options{Addr: s.ln.Addr().String()})
+	defer rdb.Close()
+	sub := rdb.PSubscribe(t.Context(), "__keyspace@0__:d*")
+	if _, err := sub.ReceiveTimeout(t.Context(), 10*time.Second); err != nil {
+		t.Fatal(err)
+	}
+	ctx, stop := context.WithCancel(t.Context())
+	defer stop()
+	var asked []time.Time
+	_ = readFeed(ctx, sub, 0, func(*redis.Message) bool { return true }, func(at time.Time) {
+		if asked = append(asked, at); len(asked) == 5 {
+			stop()
+		}
+	})
+	if len(asked) != 5 {
+		t.Fatalf("%d answers", len(asked))
+	}
+	s.set(func(s *feedServer) {
+		for i, at := range asked {
+			if at.After(s.pinged[i]) {
+				t.Errorf("question %d counts from %v after the server had it", i, at.Sub(s.pinged[i]))
+			}
+		}
+	})
 }

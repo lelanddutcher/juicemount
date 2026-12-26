@@ -28,6 +28,8 @@ type feedServer struct {
 	subs   int                        // PSUBSCRIBEs answered
 	chSubs int                        // SUBSCRIBEs answered
 	pings  int                        // PINGs on a feed
+	pinged []time.Time                // when each of them came
+	slow   time.Duration              // before the answer to one
 	mute   bool                       // feeds: accept everything, answer nothing
 	down   bool                       // everything: accept, answer nothing
 	flags  string
@@ -108,6 +110,8 @@ func (s *feedServer) serve(c net.Conn) {
 		case "PING":
 			if isFeed {
 				s.pings++
+				s.pinged = append(s.pinged, time.Now())
+				time.Sleep(s.slow)
 				fmt.Fprint(w, "*2\r\n$4\r\npong\r\n$0\r\n\r\n")
 			} else {
 				fmt.Fprint(w, "+PONG\r\n")
