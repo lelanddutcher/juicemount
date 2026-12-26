@@ -109,7 +109,7 @@ func (a *offlineApp) closesTo(name string) {
 	untilTrue(a.t, name+" is closed", func() bool {
 		a.send()
 		fi, err := os.Stat(at)
-		return err == nil && fi.Mode().Perm() == 0o555 && len(a.store.ListFolderRights()) == 0
+		return err == nil && fi.Mode().Perm() == 0o555 && len(a.store.ListWaitingAttrs()) == 0
 	})
 	if e := a.store.LookupByPath(name); e == nil || e.Mode.Perm() != 0o555 {
 		a.t.Errorf("this Mac shows %s as %+v", name, e)
@@ -153,7 +153,7 @@ func TestFolderIsClosedAfterTheNamesInIt(t *testing.T) {
 			a.uploads(false)
 			a.steps(stepSave("d/z", moveSaves[2]))
 			a.chmod("d", 0o555)
-			if n := len(a.store.ListFolderRights()); n != 1 {
+			if n := len(a.store.ListWaitingAttrs()); n != 1 {
 				t.Fatalf("%d folders wait", n)
 			}
 			a.offline()
@@ -199,7 +199,7 @@ func TestFolderIsClosedAfterItsSaves(t *testing.T) {
 		a.saveOver("d/x", teamMine)
 		a.teammate("d/x", teamTheirs)
 		a.chmod("d", 0o555)
-		if n := len(a.store.ListFolderRights()); n != 1 {
+		if n := len(a.store.ListWaitingAttrs()); n != 1 {
 			t.Fatalf("%d folders wait", n)
 		}
 		a.uploads(true)

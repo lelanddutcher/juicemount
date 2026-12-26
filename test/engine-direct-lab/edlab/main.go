@@ -10,6 +10,7 @@
 //	edlab hold -arm direct [-seconds 60] start and mount the server, then wait
 //	edlab mv FROM TO                   one rename, with the time it took
 //	edlab peer [-rounds 5]             the teammate of offlinemove -peer (peer.go)
+//	edlab teammate [-seconds 600]      the teammate of offlinefolders -peer
 //	edlab summary RESULTS.jsonl        the table
 //
 // A case prints one JSON line. Exit status 0: the case passed; 1: it failed.
@@ -122,6 +123,11 @@ var cases = map[string]caseFunc{
 	"opencold":    caseOpenCold,
 
 	"cutduringsave": caseCutDuringSave,
+
+	"offlinefolders": caseOfflineFolders,
+	"offlinerandom":  caseOfflineRandom,
+	"onlinecost":     caseOnlineCost,
+
 	"writeaftercut": caseWriteAfterCut,
 
 	"cutduringchanges": caseCutDuringChanges,
@@ -142,6 +148,11 @@ func main() {
 		hold(os.Args[2:])
 	case "noio":
 		noIO(os.Args[2:])
+	case "teammate":
+		if err := runTeammate(os.Args[2:]); err != nil {
+			fmt.Fprintln(os.Stderr, "edlab teammate:", err)
+			os.Exit(1)
+		}
 	case "mv":
 		mv(os.Args[2:])
 	case "case":

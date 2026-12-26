@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io/fs"
 	"log"
+	"path"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -26,6 +27,39 @@ type stageSweep struct {
 	done    atomic.Bool
 	noted   sync.Map // folders that this process recorded (NoteStageDir)
 	own     sync.Map // names of the stages that this process made, until done
+	left    sync.Map // folders with stages of an earlier process, until they were looked at
+}
+
+// noteLeft lists the folders where an earlier process made stages.
+func (d *Drainer) noteLeft() {
+	if d.spool == nil || d.spool.Meta() == nil {
+		return
+	}
+	dirs, err := d.spool.Meta().StageDirsBefore(d.sweep.started.UnixNano())
+	if err != nil {
+		log.Printf("drainer: %v", err)
+	}
+	for _, dir := range dirs {
+		d.sweep.left.Store(dir, true)
+	}
+}
+
+// stageIsLeftIn reports that the rest of an upload can still be in dir on the server. It
+// is removed soon, and that moves the date of dir.
+func (d *Drainer) stageIsLeftIn(dir string) bool {
+	if _, left := d.sweep.left.Load(dir); left && !d.sweep.done.Load() {
+		if _, persisted := d.instanceID(); persisted { // else nothing is swept
+			return true
+		}
+	}
+	d.lost.mu.Lock()
+	defer d.lost.mu.Unlock()
+	for stage, away := range d.lost.away {
+		if rel, err := d.engineRel(stage); err == nil && away.IsZero() && path.Dir(rel) == dir {
+			return true
+		}
+	}
+	return false
 }
 
 // noteStage records a stage before it is made: its folder for a later start, and
@@ -149,6 +183,7 @@ func (d *Drainer) sweepDrainStages(cutoff time.Time) (removed int, done bool, er
 		n, dirErr := d.sweepStageDir(rt, dir, instance, lastID, cutoff)
 		removed += n
 		if dirErr == nil {
+			d.sweep.left.Delete(dir)
 			dirErr = meta.ForgetStageDir(dir, d.sweep.started.UnixNano())
 		}
 		if dirErr != nil {
@@ -194,6 +229,9 @@ func (d *Drainer) sweepStageDir(rt drainRoute, dir, instance string, lastID int6
 		}
 		if serr == nil && !fi.Mode().IsRegular() {
 			continue
+		}
+		if serr == nil && !d.folderReady(rt, p) {
+			serr = errFolderNotReady
 		}
 		if serr == nil {
 			serr = d.nsUnlink(rt, p)

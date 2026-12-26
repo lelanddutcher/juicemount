@@ -25,7 +25,7 @@ func TestReviewProbeStaleMarkAfterLanding(t *testing.T) {
 	for _, tc := range []string{"folder landed", "file moved out"} {
 		t.Run(tc, func(t *testing.T) {
 			s := NewSpoolStore(openTestDB(t))
-			folder, err := s.PutPendingDir("w/new", 5000)
+			folder, err := s.PutPendingDir("w/new", 5000, true)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -73,7 +73,7 @@ func TestListReadySkippingMediaLaneOverSmallBacklog(t *testing.T) {
 		t.Skip("timing test; run without -race")
 	}
 	s := NewSpoolStore(openTestDB(t))
-	folder, err := s.PutPendingDir("elsewhere/new", 5000)
+	folder, err := s.PutPendingDir("elsewhere/new", 5000, true)
 	if err != nil {
 		t.Fatal(err)
 	}

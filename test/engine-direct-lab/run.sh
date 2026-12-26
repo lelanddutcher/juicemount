@@ -22,6 +22,7 @@
 #
 # Cases: rewrite kill busy flags pins replace rename spool freeze linkdown
 # restart, and by themselves pinchange, folders, reopen, offlinesave, offlinemove,
+# offlinefolders, offlinerandom, onlinecost,
 # cutduringsave, writeaftercut, cutduringchanges, begunupload, manysaves, saveinplace,
 # killsave, killhalf, longcopy, inside, insidekill, newdatabase, oldnumber, openproject
 # and opencold (README.md says what each checks). saveinplace and longcopy also take the link thin-far (10 Mbit/s, 200 ms).

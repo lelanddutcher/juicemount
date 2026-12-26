@@ -148,8 +148,17 @@ func (jc *juiceChange) Chtimes(name string, _, mtime time.Time) error {
 	}
 	jfs := &juiceFS{handler: h, file: jc.file}
 	if row := h.store.LookupByPath(rel); row != nil && row.IsDir && (jc.file == 0 || h.store.SameFile(jc.file, row.Inode)) {
-		h.dateLater(rel, laterDate{at: mtime, file: row.Inode, dir: true})
-		return nil
+		if h.drainer.Load() != nil {
+			return h.dateLater(row, mtime, rowMtimeNs(row))
+		}
+		if pin.IsOffline() {
+			return nil
+		}
+		err := h.dateFolder(rel, row.Inode, mtime)
+		if gone := (*attrsGone)(nil); errors.As(err, &gone) {
+			return nil
+		}
+		return err
 	}
 	var waiting *SpoolEntry
 	if spool := h.spool.Load(); spool != nil {
@@ -161,7 +170,7 @@ func (jc *juiceChange) Chtimes(name string, _, mtime time.Time) error {
 				}
 			}
 			if done, err := save.setDate(mtime, true); done {
-				h.laterDates.drop(rel, nil)
+				h.dropDate(rel)
 				return err
 			}
 		}
@@ -174,20 +183,21 @@ func (jc *juiceChange) Chtimes(name string, _, mtime time.Time) error {
 		if err := jfs.checkHandleName(rel); err != nil {
 			return struct{}{}, err
 		}
-		h.laterDates.drop(rel, nil)
+		if !pin.IsOffline() {
+			h.dropDate(rel)
+		}
 		return struct{}{}, h.setDate(op, rel, mtime, jc.file)
 	}, nil)
 	if waiting != nil && errors.Is(err, errFUSETimeout) {
 		// The upload holds the name. The save shows the date, and the server's
 		// file gets it from the end of the upload (settleDate) or after it.
-		later := laterDate{at: mtime, was: waiting.ModTime(), file: jc.file}
-		if later.file == 0 {
-			later.file = waiting.Inode()
-		}
+		was := waiting.ModTime().UnixNano()
 		if _, err := waiting.setDate(mtime, false); err != nil {
 			jmlog.Debug("the copy of a save that just ended took no date", "path", rel, "error", err.Error())
 		}
-		h.dateLater(rel, later)
+		if row := h.store.LookupByPath(rel); row != nil && h.drainer.Load() != nil {
+			return h.dateLater(row, mtime, was)
+		}
 		return nil
 	}
 	return err
@@ -201,6 +211,11 @@ func (h *JuiceMountHandler) setDate(op *namespaceOperation, rel string, mtime ti
 		if save, ok := spool.LookupActive(rel); ok {
 			_, err := save.setDate(mtime, false)
 			return err
+		}
+		if row := h.store.LookupByPath(rel); row != nil && !row.IsDir && spool.heldName(rel) && h.drainer.Load() != nil {
+			// A restart set the save aside, and the name does not show the server's file
+			// yet. The date is for that one.
+			return h.dateLater(row, mtime, rowMtimeNs(row))
 		}
 		if spool.HasPending(rel) || spool.ReadFault(rel) {
 			return nil // a save that this Mac cannot read now
@@ -218,12 +233,17 @@ func (h *JuiceMountHandler) setDate(op *namespaceOperation, rel string, mtime ti
 // through what was opened.
 func (h *JuiceMountHandler) setServerDate(op *namespaceOperation, rel string, mtime time.Time, file uint64) error {
 	row := h.store.LookupByPath(rel)
-	if row == nil || row.IsDir || !row.Mode.IsRegular() || row.MtimeNsecKnown && row.NFSMtime().Equal(mtime) {
+	if row == nil || row.IsDir || !row.Mode.IsRegular() {
 		return nil
 	}
+	if pin.IsOffline() {
+		if h.drainer.Load() == nil {
+			return nil
+		}
+		return h.dateLater(row, mtime, rowMtimeNs(row)) // the server gets it when the link is back
+	}
 	me, we := h.writeRoute()
-	if pin.IsOffline() || h.fusePath == "" && we == nil {
-		jmlog.Info("offline: the date of an uploaded file stays as it is", "path", rel)
+	if row.MtimeNsecKnown && row.NFSMtime().Equal(mtime) || h.fusePath == "" && we == nil {
 		return nil
 	}
 	if file == 0 {

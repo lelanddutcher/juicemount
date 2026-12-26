@@ -165,6 +165,7 @@ type Drainer struct {
 	onDirAdmission            func(string) *namespaceOperation // shallow; spooled folders
 	dirCreate                 dirCreateLocks
 	dirRetry                  dirRetryBackoff
+	ownChanges                ownChanges
 	dirAmbiguous              sync.Map // pending row id -> error of an ambiguous reserved-inode create
 	idPause                   identityPause
 	onPendingDirNameTaken     func(string) (string, error) // spooled_mkdir.go
@@ -200,9 +201,12 @@ type Drainer struct {
 	// handler's write engine (engine_writepath.go); nil: the mount.
 	ns          *JuiceMountHandler
 	symlinkWake atomic.Bool
-	// The rights of folders that wait for uploads (folder_rights.go).
-	closingFolders atomic.Bool
-	rightsRetry    dirRetryBackoff
+	// Rights and dates that wait (waiting_attrs.go).
+	settlingAttrs  atomic.Bool
+	attrsNotBefore atomic.Int64
+	attrsRetry     dirRetryBackoff
+	makingFolders  atomic.Bool // spooled_mkdir.go
+	oneFolder      sync.Mutex  // see mkdirReserved
 
 	// onSidecarSkip is retained for compatibility with diagnostic fixtures.
 	// Completion never invokes the former unqualified elision hook.
@@ -497,6 +501,7 @@ func (d *Drainer) Start() {
 	// H-8: the dispatcher sweeps the stages that an earlier process left
 	// (stage_sweep.go). Only stages made before this instant can be swept.
 	d.sweep.started = time.Now()
+	d.noteLeft()
 	d.inFlight.Add(1)
 	go func() {
 		defer d.inFlight.Done()
@@ -784,7 +789,7 @@ func (d *Drainer) dispatchLoop() {
 	symlinkCheckNeeded := true
 	dirsRemaining := false
 	unsettled := false
-	foldersOpen := false
+	attrsWait := false
 	var nextSymlinkAttempt time.Time
 	for {
 		// When offline, poll at a tighter cadence than pollFallback so we
@@ -793,7 +798,7 @@ func (d *Drainer) dispatchLoop() {
 		// us and pollFallback is just a missed-signal backstop.
 		wait := d.pollFallback
 		rt := d.nsRoute()
-		if ok, _ := rt.canDrain(); pin.IsOffline() || !ok || symlinkCheckNeeded || dirsRemaining || unsettled || foldersOpen {
+		if ok, _ := rt.canDrain(); pin.IsOffline() || !ok || symlinkCheckNeeded || dirsRemaining || unsettled || attrsWait {
 			wait = drainOfflineRecheck
 		}
 		select {
@@ -854,6 +859,9 @@ func (d *Drainer) dispatchLoop() {
 		if wasOffline {
 			wasOffline = false
 			symlinkCheckNeeded = true
+			// What failed while the link was going says nothing about now.
+			d.dirRetry.reset()
+			d.attrsRetry.reset()
 			if n, err := d.spool.RetryFailedAutomatic(); err != nil {
 				log.Printf("drainer: reconnect RetryFailed: %v", err)
 			} else if n > 0 {
@@ -875,13 +883,12 @@ func (d *Drainer) dispatchLoop() {
 		// Folders first: a file or link inside a pending folder needs it.
 		// The spooled MKDIR row is created before any file in it, and each
 		// round creates parents before children (spooled_mkdir.go).
-		dirsRemaining = d.materializePendingDirs()
-		if movesWait { // for a folder, for example
-			movesWait = d.settleWaitingMoves(rt, sentWait)
-		}
-		unsettled = unsettled || movesWait
+		// This runs beside the uploads: a tree of thousands that was laid out
+		// without a link takes minutes on a distant one.
+		dirsRemaining = d.makeFolders()
+		unsettled = unsettled || movesWait // for a folder, for example
 		d.dirInodes.topUp()
-		foldersOpen = d.closeFolders(rt)
+		attrsWait = d.settleAttrs(rt)
 		if d.symlinkWake.Swap(false) {
 			symlinkCheckNeeded = true
 			nextSymlinkAttempt = time.Time{}
@@ -916,6 +923,13 @@ func (d *Drainer) dispatchLoop() {
 			if len(rows) == 0 {
 				break
 			}
+			if d.ns != nil && d.ns.store.CountWaitingAttrs() > 0 {
+				names := make([]string, len(rows))
+				for i, row := range rows {
+					names[i] = row.NFSPath
+				}
+				d.foldersReady(rt, names...)
+			}
 			dispatched := 0
 			var laneFull *metadata.SpoolRow
 			for _, row := range rows {
@@ -925,6 +939,10 @@ func (d *Drainer) dispatchLoop() {
 				// A file waits for its pending folder (created above, or
 				// on a later round when a lease or the link blocks it).
 				if d.spool.pendingAncestor(row.NFSPath) || sentWait[row.NFSPath] {
+					continue
+				}
+				if len(d.unreadyAbove(row.NFSPath)) > 0 {
+					unsettled = true // its folder can be closed on the server still
 					continue
 				}
 				if d.spool.waitsForServer(row.NFSPath) {
@@ -1009,6 +1027,11 @@ func (d *Drainer) materializePendingSymlinks() bool {
 	}
 	materialized := 0
 	remaining := false
+	links := make([]string, len(pend))
+	for i, p := range pend {
+		links[i] = p.LinkPath
+	}
+	d.foldersReady(rt, links...)
 	for _, p := range pend {
 		// Review fix: re-check the gate PER LINK — an unmount mid-loop would
 		// otherwise land the remaining links on the plain dir. Cached (2s
@@ -1021,10 +1044,11 @@ func (d *Drainer) materializePendingSymlinks() bool {
 		}
 		// Its folder is still pending: the folder drain creates it first,
 		// with its reserved inode, then sets symlinkWake.
-		if d.spool.pendingAncestor(p.LinkPath) {
+		if d.spool.pendingAncestor(p.LinkPath) || len(d.unreadyAbove(p.LinkPath)) > 0 {
 			remaining = true
 			continue
 		}
+		done := d.ownChanges.begin(p.LinkPath)
 		serr := d.nsSymlink(rt, p.Target, p.LinkPath)
 		if serr != nil && os.IsNotExist(serr) {
 			// Parent dir not present yet — create it and retry once.
@@ -1034,7 +1058,11 @@ func (d *Drainer) materializePendingSymlinks() bool {
 				}
 			}
 		}
-		if serr != nil && !os.IsExist(serr) {
+		if os.IsExist(serr) {
+			serr = nil
+		}
+		done(serr)
+		if serr != nil {
 			// Transient (e.g. backend flapped back offline mid-materialize):
 			// leave the row for the next reconnect, log, keep going.
 			log.Printf("drainer: materialize symlink %q -> %q: %v", p.LinkPath, p.Target, serr)
@@ -1070,6 +1098,7 @@ func (d *Drainer) materializePendingSymlinks() bool {
 	}
 	if materialized > 0 {
 		log.Printf("drainer: reconnect materialized %d deferred symlink(s)", materialized)
+		d.wakeNonBlocking() // the date of a folder can wait for its links
 	}
 	return remaining
 }
@@ -1602,6 +1631,7 @@ func (d *Drainer) drainRow(rt drainRoute, row *metadata.SpoolRow) {
 		d.holdCompletion(row, errors.New("exact-size completion hook not wired"))
 		return
 	}
+	defer d.ownChanges.begin(row.NFSPath)(nil) // failTransient notes a failure
 	uploadStep("begin", row)
 	ph := &drainPhases{t0: time.Now()}
 	if v, ok := pendingLaneWait.Load(row.ID); ok {
@@ -2072,6 +2102,7 @@ const refusedForRights = "the file or its folder is read-only on the server; mak
 // that fires wakeNonBlocking after the delay; the worker returns
 // immediately, freeing its sem slot.
 func (d *Drainer) failTransient(row *metadata.SpoolRow, err error) {
+	d.ownChanges.begin(row.NFSPath)(err)
 	// H-8B: the proxy refused the write (another Mac holds the project).
 	// Keep the change on this Mac until the project is free; it is not a
 	// failure of this file.
