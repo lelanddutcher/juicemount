@@ -109,9 +109,13 @@ func NFSMountOptsWithReadahead(port string, readahead int) string {
 	if os.Getenv("JM_NFS_LEGACY_ACTIMEO") == "1" {
 		ac = "actimeo=3600"
 	}
+	pool, inUse := networkBuffers()
+	wsize := writeSizeFor(pool, inUse)
+	jmlog.Info("the size of one write (write_size.go)", "bytes", wsize,
+		"network_buffers", pool, "large_clusters", pool/3/clusterSize, "in_use", inUse/clusterSize)
 	return fmt.Sprintf(
 		"port=%s,mountport=%s,hard,intr,timeo=400,retrans=2,mutejukebox,nonegnamecache,nordirplus,locallocks,rsize=1048576,wsize=%d,dsize=1048576,readahead=%d,%s,vers=3,tcp%s",
-		port, port, writeSizeFor(networkBuffers()), readahead, ac, deadTimeoutOpt())
+		port, port, wsize, readahead, ac, deadTimeoutOpt())
 }
 
 func parseACRegWindow(v string) (lo, hi int, ok bool) {
