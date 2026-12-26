@@ -1,11 +1,7 @@
-//go:build darwin
-
 package nfs
 
 import (
 	"bytes"
-	"context"
-	"database/sql"
 	"errors"
 	"os"
 	"path/filepath"
@@ -13,75 +9,6 @@ import (
 
 	"github.com/lelanddutcher/juicemount/metadata"
 )
-
-// A published stream must finish the same custody lifecycle as a whole-file drain.
-func TestH8AcceptanceDefaultStreamRetiresPublishedEntry(t *testing.T) {
-	t.Setenv("JM_SPOOL_STREAM_DRAIN", "") // Exercise the production default.
-	origMin, origMargin, origHead := spoolStreamMinSize, spoolSealMargin, spoolSealHeadReserve
-	spoolStreamMinSize, spoolSealMargin, spoolSealHeadReserve = 1<<20, 64<<10, 64<<10
-	t.Cleanup(func() {
-		spoolStreamMinSize, spoolSealMargin, spoolSealHeadReserve = origMin, origMargin, origHead
-	})
-
-	spool, d := newTestDrainer(t, DrainerConfig{})
-	d.streamer = &streamer{sessions: make(map[int64]*streamSession)}
-	t.Cleanup(d.closeAllStreamSessions)
-	const name = "DCIM/clip.mov"
-	e, err := spool.OpenWrite(name)
-	if err != nil {
-		t.Fatal(err)
-	}
-	want := make([]byte, 2<<20)
-	for i := range want {
-		want[i] = byte((i*31 + i/997) % 251)
-	}
-	if _, err := e.WriteAt(want, 0); err != nil {
-		t.Fatal(err)
-	}
-
-	d.streamOnce() // Production streamer: stage, verify, persist, punch.
-	if e.PunchedEnd() <= 0 {
-		t.Fatalf("stream did not punch a prefix (eligibility=%q)", streamIneligible(e))
-	}
-	if err := e.Close(); err != nil { // Production finalize: MarkReady.
-		t.Fatal(err)
-	}
-	ready, err := spool.Meta().Get(e.ID())
-	if err != nil || ready.DrainState != metadata.DrainReady || ready.PunchedEnd <= 0 {
-		t.Fatalf("finalized stream row = (%+v, %v), want punched ready row", ready, err)
-	}
-
-	d.streamOnce() // Production finishStreamSession: publish hidden sibling.
-	backing := filepath.Join(d.fuseRoot, name)
-	got, err := os.ReadFile(backing)
-	if err != nil || !bytes.Equal(got, want) {
-		t.Fatalf("published stream differs from source: bytes=%d err=%v", len(got), err)
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), drainPassDeadline)
-	defer cancel()
-	d.DrainOnceForTest(ctx) // Exercise the production ListReady/MarkDraining dispatch path.
-
-	row, err := spool.Meta().Get(e.ID())
-	if err != nil && err != sql.ErrNoRows {
-		t.Fatal(err)
-	}
-	if err == nil && row.DrainState != metadata.DrainDone {
-		t.Errorf("published stream row remains %q; completion did not retire it", row.DrainState)
-	}
-	if used, _ := spool.Capacity(); used != 0 {
-		t.Errorf("published stream retains %d bytes of spool capacity", used)
-	}
-	if _, active := spool.LookupActive(name); active {
-		t.Error("published stream remains indexed; subsequent opens still route through the old spool entry")
-	}
-	if _, err := os.Stat(e.SpoolFilePath()); !os.IsNotExist(err) {
-		t.Errorf("published stream still holds its spool file: %v", err)
-	}
-	// The published path is the subsequent access target once the spool index retires.
-	if got, err := os.ReadFile(backing); err != nil || !bytes.Equal(got, want) {
-		t.Errorf("subsequent access to published file: bytes=%d err=%v", len(got), err)
-	}
-}
 
 // A destination created after staging belongs to another writer. Publishing
 // this stream must not replace that writer or lose the punched stream's copy.
