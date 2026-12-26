@@ -22,7 +22,7 @@ now(){ python3 -c 'import time;print("%.6f"%time.time())'; }
 RTT=$(ping -c 6 -i 0.2 "$BACKEND_HOST" 2>/dev/null | tail -1 | sed -n 's#.*/\([0-9.]*\)/[0-9.]*/[0-9.]*.*#\1#p')
 [ -z "$RTT" ] && RTT=52
 echo "=== L2 round-trips-per-cold-dir (RTT≈${RTT}ms) ==="
-echo "reconcile guard: $(perl -e 'alarm 6; exec @ARGV' curl -s http://127.0.0.1:11050/activity 2>/dev/null | python3 -c 'import sys,json;d=json.load(sys.stdin);print(d.get("summary"))' 2>/dev/null)"
+echo "reconcile guard: $(perl -e 'alarm 6; exec @ARGV' "$(dirname "$0")/../../scripts/control-curl" -s http://127.0.0.1:11050/activity 2>/dev/null | python3 -c 'import sys,json;d=json.load(sys.stdin);print(d.get("summary"))' 2>/dev/null)"
 echo
 
 for TARGET in "$@"; do

@@ -9,5 +9,11 @@
 	     (127.0.0.1:11050/thumb-local). Nothing else. -->
 	<key>com.apple.security.network.client</key>
 	<true/>
+	<!-- The daemon answers only with the user's token. This one file, read
+	     only; it is the path in internal/controlport for port 11050. -->
+	<key>com.apple.security.temporary-exception.files.home-relative-path.read-only</key>
+	<array>
+		<string>/Library/Application Support/JuiceMount/service/control-11050.token</string>
+	</array>
 </dict>
 </plist>

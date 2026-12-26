@@ -27,6 +27,8 @@ import (
 	"os"
 	"strings"
 	"time"
+
+	"github.com/lelanddutcher/juicemount/internal/controlport"
 )
 
 const defaultAddr = "127.0.0.1:11050"
@@ -147,7 +149,7 @@ func (c *client) url(path string) string {
 }
 
 func (c *client) do(method, path, body string) ([]byte, int, error) {
-	hc := &http.Client{Timeout: c.timeout}
+	hc := controlport.Client(c.timeout)
 	var bodyReader io.Reader
 	if body != "" {
 		bodyReader = strings.NewReader(body)

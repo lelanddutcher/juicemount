@@ -67,6 +67,7 @@ set -u
 
 MOUNT=/Volumes/zpool-dev
 METRICS=http://127.0.0.1:11050/debug/pprof/
+JM_CURL="$(cd "$(dirname "$0")/.." && pwd)/control-curl"
 MEDIA_DIR=/tmp/jm_rt
 REMOUNT_BUDGET=30
 DRAIN_BUDGET=120
@@ -88,11 +89,11 @@ red(){ printf '\033[31m%s\033[0m\n' "$1"; }
 grn(){ printf '\033[32m%s\033[0m\n' "$1"; }
 ylw(){ printf '\033[33m%s\033[0m\n' "$1"; }
 
-healthy(){ [ "$(mount | grep -c "$MOUNT")" = 1 ] && [ "$(curl -s --max-time 2 -o /dev/null -w '%{http_code}' "$METRICS" 2>/dev/null)" = 200 ]; }
+healthy(){ [ "$(mount | grep -c "$MOUNT")" = 1 ] && [ "$("$JM_CURL" -s --max-time 2 -o /dev/null -w '%{http_code}' "$METRICS" 2>/dev/null)" = 200 ]; }
 
 # ---- preconditions ------------------------------------------------------
 command -v go >/dev/null 2>&1 || { red "go not on PATH"; exit 2; }
-healthy || { red "precondition: app not healthy (mount=$(mount|grep -c "$MOUNT") metrics=$(curl -s --max-time 2 -o /dev/null -w '%{http_code}' "$METRICS"))"; exit 2; }
+healthy || { red "precondition: app not healthy (mount=$(mount|grep -c "$MOUNT") metrics=$("$JM_CURL" -s --max-time 2 -o /dev/null -w '%{http_code}' "$METRICS"))"; exit 2; }
 pgrep -f 'juicefs.*mount' >/dev/null || { red "precondition: no juicefs daemon running"; exit 2; }
 [ -f "$DB" ] || { red "precondition: spool DB not found at $DB"; exit 2; }
 

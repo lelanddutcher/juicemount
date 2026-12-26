@@ -10,6 +10,7 @@ package metrics
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"net"
@@ -22,6 +23,9 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/lelanddutcher/juicemount/internal/controlport"
+	"github.com/lelanddutcher/juicemount/internal/jmlog"
 )
 
 // RPCType is the canonical name of an NFS procedure that we time.
@@ -1190,11 +1194,7 @@ type Server struct {
 	registry *Registry
 	addr     string
 	listener net.Listener
-	// listener6 is the companion ::1 listener. See Start: a client resolving
-	// "localhost" gets ::1 FIRST on macOS, so an IPv4-only bind is refused for
-	// any client that does not fall back.
-	listener6 net.Listener
-	httpSrv   *http.Server
+	httpSrv  *http.Server
 
 	// ExtraRoutes lets callers (e.g. cbridge) register additional handlers
 	// on the same listener — Pin/Unpin/CacheStatus/Offline endpoints live
@@ -1204,6 +1204,13 @@ type Server struct {
 	// handlers to a LIVE listener safely (Go 1.22+ ServeMux is concurrency-safe).
 	mux *http.ServeMux
 	ru  sync.Mutex
+
+	// SelfAuth names ExtraRoutes that check their callers themselves; every
+	// other route follows controlport.Routes. Set BEFORE calling Start().
+	SelfAuth  map[string]bool
+	guard     *controlport.Guard
+	publish   bool // clients in other processes find the token in a file
+	tokenFile *controlport.Keeper
 }
 
 // NewServer creates a metrics HTTP server bound to addr (e.g. 127.0.0.1:11050).
@@ -1213,6 +1220,47 @@ func NewServer(addr string, reg *Registry) *Server {
 		reg = Default()
 	}
 	return &Server{addr: addr, registry: reg}
+}
+
+// NewControlServer is NewServer for a listener that other processes call:
+// Start also writes the token to the file where they look for it.
+func NewControlServer(addr string, reg *Registry) *Server {
+	s := NewServer(addr, reg)
+	s.publish = true
+	return s
+}
+
+// Token is what callers of this listener send. It is new at each Start.
+func (s *Server) Token() string { return s.guard.Token }
+
+// publishToken runs while the port is ours and before the first answer. While
+// the file cannot be written, the routes that need the token stay closed: the
+// volume and /health work, the log says why the rest does not, and a refused
+// call makes the service try again.
+func (s *Server) publishToken(at *net.TCPAddr) {
+	if !s.publish {
+		return
+	}
+	if at.IP.String() != controlport.Host {
+		// Another service of this user can have the same port at 127.0.0.1, and
+		// the port alone names the file.
+		logTokenFile(errors.New("clients send the token to " + controlport.Host + " only; use that address"))
+		return
+	}
+	s.tokenFile = controlport.Keep(strconv.Itoa(at.Port), s.guard.Token, logTokenFile)
+	s.guard.Refused = s.tokenFile.Repair
+}
+
+func logTokenFile(err error) {
+	if err != nil {
+		jmlog.Error("control token not written; local controls stay closed", "error", err.Error())
+		return
+	}
+	jmlog.Info("control token written; local controls work again")
+}
+
+func logRefusedControlCall(route, why string, notLogged int) {
+	jmlog.Warn("control call refused", "route", route, "reason", why, "refusals_not_logged", notLogged)
 }
 
 // Addr returns the actual listening address (after Start).
@@ -1237,56 +1285,33 @@ func (s *Server) Start() error {
 	s.ru.Lock()
 	s.mux = http.NewServeMux()
 	mux := s.mux
-	mux.HandleFunc("/metrics", s.handleMetrics)
-	mux.HandleFunc("/health", s.handleHealth)
+	for path, h := range s.builtinRoutes() {
+		mux.HandleFunc(path, h)
+	}
 	for path, h := range s.ExtraRoutes {
 		mux.HandleFunc(path, h)
 	}
-	mux.HandleFunc("/", s.handleIndex) // catch-all last
 	s.ru.Unlock()
 
+	at := l.Addr().(*net.TCPAddr)
+	s.guard = &controlport.Guard{Mux: mux, Token: controlport.NewToken(), SelfAuth: s.SelfAuth, Log: logRefusedControlCall}
+	s.publishToken(at)
 	s.httpSrv = &http.Server{
-		Handler:           controlRequestGuard(strconv.Itoa(l.Addr().(*net.TCPAddr).Port), mux),
+		Handler:           controlRequestGuard(strconv.Itoa(at.Port), s.guard),
 		ReadHeaderTimeout: 5 * time.Second,
 	}
 	go func() {
 		_ = s.httpSrv.Serve(l)
 	}()
 
-	// ALSO BIND IPv6 LOOPBACK.
-	//
-	// macOS resolves "localhost" to ::1 BEFORE 127.0.0.1. This server bound
-	// IPv4 only, so a client that connects to the first resolved address and
-	// does not fall back gets ECONNREFUSED and concludes the control plane is
-	// down — while curl, which does fall back, reports it perfectly healthy.
-	// Measured 2026-08-04: http://[::1]:11050 refused, http://127.0.0.1:11050
-	// 200, and that is the shape of a consumer reporting "no success" against a
-	// control plane that answers fine from a shell.
-	//
-	// Loopback ONLY, deliberately: this is a second loopback family, NOT a
-	// widening of exposure. The control plane is unauthenticated and must never
-	// be reachable off-box.
-	//
-	// Best-effort: a machine with IPv6 disabled must still start. The IPv4
-	// listener above remains the one whose failure is fatal.
-	// Port comes from the BOUND listener, not from s.addr: with an ephemeral
-	// ":0" the configured port is 0, so deriving from s.addr would put the ::1
-	// listener on a DIFFERENT random port than the IPv4 one — the companion
-	// would exist and still not answer where the client is looking.
-	if host, _, perr := net.SplitHostPort(s.addr); perr == nil && isLoopbackHost(host) {
-		boundPort := strconv.Itoa(l.Addr().(*net.TCPAddr).Port)
-		if l6, e6 := net.Listen("tcp6", net.JoinHostPort("::1", boundPort)); e6 == nil {
-			s.listener6 = l6
-			go func() {
-				_ = s.httpSrv.Serve(l6)
-			}()
-		}
-	}
+	// Only the configured address, with no second listener at ::1. Another user
+	// can hold ::1 before we do, so nobody may count on that address. A client
+	// that resolves "localhost" itself has to use 127.0.0.1.
 	return nil
 }
 
 // validateLoopbackListenAddr rejects remote or ambiguous binds before net.Listen.
-// The same unauthenticated listener carries both metrics and control routes.
+// The same listener carries both metrics and control routes.
 func validateLoopbackListenAddr(addr string) error {
 	host, port, err := net.SplitHostPort(addr)
 	if err != nil || !isLoopbackHost(host) {
@@ -1309,6 +1334,11 @@ func isLoopbackHost(host string) bool {
 // Start. Loopback binding alone does not prevent browser CSRF or DNS rebinding.
 func controlRequestGuard(boundPort string, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if len(r.Header.Values(controlport.Header)) > 0 {
+			// Whatever the answer is, a client that stores it stores the token
+			// with it.
+			w.Header().Set("Cache-Control", "no-store")
+		}
 		host, port, err := net.SplitHostPort(r.Host)
 		if err != nil || !(isLoopbackHost(host) || strings.EqualFold(host, "localhost")) || port != boundPort {
 			http.Error(w, "forbidden host", http.StatusForbidden)
@@ -1347,13 +1377,37 @@ func sameControlOrigin(raw, host, port string) bool {
 	return strings.EqualFold(u.Hostname(), host) && u.Port() == port
 }
 
+func (s *Server) builtinRoutes() map[string]http.HandlerFunc {
+	return map[string]http.HandlerFunc{
+		"/metrics": s.handleMetrics,
+		"/health":  s.handleHealth,
+		"/":        s.handleIndex, // everything no other route claims
+	}
+}
+
+// Patterns lists every route of this server, for the test that compares them
+// with controlport.Routes.
+func (s *Server) Patterns() []string {
+	s.ru.Lock()
+	defer s.ru.Unlock()
+	var out []string
+	for path := range s.builtinRoutes() {
+		out = append(out, path)
+	}
+	for path := range s.ExtraRoutes {
+		out = append(out, path)
+	}
+	sort.Strings(out)
+	return out
+}
+
 // Stop closes the HTTP server and listener.
 func (s *Server) Stop() {
-	if s.httpSrv != nil {
-		_ = s.httpSrv.Close() // closes every listener it is serving, incl. ::1
+	if s.tokenFile != nil {
+		s.tokenFile.Stop()
 	}
-	if s.listener6 != nil {
-		_ = s.listener6.Close()
+	if s.httpSrv != nil {
+		_ = s.httpSrv.Close()
 	}
 }
 
@@ -1387,6 +1441,10 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 		snap.Components = map[string]string{}
 	}
 
+	if !s.guard.Authorized(r) {
+		snap = publicHealth(snap)
+	}
+
 	w.Header().Set("Content-Type", "application/json")
 	if !snap.Healthy {
 		w.WriteHeader(http.StatusServiceUnavailable)
@@ -1394,6 +1452,27 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	enc := json.NewEncoder(w)
 	enc.SetIndent("", "  ")
 	_ = enc.Encode(snap)
+}
+
+// publicHealth is what a caller without the token sees: the same fields and
+// the same status, but only the plain part of each reason. "ping failed: dial
+// tcp <address>" becomes "ping failed".
+func publicHealth(snap HealthSnapshot) HealthSnapshot {
+	comps := make(map[string]string, len(snap.Components))
+	for name, text := range snap.Components {
+		comps[name] = publicReason(text)
+	}
+	snap.Components = comps
+	snap.Reason = publicReason(snap.Reason)
+	return snap
+}
+
+func publicReason(text string) string {
+	plain, _, _ := strings.Cut(text, ":")
+	if text != "" && (plain == "" || strings.ContainsAny(plain, `/\@`)) {
+		return "unhealthy"
+	}
+	return plain
 }
 
 // handleIndex serves the human-readable route banner at the exact root path

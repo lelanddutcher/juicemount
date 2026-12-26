@@ -13,12 +13,13 @@
 # READ-ONLY (of=/dev/null, no writes). Bounded read volume (~4MB x N cold files).
 set -u
 CP=http://127.0.0.1:11050
+JM_CURL="$(cd "$(dirname "$0")/../.." && pwd)/scripts/control-curl"
 FI="$HOME/.juicemount/fuse-internal"
 N="${1:-150}"          # parallel cold readers (aim above the 128 rpcSem cap)
 DUMP=/tmp/h1_gd_$$.txt
 bcmd(){ local s="$1"; shift; perl -e 'alarm shift; exec @ARGV' "$s" "$@"; }
 
-gdump(){ bcmd 6 curl -s "$CP/debug/pprof/goroutine?debug=1" 2>/dev/null; }
+gdump(){ bcmd 6 "$JM_CURL" -s "$CP/debug/pprof/goroutine?debug=1" 2>/dev/null; }
 # count goroutines whose stack is in the READ path vs blocked acquiring rpcSem
 count_reads(){ grep -cE 'ReadAt|nfs_onread|onRead|\(\*cachedFile\)\.ReadAt|fuseFD' "$1" 2>/dev/null; }
 count_admit(){ grep -cE 'rpcSem|\(\*conn\)\.serve|chan send' "$1" 2>/dev/null; }

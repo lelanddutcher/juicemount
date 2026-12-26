@@ -367,6 +367,34 @@ jobs:
             echo 'stale-identity negative test unexpectedly passed' >&2
             exit 1
           fi
+      - name: The app and the sandboxed extension reach the control port
+        run: |
+          scratch="$RUNNER_TEMP/control-port"
+          mkdir -p "$scratch"
+          printf '%s' '<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict><key>CFBundleIdentifier</key><string>com.juicemount.control-port-probe</string></dict></plist>' > "$scratch/Info.plist"
+          swiftc -parse-as-library -o "$scratch/probe" \
+            app/JuiceMount/Tests/ControlPortProbe.swift app/JuiceMount/Sources/ControlPortClient/ControlPort.swift \
+            -Xlinker -sectcreate -Xlinker __TEXT -Xlinker __info_plist -Xlinker "$scratch/Info.plist"
+          JM_CONTROL_PORT_PROBE="$scratch/probe" go test -count=1 -v ./internal/controlport
+          cp "$scratch/probe" "$scratch/sandboxed-probe"
+          codesign --force --sign - --entitlements app/JuiceMount/Resources/JuiceMountThumbnails.entitlements "$scratch/sandboxed-probe"
+          JM_CONTROL_PORT_PROBE="$scratch/sandboxed-probe" JM_CONTROL_PORT_SANDBOXED=1 \
+            go test -count=1 -v -run '^TestSwiftClient$' ./internal/controlport
+          swiftc -parse-as-library -o "$scratch/eject-probe" \
+            app/JuiceMount/Sources/JuiceMount/Core/UnmountHelperService.swift \
+            app/JuiceMount/Sources/JuiceMount/Core/EjectNowRunner.swift \
+            app/JuiceMount/Sources/ControlPortClient/ControlPort.swift \
+            app/JuiceMount/Tests/EjectNowContractProbe.swift
+          swiftc -parse-as-library -o "$scratch/refusal-probe" \
+            app/JuiceMount/Sources/JuiceMount/Core/UnmountHelperService.swift \
+            app/JuiceMount/Sources/JuiceMount/Core/EjectNowRunner.swift \
+            app/JuiceMount/Sources/JuiceMount/Core/SpoolStatus.swift \
+            app/JuiceMount/Sources/ControlPortClient/ControlPort.swift \
+            app/JuiceMount/Tests/ControlRefusalProbe.swift
+          JM_CONTROL_REFUSAL_PROBE="$scratch/refusal-probe" go test -count=1 -v -run '^TestSwiftShowsARefusal$' ./internal/controlport
+          swiftc -parse-as-library -o "$scratch/spool-status-probe" \
+            app/JuiceMount/Sources/JuiceMount/Core/SpoolStatus.swift app/JuiceMount/Tests/SpoolStatusDecisionProbe.swift
+          "$scratch/spool-status-probe"
       - name: Agent access probe and packaging verifier tests
         run: |
           scratch="$RUNNER_TEMP/p96"

@@ -104,7 +104,7 @@ REFRESH=()
 [ "${OS_REFRESH:-100ms}" = 0 ] || REFRESH=(-meta "$NAME-redis:6379" -refresh "${OS_REFRESH:-100ms}")
 log "running"
 ok=0
-client /bin2/own-saves run -export "$X" -mount /mnt/b -idle 1s -names "${OS_NAMES:-200}" -saves "${OS_SAVES:-5}" \
+client env HOME=/var/jm/a /bin2/own-saves run -export "$X" -mount /mnt/b -idle 1s -names "${OS_NAMES:-200}" -saves "${OS_SAVES:-5}" \
   -workers "${OS_WORKERS:-16}" -seed "${OS_SEED:-1}" -only "${OS_WAY:-}" \
   -log /var/jm/a/jm5.log -refuses="$([ "${OS_REFUSE:-0}" = 0 ] && echo false || echo true)" "${REFRESH[@]}" | tee "$OUT/report.json" || ok=1
 log "$([ "$ok" = 0 ] && echo PASS || echo FAIL)"

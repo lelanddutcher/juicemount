@@ -1,0 +1,58 @@
+#!/bin/bash
+# control-curl — curl for JuiceMount's local control port. Same arguments as
+# curl. It adds the user's token from the file the service wrote, so the token
+# is on no command line. See docs/control-port.md.
+#
+#   scripts/control-curl -s http://127.0.0.1:11050/spool
+#
+# The token goes to 127.0.0.1 only: another user can hold the same port at ::1,
+# where the name "localhost" can lead. An older service writes no such file and
+# needs none: the call goes out as it is. Works with macOS's bash 3.2.
+set -u
+
+# The port of the first URL, if that URL is http://127.0.0.1:PORT.
+port() {
+    local arg rest
+    for arg in "$@"; do
+        case "$arg" in
+            http://127.0.0.1:*) ;;
+            http://localhost:*|http://\[::1\]:*)
+                echo "control-curl: use 127.0.0.1; no token is sent to another address" >&2; return ;;
+            http://*|https://*) return ;;
+            *) continue ;;
+        esac
+        rest="${arg#http://127.0.0.1:}"
+        rest="${rest%%[/?#]*}"
+        case "$rest" in ''|*[!0-9]*) return ;; esac
+        printf '%s' "$rest"
+        return
+    done
+}
+
+token_file() {
+    local dir
+    if [ -n "${JM_APP_ISOLATION_ROOT:-}" ]; then
+        dir="$JM_APP_ISOLATION_ROOT"
+    elif [ "$(uname -s)" = Darwin ]; then
+        dir="$HOME/Library/Application Support/JuiceMount/service"
+    else
+        dir="${XDG_CONFIG_HOME:-$HOME/.config}/JuiceMount/service"
+    fi
+    printf '%s' "$dir/control-$1.token"
+}
+
+PORT="$(port "$@")"
+FILE=""
+[ -z "$PORT" ] || FILE="$(token_file "$PORT")"
+if [ -n "$FILE" ] && [ -f "$FILE" ] && [ ! -L "$FILE" ] && [ -O "$FILE" ]; then
+    # Whatever else is on the command line (a second URL, a redirect, a proxy in
+    # the environment): with the token, curl connects to this one address.
+    exec curl -H "@$FILE" --noproxy '*' --connect-to "::127.0.0.1:$PORT" "$@"
+fi
+curl "$@"
+rc=$?
+if [ "$rc" = 22 ] && [ -n "$FILE" ]; then
+    echo "control-curl: the service refused the call, and there was no token at $FILE" >&2
+    echo "control-curl: run this as the user who runs JuiceMount; if you did, try once more (the service writes a missing file again)" >&2
+fi
+exit "$rc"

@@ -61,6 +61,21 @@ struct SpoolStatusDecisionProbe {
             }
             print("PASS \(name)")
         }
-        print("RESULT declared=17 executed=17 failures=0")
+        // The service refused the app: how much waits is unknown, and the
+        // answer says why. No other answer does.
+        let refused = "{\"ok\":false,\"error\":\"a sentence\"}"
+        for (name, body, code, refusal, state) in [
+            ("refused", refused, 403, "a sentence", NFSBridge.SpoolSafetyState.unknown),
+            ("empty queue", complete, 200, nil, .verifiedEmpty),
+            ("disabled spool", disabled, 503, nil, .unknown),
+        ] as [(String, String, Int, String?, NFSBridge.SpoolSafetyState)] {
+            var status = try JSONDecoder().decode(NFSBridge.SpoolStatus.self, from: Data(body.utf8))
+            status.httpStatusCode = code
+            guard status.refusal == refusal, status.safetyState == state else {
+                fatalError("\(name): refusal \(String(describing: status.refusal)), state \(status.safetyState)")
+            }
+            print("PASS \(name)")
+        }
+        print("RESULT declared=20 executed=20 failures=0")
     }
 }

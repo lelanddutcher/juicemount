@@ -415,7 +415,7 @@ func consumerCacheGeneration(t *testing.T, role string) {
 	var mu sync.Mutex
 	var requests []observed
 	responseDone := make(chan struct{}, 8)
-	s := metrics.NewServer("127.0.0.1:0", metrics.NewRegistry())
+	s := metrics.NewControlServer("127.0.0.1:0", metrics.NewRegistry())
 	s.ExtraRoutes = map[string]http.HandlerFunc{
 		"/whoami": handleWhoamiHTTP, "/lookup": handleLookupHTTP, "/derivatives": handleDerivativesHTTP,
 		"/blob": func(w http.ResponseWriter, r *http.Request) {

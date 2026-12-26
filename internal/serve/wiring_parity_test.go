@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/lelanddutcher/juicemount/internal/cache/pin"
+	"github.com/lelanddutcher/juicemount/internal/controlport"
 	"github.com/lelanddutcher/juicemount/metadata"
 	"github.com/lelanddutcher/juicemount/nfs"
 )
@@ -394,6 +395,14 @@ func TestStartStopWiringParity(t *testing.T) {
 	// Verify HTTP /metrics, /health, and RegisterHTTP hook route.
 	baseURL := "http://" + rt.MetricsAddr()
 	resp, err := http.Get(baseURL + "/parity-probe")
+	if err != nil {
+		t.Fatalf("GET /parity-probe: %v", err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusForbidden || customRouteHit.Load() {
+		t.Fatalf("a route nobody decided about answered %d without the token", resp.StatusCode)
+	}
+	resp, err = controlport.Client(2 * time.Second).Get(baseURL + "/parity-probe")
 	if err != nil {
 		t.Fatalf("GET /parity-probe: %v", err)
 	}

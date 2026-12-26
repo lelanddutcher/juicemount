@@ -4,6 +4,18 @@
 
 ### App
 
+- **The control port asks for the user's token.** The service on
+  `127.0.0.1:11050` now answers only the user who runs JuiceMount. It writes a
+  new token to a private file at each start; the app, the Finder thumbnails and
+  the command-line tools read it. **If you have scripts:** the header
+  `X-JM-Control: 1` alone gets 403 now. Add
+  `-H "@$HOME/Library/Application Support/JuiceMount/service/control-11050.token"`
+  to curl, or use `scripts/control-curl`. `/health` and `/metrics` stay open, but
+  `/health` leaves out addresses and paths without the token. The port listens on
+  `127.0.0.1` only, no longer on `::1`: a program that asks for `localhost` and
+  does not try both addresses must use `127.0.0.1`. When the service refuses the
+  app, the app says so and does not show old upload numbers. Other apps that read
+  JuiceMount's status need an update too. See `docs/control-port.md`.
 - A program that empties a file and writes it again (`cat > x`, `cp` over a file,
   many editors and exporters) no longer waits for the server. Such a save changed
   the server's file directly: on a slow link it took minutes or failed, and it

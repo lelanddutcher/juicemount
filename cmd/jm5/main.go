@@ -248,6 +248,8 @@ func main() {
 		},
 	}
 
+	hooks.SelfAuthRoutes = selfAuthRoutes(effectiveAdminKey)
+
 	rt, err := serve.Start(context.Background(), cfg, hooks)
 	if err != nil {
 		log.Fatal(err)
@@ -272,6 +274,16 @@ func main() {
 	_ = waitForCLICleanup(func() error {
 		return rt.Stop(context.Background())
 	}, sigCh, 5*time.Second)
+}
+
+// selfAuthRoutes names the built-in Manager pages when they have a sign-in key
+// of their own: a browser cannot send the control token. Without a key they
+// need the token like every other route.
+func selfAuthRoutes(managerAdminKey string) map[string]bool {
+	if managerAdminKey == "" {
+		return nil
+	}
+	return map[string]bool{"/manager": true, "/manager/": true, "/migrator": true, "/migrator/": true}
 }
 
 func componentLabel(healthy bool, msg string) string {

@@ -72,6 +72,7 @@ type Config struct {
 // Hooks carries optional host-specific integrations. Every field may be nil.
 type Hooks struct {
 	RegisterHTTP         func(routes map[string]http.HandlerFunc, rt *Runtime)
+	SelfAuthRoutes       map[string]bool // RegisterHTTP routes with their own sign-in
 	HealthSnapshot       func(st health.HealthStatus, serverRunning bool) metrics.HealthSnapshot
 	OnReachabilityChange func(online bool)
 	OnMountReady         func(mountPoint string)

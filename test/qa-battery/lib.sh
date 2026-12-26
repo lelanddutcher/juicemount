@@ -69,6 +69,8 @@ export MOUNT
 
 export CP_ADDR="${CP_ADDR:-127.0.0.1:11050}"
 export CP_BASE="http://${CP_ADDR}"
+# curl with the user's control token; /health and /metrics work with either.
+export JM_CURL="${JM_CURL:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)/scripts/control-curl}"
 export JM_LOG="${JM_LOG:-$HOME/Library/Logs/JuiceMount/juicemount.log}"
 
 # All battery-created data lives UNDER this root on the mount. A single shared
@@ -478,7 +480,7 @@ _qa_posix2hfs() {
 # as an error, never as "drained").
 qa_spool_pending() {
     local body
-    body="$(qa_timeout 5 curl -s "$CP_BASE/spool" 2>/dev/null)"
+    body="$(qa_timeout 5 "$JM_CURL" -s "$CP_BASE/spool" 2>/dev/null)"
     [ -z "$body" ] && { echo -1; return; }
     # Extract "pending_files":N without jq (bash 3.2-safe).
     printf '%s' "$body" \
@@ -490,7 +492,7 @@ qa_spool_pending() {
 # failed_files, quarantined, succeeded). -1 on error/missing.
 qa_spool_field() {
     local field="$1" body
-    body="$(qa_timeout 5 curl -s "$CP_BASE/spool" 2>/dev/null)"
+    body="$(qa_timeout 5 "$JM_CURL" -s "$CP_BASE/spool" 2>/dev/null)"
     [ -z "$body" ] && { echo -1; return; }
     printf '%s' "$body" \
         | tr ',{}' '\n\n\n' \
@@ -877,7 +879,7 @@ qa_offline() {
         off|0|false) v=0 ;;
         *) qa_fail "qa_offline: bad mode '$mode' (want on|off)"; return 2 ;;
     esac
-    body="$(qa_timeout 5 curl -fsS -X POST -H 'X-JM-Control: 1' "$CP_BASE/offline?on=$v" 2>/dev/null)" || return 1
+    body="$(qa_timeout 5 "$JM_CURL" -fsS -X POST -H 'X-JM-Control: 1' "$CP_BASE/offline?on=$v" 2>/dev/null)" || return 1
     printf '%s\n' "$body"
     [ -n "$body" ]
 }

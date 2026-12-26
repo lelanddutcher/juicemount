@@ -204,7 +204,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 let failed = await Task.detached { NFSBridge.failedSaves(metricsAddr: metricsAddr) }.value
                 if let sp { self.presentQuitPendingAlert(sp, failed: failed, metricsAddr: metricsAddr) }
             case .unknown:
-                self.presentQuitUnknownAlert(metricsAddr: metricsAddr)
+                self.presentQuitUnknownAlert(metricsAddr: metricsAddr, refusal: sp?.refusal)
             }
         }
     }
@@ -234,10 +234,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    private func presentQuitUnknownAlert(metricsAddr: String) {
+    private func presentQuitUnknownAlert(metricsAddr: String, refusal: String? = nil) {
         let alert = NSAlert()
         alert.messageText = "Can't verify the upload queue"
-        alert.informativeText = "JuiceMount couldn't confirm whether copied files remain on this Mac. Retry the check, cancel quitting, or explicitly quit anyway."
+        alert.informativeText = "JuiceMount couldn't confirm whether copied files remain on this Mac. Retry the check, cancel quitting, or explicitly quit anyway." + (refusal.map { "\n\n" + $0 } ?? "")
         alert.alertStyle = .warning
         alert.addButton(withTitle: "Retry")
         alert.addButton(withTitle: "Quit anyway")

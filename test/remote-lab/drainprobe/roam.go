@@ -48,6 +48,7 @@ import (
 	"time"
 
 	"github.com/lelanddutcher/juicemount/health"
+	"github.com/lelanddutcher/juicemount/internal/controlport"
 )
 
 type roamLog struct {
@@ -347,7 +348,7 @@ func roamFUSE(ctx context.Context, lg *roamLog, c *opClock, fuse string) {
 }
 
 func roamSpool(ctx context.Context, lg *roamLog, base string) {
-	hc := &http.Client{Timeout: 2 * time.Second}
+	hc := controlport.Client(2 * time.Second)
 	get := func(path string) any {
 		r, err := hc.Get(base + path)
 		if err != nil {
@@ -369,6 +370,23 @@ func roamSpool(ctx context.Context, lg *roamLog, base string) {
 			return
 		}
 	}
+}
+
+// spool prints jm5's /spool answer, with the token of the user in HOME.
+func spool(args []string) error {
+	fs := flag.NewFlagSet("spool", flag.ExitOnError)
+	metrics := fs.String("metrics", "http://127.0.0.1:21050", "jm5 metrics base URL")
+	_ = fs.Parse(args)
+	r, err := controlport.Client(5 * time.Second).Get(*metrics + "/spool")
+	if err != nil {
+		return err
+	}
+	defer r.Body.Close()
+	if r.StatusCode == http.StatusForbidden {
+		return fmt.Errorf("/spool: %s", r.Status)
+	}
+	_, err = io.Copy(os.Stdout, r.Body)
+	return err
 }
 
 func sleepCtx(ctx context.Context, d time.Duration) bool {

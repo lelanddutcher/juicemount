@@ -67,7 +67,7 @@ func TestLocalControlProductionClients(t *testing.T) {
 		},
 		func() (string, bool) { return "127.0.0.1:11049", true },
 		func(t *testing.T) {
-			s := metrics.NewServer("127.0.0.1:0", metrics.NewRegistry())
+			s := metrics.NewControlServer("127.0.0.1:0", metrics.NewRegistry())
 			if err := s.Start(); err != nil {
 				t.Fatal(err)
 			}

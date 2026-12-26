@@ -1,9 +1,12 @@
+#if canImport(ControlPortClient) // a probe compiles ControlPort.swift beside this file
+import ControlPortClient
+#endif
 import Foundation
 
 // H-3: the busy-Quit panel's I/O with the serving service's /eject-now route
-// (bridge/eject_now.go). This file imports only Foundation and uses only
-// UnmountHelperDecision / EjectNowRequester from UnmountHelperService.swift,
-// so a probe compiles the two alone and drives the real runner and the real
+// (bridge/eject_now.go). This file uses only UnmountHelperDecision /
+// EjectNowRequester from UnmountHelperService.swift and ControlPort.swift,
+// so a probe compiles the three alone and drives the real runner and the real
 // HTTP client against a real bridge handler (Tests/EjectNowContractProbe.swift).
 
 /// One bounded request per call to the service's local control route
@@ -56,7 +59,7 @@ enum EjectNowHTTP {
         if method != "GET" { req.setValue("1", forHTTPHeaderField: "X-JM-Control") }
         let done = DispatchSemaphore(value: 0)
         let box = Reply()
-        URLSession.shared.dataTask(with: req) { data, response, _ in
+        URLSession.shared.controlTask(with: req) { data, response, _ in
             box.lock.lock()
             box.status = (response as? HTTPURLResponse)?.statusCode
             box.body = data

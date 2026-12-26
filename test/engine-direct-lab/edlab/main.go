@@ -129,6 +129,7 @@ func main() {
 		fmt.Fprintln(os.Stderr, "usage: edlab fixture | case -name NAME -arm fuse|direct -profile lan|abroad | summary FILE...")
 		os.Exit(2)
 	}
+	_ = os.Setenv("HOME", state) // jm5's home: its control token is there
 	switch os.Args[1] {
 	case "fixture":
 		if err := fixture(); err != nil {

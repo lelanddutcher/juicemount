@@ -19,7 +19,6 @@ import (
 	"log"
 	"math/rand/v2"
 	"net"
-	"net/http"
 	"os"
 	"path"
 	"path/filepath"
@@ -29,6 +28,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/lelanddutcher/juicemount/internal/controlport"
 	"github.com/redis/go-redis/v9"
 	nfsc "github.com/willscott/go-nfs-client/nfs"
 	"github.com/willscott/go-nfs-client/nfs/rpc"
@@ -721,7 +721,7 @@ func (l *lab) settle(rep *report) {
 	}
 	last, since := -1, time.Now()
 	for {
-		resp, err := http.Get(l.status)
+		resp, err := controlport.Client(10 * time.Second).Get(l.status)
 		if err == nil {
 			err = json.NewDecoder(resp.Body).Decode(&st)
 			resp.Body.Close()

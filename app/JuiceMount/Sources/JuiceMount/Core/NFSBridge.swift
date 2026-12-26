@@ -1,3 +1,4 @@
+import ControlPortClient
 import Foundation
 import JuiceMountCore
 
@@ -604,7 +605,7 @@ public enum NFSBridge {
         let sem = DispatchSemaphore(value: 0)
         var result: HealthProbe?
         let session = loopbackSession()
-        session.dataTask(with: req) { data, _, _ in
+        session.controlTask(with: req) { data, _, _ in
             defer { sem.signal() }
             guard let data else { return }
             // Log decode failures rather than swallowing them with `try?` —
@@ -640,7 +641,7 @@ public enum NFSBridge {
         let sem = DispatchSemaphore(value: 0)
         var result: OfflineState?
         let session = loopbackSession()
-        session.dataTask(with: req) { data, _, _ in
+        session.controlTask(with: req) { data, _, _ in
             defer { sem.signal() }
             guard let data else { return }
             result = try? JSONDecoder().decode(OfflineState.self, from: data)
@@ -676,7 +677,7 @@ public enum NFSBridge {
         let sem = DispatchSemaphore(value: 0)
         var result: SpoolStatus?
         let session = loopbackSession()
-        session.dataTask(with: req) { data, response, _ in
+        session.controlTask(with: req) { data, response, _ in
             defer { sem.signal() }
             guard let data else { return }
             // Log decode failures rather than swallowing them with `try?` (see
@@ -738,7 +739,7 @@ public enum NFSBridge {
         let sem = DispatchSemaphore(value: 0)
         var result: SpoolRecoverResult?
         let session = loopbackSession()
-        session.dataTask(with: req) { data, _, _ in
+        session.controlTask(with: req) { data, _, _ in
             defer { sem.signal() }
             guard let data else { return }
             do {
@@ -802,7 +803,7 @@ public enum NFSBridge {
         let session = URLSession(configuration: cfg)
         let sem = DispatchSemaphore(value: 0)
         var result: T?
-        session.dataTask(with: req) { data, _, _ in
+        session.controlTask(with: req) { data, _, _ in
             defer { sem.signal() }
             guard let data else { return }
             do {
@@ -862,7 +863,7 @@ public enum NFSBridge {
         let sem = DispatchSemaphore(value: 0)
         var result: Activity?
         let session = loopbackSession()
-        session.dataTask(with: req) { data, _, _ in
+        session.controlTask(with: req) { data, _, _ in
             defer { sem.signal() }
             guard let data else { return }
             result = try? JSONDecoder().decode(Activity.self, from: data)
@@ -941,7 +942,7 @@ public enum NFSBridge {
         let sem = DispatchSemaphore(value: 0)
         var result: WarmupStatus?
         let session = loopbackSession()
-        session.dataTask(with: req) { data, _, _ in
+        session.controlTask(with: req) { data, _, _ in
             defer { sem.signal() }
             guard let data else { return }
             do {
@@ -991,13 +992,15 @@ public enum NFSBridge {
     public struct DiagnoseReport: Codable, Equatable {
         public var overall: String = ""
         public var checks: [DiagnoseCheck] = []
+        public var error: String? // the checks did not run
 
         public init(from decoder: Decoder) throws {
             let c = try decoder.container(keyedBy: CodingKeys.self)
             self.overall = try c.decodeIfPresent(String.self, forKey: .overall) ?? ""
             self.checks = try c.decodeIfPresent([DiagnoseCheck].self, forKey: .checks) ?? []
+            self.error = try c.decodeIfPresent(String.self, forKey: .error)
         }
-        enum CodingKeys: String, CodingKey { case overall, checks }
+        enum CodingKeys: String, CodingKey { case overall, checks, error }
     }
 
     /// Run the on-demand "Why is it slow?" self-diagnosis. Blocking — call
@@ -1018,7 +1021,7 @@ public enum NFSBridge {
         let session = URLSession(configuration: cfg)
         let sem = DispatchSemaphore(value: 0)
         var result: DiagnoseReport?
-        session.dataTask(with: req) { data, _, _ in
+        session.controlTask(with: req) { data, _, _ in
             defer { sem.signal() }
             guard let data else { return }
             do {
@@ -1082,7 +1085,7 @@ public enum NFSBridge {
         let session = URLSession(configuration: cfg)
         let sem = DispatchSemaphore(value: 0)
         var result: MountNowResult?
-        session.dataTask(with: req) { data, _, _ in
+        session.controlTask(with: req) { data, _, _ in
             defer { sem.signal() }
             guard let data else { return }
             do {
@@ -1179,7 +1182,7 @@ public enum NFSBridge {
         let sem = DispatchSemaphore(value: 0)
         var result: SelfTestResult?
         let session = loopbackSession()
-        session.dataTask(with: req) { data, _, _ in
+        session.controlTask(with: req) { data, _, _ in
             defer { sem.signal() }
             guard let data else { return }
             result = try? JSONDecoder().decode(SelfTestResult.self, from: data)

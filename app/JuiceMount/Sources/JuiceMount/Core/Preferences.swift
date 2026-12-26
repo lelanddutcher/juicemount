@@ -542,7 +542,7 @@ public final class Preferences {
             mountPoint:        d.string(forKey: Key.mountPoint.rawValue) ?? (AppIsolation.active?.child("volume") ?? "/Volumes/zpool"),
             redisURL:          storedRedisURL ?? (AppIsolation.active == nil ? "redis://127.0.0.1:6379/1" : ""),
             nfsListenAddr:     d.string(forKey: Key.nfsListenAddr.rawValue) ?? (AppIsolation.active == nil ? "127.0.0.1:11049" : "127.0.0.1:0"),
-            metricsAddr:       d.string(forKey: Key.metricsAddr.rawValue) ?? (AppIsolation.active == nil ? "127.0.0.1:11050" : "127.0.0.1:0"),
+            metricsAddr:       d.string(forKey: Key.metricsAddr.rawValue).map(controlAddress) ?? (AppIsolation.active == nil ? "127.0.0.1:11050" : "127.0.0.1:0"),
             dbPath:            d.string(forKey: Key.dbPath.rawValue) ?? defaultDBPath(),
             ssdCacheGB:        d.object(forKey: Key.ssdCacheGB.rawValue) as? Int ?? 100,
             memoryBufferMB:    d.object(forKey: Key.memoryBufferMB.rawValue) as? Int ?? 2048,
@@ -822,6 +822,15 @@ struct ObjectKeyStatusOutput: Decodable {
 }
 
 extension Preferences {
+    /// The app gives the service's token to 127.0.0.1 only. An address that was
+    /// saved with another name of this Mac moves there and keeps its port.
+    static func controlAddress(_ saved: String) -> String {
+        guard let colon = saved.lastIndex(of: ":") else { return saved }
+        let host = saved[..<colon]
+        guard host == "[::1]" || host == "localhost" || host.hasPrefix("127.") else { return saved }
+        return "127.0.0.1" + saved[colon...]
+    }
+
     /// The Manager's default published port (server/docker-compose.yml).
     static let defaultManagerPort = 30190
 

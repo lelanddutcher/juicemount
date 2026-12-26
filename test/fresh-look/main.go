@@ -29,6 +29,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/lelanddutcher/juicemount/internal/controlport"
 	nfsc "github.com/willscott/go-nfs-client/nfs"
 	"github.com/willscott/go-nfs-client/nfs/rpc"
 	"github.com/willscott/go-nfs-client/nfs/xdr"
@@ -647,8 +648,26 @@ func (l *lab) trial(f *file) error {
 	return save()
 }
 
-func get(url string) (string, error) {
-	resp, err := http.Get(url)
+// tokenOf finds the token of the Mac whose control port is asked. Each of the
+// two has a home folder of its own, so the ordinary client would find neither.
+func tokenOf(u *url.URL) string {
+	home := map[string]string{"21050": "/var/jm/a", "22050": "/var/jm/b"}[u.Port()]
+	if home == "" {
+		return ""
+	}
+	t, _ := controlport.ReadToken(filepath.Join(home, ".config/JuiceMount/service/control-"+u.Port()+".token"))
+	return t
+}
+
+func get(at string) (string, error) {
+	req, err := http.NewRequest(http.MethodGet, at, nil)
+	if err != nil {
+		return "", err
+	}
+	if t := tokenOf(req.URL); t != "" {
+		req.Header.Set(controlport.Header, t)
+	}
+	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
 		return "", err
 	}

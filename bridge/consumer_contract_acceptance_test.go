@@ -63,7 +63,7 @@ func TestConsumerContractProductionClient(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	s := metrics.NewServer("127.0.0.1:0", metrics.NewRegistry())
+	s := metrics.NewControlServer("127.0.0.1:0", metrics.NewRegistry())
 	s.ExtraRoutes = map[string]http.HandlerFunc{
 		"/whoami": handleWhoamiHTTP, "/lookup": handleLookupHTTP,
 		"/residency": handleResidencyHTTP, "/derivatives": handleDerivativesHTTP,

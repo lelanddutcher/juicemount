@@ -425,7 +425,11 @@ for kind, what in left:
     note(kind, **what)
 settled = time.time() - T0 - took
 try:
-    spool = json.load(urllib.request.urlopen("http://127.0.0.1:21050/spool", timeout=5))
+    ask = urllib.request.Request("http://127.0.0.1:21050/spool")
+    token = "/var/jm/a/.config/JuiceMount/service/control-21050.token"
+    if os.path.exists(token):  # a build from before the token has none
+        ask.add_header(*open(token).read().strip().split(": "))
+    spool = json.load(urllib.request.urlopen(ask, timeout=5))
 except Exception as e:
     spool = str(e)
 json.dump({"began": T0, "counts": dict(count), "events": events, "spool": spool}, open("/var/jm/report.json", "w"), indent=1)

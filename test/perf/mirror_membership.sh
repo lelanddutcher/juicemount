@@ -13,9 +13,10 @@
 # Usage: mirror_membership.sh <dir> [dir2 ...]
 set -u
 CP="${CP:-http://127.0.0.1:11050}"
+JM_CURL="$(cd "$(dirname "$0")/../.." && pwd)/scripts/control-curl"
 
 enc(){ python3 -c 'import urllib.parse,sys;print(urllib.parse.quote(sys.argv[1]))' "$1"; }
-lookup(){ perl -e 'alarm 8; exec @ARGV' curl -s "$CP/lookup?path=$(enc "$1")" 2>/dev/null; }
+lookup(){ perl -e 'alarm 8; exec @ARGV' "$JM_CURL" -s "$CP/lookup?path=$(enc "$1")" 2>/dev/null; }
 
 verdict(){ # json -> RESIDENT/absent
   echo "$1" | python3 -c 'import sys,json

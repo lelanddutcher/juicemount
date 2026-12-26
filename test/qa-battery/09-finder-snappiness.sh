@@ -30,7 +30,7 @@ snap_evidence() {
 
 snap_get() {
     # Original synchronous control request is joined before returning.
-    qa_timeout 5 curl -fsS "$CP_BASE/$1" > "$2"
+    qa_timeout 5 "$JM_CURL" -fsS "$CP_BASE/$1" > "$2"
 }
 
 snap_row() {

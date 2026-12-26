@@ -27,7 +27,7 @@ AL=/tmp/jm_l4_al_$$.log
 bcmd(){ local s="$1"; shift; perl -e 'alarm shift; exec @ARGV' "$s" "$@"; }
 
 echo "=== L4 column-view OPEN [$LABEL] : $TARGET ==="
-echo "guard: $(bcmd 6 curl -s http://127.0.0.1:11050/activity 2>/dev/null | python3 -c 'import sys,json;print(json.load(sys.stdin).get("summary"))' 2>/dev/null)"
+echo "guard: $(bcmd 6 "$(dirname "$0")/../../scripts/control-curl" -s http://127.0.0.1:11050/activity 2>/dev/null | python3 -c 'import sys,json;print(json.load(sys.stdin).get("summary"))' 2>/dev/null)"
 
 # close any window already on target + cool
 osascript -e "tell application \"Finder\"

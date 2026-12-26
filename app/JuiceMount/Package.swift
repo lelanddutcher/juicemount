@@ -24,6 +24,7 @@ let package = Package(
         .executableTarget(
             name: "JuiceMount",
             dependencies: [
+                "ControlPortClient",
                 "JuiceMountCore",
                 .product(name: "Sparkle", package: "Sparkle")
             ],
@@ -31,6 +32,7 @@ let package = Package(
         ),
         .executableTarget(
             name: "JuiceMountThumbnails",
+            dependencies: ["ControlPortClient"],
             path: "Sources/JuiceMountThumbnails",
             linkerSettings: [
                 // Explicit so the appex never depends on Swift autolink
@@ -41,6 +43,10 @@ let package = Package(
                 .linkedFramework("AppKit"),
                 .linkedFramework("ImageIO")
             ]
+        ),
+        .target(
+            name: "ControlPortClient",
+            path: "Sources/ControlPortClient"
         ),
         .target(
             name: "JuiceMountCore",
