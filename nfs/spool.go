@@ -789,7 +789,7 @@ func (s *SpoolStore) OpenWrite(nfsPath string) (*SpoolEntry, error) {
 		}
 		if ec := s.effectiveCapacity(); ec > 0 && s.used.Load() >= ec {
 			shard.Unlock()
-			if err := s.waitForHeadroom(); err != nil {
+			if err := s.waitForHeadroom(nfsPath); err != nil {
 				return nil, err
 			}
 			continue
@@ -971,7 +971,7 @@ func (s *SpoolStore) OpenWriteSeeded(nfsPath string, seed []byte) (*SpoolEntry, 
 		if !reserved {
 			if !s.tryReserveCapacity(int64(len(seed))) {
 				shard.Unlock()
-				if err := s.waitForRoom(time.Now(), func() bool { return s.tryReserveCapacity(int64(len(seed))) }, nil); err != nil {
+				if err := s.waitForRoom(roomCall{name: nfsPath}, time.Now(), func() bool { return s.tryReserveCapacity(int64(len(seed))) }, nil); err != nil {
 					return nil, err
 				}
 				reserved = true
@@ -3570,11 +3570,12 @@ func (e *SpoolEntry) takeRoomLocked(off, end int64, place callerPlace) (reserved
 	var began time.Time // of the first wait: all of them together have one limit
 	var turn roomPlace
 	defer e.store.line.leave(&turn)
+	call := roomCall{id: e.id, off: off}
 	for {
 		if e.tooManyPartsLocked(off, end) {
 			// Not a matter of room: the mover closes the gaps of its record first.
 			e.store.wakeFronts()
-			if err := e.waitLocked(&began, place, func() bool {
+			if err := e.waitLocked(call, &began, place, func() bool {
 				e.mu.RLock()
 				defer e.mu.RUnlock()
 				return !e.tooManyPartsLocked(off, end)
@@ -3594,6 +3595,7 @@ func (e *SpoolEntry) takeRoomLocked(off, end int64, place callerPlace) (reserved
 			if need > 0 && drop {
 				e.store.line.dropped()
 			}
+			e.store.clock.came(call)
 			return max(need, 0), nil
 		}
 		if gap := off - e.writtenEnd; gap > largeSaveBytes && e.replacement == nil {
@@ -3615,7 +3617,7 @@ func (e *SpoolEntry) takeRoomLocked(off, end int64, place callerPlace) (reserved
 		if inLine {
 			e.store.line.join(&turn, need)
 		}
-		if err := e.waitLocked(&began, place, func() bool {
+		if err := e.waitLocked(call, &began, place, func() bool {
 			e.mu.RLock()
 			leave := e.leavesRoom(size)
 			e.mu.RUnlock()
@@ -3633,7 +3635,7 @@ func (e *SpoolEntry) takeRoomLocked(off, end int64, place callerPlace) (reserved
 // waitLocked waits for room, without e.mu. The wait can take minutes in all, and the app
 // can stop in it. So the local copy says now that more was coming, also after a COMMIT
 // meanwhile.
-func (e *SpoolEntry) waitLocked(began *time.Time, place callerPlace, try func() bool) error {
+func (e *SpoolEntry) waitLocked(call roomCall, began *time.Time, place callerPlace, try func() bool) error {
 	if err := e.beforeChangeLocked(); err != nil {
 		return err
 	}
@@ -3647,10 +3649,11 @@ func (e *SpoolEntry) waitLocked(began *time.Time, place callerPlace, try func() 
 	}
 	// touch refreshes lastWrite, or the sweeper takes the handle for a leaked one and ends
 	// the save in its middle (escalateIfStuck).
-	err := e.store.waitForRoom(*began, try, func() { e.lastWrite.Store(time.Now()) })
+	err := e.store.waitForRoom(call, *began, try, func() { e.lastWrite.Store(time.Now()) })
 	if place.back != nil {
 		if gone := place.back(); err == nil && gone != nil {
 			err = fmt.Errorf("%w (%w)", errRoomLater, gone)
+			e.store.clock.toldLater(call)
 		}
 	}
 	e.mu.Lock()

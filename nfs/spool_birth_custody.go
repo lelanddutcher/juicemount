@@ -109,7 +109,7 @@ func (s *SpoolStore) PreparePrivateBirth(path string, seed []byte) (c *PrivateBi
 	}
 	size := int64(len(seed))
 	if size > 0 {
-		if err := s.waitForRoom(time.Now(), func() bool { return s.tryReserveCapacity(size) }, nil); err != nil {
+		if err := s.waitForRoom(roomCall{name: path}, time.Now(), func() bool { return s.tryReserveCapacity(size) }, nil); err != nil {
 			return nil, err
 		}
 	}

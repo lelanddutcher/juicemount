@@ -1135,7 +1135,7 @@ func TestSlowLinkIsNoDeadLink(t *testing.T) {
 			if fails {
 				want = ErrSpoolFull
 			}
-			if err := a.spool.waitForRoom(time.Now(), func() bool { return false }, nil); !errors.Is(err, want) || errors.Is(err, ErrSpoolFull) != fails {
+			if err := a.spool.waitForRoom(roomCall{name: "x"}, time.Now(), func() bool { return false }, nil); !errors.Is(err, want) || errors.Is(err, ErrSpoolFull) != fails {
 				t.Errorf("the wait ended with %v after %d looks", err, looks.Load())
 			}
 		})
