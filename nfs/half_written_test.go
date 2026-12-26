@@ -107,7 +107,12 @@ func TestHalfWrittenFileNeverOpens(t *testing.T) {
 			for _, start := range []string{"first start", "second start"} {
 				var d *Drainer
 				jfs, spool, d = relaunch(t, jfs, spool, root)
-				requireRefused(t, jfs, halfFile, start+", before the server was asked")
+				if body, err := readsAs(jfs, halfFile); !errors.Is(err, syscall.EAGAIN) || len(body) != 0 {
+					t.Fatalf("%s, before the server was asked: a program reads %q, %v", start, body, err)
+				}
+				if _, err := jfs.OpenFile(halfFile, os.O_RDWR, 0); !errors.Is(err, errFUSETimeout) {
+					t.Fatalf("%s, before the server was asked: a write into the half file: %v", start, err)
+				}
 				requireDamaged(t, spool, true, start+", before the server was asked")
 				drainPasses(t, d, 2)
 				requireRefused(t, jfs, halfFile, start)

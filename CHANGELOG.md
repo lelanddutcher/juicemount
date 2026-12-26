@@ -4,6 +4,10 @@
 
 ### App
 
+- A program that opens or saves a file right after the start no longer gets "input/output
+  error" when an earlier save of that file is in the menu's list. The app first asks the
+  server which version the name shows. That takes a moment, or some seconds when the first
+  question fails, and programs wait for it now.
 - A program that empties a file and writes it again (`cat > x`, `cp` over a file,
   many editors and exporters) no longer waits for the server. Such a save changed
   the server's file directly: on a slow link it took minutes or failed, and it
