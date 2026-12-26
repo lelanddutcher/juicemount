@@ -560,7 +560,7 @@ func TestProgramThatWritesOnAfterItsSaveEnded(t *testing.T) {
 	if o.refuses(8, false, same) != nil || o.refuses(7, false, same) == nil {
 		t.Error("the wrong file is refused")
 	}
-	o.files[7] = endedOverFile{time.Now().Add(-time.Second), ErrSpoolFull}
+	o.files[7] = endedOverFile{until: time.Now().Add(-time.Second), err: ErrSpoolFull}
 	if o.refuses(7, false, same) != nil || o.some.Load() {
 		t.Error("it never ends")
 	}
@@ -682,8 +682,8 @@ func TestQuitInTheMiddleOfASaveInPlace(t *testing.T) {
 		reason               string
 		untold               bool // the service stops without a word about its volume
 	}{
-		"bytes":             {false, false, false, savedNotFinished, false},
-		"a COMMIT":          {false, true, false, savedMaybeHalf, false},
+		"bytes":             {false, false, false, cutNotFinished, false},
+		"a COMMIT":          {false, true, false, cutMaybeHalf, false},
 		"a COMMIT and date": {false, true, true, "", false},
 		"bytes, untold":     {false, false, false, savedNotFinished, true},
 		"a COMMIT, untold":  {false, true, false, savedMaybeHalf, true},
@@ -742,12 +742,12 @@ func TestForcedEjectWhileTheAppLivesOn(t *testing.T) {
 		more   func(a *offlineApp, fh []byte)
 		reason string
 	}{
-		"bytes": {func(*offlineApp, []byte) {}, savedNotFinished},
+		"bytes": {func(*offlineApp, []byte) {}, cutNotFinished},
 		"a COMMIT": {func(a *offlineApp, fh []byte) {
 			if st := a.c.commit(fh); st != stOK {
 				a.t.Fatal(st)
 			}
-		}, savedMaybeHalf},
+		}, cutMaybeHalf},
 		"no room": {func(a *offlineApp, fh []byte) {
 			a.full(func() { a.write(fh, 1<<20, part, stNoSpace) })
 		}, savedNoRoom},

@@ -25,6 +25,11 @@
   copies, and for logs, lock files and database journals (`.log`, `.lock`, `.pid`,
   `-journal`, `-wal` and the like). If this Mac's disk gets full during the save,
   the program gets "no space left" and the server keeps the old file.
+- A volume that goes away by force in the middle of a save (Force Eject, `umount -f`,
+  or macOS gives it up) leaves the whole old file on the server. The part that came is
+  in the menu's list. Before, that part replaced the file some seconds later. This
+  needs room on this Mac for a copy of the file, and a program that writes the file
+  again from its beginning.
 - A program that keeps a file open can go on with it after the upload, also when
   another program on this Mac saved over that file, as in `: > output.txt` under a
   running job. The file got a new number after the upload, and Linux clients

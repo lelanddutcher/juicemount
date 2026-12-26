@@ -102,6 +102,8 @@ func (d deadNFSMount) Replace(ctx context.Context, id string) error {
 	if !dead || now != id {
 		return errors.New("the mount has changed; nothing was unmounted")
 	}
+	// Every program on it has an error by now, whichever way it is taken away.
+	tellVolumeLeft(false)
 	err = errors.New("this mount has no eject helper")
 	if rc, ok := c.(helperRetiringNFS); ok {
 		err = retireOwnedNFS(ctx, c, rc, client.LivenessWedged)

@@ -165,6 +165,25 @@ func (m *HealthMonitor) NoteNFSGoodbye() {
 	m.presence.goodbye = time.Now()
 }
 
+// NFSSaidGoodbye reports that the NFS client sent the UMNT request for the mount that is
+// there, or was last. Only an ordinary unmount does, and macOS refuses that one while a
+// file is open.
+func (m *HealthMonitor) NFSSaidGoodbye() bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return !m.presence.goodbye.IsZero()
+}
+
+// ForgetNFSGoodbye: a goodbye that was heard by the time `heard` was not of our mount. A
+// second mount of the same export (made by hand) sends one too when it is unmounted.
+func (m *HealthMonitor) ForgetNFSGoodbye(heard time.Time) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if !m.presence.goodbye.After(heard) {
+		m.presence.goodbye = time.Time{}
+	}
+}
+
 // NoteNFSEjectAsked: somebody ejects the volume, and macOS is about to unmount it.
 func (m *HealthMonitor) NoteNFSEjectAsked() {
 	m.mu.Lock()

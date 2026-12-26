@@ -57,6 +57,12 @@ const savedNotFinished = "This save was not finished when the app stopped: the p
 // savedMaybeHalf: no byte is known to be missing, and nothing says that all came.
 const savedMaybeHalf = "The app stopped while this save was under way, and nothing shows that the program had written all of the file. Open the file and check it, or save it again."
 
+// The same two for a volume that went away by force while the app went on.
+const (
+	cutNotFinished = "This save was not finished when the volume went away: the program had sent bytes that it had not yet asked to keep, and it can no longer send them again."
+	cutMaybeHalf   = "The volume went away while this save was under way, and nothing shows that the program had written all of the file. Open the file and check it, or save it again."
+)
+
 // savedNoRoom: the program got "no space left", and never sent the bytes again.
 const savedNoRoom = "This Mac had no room for all of this save, so a part of the file is missing. Nothing of it was uploaded."
 
@@ -69,113 +75,6 @@ func endedBefore(rec *spoolRecord, name string, noted bool, note endedNote, inPl
 	return rec.Flags&recordClosed != 0 || noted && note.seq == rec.Seq ||
 		!inPlace && (rec.Flags&recordAsked != 0 ||
 			path.Base(rec.Path) != path.Base(name)) // a rename, which the database had on disk
-}
-
-// VolumeLeft tells that the volume went away. clean: an unmount without force did it, so
-// no program had a file open. Otherwise a save into a whole file of the server can be cut
-// in its middle, and nobody can send the rest. It is set aside at once, unless it has a
-// sign of its end: the app can live on, and after the idle time the part would be uploaded.
-func (h *JuiceMountHandler) VolumeLeft(clean bool) {
-	s := h.spool.Load()
-	if s == nil {
-		return
-	}
-	s.leftCleanly.Store(clean)
-	if clean {
-		return
-	}
-	for _, e := range s.index.Snapshot() {
-		s.setAsideCut(e)
-	}
-}
-
-// setAsideCut sets save e aside while the service runs, if it can be a part of a file.
-func (s *SpoolStore) setAsideCut(e *SpoolEntry) {
-	name := e.NFSPath()
-	shard := s.pathShard(name)
-	shard.Lock()
-	defer shard.Unlock()
-	if now, ok := s.index.Lookup(name); !ok || now != e || s.hasPendingBoundContinuation(e.id) {
-		return
-	}
-	e.mu.Lock()
-	if e.closed || e.file == nil || e.endedForQuit() {
-		e.mu.Unlock()
-		return
-	}
-	reason := savedMaybeHalf
-	switch {
-	case e.lost.some.Load():
-		reason = savedNoRoom
-	case e.parked > 0 || e.rec.open || len(e.rec.fresh) != 0:
-		reason = savedNotFinished
-	}
-	size := e.writtenEnd
-	err := e.file.Sync()
-	e.mu.Unlock()
-	if err == nil {
-		err = s.meta.SetAside(e.id, reason)
-	}
-	if err != nil {
-		jmlog.Error("a save that a forced eject cut is not set aside yet; the next start does it", "path", name, "error", err.Error())
-		return
-	}
-	s.blockHeld(name, e.id)
-	e.retired.Store(true)
-	s.index.DeleteIfMatches(name, e)
-	e.cancelClose()
-	s.releaseCapacity(size)
-	s.namesToShow.add(name, e.id)
-	s.signalReady()
-	jmlog.Warn("the volume was ejected by force in the middle of a save; it is set aside", "path", name, "bytes", size)
-}
-
-// endedForQuit reports that a save that is still open while the app quits may be uploaded
-// as it is. The volume is gone by then, so a new file is what its program left. That is
-// not enough for a save into a whole file of the server: an eject can be forced, and half
-// a file would replace that one. Unless the volume left cleanly, it needs a sign of its
-// end, as after a crash (endedBefore). The caller holds e.mu.
-func (e *SpoolEntry) endedForQuit() bool {
-	base, _, err := e.store.meta.DrainBase(e.id)
-	if err != nil {
-		return false
-	}
-	if !e.over && !intoServerFile(base) || e.rec.adopt {
-		return true // adopt: it was closed, and no byte came since
-	}
-	if e.lost.some.Load() || e.parked > 0 {
-		return false
-	}
-	if e.store.leftCleanly.Load() {
-		return true
-	}
-	if e.rec.open || len(e.rec.fresh) != 0 {
-		return false
-	}
-	rec, _, _, err := readSpoolRecord(e.file)
-	if err != nil {
-		return false
-	}
-	note, noted := e.endedLog().noteOf(e.spoolFile)
-	return endedBefore(rec, e.nfsPath, noted, note, true)
-}
-
-// intoServerFile: the save writes into a file that the server has, or it emptied that
-// file and writes it again (Keep), also when the file got another name since (moved). An
-// empty file is no whole one: often it is the CREATE of this very save, which was
-// uploaded while the client waited to send its request again. A save in place beside a
-// version that nobody read can take the place of the whole copy that this Mac made
-// before (besideName).
-func intoServerFile(base metadata.SpoolBase) bool {
-	switch base.Kind {
-	case metadata.SpoolBasePresent, metadata.SpoolBaseWeak, metadata.SpoolBaseMoved:
-		return base.Len > 0
-	case metadata.SpoolBaseReplace:
-		return base.Len > 0 && base.Keep
-	case metadata.SpoolBaseAtomicConflict:
-		return base.Keep
-	}
-	return false
 }
 
 // createWasCut reports that the CREATE of row r had not come to its end: the
@@ -340,6 +239,7 @@ func (s *SpoolStore) reopenSave(r *metadata.SpoolRow) (_ *SpoolEntry, reason str
 	}
 	e.writing.Store(true)
 	e.committed = e.rec.has && !e.rec.openEnded && !e.rec.gapWait
+	e.programDone = !kept // its mount is gone, and it had a sign of its end
 	e.rec.reopened, e.rec.reopenedAt = kept, time.Now()
 	e.lastWrite.Store(time.Now())
 	e.noteDate(date)
