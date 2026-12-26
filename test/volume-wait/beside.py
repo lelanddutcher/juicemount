@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
-"""beside.py FOLDER MB: how long does `ls` wait while a program writes a large file there?
+"""beside.py FOLDER MB [MOST]: how long does `ls` wait while a program writes a large file there?
+
+With MOST it fails when an `ls` took longer than so many seconds.
 
 The server is volume-wait, whose -date says what the Mac hears about the file's date. Prints
 the times, the dates that the program and others see at the end, and how much of the file
@@ -50,10 +52,11 @@ for what, all_ in took.items():
     s = sorted(x for x, _ in all_)
     worst = max(all_)
     print(f"  {what:6} {len(s):4} times, middle {s[len(s) // 2]:6.2f} s, longest {worst[0]:6.2f} s (at {worst[1]:.0f} s), over 1 s: {sum(x > 1 for x in s)}")
-print("  READ AGAIN", flush=True)
+slow = len(sys.argv) > 3 and max(took["ls -l"])[0] > float(sys.argv[3])
 wrong = 0
 with open(path, "rb", buffering=0) as f:
     for _ in range(size):
         wrong += f.read(1 << 20) != block
 print(f"  read again: {wrong} of {size} MB wrong", flush=True)
 os.remove(path)
+sys.exit(1 if slow or wrong else 0)

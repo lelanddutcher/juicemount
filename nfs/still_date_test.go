@@ -221,10 +221,16 @@ func TestWhenTheDateOfASaveMoves(t *testing.T) {
 	ago(3 * dateEvery)
 	must(write(mb, false))
 	stays("the time is over, but it is not the newest request")
-	must(e.Sync())
-	stays("a COMMIT in between")
 	must(write(mb, true))
 	moved("the newest request")
+	ago(3 * dateEvery)
+	must(write(mb, false))
+	must(e.Sync())
+	moved("the save ends, and its last WRITEs could not bring the date")
+	must(e.Sync())
+	stays("a second COMMIT")
+	must(write(mb, true))
+	moved("a WRITE after it")
 
 	s.used.Add(64 * mb)
 	if err := write(mb, true); !errors.Is(err, errRoomLater) {

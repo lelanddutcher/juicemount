@@ -84,19 +84,15 @@ func (e *SpoolEntry) tellDateLocked(size int64, newest func() bool) {
 
 // endDateLocked: a COMMIT can be the end of the save, and the program remembers the date
 // that it sees then. So the save keeps the one that clients heard last, if that is as good
-// as the real one. The caller holds e.mu.
+// as the real one, and else shows the real one now, not some seconds later. While WRITEs
+// wait for room, a COMMIT is in the middle. The caller holds e.mu.
 func (e *SpoolEntry) endDateLocked() {
 	if e.moreWaitsLocked() {
 		return
 	}
-	told := e.still.Load()
-	switch {
-	case told == nil:
-	case !e.dateOwed:
+	if told := e.still.Load(); told != nil && !e.dateOwed {
 		e.noteDate(*told)
 		e.keepDateLocked()
-	case e.writtenEnd > largeSaveBytes:
-		return // more is coming, or stillFor ends it
 	}
 	e.dateNow, e.dateOwed = true, false
 	e.still.Store(nil)
