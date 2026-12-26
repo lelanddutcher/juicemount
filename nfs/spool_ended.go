@@ -16,8 +16,9 @@ package nfs
 //	a new name       the program moved it into place after the last COMMIT
 //	what was sent    the last block was sent half full, or the save is smaller
 //	                 than what a client commits without being asked
-//	                 (recordAsked, and only for a save that went on after no
-//	                 such COMMIT and does not write into a file of the server)
+//	                 (recordAsked, and only for a save of at most 16 MiB that
+//	                 went on after no such COMMIT and does not write into a
+//	                 file of the server)
 //	a note here      the program set its date after the last COMMIT
 //
 // Otherwise it is set aside, with its bytes, and the person is told. A client that

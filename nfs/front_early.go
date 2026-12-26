@@ -32,17 +32,26 @@ import (
 // for every front, and the rules of spool_resume.go decide whether the save had ended.
 
 // endSignLocked reports that something besides silence says that the program is done with
-// the save, and no byte came since: what counts after a crash too (endedBefore), and an
-// ordinary unmount, which macOS refuses while a file is open. The caller holds e.mu.
+// the save, and no byte came since:
+//
+//	a date         a program sets it after its last byte (Finder, cp -p, rsync)
+//	a new name     a program moves its new file into place at the end
+//	an unmount     macOS refuses an ordinary one while a file is open
+//	its own close  the whole time of nameQuiet passed before (offline, or before a stop)
+//
+// Not the last block that came half full at a COMMIT, which counts for a small save
+// (askedLocked). macOS sends it at a close, and just so at a flush in the middle of a file:
+// that is the program which pauses next (a flush after 750,000,000 bytes ends in the
+// middle of a block). The caller holds e.mu.
 func (e *SpoolEntry) endSignLocked() bool {
 	if e.rec.open || len(e.rec.fresh) != 0 || e.parked > 0 {
 		return false // bytes came after the last COMMIT, or wait for room
 	}
-	if e.rec.ends || e.rec.renamed || e.leftCleanlyLocked() {
-		return true // its last block came half full; a new name; the volume is gone
+	if e.rec.ownEnd || e.rec.renamed || e.leftCleanlyLocked() {
+		return true
 	}
 	note, noted := e.endedLog().noteOf(e.spoolFile)
-	return noted && e.rec.has && note.seq == e.rec.seq // a date after the last byte
+	return noted && note.date != 0 && e.rec.has && note.seq == e.rec.seq
 }
 
 // leftCleanlyLocked: the volume was unmounted without force after the last byte of the
@@ -59,10 +68,10 @@ func (e *SpoolEntry) leftCleanlyLocked() bool {
 // silence. That is each save that has a hidden file, and each large one that can get one,
 // unless it has a sign of its end. The caller holds e.mu.
 func (e *SpoolEntry) waitsForNameLocked() bool {
-	if e.endSignLocked() {
-		return false
+	if e.front == nil && (e.writtenEnd <= largeSaveBytes || e.staysHere != "" || e.canHaveFrontLocked() != "") {
+		return false // first, so that a small save pays nothing for this rule
 	}
-	return e.front != nil || e.writtenEnd > largeSaveBytes && e.staysHere == "" && e.canHaveFrontLocked() == ""
+	return !e.endSignLocked()
 }
 
 // nameQuiet is how long such a save must be silent. idle is the sweeper's time (30 s):
@@ -90,6 +99,32 @@ func (e *SpoolEntry) keptLocked() []spoolExtent {
 		return nil
 	}
 	return cutExtents(e.front.moved, e.front.away)
+}
+
+// forgetKeptLocked: a WRITE of [off,end) would split a moved range, and the record of the
+// local copy can hold no more ranges (frontMaxParts). When the local copy has kept the bytes
+// of that range, its smaller side is forgotten: it goes up again later. So a program that
+// changes many small places of a file that went up ahead never waits for the mover. A range
+// that is only in the front cannot be forgotten (tooManyPartsLocked). The caller holds e.mu.
+func (e *SpoolEntry) forgetKeptLocked(off, end int64) {
+	f := e.front
+	if f == nil || len(f.moved) < frontMaxParts {
+		return
+	}
+	for _, x := range f.moved {
+		if x.start < off && end < x.end {
+			if sharedBytes(f.away, x.start, x.end) != 0 {
+				return
+			}
+			from, to := x.start, off
+			if x.end-end < off-x.start {
+				from, to = end, x.end
+			}
+			f.moved = cutExtent(f.moved, from, to)
+			f.again += to - from // it writes what went up: no more of it while it does (savesToMove)
+			return
+		}
+	}
 }
 
 // awayLocked is what a read must take from the front. The caller holds e.mu.

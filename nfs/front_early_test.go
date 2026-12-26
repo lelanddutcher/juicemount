@@ -151,10 +151,20 @@ func (a *offlineApp) wholeHere(e *SpoolEntry) {
 	}
 }
 
+// flushes are the two places at which a program can flush its file before it pauses. In the
+// middle of a block macOS sends that block half full, as it does at a close.
+var flushes = map[string]int{"at the end of a block": testHalf, "in the middle of a block": testHalf - 1000}
+
 // A program writes half of a large new file, flushes it, pauses for 40 s and writes the
 // rest. No teammate sees the half. The bytes go up in the pause, and none goes up twice.
 // This Mac shows the file all the time and reads it from its own disk.
 func TestPauseInALargeSaveShowsNoHalfFile(t *testing.T) {
+	for where, testHalf := range flushes {
+		t.Run(where, func(t *testing.T) { pauseInALargeSave(t, testHalf) })
+	}
+}
+
+func pauseInALargeSave(t *testing.T, testHalf int) {
 	eachPauseApp(t, func(t *testing.T, a *offlineApp) {
 		body := patternedPayload(testLarge, 1)
 		sent := a.sentBytes()
@@ -224,10 +234,6 @@ func TestLargeSaveWithASignOfItsEndDoesNotWait(t *testing.T) {
 			}
 			return body
 		},
-		"a last block that is not full": func(a *offlineApp) []byte {
-			a.committed(a.created("x.mov"), 0, body[:testLarge-100])
-			return body[:testLarge-100]
-		},
 		"an ordinary unmount": func(a *offlineApp) []byte {
 			a.committed(a.created("x.mov"), 0, body)
 			a.srv.Handler().VolumeLeft(true)
@@ -262,7 +268,10 @@ func TestLargeSaveThatPausedEndsWithASign(t *testing.T) {
 		e := a.save("x.mov")
 		silentFor(e, early)
 		a.allUp(e)
-		a.committed(fh, testHalf, body[testHalf:]) // the last block is not full
+		a.committed(fh, testHalf, body[testHalf:])
+		if _, err := a.c.v.SetAttr(fh, dateAttr(1e18+5)); err != nil { // the program is done
+			t.Fatal(err)
+		}
 		// The usual silence is twice as long after a pause, as it was after a wrong end
 		// (quietTime): 10 s.
 		silentFor(e, early)
@@ -426,6 +435,12 @@ func TestSaveThatWaitsForItsNameKeepsItsDate(t *testing.T) {
 // a power cut. No teammate ever sees the half. A program whose mount is still there goes on,
 // and what went up ahead is not sent again. Otherwise the save is in the list with all of it.
 func TestStopWhileASaveWaitsForItsName(t *testing.T) {
+	for where, testHalf := range flushes {
+		t.Run(where, func(t *testing.T) { stopWhileASaveWaits(t, testHalf) })
+	}
+}
+
+func stopWhileASaveWaits(t *testing.T, testHalf int) {
 	for what, direct := range map[string]bool{"fuse": false, "direct": true} {
 		for stopName, how := range everyStop {
 			t.Run(what+"/"+stopName, func(t *testing.T) {
@@ -446,7 +461,7 @@ func TestStopWhileASaveWaitsForItsName(t *testing.T) {
 					// with what is on the server and what is here.
 					untilTrue(t, "the save is in the list", func() bool { a.send(); return a.waiting() == 0 && a.spool.namesToShow.empty() })
 					saves, err := a.spool.FailedSaves()
-					if err != nil || len(saves) != 1 || saves[0].Path != "x.mov" || saves[0].Size != testHalf || saves[0].LastError != savedHalfUp {
+					if err != nil || len(saves) != 1 || saves[0].Path != "x.mov" || saves[0].Size != int64(testHalf) || saves[0].LastError != savedHalfUp {
 						t.Fatalf("the list: %+v, %v; %s", saves, err, a.rows())
 					}
 					res, err := a.spool.TakeOutKept(t.TempDir(), "Studio", keptAt)
@@ -467,7 +482,7 @@ func TestStopWhileASaveWaitsForItsName(t *testing.T) {
 				a.holds(a.c, "after the start", "/x.mov", body, false)
 				a.allSent(map[string][]byte{"x.mov": body})
 				stop()
-				if n := sent.Load(); n != testLarge-testHalf {
+				if n := sent.Load(); n != int64(testLarge-testHalf) {
 					t.Errorf("%d bytes went up after the start, want only the second part (%d)", n, testLarge-testHalf)
 				}
 			})
@@ -583,4 +598,47 @@ func TestSaveThatLostBytesDoesNotGoUpAhead(t *testing.T) {
 	e.lost.came(0, 1<<62)
 	silentFor(e, early)
 	a.allUp(e)
+}
+
+// A program changes many small places of a large file whose bytes went up in a pause: a
+// new database, a project file with an index. The note on the local copy holds 128 ranges.
+// No WRITE waits for the server because of that, and the file is right at the end.
+func TestScatteredWritesAfterAPauseDoNotWait(t *testing.T) {
+	eachPauseApp(t, func(t *testing.T, a *offlineApp) {
+		body := patternedPayload(testLarge, 1)
+		stop := a.teammateSees("x.db", body)
+		fh := a.created("x.db")
+		a.committed(fh, 0, body)
+		e := a.save("x.db")
+		silentFor(e, early)
+		a.allUp(e)
+		page := patternedPayload(4096, 9)
+		var longest time.Duration
+		for n := 0; n < 3*frontMaxParts; n++ {
+			off := 8192 + n*(64<<10)
+			copy(body[off:], page)
+			began := time.Now()
+			if st := a.c.writeOnceAt(fh, uint64(off), page); st != stOK {
+				t.Fatalf("WRITE %d at %d: status %d", n, off, st)
+			}
+			longest = max(longest, time.Since(began))
+		}
+		if longest > time.Second {
+			t.Errorf("a WRITE took %v", longest)
+		}
+		e.mu.RLock()
+		parts := len(e.front.moved)
+		e.mu.RUnlock()
+		if parts > frontMaxParts {
+			t.Errorf("%d ranges are on the server, and the note holds %d", parts, frontMaxParts)
+		}
+		if a.c.commit(fh) != stOK {
+			t.Fatal(a.c.log)
+		}
+		a.holds(a.c, "after the changes", "/x.db", body, false)
+		silentFor(e, nameTime)
+		untilTrue(t, "the save ends after 45 s of silence", e.IsClosed)
+		a.allSent(map[string][]byte{"x.db": body})
+		stop()
+	})
 }

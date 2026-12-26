@@ -140,7 +140,9 @@ func (s *SpoolStore) savesToMove() []*SpoolEntry {
 		}
 		e.mu.RLock()
 		here := extentBytes(e.toMoveLocked())
-		scattered := e.front != nil && len(e.front.moved) >= frontMaxParts/2
+		// Many ranges make the record long, and a WRITE that would split one more waits. Not
+		// when the local copy has kept them all: then such a WRITE forgets one (forgetKeptLocked).
+		scattered := e.front != nil && len(e.front.moved) >= frontMaxParts/2 && len(e.front.away) != 0
 		// What has a front goes up in any case, so the link need not stand still. But a
 		// program that writes the same places again and again would send them each time.
 		steady := e.front != nil && here >= frontAlign && e.front.again <= extentBytes(e.front.moved)/8
@@ -236,7 +238,12 @@ func (d *Drainer) movePiece(rt drainRoute, e *SpoolEntry, limit int64, stop func
 	}
 	piece := choosePiece(e.toMoveLocked(), limit, e.closed, len(f.moved) >= frontMaxParts/2)
 	f.sending, f.changed = piece, nil
-	f.ahead = f.ahead || len(piece) != 0 && e.goesAheadLocked(time.Duration(s.fronts.idle.Load()))
+	if !f.ahead && len(piece) != 0 && e.goesAheadLocked(time.Duration(s.fronts.idle.Load())) {
+		f.ahead = true
+		jmlog.Info("spool: a large save shows no sign of its end; its bytes go up now, and its name waits for 45 s of silence",
+			"path", e.nfsPath, "bytes", e.writtenEnd, "quiet_ms", time.Since(e.lastWrite.Load()).Milliseconds(),
+			"after_a_commit", e.committed, "went_on_after_a_commit_before", e.rec.goesOn, "pauses_before", e.wrongEnds)
+	}
 	e.mu.Unlock()
 	defer func() {
 		e.mu.Lock()

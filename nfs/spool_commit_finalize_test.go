@@ -12,9 +12,10 @@ import (
 // UNcommitted large entry still waits the full window. A write that comes after
 // all stops the upload (take_back.go).
 //
-// Since SAVE-61 that holds for a large save with a sign of its end: here a last block
-// that is not full. Without a sign the COMMIT can be a flush in the middle, so the
-// save ends after 45 s, and its bytes go up after the short idle (front_early.go).
+// Since SAVE-61 that holds for a large save with a sign of its end: here the date that
+// a program sets last. Without a sign the COMMIT can be a flush in the middle, also when
+// its last block came half full. So the save ends after 45 s, and its bytes go up after
+// the short idle (front_early.go).
 func TestSpoolCommittedLargeFinalizesOnShortIdle(t *testing.T) {
 	s := newTestSpoolStore(t, 0)
 	const fullWindow = 30 * time.Second
@@ -42,13 +43,18 @@ func TestSpoolCommittedLargeFinalizesOnShortIdle(t *testing.T) {
 
 	// Committed with a sign + quiescent past the SHORT idle (but far under the full
 	// window): must finalize now.
-	committed := mk("/exp-committed.bin", odd, true, smallSpoolFinalizeIdle+time.Second)
+	committed := mk("/exp-committed.bin", large, true, time.Hour)
+	if done, err := committed.setDate(time.Unix(1700000000, 0), true); !done || err != nil {
+		t.Fatal(done, err)
+	}
+	committed.lastWrite.Store(time.Now().Add(-smallSpoolFinalizeIdle - time.Second))
 	if !committed.finalizeIfIdle(fullWindow) {
 		t.Fatalf("committed large entry did NOT finalize on the short idle — #105 fast-finalize broken")
 	}
 
-	// Committed without a sign: its bytes go up now, and it ends after 45 s.
-	flushed := mk("/exp-flushed.bin", large, true, smallSpoolFinalizeIdle+time.Second)
+	// Committed without a sign: its bytes go up now, and it ends after 45 s. The half block
+	// at its end is none.
+	flushed := mk("/exp-flushed.bin", odd, true, smallSpoolFinalizeIdle+time.Second)
 	flushed.mu.Lock()
 	up := flushed.goesAheadLocked(fullWindow)
 	flushed.mu.Unlock()

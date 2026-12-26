@@ -3574,6 +3574,7 @@ func (e *SpoolEntry) takeRoomLocked(off, end int64, place callerPlace) (reserved
 	defer e.store.line.leave(&turn)
 	call := roomCall{id: e.id, off: off}
 	for {
+		e.forgetKeptLocked(off, end)
 		if e.tooManyPartsLocked(off, end) {
 			// Not a matter of room: the mover closes the gaps of its record first.
 			e.store.wakeFronts()
