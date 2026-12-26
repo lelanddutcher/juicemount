@@ -68,6 +68,9 @@ const (
 // long, and so does the program when all its WRITEs are on the way.
 var gatherAim = 3500 * time.Millisecond
 
+// gatherForget is the pause after which the bound of before says nothing any more.
+var gatherForget = 10 * time.Second
+
 // gatherPart is the bytes of one WRITE.
 type gatherPart struct {
 	file uint64 // of the handle that it came through
@@ -280,14 +283,26 @@ func (jfs *juiceFS) WriteAlone() bool {
 // on the link as it is.
 type gatherPace struct {
 	mu   sync.Mutex
-	room int64 // 0: gatherFirstBytes
+	room int64     // 0: gatherFirstBytes
+	last time.Time // when it was measured last
 }
 
 func (p *gatherPace) most() int64 {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	return p.roomLocked()
+}
+
+// roomLocked is the bound as it was measured. After a pause it begins small again: the Mac
+// can have gone from the office to a train, and the first operation there would take 13 s
+// with the bytes of the office. On a fast link it is large again after some operations of a
+// few milliseconds.
+func (p *gatherPace) roomLocked() int64 {
 	if p.room == 0 {
 		return gatherFirstBytes
+	}
+	if !p.last.IsZero() && time.Since(p.last) > gatherForget {
+		return min(p.room, gatherFirstBytes)
 	}
 	return p.room
 }
@@ -302,10 +317,8 @@ func (p *gatherPace) note(bytes int64, took time.Duration, full bool) {
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	room := p.room
-	if room == 0 {
-		room = gatherFirstBytes
-	}
+	room := p.roomLocked()
+	p.last = time.Now()
 	fit := int64(float64(bytes) * float64(gatherAim) / float64(took))
 	switch {
 	case took > gatherAim:
