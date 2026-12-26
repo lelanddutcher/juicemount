@@ -12,6 +12,10 @@
 #   SS_JM5=/path/to/jm5         another build of the server (a before/after)
 #   SS_IMAGE=NAME               a ready image with juicefs
 #   SS_STRICT=1                 fail also on what README.md calls known
+#   SS_SECOND=10                seconds that the second client has to show each save (0: only the last one is checked)
+#   SS_CHASE=3                  seconds that a reader on the second client reads a file while the new one takes its name
+#   SS_END=45                   seconds that each side has to show the last save of each file
+#   SS_WATCHERS=2               readers that ask the second client's server itself, in NFS calls
 #   SS_ENV="JM_X=1"             extra settings for the server
 #   SS_OUT=DIR                  keep the report and the servers' logs there
 #   SS_LIMIT=600                seconds after which a lab that hangs says where, and ends
@@ -50,6 +54,7 @@ trap cleanup EXIT
 
 mkdir -p "$WORK/bin" "$OUT"
 chmod 755 "$WORK" "$WORK/bin"
+python3 "$HERE/probe.py" --self-test || die "probe.py --self-test: the lab's own rule for the last look is wrong"
 cp "$HERE/probe.py" "$WORK/bin/"
 if [ -n "${SS_JM5:-}" ]; then
   cp "$SS_JM5" "$WORK/bin/jm5"
@@ -125,5 +130,6 @@ fi
 log "running"
 ok=0
 client python3 /bin2/probe.py --saves "${SS_SAVES:-10}" --ways "${SS_WAYS:-textedit:36,quick:4,preview:4,blender:4,late:8}" \
-  --mounts "${SS_MOUNTS:-noac,product}" --export "$A" --limit "${SS_LIMIT:-600}" ${SS_STRICT:+--strict} | tee "$OUT/result.txt" || ok=1
+  --mounts "${SS_MOUNTS:-noac,product}" --export "$A" --export-b "$B" --limit "${SS_LIMIT:-600}" ${SS_STRICT:+--strict} \
+  --second "${SS_SECOND:-0}" --chase "${SS_CHASE:-0}" --end "${SS_END:-45}" --watchers "${SS_WATCHERS:-2}" | tee "$OUT/result.txt" || ok=1
 exit "$ok"

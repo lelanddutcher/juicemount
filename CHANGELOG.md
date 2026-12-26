@@ -609,6 +609,11 @@
   there, and a backup or a sync program could take them for deleted.
 - A folder list no longer ends with an I/O error when a file goes away and comes back
   while two programs list its folder, as with temporary files of a render.
+- For developers, no change for users: the safe-save lab (`test/safe-save`) no longer
+  fails by chance at its end. A look at a folder of the second client that read a file
+  just before the file's last save arrived, and then waited a minute for the next file,
+  counted the first file as wrong. The lab now also tells which save a reader got, and
+  asks the second client's server itself beside its kernel.
 
 ### Server
 
