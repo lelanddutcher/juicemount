@@ -48,12 +48,23 @@ enum VolumePath {
     }
 
     /// Work for the main thread that uses the volume: it runs when the volume has
-    /// answered, and `otherwise` runs when it has not.
+    /// answered, and `otherwise` runs when it has not. Another window of the app can keep
+    /// the main thread busy for minutes. An answer from before that says nothing any more,
+    /// so the volume is asked again.
     static func whenAnswering(_ mountPoint: String, _ work: @escaping @MainActor () -> Void,
                               otherwise: @escaping @MainActor () -> Void = {}) {
         Task.detached {
             let there = await answers(mountPoint)
-            MainLoop.run(there ? work : otherwise)
+            let answered = DispatchTime.now()
+            MainLoop.run {
+                if !there {
+                    otherwise()
+                } else if DispatchTime.now() > answered + 1 {
+                    whenAnswering(mountPoint, work, otherwise: otherwise)
+                } else {
+                    work()
+                }
+            }
         }
     }
 }

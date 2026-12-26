@@ -414,6 +414,10 @@ jobs:
           swiftc -parse-as-library -o "$scratch/permission-check-probe" \
             app/JuiceMount/Tests/PermissionCheckProbe.swift app/JuiceMount/Sources/JuiceMount/Core/PermissionChecks.swift
           "$scratch/permission-check-probe"
+          swiftc -parse-as-library -o "$scratch/recheck-probe" \
+            app/JuiceMount/Tests/RecheckSingleFlightProbe.swift \
+            app/JuiceMount/Sources/JuiceMount/Core/{SingleFlight,ResumeOnce,PermissionChecks,MountTable,VolumeAccessProbe}.swift
+          "$scratch/recheck-probe"
           swiftc -parse-as-library -o "$scratch/lifecycle-decision-probe" \
             app/JuiceMount/Tests/LifecycleDecisionProbe.swift app/JuiceMount/Sources/JuiceMount/Core/LifecycleDecisions.swift
           "$scratch/lifecycle-decision-probe"

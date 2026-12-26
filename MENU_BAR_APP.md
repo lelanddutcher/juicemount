@@ -207,7 +207,7 @@ JuiceMount registers two macOS Services on launch (declared in `Info.plist` `NSS
 - **JuiceMount: Pin for Offline** — select one or more folders in Finder, right-click → Services → "JuiceMount: Pin for Offline". Same effect as the popover Pin Folder button, but inline in your existing workflow.
 - **JuiceMount: Toggle Offline Mode** — keyboard-shortcut-able toggle.
 
-First-time setup: macOS hides Services items by default. Enable them once in System Settings → Keyboard → Keyboard Shortcuts → Services → Files and Folders → check "JuiceMount: Pin for Offline". May require a `killall Finder` to refresh.
+First-time setup: macOS hides Services items by default. Enable them once in System Settings → Keyboard → Keyboard Shortcuts → Services → check "JuiceMount: Pin for Offline" (macOS lists it under Internet; look under Files and Folders too). May require a `killall Finder` to refresh.
 
 ## HTTP Control Plane
 

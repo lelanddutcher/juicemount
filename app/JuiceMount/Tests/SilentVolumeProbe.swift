@@ -3,7 +3,7 @@ import SwiftUI
 
 /// VolumePath on a real volume whose server is suspended (TestTheMenuOnASilentVolume
 /// in cmd/juicemount-mount-probe). Every name is new: macOS answers for one that it
-/// knows without asking the volume.
+/// knows without asking the volume, and also opens the top folder that way.
 @main
 struct SilentVolumeProbe {
     @MainActor static var longest = 0.0
@@ -86,6 +86,18 @@ struct SilentVolumeProbe {
         let took = Date().timeIntervalSince(began)
         check(silent ? otherwise == 10 : work == 10, "answers: \(work) yes, \(otherwise) no after \(String(format: "%.1f", took)) s")
         check(took < 4, "in time")
+
+        // Another window of the app holds the main thread: the answer is old by then.
+        if !silent {
+            var done = 0
+            let before = VolumeAccessProbe.opensStarted
+            VolumePath.whenAnswering(mount) { done += 1 }
+            sleep(2)
+            last = Date()
+            spin(4) { done == 1 }
+            check(done == 1 && VolumeAccessProbe.opensStarted >= before + 2,
+                  "an old answer is asked for again: \(VolumeAccessProbe.opensStarted - before) questions, \(done) times the work")
+        }
 
         // Pin Folder and Export Diagnostics hung here: a panel looks at every volume.
         let maker = Process()
