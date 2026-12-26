@@ -1,5 +1,3 @@
-//go:build h3_acceptance
-
 package main
 
 import (

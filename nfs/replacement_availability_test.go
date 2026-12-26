@@ -74,6 +74,7 @@ func TestReplacementAvailabilityLocalStatesAndNoRemoteStatusRead(t *testing.T) {
 	}
 	q := f.d.replacementDispatch
 	q.resume = func(context.Context, int64) error { return nil } // wired, never started
+	q.enabled = false                                            // the user turned recovery off after the save
 	status, state := replacementStatusFor(t, f)
 	if state != "recovery_disabled" || status.RecoveryEnabled == nil || *status.RecoveryEnabled {
 		t.Fatalf("disabled status=%q enabled=%v", state, status.RecoveryEnabled)

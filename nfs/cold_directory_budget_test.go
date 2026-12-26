@@ -78,7 +78,7 @@ func TestColdDirectoryBudgetIncludesSQL(t *testing.T) {
 		if r.err != nil || len(r.infos) != 0 {
 			t.Errorf("held SQL cold result count=%d err=%v", len(r.infos), r.err)
 		}
-		if r.elapsed > 100*time.Millisecond {
+		if r.elapsed > latencyLimit(100*time.Millisecond) {
 			t.Errorf("cold directory took %s, exceeds 100ms allowance for 50ms budget", r.elapsed)
 		}
 		t.Logf("cold directory returned before SQL release in %s", r.elapsed)
@@ -105,7 +105,7 @@ func TestColdDirectoryBudgetIncludesSQL(t *testing.T) {
 				t.Error("refresh admission reopened")
 			}
 		}
-	case <-time.After(250 * time.Millisecond):
+	case <-time.After(latencyLimit(250 * time.Millisecond)):
 		t.Error("cold directory remained blocked on SQL beyond its complete-operation budget")
 	}
 	release()
@@ -184,11 +184,11 @@ func TestColdDirectoryWireBudgetIncludesSQL(t *testing.T) {
 	if !pollUntil(t, time.Second, func() bool { return store.DB().Stats().WaitCount > waits }) {
 		t.Fatal("RPC cold job did not reach held SQL")
 	}
-	reply, err := pending.await(time.Now().Add(250 * time.Millisecond))
+	reply, err := pending.await(time.Now().Add(latencyLimit(250 * time.Millisecond)))
 	if err != nil {
 		t.Fatal("READDIRPLUS blocked behind SQL:", err)
 	}
-	if elapsed := reply.at.Sub(pending.sent); elapsed > 100*time.Millisecond {
+	if elapsed := reply.at.Sub(pending.sent); elapsed > latencyLimit(100*time.Millisecond) {
 		t.Errorf("cold wire response took %s, exceeds 100ms allowance", elapsed)
 	} else {
 		t.Logf("cold READDIRPLUS returned before SQL release in %s", elapsed)

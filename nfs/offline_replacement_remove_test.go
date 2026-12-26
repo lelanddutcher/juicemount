@@ -1,5 +1,3 @@
-//go:build redisoptionsacceptance
-
 package nfs
 
 import (
@@ -91,9 +89,16 @@ func TestOfflineReplacementRemoveRetainsAcceptedSave(t *testing.T) {
 			held.finish(nil)
 		}
 	}()
+	// As the server does: REMOVE for the file, RMDIR for the folder.
+	remove := func(name string) error {
+		if name == target {
+			return x.jfs.Remove(name)
+		}
+		return x.jfs.RemoveDirectory(name)
+	}
 	for _, name := range []string{target, "media"} {
 		started := time.Now()
-		if err := x.jfs.Remove(name); !errors.Is(err, errFUSETimeout) || time.Since(started) > time.Second {
+		if err := remove(name); !errors.Is(err, errFUSETimeout) || time.Since(started) > time.Second {
 			t.Fatalf("Remove(%q) under held admission = %v after %s", name, err, time.Since(started))
 		}
 	}
@@ -103,7 +108,7 @@ func TestOfflineReplacementRemoveRetainsAcceptedSave(t *testing.T) {
 	awaitNamespaceIdle(t, &x.jfs.handler.namespace)
 
 	for _, name := range []string{target, "media"} {
-		if err := x.jfs.Remove(name); !errors.Is(err, metadata.ErrMirrorConflict) {
+		if err := remove(name); !errors.Is(err, metadata.ErrMirrorConflict) {
 			t.Fatalf("Remove(%q) after admission release = %v, want accepted-save guard", name, err)
 		}
 	}

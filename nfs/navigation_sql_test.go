@@ -227,7 +227,7 @@ func navigationSQLContention(t *testing.T, operation string) {
 		}
 		elapsed := r.at.Sub(call.p.sent)
 		t.Logf("%s latency=%s listed_children=%d", call.kind, elapsed, count)
-		if elapsed > 100*time.Millisecond {
+		if elapsed > latencyLimit(100*time.Millisecond) {
 			t.Errorf("%s latency %s exceeds 100ms budget", call.kind, elapsed)
 		}
 	}

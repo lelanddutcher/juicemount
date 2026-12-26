@@ -541,7 +541,7 @@ func replacementProcessRefuse(t *testing.T, root, raw string) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		h.SetSpool(spool, next)
+		reattachSpoolForTest(t, h, spool, next)
 		next.SetProjectLeases(fresh)
 		next.replacementDispatch.resume = func(ctx context.Context, id int64) error {
 			err := h.resumeQueuedReplacement(ctx, next, id, func(got metadata.SpoolReplacementWitness) (replacementPublishIO, func(), error) {

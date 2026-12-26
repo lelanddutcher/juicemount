@@ -1,5 +1,3 @@
-//go:build h8_acceptance
-
 package nfs
 
 import (
@@ -63,7 +61,11 @@ func TestH8AcceptanceCancelledBatchPreservesReplacement(t *testing.T) {
 	if err := os.WriteFile(dest, replacement, 0600); err != nil {
 		t.Fatal(err)
 	}
-	d := &Drainer{onBatchDrainComplete: store.BatchDrainComplete}
+	local, err := NewSpoolStore(t.TempDir(), 0, spool)
+	if err != nil {
+		t.Fatal(err)
+	}
+	d := &Drainer{spool: local, onBatchDrainComplete: store.BatchDrainComplete}
 	b := &drainBatcher{d: d}
 	b.commitAndDispose([]pendingDrain{{row: oldRow, dest: dest, n: oldRow.Size, mtime: stamp}})
 

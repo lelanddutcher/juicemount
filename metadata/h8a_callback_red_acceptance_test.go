@@ -1,5 +1,3 @@
-//go:build h8aacceptance
-
 package metadata
 
 import (

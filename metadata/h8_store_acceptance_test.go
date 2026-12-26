@@ -1,5 +1,3 @@
-//go:build h8_acceptance
-
 package metadata
 
 import (
@@ -9,7 +7,7 @@ import (
 
 // These release-blocking assertions deliberately stay red until Store owns
 // durable incarnations and stale snapshot rejection. Run with:
-// go test -tags h8_acceptance ./metadata -run '^TestH8StoreAcceptance' -count=1
+// go test ./metadata -run '^TestH8StoreAcceptance' -count=1
 func TestH8StoreAcceptanceDelayedSnapshotAfterRecreate(t *testing.T) {
 	for _, method := range []string{"Insert", "BulkInsert"} {
 		t.Run(method, func(t *testing.T) {

@@ -42,7 +42,7 @@ func h4StartupConfig(t *testing.T) (ServerConfig, string) {
 	startupDrainerFuseRoot = func(string) string { return root }
 	t.Cleanup(func() { startupDrainerFuseRoot = previousFuseRoot })
 	return ServerConfig{
-		RedisURL:    "redis://127.0.0.1:0/0",
+		RedisURL:    "redis://" + h4UnusedLoopbackAddr(t) + "/0", // nobody answers there
 		DBPath:      filepath.Join(root, "metadata.db"),
 		ListenAddr:  h4UnusedLoopbackAddr(t),
 		MetricsAddr: "127.0.0.1:0",
@@ -132,78 +132,6 @@ func TestH4NFSServerStartFaultsBeforeNFSPublication(t *testing.T) {
 				}
 			},
 		},
-		{
-			name:      "spool recovery",
-			wantError: "recover local spool before serving",
-			prepare: func(t *testing.T, cfg *ServerConfig, root string) func(*testing.T) {
-				spoolRoot := filepath.Join(root, "spool")
-				if err := os.MkdirAll(filepath.Join(spoolRoot, "files"), 0700); err != nil {
-					t.Fatal(err)
-				}
-				file := filepath.Join(spoolRoot, "files", "last-local-copy")
-				content := []byte("possibly acknowledged footage")
-				if err := os.WriteFile(file, content, 0600); err != nil {
-					t.Fatal(err)
-				}
-				store := h4OpenFixtureDB(t, cfg.DBPath)
-				if err := metadata.InitSpoolSchema(store.DB()); err != nil {
-					t.Fatal(err)
-				}
-				meta := metadata.NewSpoolStore(store.DB())
-				id, err := meta.Insert("/last-local-copy", file)
-				if err != nil {
-					t.Fatal(err)
-				}
-				if changed, err := meta.MarkFailed(id, "injected failed state"); err != nil || !changed {
-					t.Fatalf("mark failed: changed=%v err=%v", changed, err)
-				}
-				if err := store.Close(); err != nil {
-					t.Fatal(err)
-				}
-				return func(t *testing.T) {
-					got, err := os.ReadFile(file)
-					if err != nil || string(got) != string(content) {
-						t.Fatalf("spool bytes after refusal: %q, %v", got, err)
-					}
-					store := h4OpenFixtureDB(t, cfg.DBPath)
-					row, err := metadata.NewSpoolStore(store.DB()).Get(id)
-					if err != nil || row == nil || row.DrainState != metadata.DrainFailed {
-						t.Fatalf("spool row after refusal: %+v, %v", row, err)
-					}
-					if _, err := store.DB().Exec(`UPDATE spool_entries SET size = ? WHERE id = ?`, len(content), id); err != nil {
-						t.Fatal(err)
-					}
-					if err := store.Close(); err != nil {
-						t.Fatal(err)
-					}
-				}
-			},
-		},
-		{
-			name:      "unindexed spool bytes",
-			wantError: "unindexed spool entry",
-			prepare: func(t *testing.T, cfg *ServerConfig, root string) func(*testing.T) {
-				cfg.SpoolEnable = true
-				filesDir := filepath.Join(root, "spool", "files")
-				if err := os.MkdirAll(filesDir, 0700); err != nil {
-					t.Fatal(err)
-				}
-				file := filepath.Join(filesDir, "unindexed")
-				content := []byte("only local copy")
-				if err := os.WriteFile(file, content, 0600); err != nil {
-					t.Fatal(err)
-				}
-				return func(t *testing.T) {
-					got, err := os.ReadFile(file)
-					if err != nil || string(got) != string(content) {
-						t.Fatalf("unindexed bytes after refusal: %q, %v", got, err)
-					}
-					if err := os.Remove(file); err != nil {
-						t.Fatal(err)
-					}
-				}
-			},
-		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cfg, root := h4StartupConfig(t)
@@ -245,6 +173,76 @@ func TestH4NFSServerStartFaultsBeforeNFSPublication(t *testing.T) {
 			}
 			if stopped := NFSServerStop(); stopped == 0 {
 				t.Errorf("retry server did not stop cleanly: %d", stopped)
+			}
+		})
+	}
+}
+
+// One local copy that does not match its record, or that has none, never keeps
+// the volume from starting. Its bytes stay where they are.
+func TestH4NFSServerStartKeepsADamagedLocalCopy(t *testing.T) {
+	content := []byte("possibly acknowledged footage")
+	for _, tc := range []struct {
+		name string
+		row  bool
+	}{{"a row of another size", true}, {"no row", false}} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg, root := h4StartupConfig(t)
+			cfg.SpoolEnable = true
+			filesDir := filepath.Join(root, "spool", "files")
+			if err := os.MkdirAll(filesDir, 0700); err != nil {
+				t.Fatal(err)
+			}
+			file := filepath.Join(filesDir, "last-local-copy")
+			if err := os.WriteFile(file, content, 0600); err != nil {
+				t.Fatal(err)
+			}
+			var id int64
+			if tc.row {
+				store := h4OpenFixtureDB(t, cfg.DBPath)
+				if err := metadata.InitSpoolSchema(store.DB()); err != nil {
+					t.Fatal(err)
+				}
+				meta := metadata.NewSpoolStore(store.DB())
+				var err error
+				if id, err = meta.Insert("last-local-copy", file); err != nil {
+					t.Fatal(err)
+				}
+				if changed, err := meta.MarkFailed(id, "injected failed state"); err != nil || !changed {
+					t.Fatalf("mark failed: changed=%v err=%v", changed, err)
+				}
+				if err := store.Close(); err != nil {
+					t.Fatal(err)
+				}
+			}
+			t.Cleanup(func() { _ = NFSServerStop() })
+			if got := h4Start(t, cfg); strings.HasPrefix(got, "error:") {
+				t.Fatalf("one local copy stopped the volume: %q", got)
+			}
+			globalMu.Lock()
+			server := globalServer
+			globalMu.Unlock()
+			if server == nil || !server.IsRunning() {
+				t.Fatal("no NFS server after the start")
+			}
+			if stopped := NFSServerStop(); stopped == 0 {
+				t.Fatal("the server did not stop cleanly")
+			}
+			if got, err := os.ReadFile(file); err != nil || string(got) != string(content) {
+				t.Fatalf("the local copy after the start: %q, %v", got, err)
+			}
+			store := h4OpenFixtureDB(t, cfg.DBPath)
+			defer store.Close()
+			meta := metadata.NewSpoolStore(store.DB())
+			if tc.row {
+				if row, err := meta.Get(id); err != nil || row == nil || row.DrainState != metadata.DrainFailed {
+					t.Fatalf("the failed save is no longer listed as failed: %+v, %v", row, err)
+				}
+				return
+			}
+			files, err := meta.ListSetAsideFiles(10)
+			if err != nil || len(files) != 1 || files[0].File != file {
+				t.Fatalf("the copy without a record is not listed: %+v, %v", files, err)
 			}
 		})
 	}

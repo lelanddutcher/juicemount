@@ -1,4 +1,4 @@
-//go:build darwin && h8_acceptance
+//go:build darwin
 
 package nfs
 

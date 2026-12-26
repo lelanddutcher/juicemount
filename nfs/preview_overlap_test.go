@@ -1,5 +1,3 @@
-//go:build redisoptionsacceptance
-
 package nfs
 
 import (

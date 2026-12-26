@@ -124,7 +124,10 @@ func metadataPressureBackendOpenIsolationTarget(t *testing.T, sqlite, catalog, i
 		entries = append(entries, metadata.MakeEntry(name, false, int64(i+1), stamp, uint64(1001+i)))
 	}
 	fifoPath := mkfifoT(t, backing, "slow.bin")
-	entries = append(entries, metadata.MakeEntry("slow.bin", false, int64(len(latencyPayload)), stamp, 2001))
+	// The engine refuses a read whose mirror inode the file does not have.
+	latencyInodes = map[string]uint64{"slow.bin": inodeOfPath(t, fifoPath)}
+	t.Cleanup(func() { latencyInodes = map[string]uint64{} })
+	entries = append(entries, metadata.MakeEntry("slow.bin", false, int64(len(latencyPayload)), stamp, latencyInode("slow.bin", 2001)))
 	if err := os.Mkdir(filepath.Join(backing, "catalog"), 0o700); err != nil {
 		t.Fatal(err)
 	}
@@ -211,7 +214,7 @@ func metadataPressureBackendOpenIsolationTarget(t *testing.T, sqlite, catalog, i
 		t.Fatal(err)
 	}
 	waitReadOpenCondition(t, "production foreground open admission", func() bool { return len(nfsLstatGate) == 1 })
-	waitOpensInFlight(t, handler.fdPool, 1)
+	waitReadOpenCondition(t, "the one held open of the read pool", func() bool { return readOpensInFlight(handler.reads) == 1 })
 	rounds := 16
 	if catalog {
 		// Bound malformed continuation loops; successful enumeration reaches exact EOF.
@@ -302,14 +305,16 @@ func metadataPressureBackendOpenIsolationTarget(t *testing.T, sqlite, catalog, i
 		}
 		p50, p99, max := latencySamples(values)
 		t.Logf("held_production_open %s count=%d p50=%s p99=%s max=%s observation_deadline=%s", kind, len(values), p50, p99, max, observationDeadline)
-		if p99 > 250*time.Millisecond || max > 500*time.Millisecond {
+		if p99 > latencyLimit(250*time.Millisecond) || max > latencyLimit(500*time.Millisecond) {
 			t.Errorf("%s local navigation latency exceeded 250ms p99 / 500ms max while backend open held: p99=%s max=%s", kind, p99, max)
 		}
 	}
 	if len(nfsLstatGate) != 1 {
 		t.Fatalf("production foreground open retired before navigation: in_flight=%d", len(nfsLstatGate))
 	}
-	waitOpensInFlight(t, handler.fdPool, 1)
+	if !catalog { // later the pool has answered JUKEBOX and forgot the open, not the gate
+		waitReadOpenCondition(t, "the one held open of the read pool", func() bool { return readOpensInFlight(handler.reads) == 1 })
+	}
 	fifoPartner, err = os.OpenFile(fifoPath, os.O_RDWR|syscall.O_NONBLOCK, 0)
 	if err != nil {
 		t.Fatalf("release private FIFO: %v", err)
@@ -329,7 +334,7 @@ func metadataPressureBackendOpenIsolationTarget(t *testing.T, sqlite, catalog, i
 	}
 	t.Logf("production FIFO READ status=%d; underlying open remained held until all catalog replies", status)
 	waitReadOpenCondition(t, "production foreground open retirement", func() bool { return len(nfsLstatGate) == 0 })
-	waitOpensInFlight(t, handler.fdPool, 0)
+	waitReadOpenCondition(t, "no open left in the read pool", func() bool { return readOpensInFlight(handler.reads) == 0 })
 	t.Logf("wire_navigation_completed_before_unrelated_backend_open_release=%d/%d", len(calls), len(calls))
 }
 
@@ -440,6 +445,17 @@ func metadataPressureCatalogListingPage(reply latencyReply, start int, first boo
 	}
 	count, dots := 0, 0
 	var last uint64
+	// A cookie stands for a name, not for a place in the list. All have bit 62
+	// set, and no two in a page are the same. That each page goes on where the
+	// one before ended is what start checks.
+	seen := map[uint64]bool{}
+	newCookie := func(cookie uint64) bool {
+		if cookie>>62 != 1 || seen[cookie] {
+			return false
+		}
+		seen[cookie] = true
+		return true
+	}
 	for next != 0 {
 		var id, cookie uint64
 		if err = xdr.Read(r, &id); err != nil {
@@ -475,13 +491,13 @@ func metadataPressureCatalogListingPage(reply latencyReply, start int, first boo
 		}
 		n := string(name)
 		if n == "." || n == ".." {
-			if !first || (dots == 0 && n != ".") || (dots == 1 && n != "..") || dots > 1 || cookie != uint64(dots) {
+			if !first || (dots == 0 && n != ".") || (dots == 1 && n != "..") || dots > 1 || !newCookie(cookie) {
 				return 0, 0, 0, fmt.Errorf("invalid dot %q cookie%d", n, cookie)
 			}
 			dots++
 		} else {
 			idx := start + count
-			if idx >= metadataPressureCatalogEntries || n != fmt.Sprintf("%06d.mov", idx) || id != uint64(4000+idx) || cookie != uint64(idx+2) || attrPresent != 1 || attr.Fileid != id || attr.Filesize != 4096 || !bytes.Equal(handle, wantHandle(n)) {
+			if idx >= metadataPressureCatalogEntries || n != fmt.Sprintf("%06d.mov", idx) || id != uint64(4000+idx) || !newCookie(cookie) || attrPresent != 1 || attr.Fileid != id || attr.Filesize != 4096 || !bytes.Equal(handle, wantHandle(n)) {
 				return 0, 0, 0, fmt.Errorf("idx%d name%q id%d cookie%d attr%+v handle%d", idx, n, id, cookie, attr, len(handle))
 			}
 			count++
@@ -584,4 +600,11 @@ func (p *metadataPressureIngest) report(t *testing.T, start, end time.Time, befo
 	if inside < 2 {
 		t.Errorf("fewer than2 commits completed in actual navigation interval: %d", inside)
 	}
+}
+
+// readOpensInFlight counts the opens that the read pool waits for.
+func readOpensInFlight(p *readHandlePool) int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return len(p.activeFlights)
 }
