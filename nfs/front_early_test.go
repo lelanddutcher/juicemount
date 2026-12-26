@@ -171,6 +171,11 @@ func TestPauseInALargeSaveShowsNoHalfFile(t *testing.T) {
 		a.allUp(e)
 		a.wholeHere(e)
 		a.holds(a.c, "in the pause", "/x.mov", body[:testHalf], false)
+		// Also without the link: no read of it goes to the server.
+		a.offline()
+		a.quick("a read in the pause, without a link", func() bool { return a.holds(a.c, "without a link", "/x.mov", body[:testHalf], false) })
+		a.link(true) // not online(): that ends every save at once
+		pin.SetOffline(false)
 		silentFor(e, notYet)
 		a.spool.sweepOnce(usualIdle)
 		if e.IsClosed() {
@@ -325,7 +330,8 @@ func TestShortRoomTakesTheKeptBlocks(t *testing.T) {
 		a.room(64 << 20)
 		body, other := patternedPayload(testLarge, 1), patternedPayload(24<<20, 2)
 		stop := a.teammateSees("x.mov", body)
-		a.committed(a.created("x.mov"), 0, body)
+		fh := a.created("x.mov")
+		a.committed(fh, 0, body)
 		e := a.save("x.mov")
 		silentFor(e, early)
 		a.allUp(e)
@@ -347,6 +353,13 @@ func TestShortRoomTakesTheKeptBlocks(t *testing.T) {
 			t.Errorf("%d bytes of the room are taken, want the %d of the other save", used, len(other))
 		}
 		a.holds(a.c, "from the server", "/x.mov", body, false)
+		// The program changes a part that is only on the server: this Mac shows the new bytes
+		// at once, and they go up before the name comes.
+		copy(body[1<<20:], patternedPayload(1<<20, 7))
+		stop()
+		stop = a.teammateSees("x.mov", body)
+		a.committed(fh, 1<<20, body[1<<20:2<<20])
+		a.holds(a.c, "after a change", "/x.mov", body, false)
 		silentFor(e, nameTime)
 		untilTrue(t, "the save ends after 45 s of silence", e.IsClosed)
 		a.allSent(map[string][]byte{"x.mov": body, "y.mov": other[:len(other)-100]})
