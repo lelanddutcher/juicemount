@@ -135,6 +135,8 @@ func ejectAsked(path string) {
 		return
 	}
 	jmlog.Info("somebody ejects the volume", "mount_point", path)
+	now := time.Now()
+	ejectAskedAt.Store(&now)
 	if mon != nil {
 		mon.NoteNFSEjectAsked()
 	}

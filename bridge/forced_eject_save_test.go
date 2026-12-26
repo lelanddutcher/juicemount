@@ -509,6 +509,50 @@ func TestANewFileThatWasOpenIsSetAside(t *testing.T) {
 	}
 }
 
+// macOS asks each program before it ejects the volume, and one that does not answer takes ten
+// seconds. All that time the volume is there and the save is silent. Then the unmount writes
+// out what macOS still held of the open file, and the volume is gone.
+func TestAnAnnouncedEjectDoesNotEndASave(t *testing.T) {
+	first, all := halfNew[:len(halfNew)/2], halfNew
+	begin := func(t *testing.T) (*saveMac, []byte) {
+		m := newSaveMac(t)
+		fh := m.file("new.mov", first, false)
+		ejectAsked(m.cfg.MountPoint)
+		t.Cleanup(func() { ejectAskedAt.Store(nil) })
+		before := m.asked.Load()
+		m.until("it is asked twice", func() bool { return m.asked.Load() >= before+2 || m.open() == 0 })
+		if m.open() != 1 || m.server("new.mov") != nil {
+			t.Fatal("the save did not wait")
+		}
+		return m, fh
+	}
+	t.Run("by force", func(t *testing.T) {
+		m, fh := begin(t)
+		if st := m.write(fh, all[len(first):], len(first)); st != 0 {
+			t.Fatalf("WRITE: %d", st)
+		}
+		m.byForce()
+		m.until("the save is over", func() bool { return m.open() == 0 })
+		if got := m.server("new.mov"); got != nil {
+			t.Errorf("the server has %d bytes", len(got))
+		}
+		if saves, err := m.spool.FailedSaves(); err != nil || len(saves) != 1 || saves[0].Path != "new.mov" || saves[0].Size != int64(len(all)) {
+			t.Errorf("the list has %+v, %v", saves, err)
+		}
+	})
+	t.Run("another program objects", func(t *testing.T) {
+		m, _ := begin(t)
+		long := time.Now().Add(-ejectTakes)
+		ejectAskedAt.Store(&long)
+		m.until("the save is on the server", func() bool { return m.open() == 0 && bytes.Equal(m.server("new.mov"), first) })
+	})
+	t.Run("the volume was mounted again", func(t *testing.T) {
+		m, _ := begin(t)
+		tellVolumeMounted()
+		m.until("the save is on the server", func() bool { return m.open() == 0 && bytes.Equal(m.server("new.mov"), first) })
+	})
+}
+
 // WRITEs of the mount before can still wait in the socket when its save is set aside. They
 // must not go into the server's file. On the next mount the file is free again.
 func TestALateWriteOfACutSaveGoesNowhere(t *testing.T) {
