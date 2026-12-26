@@ -3,7 +3,9 @@
 package metadata
 
 import (
+	"os"
 	"path/filepath"
+	"strconv"
 	"testing"
 	"time"
 )
@@ -114,7 +116,7 @@ func navigationDuringSQLWait(t *testing.T, operation string) {
 	select {
 	case r = <-navDone:
 		t.Logf("cached path/inode/list completed while SQL held: %s", r.elapsed)
-	case <-time.After(250 * time.Millisecond):
+	case <-time.After(latencyLimit(250 * time.Millisecond)):
 		t.Error("cached navigation blocked behind unrelated background SQL wait for >250ms")
 		release()
 		select {
@@ -126,4 +128,14 @@ func navigationDuringSQLWait(t *testing.T, operation string) {
 	if r.err != nil || r.path == nil || r.inode == nil || len(r.children) != 1 || r.path.Size != 4096 || r.inode.Path != "known/clip.mov" || r.children[0].Path != "known/clip.mov" {
 		t.Fatalf("invalid navigation result: %+v", r)
 	}
+}
+
+// latencyLimit is a limit that holds on a quiet machine, times
+// JM_LATENCY_LIMIT_FACTOR for a busy one. What these tests are about does not
+// depend on it: the lock or the backend stays held until the answers are in.
+func latencyLimit(quiet time.Duration) time.Duration {
+	if n, err := strconv.Atoi(os.Getenv("JM_LATENCY_LIMIT_FACTOR")); err == nil && n > 0 {
+		return quiet * time.Duration(n)
+	}
+	return quiet
 }

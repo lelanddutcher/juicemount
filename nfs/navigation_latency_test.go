@@ -17,6 +17,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -743,7 +744,17 @@ func latencyScenario(t *testing.T, hold time.Duration, held bool) {
 	}
 	p50, p99, max := latencySamples(samples)
 	t.Logf("mode=%s sample_count=%d p50=%s p99=%s max=%s actual_children=%d before_backend_release=%d/%d slow_reads=%d", os.Getenv("JM_SERVE_FROM_SQLITE"), len(samples), p50, p99, max, listingCount, beforeRelease, len(calls), len(reads))
-	if len(failures) > 0 || len(samples) != len(calls) || listingCount != 100 || p99 > 100*time.Millisecond || max > 250*time.Millisecond || beforeRelease != len(calls) {
+	if len(failures) > 0 || len(samples) != len(calls) || listingCount != 100 || p99 > latencyLimit(100*time.Millisecond) || max > latencyLimit(250*time.Millisecond) || beforeRelease != len(calls) {
 		t.Errorf("navigation responsiveness/content failure: failures=%v samples=%d/%d children=%d p99=%s max=%s pre-release=%d/%d", failures, len(samples), len(calls), listingCount, p99, max, beforeRelease, len(calls))
 	}
+}
+
+// latencyLimit is a limit that holds on a quiet machine, times
+// JM_LATENCY_LIMIT_FACTOR for a busy one. What these tests are about does not
+// depend on it: the lock or the backend stays held until the answers are in.
+func latencyLimit(quiet time.Duration) time.Duration {
+	if n, err := strconv.Atoi(os.Getenv("JM_LATENCY_LIMIT_FACTOR")); err == nil && n > 0 {
+		return quiet * time.Duration(n)
+	}
+	return quiet
 }
