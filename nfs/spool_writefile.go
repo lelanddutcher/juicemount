@@ -1,9 +1,11 @@
 package nfs
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"sync"
+	"time"
 
 	"github.com/lelanddutcher/juicemount/internal/metrics"
 )
@@ -41,6 +43,7 @@ type spoolWriteFile struct {
 	entry   *SpoolEntry
 	handler *JuiceMountHandler
 	file    uint64 // of the request that opened it: juiceFS.file
+	place   callerPlace
 
 	mu  sync.Mutex
 	pos int64 // logical seek position for Write/Read
@@ -83,7 +86,14 @@ func (f *spoolWriteFile) Write(p []byte) (int, error) {
 // the handler's writeSizes tracking so Stat/Lstat report the in-flight
 // high-water mark before the drainer finishes.
 func (f *spoolWriteFile) WriteAt(p []byte, off int64) (int, error) {
-	n, err := f.entry.WriteAt(p, off)
+	n, err := f.entry.writeAt(p, off, f.place)
+	if errors.Is(err, errRoomLater) {
+		// The client waits before it sends the WRITE again, longer than the save's idle
+		// time. Closed before that, the save would go up with a gap.
+		f.entry.awaitWrite(f.file, &byteRange{off, off + int64(len(p))}, time.Now().Add(refusedWriteGap))
+	} else if err != nil {
+		f.entry.writeArrived(f.file, &byteRange{off, off + int64(len(p))}) // it does not come again
+	}
 	if n > 0 {
 		end := off + int64(n)
 		f.entry.writeArrived(f.file, &byteRange{off, end})
@@ -107,18 +117,12 @@ func (f *spoolWriteFile) Read(p []byte) (int, error) {
 	return n, err
 }
 
-// ReadAt opens a fresh read fd on the spool file and reads. Inefficient
-// for repeated reads (each call opens + closes); slice C accepts the
-// cost because the read-from-write-handle case is rare (Finder copy
-// doesn't read what it just wrote). If profiling shows a hot spot,
-// cache the read fd on the entry.
+// ReadAt reads what this handle or another one wrote. It opens the local copy each time:
+// a program hardly ever reads through the handle that it writes with.
 func (f *spoolWriteFile) ReadAt(p []byte, off int64) (int, error) {
-	rfd, err := f.entry.OpenForRead()
-	if err != nil {
-		return 0, err
-	}
-	defer rfd.Close()
-	return rfd.ReadAt(p, off)
+	r := &spoolReadFile{name: f.name, entry: f.entry, isAppleDouble: true} // no hold: gaps read as zeros here
+	defer r.Close()
+	return r.ReadAt(p, off)
 }
 
 // Seek updates the logical position. Whence behaves per the io.Seeker

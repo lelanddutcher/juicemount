@@ -25,3 +25,5 @@ thin-near   20      0          0         16         8
 down        0       0          100       0          0
 # thin-far: a far and thin link without loss. The gate checks of saves use it.
 thin-far    200     0          0         10         10
+# far-20: the same with twice the rate, for saves of hundreds of megabytes.
+far-20      200     0          0         20         20

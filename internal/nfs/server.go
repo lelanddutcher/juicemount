@@ -19,6 +19,12 @@ const (
 	// ceiling while keeping slow backend bytes out of navigation admission.
 	DataReadRPCSemaphoreSize = 128
 
+	// DataReadWaiting bounds the READs that wait for one of these places. A
+	// program that opens a project sends hundreds of READs at the same moment.
+	// "Try later" costs it 4 to 5 s on a Mac; a place is free in milliseconds. A
+	// READ that waits is a goroutine with its request, without a buffer.
+	DataReadWaiting = 2048
+
 	// WriteRPCReserve sizes the SEPARATE WRITE admission pool (writeSem) relative
 	// to rpcSem: writeSem cap = DefaultRPCSemaphoreSize - WriteRPCReserve. WRITE
 	// RPCs use writeSem ONLY (acquired inside the dispatch goroutine, off the
@@ -57,9 +63,11 @@ type Server struct {
 	// concurrent load (e.g., Finder + Premiere + DaVinci simultaneously).
 	rpcSem chan struct{}
 
-	// Data READ acquires nonblocking in the connection reader. A full pool
-	// returns JUKEBOX without a waiting goroutine or a metadata admission slot.
-	dataReadSem chan struct{}
+	// Data READ acquires nonblocking in the connection reader. When the pool is
+	// full it waits in its own goroutine (readsWaiting, DataReadWaiting), without
+	// a metadata admission slot; past that bound it gets JUKEBOX.
+	dataReadSem  chan struct{}
+	readsWaiting atomic.Int64
 
 	// [JM6] WRITE-only admission semaphore (cap DefaultRPCSemaphoreSize -
 	// WriteRPCReserve). A WRITE acquires this INSIDE its dispatch goroutine

@@ -10,6 +10,40 @@
   wait from one of these versions go up after the update. If a teammate changed the
   file meanwhile, both versions are kept, also when their version has the same length
   and date as the old file.
+- A program that opens a project gets hundreds of cached files at once. Before the
+  first read of a cached file the app asks the server whether the path still leads to
+  it. Four such questions ran at the same moment, the others were refused, and each
+  refused read came back after 4 to 5 seconds. After somebody saved into the project
+  folder, 500 small files took more than two minutes, and without macFUSE some of
+  them ended in "input/output error". Now many files ask in one round trip, and a
+  read waits for its turn. The same holds for the lists of blocks of these files,
+  for more than 128 reads at the same moment, and for files that are not in the
+  cache yet.
+- Without macFUSE, a read over a slow link could end in "input/output error" about a
+  second after it began. The helper process saw the end of the time for the call a
+  moment before the app did, and the app took that for an error of the file. Now the
+  Mac asks again, as after every other answer that comes too late.
+- A program that opens or saves a file right after the start no longer gets "input/output
+  error" when an earlier save of that file is in the menu's list. The app first asks the
+  server which version the name shows. That takes a moment, or some seconds when the first
+  question fails, and programs wait for it now.
+- A file that is larger than the free space of the Mac can be saved, exported and
+  copied. It ended with "no space left" after hours. Now the first part of a large
+  file goes up to the server while the program still writes, into a hidden file, and
+  its space on the Mac is free again. The file gets its name when all of it is there:
+  until then every Mac shows the old version, or none. The program can go back and
+  change what it wrote before, as `ffmpeg -movflags +faststart` does. After a crash
+  of the app the program goes on; after a power cut the part that came is in the list
+  of failed saves, and "Save to this Mac" puts it together. A file that fits is saved
+  as before.
+- A copy that waits for space on the Mac no longer blocks everything else. Small saves
+  keep a part of the space, and a request waits for 8 s at most before the Mac is told
+  to try again. A Mac sends only 128 writes of a volume at once, and a large file that
+  waits had them all: no other program could save. Now four of them get an answer in
+  each second, as long as a last part of the space lasts. When not one byte reaches the
+  server for 12 minutes, or for 3 when that part is used up, the program gets "no space
+  left", and the app says that the server was the reason, how much of the file is safe
+  and what to do. Before, offline copies waited without an end.
 - A program that empties a file and writes it again (`cat > x`, `cp` over a file,
   many editors and exporters) no longer waits for the server. Such a save changed
   the server's file directly: on a slow link it took minutes or failed, and it
@@ -22,10 +56,9 @@
   meanwhile, that change stays and the save becomes a conflict copy beside it. The
   file keeps its mode, group, Finder tags and other attributes. The server is
   changed directly, as before, for a file with several hard links, a file of
-  another user, a file larger than the space for local copies, and for logs, lock
-  files and database journals (`.log`, `.lock`, `.pid`, `-journal`, `-wal` and the
-  like). If this Mac's disk gets full during the save, the program gets "no space
-  left" and the server keeps the old file.
+  another user, and for logs, lock files and database journals (`.log`, `.lock`,
+  `.pid`, `-journal`, `-wal` and the like). If this Mac's disk gets full during the
+  save, the program gets "no space left" and the server keeps the old file.
 - A program that keeps a file open can go on with it after the upload, also when
   another program on this Mac saved over that file, as in `: > output.txt` under a
   running job. The file got a new number after the upload, and Linux clients
@@ -40,6 +73,9 @@
   replaced or deleted `out_old.mov`. A player or a copy that still had the old one open
   then got the bytes of the new `out.mov`, with no error. Files on the server were never
   damaged this way.
+- A program that changes a part of a file no longer stands still for four seconds or
+  more now and then. The part had arrived on the server, but when the app was busy with
+  the same file just then, macOS heard "try again later" and sent it once more.
 - After such a save an open program could still read the old bytes of the file
   for some seconds. The app now closes the replaced file when the upload ends.
 - When a Mac's disk is full and a program sends only some of the refused parts
@@ -160,6 +196,28 @@
   moment, and the app looks at what it has there. When a file was replaced by a moved
   one, it goes only after that one has its name. A change that the server refuses for
   a minute, or cannot do for ten, is given up, and every file has its name again.
+- Folders that you make while the Mac is offline reach the server. They stayed on the
+  Mac without a word, and only the ones that got a file came later. Now an empty tree
+  is there within a minute after the link is back, also when the app stopped or
+  crashed meanwhile, and a folder that you removed or renamed before that never shows
+  up under its old name. If a teammate made a folder with the same name, there is one
+  folder with the files of both. If a teammate made a file with that name, the file
+  stays, and your folder is beside it with "conflict" in its name. A folder that was
+  just on its way when the link went cannot be renamed or removed until the link is
+  back, as any folder that is on the server.
+- Rights and dates that you set while the Mac is offline reach the server too, for
+  files and folders. Before, they were on the Mac only and went away later. If a
+  teammate changed the same file after you did, the teammate's change stays. The
+  server has one time for all changes of a file, and it comes from the clock of the
+  Mac that made the change. A folder gets its date after the files that go into it.
+- A program that sets the rights of a file is no longer stuck until the link is back.
+  It happened when the link went at the very end of an upload of that file. Now it
+  gets the answer "not available offline" at once.
+- A volume that is stopped and started again at once no longer fails now and then with
+  "metadata store already open". A helper program that began at that moment kept the
+  lock for some milliseconds.
+- A save after a trip does not wait for thousands of new folders: they go to the server
+  beside the uploads, and the folders that a save needs go first.
 - Offline, a delete or a rename no longer takes six seconds when the disk of the Mac
   is slow for one.
 - Offline, deleting a file that is on the server, and renaming or deleting a
@@ -259,8 +317,7 @@
   second once.
 - A date that an app sets is kept. `cp -p`, `ditto`, Finder copies and `touch`
   set the date of a file, and the app ignored that: every copy got the time of
-  the copy. While this Mac is offline, the date of a file that is already
-  uploaded still cannot be changed.
+  the copy.
 - A date that an app sets reaches only the file that the app means. When a
   teammate has put another file at the name, that file keeps its date, and the
   app gets the same answer as for a write. The date of an offline save that
@@ -607,9 +664,14 @@
   that uses the SQLite of macOS could not make a database there ("disk I/O error"). A
   lock holds between the programs of one Mac. Other Macs do not see it: open a database
   on the volume on one Mac at a time.
+- The date that a program gives a file on the server (`touch`, a copy tool) no longer
+  jumps back to the former one for up to a second. An answer of the server that was
+  older than the change could still be shown, most often in a busy folder.
 - A folder list no longer misses files. Before, when programs made or deleted files in
   a folder while another program listed it, the list could leave out files that were
   there, and a backup or a sync program could take them for deleted.
+- A folder list no longer ends with an I/O error when a file goes away and comes back
+  while two programs list its folder, as with temporary files of a render.
 
 ### Server
 

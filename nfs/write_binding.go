@@ -526,7 +526,7 @@ func (f *writeFile) writeBound(p []byte, off int64, positioned bool) (n int, err
 	if positioned && off >= 0 {
 		req.AnnounceWrite(uint64(off), uint32(len(p)))
 	}
-	defer func() { req.noteWait(err) }()
+	defer func() { f.note(err); req.noteWait(err) }()
 	op := f.handler.namespace.begin([]string{f.name})
 	if op == nil {
 		return 0, f.handler.namespace.refusal(f.name)

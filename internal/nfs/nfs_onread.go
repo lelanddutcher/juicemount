@@ -161,7 +161,7 @@ func onReadWithOpenTrace(ctx context.Context, w *response, userHandle Handler, t
 		return &NFSStatusError{NFSStatusInval, err}
 	}
 	for try := 0; ; try++ {
-		err = readOnce(w, userHandle, obj, traceOpen, logf)
+		err = readOnce(ctx, w, userHandle, obj, traceOpen, logf)
 		if !pin.IsSpoolDrained(err) {
 			return err
 		}
@@ -176,7 +176,7 @@ func onReadWithOpenTrace(ctx context.Context, w *response, userHandle Handler, t
 }
 
 // readOnce opens the file of one READ and answers it.
-func readOnce(w *response, userHandle Handler, obj nfsReadArgs, traceOpen bool, logf func(string, ...interface{})) error {
+func readOnce(ctx context.Context, w *response, userHandle Handler, obj nfsReadArgs, traceOpen bool, logf func(string, ...interface{})) error {
 	fs, path, err := userHandle.FromHandle(obj.Handle)
 	if err != nil {
 		return &NFSStatusError{NFSStatusStale, err}
@@ -222,6 +222,17 @@ func readOnce(w *response, userHandle Handler, obj nfsReadArgs, traceOpen bool, 
 		return readTransientStatusError(w, err)
 	}
 	defer fh.Close()
+	if asker, ok := fh.(serverAsker); ok {
+		if ask := asker.ServerQuestion(obj.Offset, obj.Count); ask != nil {
+			w.slot.leave()
+			if err := ask(); err != nil {
+				return readTransientStatusError(w, err) // this answer needs no place
+			}
+			if err := comeBackToRead(ctx, w); err != nil {
+				return err
+			}
+		}
+	}
 	var checkReadAdmission func() error
 	if provider, ok := fh.(readAdmissionProvider); ok {
 		check, release, err := provider.BeginReadAdmission()
@@ -501,7 +512,7 @@ func readOnce(w *response, userHandle Handler, obj nfsReadArgs, traceOpen bool, 
 		if pin.IsSpoolDrained(ioErr) {
 			return ioErr
 		}
-		if errors.Is(ioErr, syscall.EAGAIN) {
+		if errors.Is(ioErr, syscall.EAGAIN) || errors.Is(ioErr, context.DeadlineExceeded) {
 			return readAdmissionStatusError(w, ioErr)
 		}
 		return &NFSStatusError{NFSStatusIO, ioErr}
@@ -596,7 +607,7 @@ func readAdmissionStatusError(w *response, err error) error {
 // A metadata timeout is retryable for READ alone. Other procedures retain the
 // generic errno conversion, and non-transient READ errors keep their status.
 func readTransientStatusError(w *response, err error) error {
-	if errors.Is(err, syscall.EAGAIN) {
+	if errors.Is(err, syscall.EAGAIN) || errors.Is(err, context.DeadlineExceeded) {
 		recordJukebox(inflightOpName(w.req))
 		return &NFSStatusError{NFSStatusJukebox, err}
 	}

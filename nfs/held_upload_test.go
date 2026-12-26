@@ -525,6 +525,35 @@ func TestRepeatedLastStepSetsTheMode(t *testing.T) {
 	}
 }
 
+// Without a link nobody repeats the last step. A chmod of the file is refused then: "try
+// later" held the program until the link was back. Nothing of it reaches the server later.
+func TestChmodOfAFileWhoseLastStepIsOpen(t *testing.T) {
+	jfs, spool, d, root := newSpoolWiredHandlerNoDrain(t)
+	d.ns = jfs.handler
+	const name = "render.sh"
+	ran := failLastStepOnce(d, name, func() {})
+	simulateNFSCreateThenWrite(t, jfs, name, []byte("#!/bin/sh\n"), 10)
+	spool.sweepOnce(0)
+	drainAllForTest(t, d)
+	was := jfs.handler.store.LookupByPath(name).Mode.Perm()
+	pin.SetOffline(true)
+	t.Cleanup(func() { pin.SetOffline(false) })
+	if err := jfs.handler.Change(jfs).Chmod(name, 0o700); !*ran || !errors.Is(err, pin.ErrOfflineNotAvailable) || errors.Is(err, errFUSETimeout) {
+		t.Fatalf("without a link: %v (ran %v)", err, *ran)
+	}
+	if now := jfs.handler.store.LookupByPath(name).Mode.Perm(); now != was || jfs.handler.store.CountWaitingAttrs() != 0 {
+		t.Errorf("after the refusal: %v, was %v, waiting %+v", now, was, jfs.handler.store.ListWaitingAttrs())
+	}
+	pin.SetOffline(false)
+	untilNothingHeld(t, spool, d)
+	if err := jfs.handler.Change(jfs).Chmod(name, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if fi, err := os.Lstat(filepath.Join(root, name)); err != nil || fi.Mode().Perm() != 0o700 {
+		t.Errorf("the server has %v, %v", fi, err)
+	}
+}
+
 // deadMount arms the mount check with a folder that is a mount now, and returns
 // what makes it a plain folder. The last answer of the check stays "mounted".
 func deadMount(t *testing.T) (unmount func()) {

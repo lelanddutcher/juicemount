@@ -262,14 +262,20 @@ func (c *conn) serve(ctx context.Context) {
 		if admission == rpcAdmissionDataRead && c.Server.dataReadSem != nil {
 			select {
 			case c.Server.dataReadSem <- struct{}{}:
+				w.slot = &callSlot{sem: c.Server.dataReadSem, held: true}
 			default:
 				// Never park this TCP reader behind backend data work: the
 				// next frame may be a fully cached Finder navigation request.
-				if err := c.rejectSaturatedRead(connCtx, w); err != nil {
-					c.Close()
-					return
+				// The READ waits for its place in its own goroutine.
+				if c.Server.readsWaiting.Add(1) > DataReadWaiting {
+					c.Server.readsWaiting.Add(-1)
+					if err := c.rejectSaturatedRead(connCtx, w); err != nil {
+						c.Close()
+						return
+					}
+					continue
 				}
-				continue
+				w.slot = &callSlot{sem: c.Server.dataReadSem}
 			}
 		}
 		if admission == rpcAdmissionRead && c.Server.rpcSem != nil {
@@ -337,10 +343,13 @@ func (c *conn) serve(ctx context.Context) {
 				if admission == rpcAdmissionRead && c.Server.rpcSem != nil {
 					<-c.Server.rpcSem
 				}
-				if admission == rpcAdmissionDataRead && c.Server.dataReadSem != nil {
-					<-c.Server.dataReadSem
-				}
 			}()
+			if admission == rpcAdmissionDataRead && w.slot != nil {
+				if !w.slot.held && !c.waitForReadPlace(connCtx, w) {
+					return
+				}
+				defer w.slot.leave()
+			}
 
 			// [JM6] WRITE admission happens HERE, off the reader path. A write
 			// parked on a full writeSem is a cheap goroutine holding NO rpcSem
@@ -352,7 +361,7 @@ func (c *conn) serve(ctx context.Context) {
 				case <-connCtx.Done():
 					return
 				}
-				w.slot = &writeSlot{sem: c.Server.writeSem, held: true}
+				w.slot = &callSlot{sem: c.Server.writeSem, held: true}
 				defer w.slot.leave()
 			}
 			if admission == rpcAdmissionMutation && c.Server.mutationSem != nil {
@@ -371,9 +380,11 @@ func (c *conn) serve(ctx context.Context) {
 			// before the ~40s soft-mount timeout aborts the client's copy with
 			// "error 100060". defer (not an inline call after c.handle) so the
 			// entry is always cleared, even if the handler panics.
-			// A WRITE that waits for its turn does not hang (writeSlot).
+			// A WRITE that waits for its turn does not hang (callSlot).
 			if w.slot != nil {
-				w.slot.track(inflightOpName(w.req))
+				if w.slot.op == "" { // a READ that had to wait for its place is noted
+					w.slot.track(inflightOpName(w.req))
+				}
 			} else {
 				ifid := inflightRegister(inflightOpName(w.req))
 				defer inflightDone(ifid)
@@ -653,21 +664,22 @@ type response struct {
 	resent     bool
 	resentFile uint64
 	noteFile   func(file uint64)
-	slot       *writeSlot // of a WRITE; nil: the server has no limit for them
+	slot       *callSlot // of a WRITE or a READ; nil: the server has no limit for them
 }
 
-// writeSlot is the place of a WRITE among those that run. A WRITE that waits for
-// its turn at a file gives the place to WRITEs of other files.
-type writeSlot struct {
+// callSlot is the place of a WRITE or a READ among those that run. A WRITE that
+// waits for its turn at a file gives the place to WRITEs of other files, and a
+// READ that asks the server about a cached file to other READs.
+type callSlot struct {
 	sem  chan struct{}
 	held bool
 	op   string
 	id   uint64 // in the list of requests that may hang (inflight.go)
 }
 
-func (s *writeSlot) track(op string) { s.op, s.id = op, inflightRegister(op) }
+func (s *callSlot) track(op string) { s.op, s.id = op, inflightRegister(op) }
 
-func (s *writeSlot) leave() {
+func (s *callSlot) leave() {
 	if s != nil && s.held {
 		inflightDone(s.id)
 		s.held = false
@@ -676,7 +688,7 @@ func (s *writeSlot) leave() {
 }
 
 // comeBack waits for a place. It fails when the client has gone.
-func (s *writeSlot) comeBack(ctx context.Context) error {
+func (s *callSlot) comeBack(ctx context.Context) error {
 	if s == nil || s.held {
 		return nil
 	}

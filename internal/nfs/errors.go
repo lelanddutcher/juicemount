@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"github.com/lelanddutcher/juicemount/internal/cache/pin"
 	"os"
 	"syscall"
 )
@@ -275,6 +276,9 @@ func nfsStatusErrorFrom(err error) error {
 	if errors.As(err, &rpcErr) {
 		return err
 	}
+	if pin.IsSpoolBusy(err) {
+		return &NFSStatusError{NFSStatusJukebox, err} // nothing has changed: the client asks again
+	}
 	if os.IsNotExist(err) {
 		return &NFSStatusError{NFSStatusNoEnt, err}
 	}
@@ -353,6 +357,9 @@ func nfsStatusErrorFrom(err error) error {
 func writeRefusalStatus(err error, fallback NFSStatus) *NFSStatusError {
 	if errors.Is(err, syscall.EROFS) {
 		return &NFSStatusError{NFSStatusROFS, err}
+	}
+	if pin.IsSpoolBusy(err) {
+		return &NFSStatusError{NFSStatusJukebox, err}
 	}
 	if fallback == NFSStatusAccess && errors.Is(err, syscall.EIO) {
 		return &NFSStatusError{NFSStatusIO, err}
