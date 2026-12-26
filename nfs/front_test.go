@@ -33,7 +33,7 @@ const (
 // smallRoom gives the app a room of testRoom bytes, and a limit that no test reaches by
 // chance.
 func (a *offlineApp) smallRoom() {
-	a.spool.capacity = testRoom
+	a.room(testRoom)
 	capacityWaitDeadline = time.Minute // startStoppableApp puts it back
 	roomPatience = 500 * time.Millisecond
 }
@@ -367,7 +367,7 @@ func TestSaveThatFitsHasNoFront(t *testing.T) {
 		var steps atomic.Int32
 		count := func(string, *SpoolEntry) { steps.Add(1) }
 		testFrontStep.Store(&count)
-		a.spool.capacity = 64 << 20
+		a.room(64 << 20)
 		body := patternedPayload(40<<20, 1)
 		if !a.c.save("/x.mov", body) {
 			t.Fatal(a.c.log)
@@ -1179,7 +1179,7 @@ func TestLargeSaveGoesOnWithRoom(t *testing.T) {
 func TestLastPartOfTheRoomGoesDropByDrop(t *testing.T) {
 	a := smallRoomApp(t, false)
 	const each = 256 << 10
-	a.spool.capacity = 32 << 20 // the last part has 8 of these WRITEs
+	a.room(32 << 20) // the last part has 8 of these WRITEs
 	fh := a.created("x.mov")
 	a.offline()
 	body := patternedPayload(32<<20, 1)
