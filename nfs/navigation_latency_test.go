@@ -418,46 +418,27 @@ func latencyCheckNav(kind string, r latencyReply, wantHandle []byte) (int, error
 	}
 }
 
-// A saturated READ may be refused with JUKEBOX, but it must become an exact
-// successful read when the identical request is retried after gate release.
-func latencyCheckRead(r latencyReply) (retry bool, err error) {
-	if r.err != nil {
-		return false, r.err
-	}
-	if len(r.body) < 4 {
-		return false, fmt.Errorf("short READ body: %x", r.body)
-	}
-	if status := binary.BigEndian.Uint32(r.body[:4]); status == uint32(nfslib.NFSStatusJukebox) {
-		reader := bytes.NewReader(r.body[4:])
-		if err := latencyPostAttr(reader); err != nil {
-			return false, fmt.Errorf("READ JUKEBOX post-op attrs: %w", err)
-		}
-		if reader.Len() != 0 {
-			return false, fmt.Errorf("READ JUKEBOX trailing %d bytes", reader.Len())
-		}
-		return true, nil
-	} else if status != uint32(nfslib.NFSStatusOk) {
-		return false, fmt.Errorf("READ NFS status %d", status)
-	}
+// latencyCheckRead wants the bytes of the file, and no other answer: not "come again" either.
+func latencyCheckRead(r latencyReply) error {
 	reader, err := latencyOK(r)
 	if err != nil {
-		return false, err
+		return err
 	}
 	if err := latencyPostAttr(reader); err != nil {
-		return false, fmt.Errorf("READ attributes: %w", err)
+		return fmt.Errorf("READ attributes: %w", err)
 	}
 	var count, eof uint32
 	if err := xdr.Read(reader, &count); err != nil {
-		return false, err
+		return err
 	}
 	if err := xdr.Read(reader, &eof); err != nil {
-		return false, err
+		return err
 	}
 	data, err := latencyOpaque(reader)
 	if err != nil || count != 4 || eof != 0 || string(data) != latencyPayload[:4] || reader.Len() != 0 {
-		return false, fmt.Errorf("READ count=%d eof=%d data=%q trailing=%d err=%v", count, eof, data, reader.Len(), err)
+		return fmt.Errorf("READ count=%d eof=%d data=%q trailing=%d err=%v", count, eof, data, reader.Len(), err)
 	}
-	return false, nil
+	return nil
 }
 
 type latencyReadArgs struct {
@@ -700,44 +681,17 @@ func latencyScenario(t *testing.T, hold time.Duration, held bool) {
 			}
 		}
 		readDeadline := time.Now().Add(3 * time.Second)
-		jukeboxes := 0
+		// One more than the server works on at once. It waits for a place, longer than the
+		// backend is held here (readPlaceWait), and gets its bytes.
 		for i, p := range reads {
 			r, err := p.await(readDeadline)
+			if err == nil {
+				err = latencyCheckRead(r)
+			}
 			if err != nil {
 				failures = append(failures, fmt.Sprintf("READ[%d]: %v", i, err))
-				continue
-			}
-			retry, err := latencyCheckRead(r)
-			if err != nil {
-				failures = append(failures, fmt.Sprintf("READ[%d]: %v", i, err))
-				continue
-			}
-			if retry {
-				jukeboxes++
-				if r.at.UnixNano() >= gate.releasedAt.Load() {
-					failures = append(failures, "overload refusal arrived only after backend release")
-				}
-				again, err := client.send(100003, uint32(nfslib.NFSProcedureRead), latencyReadArgs{Handle: slowHandle, Count: 4})
-				if err == nil {
-					var reply latencyReply
-					reply, err = again.await(readDeadline)
-					if err == nil {
-						var retryAgain bool
-						retryAgain, err = latencyCheckRead(reply)
-						if retryAgain {
-							err = fmt.Errorf("READ retry still JUKEBOX")
-						}
-					}
-				}
-				if err != nil {
-					failures = append(failures, fmt.Sprintf("READ[%d] retry: %v", i, err))
-				}
 			}
 		}
-		if jukeboxes != 1 {
-			failures = append(failures, fmt.Sprintf("overload refusals=%d, want exactly 1 for capacity128/burst129", jukeboxes))
-		}
-		t.Logf("slow_read_jukeboxes=%d retried_after_release=%d", jukeboxes, jukeboxes)
 	}
 	if len(samples) == 0 {
 		t.Fatalf("no navigation replies: %v", failures)
