@@ -22,7 +22,8 @@ func within(t *testing.T, what string, limit time.Duration, ok func() bool) {
 	}
 }
 
-// goneMonitor asks every 40 ms, and 200 ms more before it ends calls.
+// goneMonitor asks every 40 ms, and 200 ms more before it ends calls. An app that crashed
+// has left its file. Only one EndCallsWhenGone for each monitor: Stop ends only the last one.
 func goneMonitor(t *testing.T, opts ...ReachabilityOption) (r *Reachability, d *fakeDialer, file string) {
 	t.Helper()
 	t.Cleanup(liveness.NoDoubt)
@@ -30,7 +31,13 @@ func goneMonitor(t *testing.T, opts ...ReachabilityOption) (r *Reachability, d *
 	r = NewReachability("ignored:0", append([]ReachabilityOption{withDialer(d), WithBaseInterval(40 * time.Millisecond), WithDialTimeout(30 * time.Millisecond)}, opts...)...)
 	r.goneLook = 200 * time.Millisecond
 	file = filepath.Join(t.TempDir(), "server-gone")
+	if err := os.WriteFile(file, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
 	r.EndCallsWhenGone(file)
+	if there(file) {
+		t.Error("the file of an app that crashed is still there")
+	}
 	t.Cleanup(r.Stop)
 	return r, d, file
 }
@@ -125,13 +132,6 @@ func TestAPauseEndsNoCall(t *testing.T) {
 
 func TestServerGoneFileGoesAway(t *testing.T) {
 	r, d, file := goneMonitor(t)
-	if err := os.WriteFile(file, nil, 0o600); err != nil {
-		t.Fatal(err)
-	}
-	r.EndCallsWhenGone(file)
-	if there(file) {
-		t.Error("the file of an app that crashed is still there")
-	}
 	d.setReachable(false)
 	r.Start()
 	within(t, "the file", 3*time.Second, func() bool { return there(file) })
