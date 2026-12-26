@@ -1039,6 +1039,12 @@ type inodeCoalescer struct {
 	// is in neither, and no request waits for it.
 	told, toldRunning map[uint64]struct{}
 	unread            atomic.Int64 // len(told) + len(toldRunning), for a look without the lock
+	// seq counts the reads of folders that began. begun: the count at which
+	// the read of a folder of running began. readAt: the same for the last
+	// read of a folder that ended. A request waits for one read that began
+	// after it came, and for no more (fresh_folder.go).
+	seq           uint64
+	begun, readAt map[uint64]uint64
 
 	// tuningFn and apply turn this into another feed's coalescer (the file
 	// attribute push, keyspace_attr.go). Nil means the directory feed:
@@ -1185,6 +1191,7 @@ func (c *inodeCoalescer) flush() {
 		for inode := range batch {
 			inodes = append(inodes, inode)
 		}
+		c.beginRead(inodes...)
 		c.apply(inodes)
 		return
 	}
@@ -1203,6 +1210,7 @@ func (c *inodeCoalescer) flush() {
 		inode := wanted[0]
 		wanted = wanted[1:]
 		began := time.Now()
+		c.beginRead(inode)
 		if err := c.rc.keyspaceReconcileDirWithBackend(inode, c.backendGeneration); err != nil {
 			jmlog.Warn("metadata keyspace push: reconcileDir failed",
 				"inode", inode, "error", err.Error())
@@ -1230,7 +1238,7 @@ func (c *inodeCoalescer) stop() {
 		c.timer.Stop()
 	}
 	c.dirty = make(map[uint64]struct{})
-	c.told, c.toldRunning = nil, nil
+	c.told, c.toldRunning, c.begun = nil, nil, nil
 	c.countLocked()
 	c.wakeLocked() // nobody reads what a request waits for
 	c.mu.Unlock()

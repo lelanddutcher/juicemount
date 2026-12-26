@@ -299,12 +299,15 @@ func TestTheAskedFolderJumpsTheQueue(t *testing.T) {
 	}
 	r.co.event(8) // changed, and nobody asks
 	r.co.event(9)
-	if r.co.hurry(9) == nil {
+	if r.co.hurry(9, new(uint64)) == nil {
 		t.Fatal("the request cannot wait for folder 9")
 	}
 	got := r.co.jumpTheQueue(queue)
 	if len(got) != 3 || got[0] != 9 || got[1] != 2 || got[2] != 3 {
 		t.Fatalf("the queue is %v, want 9 before 2 and 3, and 8 left for the debounce", got)
+	}
+	if r.co.hurry(9, new(uint64)) == nil {
+		t.Fatal("in the queue of the flush, folder 9 no longer counts as a teammate's change")
 	}
 	r.co.mu.Lock()
 	_, waits := r.co.dirty[8]
@@ -318,4 +321,109 @@ func TestTheAskedFolderJumpsTheQueue(t *testing.T) {
 		t.Fatal("folders are queued, and none counts as not read")
 	}
 	r.co.allRead()
+}
+
+// A save changes its folder several times. A request is owed one read that
+// began after it came: that read has all that Redis had at that moment. A
+// change that comes during the read is later news, and the request does not
+// stand still for a second read.
+func TestARequestWaitsForOneRead(t *testing.T) {
+	r := newFreshRig(t)
+	hold := make(chan struct{})
+	r.hold = hold
+	r.co.event(7)
+	got := make(chan bool, 1)
+	go func() { got <- r.rc.HurryFolder(7, 10*time.Second) }()
+	select {
+	case <-r.reads:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the folder was not read for the request")
+	}
+	r.co.event(7) // the save's next change, while the read runs
+	hold <- struct{}{}
+	select {
+	case read := <-got:
+		if !read {
+			t.Fatal("the request did not get its read")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("the request waits for a second read")
+	}
+	r.noRead(t, "the later change waits for the debounce, or for the next request")
+	if !r.rc.AnyFolderUnread() {
+		t.Fatal("the later change is forgotten")
+	}
+	// The next request is owed that change.
+	go func() { got <- r.rc.HurryFolder(7, 10*time.Second) }()
+	select {
+	case <-r.reads:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the next request did not have the folder read")
+	}
+	hold <- struct{}{}
+	if !<-got {
+		t.Fatal("the next request did not get its read")
+	}
+}
+
+// A request that comes while its folder is read, after Redis reported one more
+// change of it, is owed the next read: the one that runs began before that
+// change.
+func TestARequestAfterAChangeDuringARead(t *testing.T) {
+	r := newFreshRig(t)
+	hold := make(chan struct{})
+	r.hold = hold
+	r.co.event(7)
+	r.rc.HurryFolder(7, 0)
+	select {
+	case <-r.reads:
+	case <-time.After(5 * time.Second):
+		t.Fatal("setup: the folder was not read")
+	}
+	r.co.event(7) // during the read, before the request
+	got := make(chan bool, 1)
+	go func() { got <- r.rc.HurryFolder(7, 10*time.Second) }()
+	time.Sleep(50 * time.Millisecond)
+	hold <- struct{}{} // the first read ends
+	select {
+	case <-got:
+		t.Fatal("the request took a read that began before the change")
+	case <-r.reads: // the second read began
+	case <-time.After(5 * time.Second):
+		t.Fatal("the folder was not read again for the request")
+	}
+	hold <- struct{}{}
+	if !<-got {
+		t.Fatal("the request did not get its read")
+	}
+}
+
+// A request that comes while its folder is read, with nothing reported since
+// that read began, takes that read. A change that comes after the request is
+// later news.
+func TestARequestDuringAReadTakesThatRead(t *testing.T) {
+	r := newFreshRig(t)
+	hold := make(chan struct{})
+	r.hold = hold
+	r.co.event(7)
+	r.rc.HurryFolder(7, 0)
+	select {
+	case <-r.reads:
+	case <-time.After(5 * time.Second):
+		t.Fatal("setup: the folder was not read")
+	}
+	got := make(chan bool, 1)
+	go func() { got <- r.rc.HurryFolder(7, 10*time.Second) }()
+	time.Sleep(50 * time.Millisecond)
+	r.co.event(7) // after the request
+	hold <- struct{}{}
+	select {
+	case read := <-got:
+		if !read {
+			t.Fatal("the request did not get the read that ran")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("the request waits for a second read")
+	}
+	r.noRead(t, "the later change waits for the debounce, or for the next request")
 }
