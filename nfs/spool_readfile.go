@@ -315,7 +315,7 @@ func spoolFileInfoForEntry(base string, e *SpoolEntry) *spoolFileInfo {
 		// (fio ftruncate up-front) over-reports here, which is acceptable: reads into
 		// the unfilled region hold/JUKEBOX or read zeros correctly, no truncation.
 		size:  e.WrittenEnd(),
-		mtime: e.ModTime(),
+		mtime: e.ShownDate(),
 		inode: e.Inode(),
 	}
 }
