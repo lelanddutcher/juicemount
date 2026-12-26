@@ -425,11 +425,30 @@ type endedOver struct {
 type endedOverFile struct {
 	until time.Time
 	err   error
+	cut   bool // the volume went away: only until it is mounted again
 }
 
 const endedOverQuiet = 10 * time.Minute
 
-func (o *endedOver) add(inode uint64, err error) {
+func (o *endedOver) add(inode uint64, err error) { o.put(inode, endedOverFile{err: err}) }
+
+func (o *endedOver) addCut(inode uint64, err error) {
+	o.put(inode, endedOverFile{err: err, cut: true})
+}
+
+// forgetCut: the volume is mounted again, so no program of the mount before is left.
+func (o *endedOver) forgetCut() {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	for inode, f := range o.files {
+		if f.cut {
+			delete(o.files, inode)
+		}
+	}
+	o.some.Store(len(o.files) != 0)
+}
+
+func (o *endedOver) put(inode uint64, f endedOverFile) {
 	if inode == 0 {
 		return
 	}
@@ -438,7 +457,8 @@ func (o *endedOver) add(inode uint64, err error) {
 	if o.files == nil {
 		o.files = make(map[uint64]endedOverFile)
 	}
-	o.files[inode] = endedOverFile{time.Now().Add(endedOverQuiet), err}
+	f.until = time.Now().Add(endedOverQuiet)
+	o.files[inode] = f
 	o.some.Store(true)
 }
 
@@ -456,7 +476,8 @@ func (o *endedOver) refuses(file uint64, again bool, same func(a, b uint64) bool
 		case time.Now().After(f.until), again && same(file, inode):
 			delete(o.files, inode)
 		case same(file, inode):
-			o.files[inode] = endedOverFile{time.Now().Add(endedOverQuiet), f.err}
+			f.until = time.Now().Add(endedOverQuiet)
+			o.files[inode] = f
 			refused = f.err
 		}
 	}

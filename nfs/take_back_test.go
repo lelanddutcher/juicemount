@@ -604,6 +604,64 @@ func TestHowLongASaveHasToBeQuiet(t *testing.T) {
 	}
 }
 
+// A program that empties a file and has written much less than there was before probably
+// pauses. A date that it sets, or an ordinary unmount, says that it is done.
+func TestAMuchShorterSaveOverAFileWaitsLonger(t *testing.T) {
+	const all, short = 30 * time.Second, 5 * time.Second
+	whole := func(n int64) metadata.SpoolBase {
+		return metadata.SpoolBase{Kind: metadata.SpoolBaseReplace, Ino: 7, Len: n, Keep: true}
+	}
+	commit := func(e *SpoolEntry) { e.MarkCommitted() }
+	for name, tc := range map[string]struct {
+		base  metadata.SpoolBase
+		wrote int64
+		then  func(*SpoolEntry)
+		want  time.Duration
+	}{
+		"a fifth of it":         {whole(20 << 20), 4 << 20, nil, all},
+		"a fifth, and a COMMIT": {whole(20 << 20), 4 << 20, commit, all},
+		"a fifth, and its date": {whole(20 << 20), 4 << 20, func(e *SpoolEntry) {
+			if done, err := e.setDate(time.Unix(1700000000, 0), true); !done || err != nil {
+				t.Fatal(done, err)
+			}
+		}, short},
+		"a fifth, and an unmount":     {whole(20 << 20), 4 << 20, func(e *SpoolEntry) { e.mu.Lock(); e.programDone = true; e.mu.Unlock() }, short},
+		"nearly all":                  {whole(20 << 20), 18<<20 + 1, commit, short},
+		"longer":                      {whole(3 << 20), 4 << 20, nil, short},
+		"a project, a little shorter": {whole(1 << 20), 1000, nil, short},
+		"a new file":                  {metadata.SpoolBase{}, 4 << 20, nil, short},
+		"another file, then a rename": {metadata.SpoolBase{Kind: metadata.SpoolBaseReplace, Ino: 7, Len: 20 << 20}, 4 << 20, nil, short},
+	} {
+		s := newTestSpoolStore(t, 0)
+		e, err := s.OpenWrite("/x")
+		if err != nil {
+			t.Fatal(err)
+		}
+		e.mu.Lock()
+		e.base = tc.base
+		e.mu.Unlock()
+		if _, err := e.WriteAt(make([]byte, tc.wrote), 0); err != nil {
+			t.Fatal(err)
+		}
+		quiet := func() time.Duration { e.mu.Lock(); defer e.mu.Unlock(); return e.quietLocked(all) }
+		if tc.then != nil {
+			tc.then(e)
+		}
+		if got := quiet(); got != tc.want {
+			t.Errorf("%s: it has to be quiet for %v, want %v", name, got, tc.want)
+		}
+		if tc.then != nil && tc.base.Keep && tc.wrote < tc.base.Len/2 { // it goes on after all
+			if _, err := e.WriteAt([]byte("more"), tc.wrote); err != nil {
+				t.Fatal(err)
+			}
+			if got := quiet(); got != all {
+				t.Errorf("%s, then more bytes: %v", name, got)
+			}
+		}
+		e.ReleaseHandle()
+	}
+}
+
 // A large save that waits for its upload goes on at once too. It was refused from 1 GiB
 // on, and its WRITE waited for the whole upload.
 func TestALargeWaitingSaveGoesOn(t *testing.T) {

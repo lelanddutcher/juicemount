@@ -108,6 +108,7 @@ func (e *SpoolEntry) setDate(t time.Time, writingOnly bool) (done bool, err erro
 		err = os.Chtimes(e.spoolFile, t, t)
 	}
 	if err == nil {
+		e.dated = true
 		e.noteDate(t)
 		e.noteDateLocked(t)
 	}

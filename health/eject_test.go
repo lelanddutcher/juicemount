@@ -429,3 +429,39 @@ func (f tellingEjection) Listed(there bool) {
 	default:
 	}
 }
+
+// A second mount of the export says goodbye too. When ours is found alive after it, nobody
+// has ejected ours, and a goodbye that comes later counts again.
+func TestAGoodbyeOfAnotherMountIsForgotten(t *testing.T) {
+	m := newEjectMonitor(t)
+	m.NoteNFSMounted()
+	m.well()
+	m.NoteNFSGoodbye()
+	heard := time.Now()
+	m.ForgetNFSGoodbye(heard)
+	if m.NFSSaidGoodbye() {
+		t.Error("it still counts")
+	}
+	m.NoteNFSGoodbye()
+	m.ForgetNFSGoodbye(heard)
+	if !m.NFSSaidGoodbye() {
+		t.Error("the later one was forgotten too")
+	}
+}
+
+// The goodbye is of the mount that is there, or was last.
+func TestTheGoodbyeEndsWithTheNextMount(t *testing.T) {
+	m := newEjectMonitor(t)
+	if m.NFSSaidGoodbye() {
+		t.Error("before any")
+	}
+	m.well()
+	m.NoteNFSGoodbye()
+	if !m.NFSSaidGoodbye() {
+		t.Error("not heard")
+	}
+	m.NoteNFSMounted()
+	if m.NFSSaidGoodbye() {
+		t.Error("it outlives the next mount")
+	}
+}

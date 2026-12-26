@@ -344,10 +344,16 @@ func TestEjectNowNeverForcesStaleOrFinishedOrdinary(t *testing.T) {
 	useFakeServiceHelper(t, &fakeServiceHelper{})
 	t.Run("ordinary finishes", func(t *testing.T) {
 		fakeEjectClock(t)
-		ctl := &helperNFSCustody{fakeNFSCustody: fakeNFSCustody{path: "/Volumes/zpool"}}
+		ctl := &helperNFSCustody{fakeNFSCustody: fakeNFSCustody{path: "/Volumes/zpool", clean: true}}
 		publishNFSController(t, ctl)
+		told, tell := []bool{}, tellVolumeLeft
+		tellVolumeLeft = func(clean bool) { told = append(told, clean) }
+		defer func() { tellVolumeLeft = tell }()
 		if code, body := doEjectNow(t, http.MethodPost, true); code != http.StatusOK || body["state"] != "RETIRED" || forced(ctl.calls) != 0 {
 			t.Fatalf("idle volume: %d %v %+v", code, body, ctl.calls)
+		}
+		if len(told) != 1 || !told[0] {
+			t.Fatalf("told the file service %v", told)
 		}
 	})
 	t.Run("busy window went stale", func(t *testing.T) {

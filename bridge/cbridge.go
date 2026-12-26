@@ -3010,7 +3010,8 @@ func nfsServerStartSerialized(configJSON *C.char, recovery *servingDesiredRecord
 		// /mount-now's single-flight CAS; retained custody refuses a new birth.
 		globalMonitor.SetNFSServerAddr(srv.Addr())
 		globalMonitor.SetNFSEjection(volumeEjection{flights})
-		srv.Handler().SetOnUnmounted(globalMonitor.NoteNFSGoodbye)
+		srv.Handler().SetOnUnmounted(noteNFSGoodbye)
+		srv.Handler().SetVolumeAsk(volumeState)
 		watchEjects()
 		globalMonitor.EnableNFSAbsentRemount(func() error {
 			if !mountNowInFlight.CompareAndSwap(false, true) {

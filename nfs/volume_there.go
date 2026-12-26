@@ -1,0 +1,304 @@
+package nfs
+
+import (
+	"sync"
+	"time"
+
+	"github.com/lelanddutcher/juicemount/internal/jmlog"
+	"github.com/lelanddutcher/juicemount/metadata"
+
+	nfslib "github.com/lelanddutcher/juicemount/internal/nfs"
+)
+
+// IS THE VOLUME STILL THERE?
+//
+// NFS has no "close", so a save counts as finished when nothing came for some seconds
+// (idleLocked). A volume that goes away by force in the middle of a save is just as
+// silent: Force Eject in Finder, `umount -f`, a mount that macOS gave up or dropped.
+// Nobody tells the service, or it hears of it later than those seconds.
+//
+// For a new file that is no harm: the server gets what its program left. A save into a
+// whole file of the server would replace that file with a half one. So before the
+// silence ends such a save, the kernel is asked:
+//
+//	the volume is there      the silence counts, as for any save. The question must have
+//	                         begun after the silence had lasted long enough
+//	it left with a goodbye   an ordinary unmount. macOS refuses it while a file is open,
+//	                         so the program had closed the file: the save is whole
+//	it left by force         the save needs a sign of its end (endedBefore). Without one it
+//	                         is set aside, in the menu's list, and the server's file stays
+//	no answer                nothing is decided, and the next look asks again. The save is
+//	                         on this Mac meanwhile
+//
+// One question serves every save that waits for it. It runs on its own and holds no
+// lock, because the kernel can take seconds.
+
+// VolumeState is an answer to that question.
+type VolumeState int
+
+const (
+	VolumeUnknown     VolumeState = iota // not known now, or a step of our own is under way
+	VolumeThere                          // mounted, and its client is alive
+	VolumeLeftCleanly                    // an ordinary unmount
+	VolumeCut                            // force, or macOS gave it up
+)
+
+const (
+	volumeAskPause   = time.Second      // to the next question after one without an answer
+	volumeAskLongest = 10 * time.Second // each time twice as long, up to this
+	volumeAskWarn    = time.Minute      // without an answer; then the log says so
+)
+
+type volumeWatch struct {
+	mu       sync.Mutex
+	there    time.Time // the last question that found the volume began then
+	wanted   bool
+	asking   bool
+	began    time.Time     // the question that is on its way, or was last
+	next     time.Time     // no question before this
+	pause    time.Duration // the last pause; zero: the last question had an answer
+	silent   time.Time     // no answer since; zero: the last question had one
+	answered chan struct{} // wakes the sweeper
+}
+
+// SetVolumeAsk names who knows whether the volume is there. ask may take seconds. Without
+// it the volume counts as there.
+func (h *JuiceMountHandler) SetVolumeAsk(ask func() VolumeState) { h.volumeAsk.Store(&ask) }
+
+// CheckVolume asks at the next look, also when no save waits for the answer.
+func (h *JuiceMountHandler) CheckVolume() {
+	if s := h.spool.Load(); s != nil {
+		s.volume.mu.Lock()
+		s.volume.wanted = true
+		s.volume.mu.Unlock()
+	}
+}
+
+// VolumeMounted tells that the volume is mounted again. The programs of the mount before
+// are gone, so what their half saves refuse to the file (endedOver) ends.
+func (h *JuiceMountHandler) VolumeMounted() {
+	if s := h.spool.Load(); s != nil {
+		s.endedOver.forgetCut()
+	}
+}
+
+// VolumeLeft tells that the volume went away. clean: an unmount without force did it, so
+// no program had a file open. Otherwise a save into a whole file of the server can be cut
+// in its middle, and nobody can send the rest. It is set aside at once, unless it has a
+// sign of its end: the app can live on, and after the idle time the part would be uploaded.
+func (h *JuiceMountHandler) VolumeLeft(clean bool) { h.volumeLeft(clean, time.Now()) }
+
+// volumeLeft judges the saves that got nothing after the time `by`. A later one can be of
+// the next mount.
+func (h *JuiceMountHandler) volumeLeft(clean bool, by time.Time) {
+	s := h.spool.Load()
+	if s == nil {
+		return
+	}
+	for _, e := range s.index.Snapshot() {
+		if !clean {
+			s.setAsideCut(e, by)
+			continue
+		}
+		e.mu.Lock()
+		if !e.cut && !e.lastWrite.Load().After(by) {
+			e.programDone = true
+		}
+		e.mu.Unlock()
+	}
+}
+
+// SavesInPlaceOpen reports that a save into a file of the server is open, and nobody has
+// said yet that its program is done.
+func (h *JuiceMountHandler) SavesInPlaceOpen() bool {
+	s := h.spool.Load()
+	if s == nil {
+		return false
+	}
+	for _, e := range s.index.Snapshot() {
+		e.mu.RLock()
+		open := !e.closed && e.inPlace() && !e.programDone
+		e.mu.RUnlock()
+		if open {
+			return true
+		}
+	}
+	return false
+}
+
+// inPlace: half of this save would replace a whole file of the server. The caller holds
+// e.mu. It asks no database, so a copy of many small files pays nothing.
+func (e *SpoolEntry) inPlace() bool { return e.over || intoServerFile(e.base) }
+
+// unsureLocked: the save was silent for `quiet`, and it is not known whether the volume
+// was still there at the end of that. The next look asks. The caller holds e.mu.
+func (e *SpoolEntry) unsureLocked(quiet time.Duration) bool {
+	if e.programDone || e.rec.adopt || !e.inPlace() || e.store == nil {
+		return false // adopt: it was closed, and no byte came since
+	}
+	h := e.store.handler.Load()
+	if h == nil || h.volumeAsk.Load() == nil {
+		return false
+	}
+	v := &e.store.volume
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	since := e.lastWrite.Load().Add(quiet)
+	if !v.there.Before(since) {
+		return false
+	}
+	if !v.asking || v.began.Before(since) { // else the answer is on its way
+		v.wanted = true
+	}
+	return true
+}
+
+// askVolume starts the question that a save waits for, unless one is on its way.
+func (s *SpoolStore) askVolume() {
+	h, v := s.handler.Load(), &s.volume
+	if h == nil {
+		return
+	}
+	ask := h.volumeAsk.Load()
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	began := time.Now()
+	if !v.wanted || v.asking || ask == nil || began.Before(v.next) {
+		return
+	}
+	v.wanted, v.asking, v.began = false, true, began
+	go func() {
+		state := (*ask)()
+		switch state {
+		case VolumeLeftCleanly, VolumeCut:
+			h.volumeLeft(state == VolumeLeftCleanly, began)
+		}
+		s.volumeAnswered(state, began)
+	}()
+}
+
+func (s *SpoolStore) volumeAnswered(state VolumeState, began time.Time) {
+	v := &s.volume
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	v.asking = false
+	if state == VolumeUnknown {
+		now := time.Now()
+		v.pause = min(max(2*v.pause, volumeAskPause), volumeAskLongest)
+		v.next = now.Add(v.pause)
+		if v.silent.IsZero() {
+			v.silent = now
+		} else if now.Sub(v.silent) >= volumeAskWarn {
+			v.silent = now // once a minute
+			jmlog.Warn("macOS does not say whether the volume is still there; saves over files of the server wait on this Mac")
+		}
+		return
+	}
+	v.silent, v.pause = time.Time{}, 0
+	if state == VolumeThere {
+		v.there = began
+	}
+	select {
+	case v.answered <- struct{}{}:
+	default:
+	}
+}
+
+// setAsideCut sets save e aside while the service runs, if it can be a part of a file. One
+// that ended is uploaded without another question.
+func (s *SpoolStore) setAsideCut(e *SpoolEntry, by time.Time) {
+	name := e.NFSPath()
+	shard := s.pathShard(name)
+	shard.Lock()
+	defer shard.Unlock()
+	if now, ok := s.index.Lookup(name); !ok || now != e || s.closed.Load() || s.hasPendingBoundContinuation(e.id) {
+		return
+	}
+	e.mu.Lock()
+	if e.closed || e.file == nil || e.programDone || e.lastWrite.Load().After(by) {
+		e.mu.Unlock()
+		return
+	}
+	if e.endedForQuit() {
+		e.programDone = true
+		e.mu.Unlock()
+		return
+	}
+	reason := cutMaybeHalf
+	switch {
+	case e.lost.some.Load():
+		reason = savedNoRoom
+	case e.parked > 0 || e.rec.open || len(e.rec.fresh) != 0:
+		reason = cutNotFinished
+	}
+	e.cut = true // until it is set aside, nothing may upload it
+	size := e.writtenEnd
+	err := e.file.Sync()
+	e.mu.Unlock()
+	if err == nil {
+		err = s.meta.SetAside(e.id, reason)
+	}
+	if err != nil {
+		jmlog.Error("a save that was cut when the volume went away is not set aside yet; it is tried again", "path", name, "error", err.Error())
+		return
+	}
+	s.blockHeld(name, e.id)
+	// The kernel can have sent WRITEs that are still on their way here. They would go into
+	// the server's file, which must stay whole.
+	s.endedOver.addCut(e.Inode(), &nfslib.NFSStatusError{NFSStatus: nfslib.NFSStatusStale})
+	e.retired.Store(true)
+	s.index.DeleteIfMatches(name, e)
+	e.cancelClose()
+	s.releaseCapacity(size)
+	s.namesToShow.add(name, e.id)
+	s.signalReady()
+	jmlog.Warn("the volume went away by force in the middle of a save; it is set aside", "path", name, "bytes", size)
+}
+
+// endedForQuit reports that a save that is still open when the volume is gone may be
+// uploaded as it is. A new file is what its program left. That is not enough for a save
+// into a whole file of the server: the volume can have left by force, and half a file
+// would replace that one. Unless it left cleanly, the save needs a sign of its end, as
+// after a crash (endedBefore). The caller holds e.mu.
+func (e *SpoolEntry) endedForQuit() bool {
+	base, _, err := e.store.meta.DrainBase(e.id)
+	if err != nil {
+		return false
+	}
+	if !e.over && !intoServerFile(base) || e.rec.adopt {
+		return true // adopt: it was closed, and no byte came since
+	}
+	if e.cut || e.lost.some.Load() || e.parked > 0 {
+		return false
+	}
+	if e.programDone {
+		return true
+	}
+	if e.rec.open || len(e.rec.fresh) != 0 {
+		return false
+	}
+	rec, _, _, err := readSpoolRecord(e.file)
+	if err != nil {
+		return false
+	}
+	note, noted := e.endedLog().noteOf(e.spoolFile)
+	return endedBefore(rec, e.nfsPath, noted, note, true)
+}
+
+// intoServerFile: the save writes into a file that the server has, or it emptied that
+// file and writes it again (Keep), also when the file got another name since (moved). An
+// empty file is no whole one: often it is the CREATE of this very save, which was
+// uploaded while the client waited to send its request again. A save in place beside a
+// version that nobody read can take the place of the whole copy that this Mac made
+// before (besideName).
+func intoServerFile(base metadata.SpoolBase) bool {
+	switch base.Kind {
+	case metadata.SpoolBasePresent, metadata.SpoolBaseWeak, metadata.SpoolBaseMoved:
+		return base.Len > 0
+	case metadata.SpoolBaseReplace:
+		return base.Len > 0 && base.Keep
+	case metadata.SpoolBaseAtomicConflict:
+		return base.Keep
+	}
+	return false
+}

@@ -61,7 +61,10 @@ func (e volumeEjection) Held() bool {
 	return r != nil && r.Mount != nil
 }
 
-func (volumeEjection) Eject(string) { noteVolumeEjected() }
+func (volumeEjection) Eject(string) {
+	noteVolumeEjected()
+	checkSaves()
+}
 
 // Listed ends the wait of a WRITE that would hold an unmount for minutes.
 func (volumeEjection) Listed(there bool) {

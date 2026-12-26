@@ -28,6 +28,23 @@
   files and database journals (`.log`, `.lock`, `.pid`, `-journal`, `-wal` and the
   like). If this Mac's disk gets full during the save, the program gets "no space
   left" and the server keeps the old file.
+  If a teammate changed the file meanwhile, that change stays and the save becomes
+  a conflict copy beside it. The file keeps its mode, group, Finder tags and other
+  attributes. The server is changed directly, as before, for a file with several
+  hard links, a file of another user, a file larger than the space for local
+  copies, and for logs, lock files and database journals (`.log`, `.lock`, `.pid`,
+  `-journal`, `-wal` and the like). If this Mac's disk gets full during the save,
+  the program gets "no space left" and the server keeps the old file.
+- A volume that goes away by force in the middle of a save (Force Eject, `umount -f`,
+  or macOS gives it up) leaves the whole old file on the server. The part that came is
+  in the menu's list. Before, that part replaced the file some seconds later. This
+  needs room on this Mac for a copy of the file, and a program that writes the file
+  again from its beginning.
+- A program that saves over a file and pauses in the middle shows others no cut file
+  while the new one is still much shorter than the old one (by more than a tenth and
+  by more than 1 MB). The app then waits 30 seconds, not five, before it takes the
+  save for finished. An export that really is that much shorter shows after 30
+  seconds, or after five when the program sets its date at the end, as the Finder does.
 - A program that keeps a file open can go on with it after the upload, also when
   another program on this Mac saved over that file, as in `: > output.txt` under a
   running job. The file got a new number after the upload, and Linux clients

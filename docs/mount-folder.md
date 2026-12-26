@@ -31,6 +31,13 @@ When the server is away and the local buffer is full, a program that writes wait
 gets an error, its file is not complete, and the volume goes. Copy that one file again later. If the program does not close its
 file in time, Finder says that the volume is in use. Eject it once more then.
 
+A forced eject (Force Eject in Finder, `umount -f`) can cut a program in the middle of a save. If it was writing a file that the
+server already had, the server keeps the whole old file, and the part that came is in the menu's list of files that are not on
+the server. The same holds when macOS drops the volume or gives it up. Two kinds of saves have no such protection, because their
+bytes go into the server's file at once: a save for which this Mac has no room for a copy of the file, and a program that
+changes a part of a file and does not start it again from its beginning. An ordinary eject waits until no program has a file
+open, so its saves are whole and are uploaded. A new file is uploaded as its program left it.
+
 JuiceMount mounts the volume again by itself only when nobody ejected it: after a crash of its service, when the volume had
 stopped answering, when macOS dropped it while the Mac slept, or when it went away while JuiceMount's service stood still. When
 JuiceMount cannot tell, it takes the volume for ejected. One exception: a forced eject (`umount -f`) while the service stands still

@@ -42,9 +42,10 @@ type JuiceMountHandler struct {
 	resends        *nfslib.ResendLog
 	export         exportIdentity // immutable for this handler/server lifetime
 	store          *metadata.Store
-	fusePath       string                 // path to hidden JuiceFS FUSE mount
-	mountPoint     atomic.Pointer[string] // user-facing NFS mount; published with pinStore
-	onUnmounted    atomic.Pointer[func()] // a client said that it unmounted the volume
+	fusePath       string                             // path to hidden JuiceFS FUSE mount
+	mountPoint     atomic.Pointer[string]             // user-facing NFS mount; published with pinStore
+	onUnmounted    atomic.Pointer[func()]             // a client said that it unmounted the volume
+	volumeAsk      atomic.Pointer[func() VolumeState] // is it mounted? (volume_there.go)
 	cacheReader    atomic.Pointer[cache.Reader]
 	cacheBinding   atomic.Pointer[cacheBinding]
 	demandMu       sync.Mutex // handler-wide, including a replaced cache binding
