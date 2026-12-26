@@ -34,9 +34,14 @@ A second client, with its own server, lists and reads all files the whole time.
 
 `longest` is how long the longest one lasted. All must be 0, except for:
 
-- `known: second client ...`: the second client can keep a deleted name in its list, because its mount remembers the name for a minute.
+- `known: second client ...`: the second client can keep a deleted name in its list for a while.
   This is not about the saving computer. `SS_STRICT=1` makes it fail the lab.
 - `stale once`: at the end of an upload a file gets its number on the volume. The Linux client calls a file "stale" once when its number
   changes; the lab opens it again. Apple's published NFS client takes the new number.
+
+The mounts below the two servers keep no file names, as a Mac's mount does (juicefs mounts with `novncache` there). The Linux
+kernel would keep them for as long as `--entry-cache` says, 60 s with the app's settings. Then a file that a teammate replaced is the
+old file for the second client for up to a minute, and each read of it is answered "try later" until then: the end check took 41 to
+62 s. `SS_NAMES=60` runs the lab that way.
 
 The client is Linux. It does not show how macOS or macFUSE cache names, and no real program takes part.
