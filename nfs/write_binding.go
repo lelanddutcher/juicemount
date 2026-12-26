@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"sync"
 	"syscall"
 	"time"
 
@@ -259,11 +260,22 @@ func (f *writeFile) mutationIdentity() (backing, mount string, size int64, err e
 		}
 		return fmt.Sprintf("0:%d", statInode(info)), "engine", info.Size(), nil
 	}
-	if err := pin.FUSEIdentityCheckFD(f.File.Fd()); err != nil {
-		return "", "", 0, err
-	}
+	// Each statfs of the mount costs JuiceFS two round trips to the database, and an
+	// operation asked six times. The device of the descriptor, which fstat tells,
+	// says the same about the mountpoint's own volume (FUSEIdentityCheckDev), and
+	// the id of a mounted file system is asked once for each device (mountIDs).
 	info, err := f.File.Stat()
 	if err != nil {
+		if gate := pin.FUSEIdentityCheckFD(f.File.Fd()); gate != nil {
+			return "", "", 0, gate // as before: a mount that is gone is named as that
+		}
+		return "", "", 0, err
+	}
+	fileDev, ok := deviceOf(info)
+	if !ok {
+		return "", "", 0, metadata.ErrMirrorConflict
+	}
+	if err := pin.FUSEIdentityCheckDev(fileDev); err != nil {
 		return "", "", 0, err
 	}
 	if !os.SameFile(f.identity, info) {
@@ -281,18 +293,67 @@ func (f *writeFile) mutationIdentity() (backing, mount string, size int64, err e
 	if err != nil {
 		return "", "", 0, err
 	}
-	var fileFS, rootFS syscall.Statfs_t
-	if err := syscall.Fstatfs(int(f.File.Fd()), &fileFS); err != nil {
-		return "", "", 0, err
-	}
-	if err := syscall.Statfs(f.handler.fusePath, &rootFS); err != nil {
-		return "", "", 0, err
-	}
-	if fileFS.Fsid != rootFS.Fsid {
+	rootDev, ok := deviceOf(root)
+	if !ok {
 		return "", "", 0, metadata.ErrMirrorConflict
 	}
-	mount = fmt.Sprintf("fsid=%v,root=%s", fileFS.Fsid, rootIdentity)
+	fileFS, err := f.handler.mountIDs.of(fileDev, func(st *syscall.Statfs_t) error { return syscall.Fstatfs(int(f.File.Fd()), st) })
+	if err != nil {
+		return "", "", 0, err
+	}
+	rootFS, err := f.handler.mountIDs.of(rootDev, func(st *syscall.Statfs_t) error { return syscall.Statfs(f.handler.fusePath, st) })
+	if err != nil {
+		return "", "", 0, err
+	}
+	if fileFS != rootFS {
+		return "", "", 0, metadata.ErrMirrorConflict
+	}
+	mount = fmt.Sprintf("fsid=%v,root=%s", fileFS, rootIdentity)
 	return backing, mount, info.Size(), nil
+}
+
+func deviceOf(info os.FileInfo) (uint64, bool) {
+	st, ok := info.Sys().(*syscall.Stat_t)
+	if !ok {
+		return 0, false
+	}
+	return uint64(st.Dev), true //nolint:unconvert // int32 on Darwin
+}
+
+// mountIDs keeps the id (statfs f_fsid) of each mounted file system by its device
+// (st_dev). Both are given to a file system when it is mounted and stay until it is
+// unmounted, and a descriptor of a mount that is gone answers no fstat. So what is
+// kept here is what statfs would say.
+type mountIDs struct {
+	mu  sync.Mutex
+	ids map[uint64]syscall.Fsid
+	ask func(func(*syscall.Statfs_t) error, *syscall.Statfs_t) error // tests count the calls
+}
+
+func (m *mountIDs) of(dev uint64, statfs func(*syscall.Statfs_t) error) (syscall.Fsid, error) {
+	m.mu.Lock()
+	id, ok := m.ids[dev]
+	m.mu.Unlock()
+	if ok {
+		return id, nil
+	}
+	var st syscall.Statfs_t
+	var err error
+	if m.ask != nil {
+		err = m.ask(statfs, &st)
+	} else {
+		err = statfs(&st)
+	}
+	if err != nil {
+		return syscall.Fsid{}, err
+	}
+	m.mu.Lock()
+	if m.ids == nil || len(m.ids) >= 64 {
+		m.ids = make(map[uint64]syscall.Fsid)
+	}
+	m.ids[dev] = st.Fsid
+	m.mu.Unlock()
+	return st.Fsid, nil
 }
 
 func (f *writeFile) verifyMutation(m metadata.OnlineMutation) error {
@@ -489,18 +550,32 @@ func (f *writeFile) truncateOwned(size int64, op *namespaceOperation) error {
 	return nil
 }
 
-// put writes p at off. Without a mount the server has it then.
-func (f *writeFile) put(p []byte, off int64, positioned bool) (n int, err error) {
-	switch {
-	case f.inPlace != nil:
-		if n, err = f.inPlace.WriteAt(p, off); !positioned {
-			f.inPlace.pos = off + int64(n)
+// put writes the parts, in the order of the list, and reports how many bytes of each
+// it wrote. Without a mount the server has them then, all at once. unplaced: the one
+// part goes to where the file's own position is.
+func (f *writeFile) put(parts []*gatherPart, unplaced bool) (wrote []int, err error) {
+	if f.inPlace != nil {
+		wrote, err = f.inPlace.WriteAll(parts)
+		if unplaced {
+			f.inPlace.pos = parts[0].off + int64(wrote[0])
 		}
-		return n, err
-	case positioned:
-		return f.File.WriteAt(p, off)
+		return wrote, err
 	}
-	return f.File.Write(p)
+	wrote = make([]int, len(parts))
+	for i, part := range parts {
+		if unplaced {
+			wrote[i], err = f.File.Write(part.data)
+		} else {
+			wrote[i], err = f.File.WriteAt(part.data, part.off)
+		}
+		if err == nil && wrote[i] != len(part.data) {
+			err = io.ErrShortWrite
+		}
+		if err != nil {
+			break
+		}
+	}
+	return wrote, err
 }
 
 func (f *writeFile) setLength(size int64) error {
@@ -564,11 +639,25 @@ func (f *writeFile) writeBound(p []byte, off int64, positioned bool) (n int, err
 	if off > int64(^uint64(0)>>1)-int64(len(p)) {
 		return 0, syscall.EINVAL
 	}
+	// The WRITEs of this file that wait behind this one go with it (write_gather.go).
+	// From here on they are one operation; with nobody else it is what it was.
+	own := &gatherPart{file: f.file, off: off, data: p}
+	parts, first, end, bytes, full := []*gatherPart{own}, off, own.end(), int64(len(p)), false
+	if lead := f.lead; lead != nil && positioned && !lead.alone && f.file != 0 {
+		var with []*continuationWaiter
+		with, full = f.handler.writeTurns.claim(lead.name, func(other *gatherPart) bool { return other.file == f.file },
+			f.handler.gatherPace.most()-bytes, gatherMostParts-1)
+		for _, w := range with {
+			parts = append(parts, w.part)
+			first, end, bytes = min(first, w.part.off), max(end, w.part.end()), bytes+int64(len(w.part.data))
+		}
+		defer func() { lead.took(with, err == nil, !errors.Is(err, errFUSETimeout)) }()
+	}
 	op.checkpoint("write", f.name)
 	m, err := f.beginMutation(expected, metadata.OnlineMutation{
 		Kind: "write", Path: f.name, BackingIdentity: backing, MountGeneration: mount,
-		OldEOF: oldEOF, TargetEOF: max(oldEOF, off+int64(len(p))),
-		WriteOffset: off, WriteLength: int64(len(p)),
+		OldEOF: oldEOF, TargetEOF: max(oldEOF, end),
+		WriteOffset: first, WriteLength: end - first,
 	})
 	if err != nil {
 		return 0, req.sendAgain(f.name, err) // no byte is written yet
@@ -582,20 +671,34 @@ func (f *writeFile) writeBound(p []byte, off int64, positioned bool) (n int, err
 		}
 	}
 	from := time.Now()
-	n, err = f.put(p, off, positioned)
-	if n > 0 {
-		op.mutated = true
-		if hook := f.handler.testAfterInPlaceMutation; hook != nil {
-			hook(f.name, "write")
+	parts = inOrder(parts)
+	wrote, err := f.put(parts, !positioned)
+	for i, part := range parts {
+		if wrote[i] == 0 {
+			continue
 		}
-		f.noteHole(off, off+int64(n))
-		metrics.Default().AddBytesWritten(int64(n))
+		if !op.mutated {
+			op.mutated = true
+			if hook := f.handler.testAfterInPlaceMutation; hook != nil {
+				hook(f.name, "write")
+			}
+		}
+		f.noteHole(part.off, part.off+int64(wrote[i]))
+		metrics.Default().AddBytesWritten(int64(wrote[i]))
+		if part == own {
+			n = wrote[i]
+		}
+	}
+	for i, part := range parts {
+		if err == nil && wrote[i] != len(part.data) {
+			err = io.ErrShortWrite
+		}
+	}
+	if errors.Is(err, io.ErrShortWrite) {
+		return n, err
 	}
 	if err != nil {
 		return n, f.handler.classifyBlipError(err)
-	}
-	if n != len(p) {
-		return n, io.ErrShortWrite
 	}
 	if err = f.sync(); err != nil { // no stat before it: operationDate
 		return n, f.handler.classifyBlipError(err)
@@ -609,5 +712,10 @@ func (f *writeFile) writeBound(p []byte, off int64, positioned bool) (n int, err
 	}
 	f.handler.refusedWrites.worked(f.file)
 	op.poison = false
+	if f.lead != nil {
+		took := time.Since(from)
+		f.handler.gatherPace.note(bytes, took, full)
+		logGathered(f.name, len(parts), bytes, took, f.handler.gatherPace.most())
+	}
 	return n, nil
 }

@@ -141,6 +141,8 @@ type JuiceMountHandler struct {
 	heldUploads            heldUploads     // namespace_settle.go
 	continuations          continuationGate
 	writeTurns             continuationGate // write_turn.go
+	gatherPace             gatherPace       // write_gather.go
+	mountIDs               mountIDs         // write_binding.go
 	refusedWrites          refusedWrites
 	metadataPrepareMu      sync.Mutex
 	metadataPrepareStop    chan struct{}
@@ -3236,6 +3238,8 @@ type juiceFS struct {
 	// hasTurn: the request is a WRITE that has the turn of its file
 	// (write_turn.go). It may wait longer for the open.
 	hasTurn bool
+	// lead: that turn can take the WRITEs behind it along (write_gather.go).
+	lead *writeLead
 }
 
 // deletedHandleFS represents a recently-unlinked AppleDouble file or removed
@@ -4630,7 +4634,7 @@ func (jfs *juiceFS) openFileBound(filename string, flag int, perm os.FileMode, c
 				save.file = jfs.file
 			}
 			if wf, ok := f.(*writeFile); ok {
-				wf.file = jfs.file
+				wf.file, wf.lead = jfs.file, jfs.lead
 				if expected.Incarnation == "" {
 					op.mutated = flag&os.O_CREATE != 0
 					info, statErr := wf.fileInfo()
@@ -4663,7 +4667,7 @@ func (jfs *juiceFS) openFileBound(filename string, flag int, perm os.FileMode, c
 						_ = f.Close()
 						return nil, metadata.ErrMirrorConflict
 					}
-					wf.file = jfs.file
+					wf.file, wf.lead = jfs.file, jfs.lead
 					err = wf.bind(expected)
 				}
 				if err == nil {
@@ -8372,7 +8376,8 @@ type writeFile struct {
 	writtenEnd int64 // highest byte position written
 	fdPool     *FDPool
 	fusePath   string
-	file       uint64 // of the request that opened it: juiceFS.file
+	file       uint64     // of the request that opened it: juiceFS.file
+	lead       *writeLead // of that request, when it can take other WRITEs along
 	// baseSize is the file's size when this writer opened it — the prefix of
 	// pre-existing, valid content. A hole can only begin ABOVE it, so seeding
 	// the tracker from anything lower would claim real bytes are a hole.

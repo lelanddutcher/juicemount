@@ -334,14 +334,29 @@ func (f *inPlaceFile) change(step func(ctx context.Context) error) error {
 
 // WriteAt writes p at off, and returns when the server has it.
 func (f *inPlaceFile) WriteAt(p []byte, off int64) (n int, err error) {
+	wrote, err := f.WriteAll([]*gatherPart{{off: off, data: p}})
+	return wrote[0], err
+}
+
+// WriteAll writes the parts in the order of the list, and returns when the server has
+// all of them: one flush for all. It reports how many bytes of each the helper took.
+// After a helper was lost all of them go to the next one again.
+func (f *inPlaceFile) WriteAll(parts []*gatherPart) (wrote []int, err error) {
+	wrote = make([]int, len(parts))
 	err = f.change(func(ctx context.Context) error {
-		if n, err = onLane(ctx, func() (int, error) { return f.h.WriteAt(ctx, p, off) }); err != nil {
-			return err
+		for i, part := range parts {
+			n, err := onLane(ctx, func() (int, error) { return f.h.WriteAt(ctx, part.data, part.off) })
+			if wrote[i] = n; err != nil {
+				return err
+			}
+			if n != len(part.data) && len(parts) > 1 {
+				return io.ErrShortWrite // the flush is of all or of none
+			}
 		}
-		_, err = onLane(ctx, func() (struct{}, error) { return struct{}{}, f.h.Sync(ctx, true) })
+		_, err := onLane(ctx, func() (struct{}, error) { return struct{}{}, f.h.Sync(ctx, true) })
 		return err
 	})
-	return n, err
+	return wrote, err
 }
 
 // Truncate gives the file a new length.
