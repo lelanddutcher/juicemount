@@ -31,6 +31,10 @@ same in the end.
 | Case | What happens |
 |---|---|
 | `see` | One saves, deletes or renames; how long until the other one sees it? |
+| `fresh` | One saves a file: a new one, `cat >` over it, a temporary file renamed over it, moved away and then new (TextEdit), changed in place. The other opens it 0.1, 1 and 5 s (`--delays`) after the save is on the server: once with a name that it has read before, once with one that it never asked for. The number is the time from that open to the first read with the new bytes, for `--rounds` files in each line. |
+| `many` | One copies `--files` files into a folder. When the server has them all, the other opens them one after the other. With `--churn` the folder goes on to change meanwhile. The numbers are the seconds for one file. |
+| `reads` | Both save and read the same 16 files at random, `--saves` saves in all. Every read must show one whole version, one that was saved before the read ended, and none older than this Mac showed before. |
+| `alone` | One reads `--files` files twice while nobody changes anything. The numbers are the commands and round trips that reached the server's Redis proxy. Linux lab only (`linux.sh counter`). |
 | `same` | Both read 20 files and save them at the same moment, in five ways of saving. |
 | `again` | Both save the same 20 files at the same moment. Then one saves again, first without a look at the file, then after one. |
 | `behind` | One Mac saves a file, the other one saves the version it read before `--gaps` seconds later. Both versions are kept. |
@@ -48,12 +52,19 @@ cd test/two-macs
 ./linux.sh up                          # a few minutes
 ./linux.sh run --out /srv/x see same open folder offline far
 ./linux.sh run --out /srv/x --minutes 10 --cuts mix
+./linux.sh run --out /srv/x --rounds 20 --par 6 fresh    # 600 opens, about 10 minutes
+TWO_FAR_MS=40 ./linux.sh link b far                      # b is 40 ms away (200 without the number)
+./linux.sh run --out /srv/x --files 1000 many alone
+./linux.sh run --out /srv/x --saves 300 reads
 ./linux.sh logs /srv/x && ./linux.sh down
 python3 two_macs_test.py               # the test's own judgement
 ```
 
 The two servers run as the users 501 and 502, as the first and the second account
 of a Mac. `TWO_USERS="0 0"` runs both as root, who may do everything.
+
+`TWO_ENV="NAME=VALUE ..."` gives both servers more environment. `TWO_LOG=debug`
+in it makes them log every step.
 
 Several labs on one machine replace each other's images. Give each one its own
 name for them: `JMLAB_TAG=mine`.

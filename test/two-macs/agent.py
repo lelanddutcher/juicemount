@@ -180,8 +180,10 @@ class Agent:
     def op_watch(self, c):
         """Look every c["every"] s until the path shows c["want"]: a save's id, or "gone"."""
         path, want, end, looks, odd = self.path(c["path"]), c["want"], now() + c["timeout"], 0, {}
+        first, longest = None, 0.0  # what the first look saw, and how long the longest look took
         while True:
             looks += 1
+            began = now()
             try:
                 with open(path, "rb") as f:
                     v = verify(f.read())
@@ -191,12 +193,13 @@ class Agent:
             except OSError as e:
                 saw = self.word(e)
             t = now()
+            first, longest = saw if looks == 1 else first, max(longest, t - began)
             if saw == want:
-                return {"seen": t, "looks": looks, "odd": odd}
+                return {"seen": t, "looks": looks, "odd": odd, "first": first, "longest": longest}
             if saw not in (c.get("was"), "gone"):
                 odd[saw] = odd.get(saw, 0) + 1
             if t > end:
-                return {"err": "not seen", "last": saw, "looks": looks, "odd": odd}
+                return {"err": "not seen", "last": saw, "looks": looks, "odd": odd, "first": first, "longest": longest}
             time.sleep(c.get("every", 0.05))
 
     def op_open(self, c):
