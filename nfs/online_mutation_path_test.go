@@ -3,11 +3,14 @@ package nfs
 import (
 	"bytes"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
 	"syscall"
 	"testing"
+
+	"github.com/go-git/go-billy/v5"
 
 	"github.com/lelanddutcher/juicemount/metadata"
 )
@@ -282,5 +285,50 @@ func TestOnlineMutationTruncateAfterCreateOfExistingNameUsesIntent(t *testing.T)
 	}
 	if got := string(onDisk(t, root, "unmirrored.mov")); got != "keep" {
 		t.Fatalf("unmirrored backing was overwritten: %q", got)
+	}
+}
+
+// A change that is on the server is done, whoever has the name of the file when the
+// request closes it: the drainer, that settles the journal, or a rename that comes next.
+func TestADoneChangeIsNotToldToComeLater(t *testing.T) {
+	for how, change := range map[string]func(f billy.File) error{
+		"write":    func(f billy.File) error { _, err := f.(io.WriterAt).WriteAt([]byte("line"), 4096); return err },
+		"truncate": func(f billy.File) error { return f.Truncate(1000) },
+	} {
+		for who, names := range map[string][]string{"the name": {"reel.mov"}, "all places": nil} {
+			t.Run(how+", somebody has "+who, func(t *testing.T) {
+				jfs, store, root := newIntegrityHarness(t)
+				body := patternedPayload(4096, 7)
+				seedFile(t, jfs, store, root, "reel.mov", body)
+				f, err := jfs.OpenFile("reel.mov", os.O_RDWR, 0)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := change(f); err != nil {
+					t.Fatal(err)
+				}
+				for i := 0; names == nil && i < 24 || i < len(names); i++ {
+					name := fmt.Sprintf("other%d", i)
+					if names != nil {
+						name = names[i]
+					}
+					op := jfs.handler.namespace.begin([]string{name})
+					if op == nil {
+						t.Fatalf("%s is not free", name)
+					}
+					defer op.finish(nil)
+				}
+				if err := f.Close(); err != nil {
+					t.Errorf("the request that made the change hears %v", err)
+				}
+				want := append(bytes.Clone(body), "line"...)
+				if how == "truncate" {
+					want = body[:1000]
+				}
+				if got := onDisk(t, root, "reel.mov"); !bytes.Equal(got, want) {
+					t.Errorf("the server has %d bytes, want %d", len(got), len(want))
+				}
+			})
+		}
 	}
 }

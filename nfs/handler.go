@@ -8425,8 +8425,12 @@ func (f *writeFile) Close() error {
 	}
 	op := f.handler.namespace.begin([]string{f.name})
 	if op == nil {
+		// Somebody else has the name now, for example the drainer, which looks after the
+		// journal of such writes. That says nothing about the changes of this file: each one
+		// ended in an operation of its own. "Try later" here made macOS send bytes that the
+		// server had once more, 4 s later or more.
 		f.release()
-		return f.handler.namespace.refusal(f.name)
+		return nil
 	}
 	unlock := f.handler.lockInPlaceMutation(f.name, true)
 	_, err := f.validateBinding()
