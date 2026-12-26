@@ -197,7 +197,7 @@ func stopOwnedNFSMount(path string) bool {
 	if path == "" || c.Path() != path {
 		return false
 	}
-	alive := !saveInPlaceOpen() || volumeAlive(c) // a dead one: its programs have errors, and nothing opens a file
+	alive := !saveCanBeCut() || volumeAlive(c) // a dead one: its programs have errors, and nothing opens a file
 	if err := c.Stop(context.Background(), 30*time.Second); err != nil {
 		lastNFSStopError.Store(err.Error())
 		jmlog.Warn("the volume was not unmounted", "mount_point", path, "error", err.Error())

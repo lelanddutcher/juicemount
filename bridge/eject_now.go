@@ -333,7 +333,7 @@ func handleEjectNowHTTP(w http.ResponseWriter, r *http.Request) {
 	if phase == ejectNowPhaseStart {
 		ordinary = rc.StartRetireWithHelperAt
 	}
-	alive := !saveInPlaceOpen() || volumeAlive(c) // before the unmount: a dead mount is no clean exit
+	alive := !saveCanBeCut() || volumeAlive(c) // before the unmount: a dead mount is no clean exit
 	out, err := ordinary(ctx, gen, client.RetireRequest{Liveness: client.LivenessAlive}, ejectNowOrdinaryWait)
 	if errors.Is(err, nfscustody.ErrHelperRetireWithdrawn) {
 		writeEjectNowWithdrawn(w, op)
