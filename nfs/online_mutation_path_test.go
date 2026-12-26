@@ -332,3 +332,41 @@ func TestADoneChangeIsNotToldToComeLater(t *testing.T) {
 		}
 	}
 }
+
+// But a change that failed is not done, and neither is a request without a change.
+func TestTheEndOfAFailedChangeSaysSo(t *testing.T) {
+	failed := errors.New("injected")
+	for how, change := range map[string]func(f billy.File) error{
+		"nothing changed": func(billy.File) error { return nil },
+		"one done, one failed": func(f billy.File) error {
+			w := f.(io.WriterAt)
+			if _, err := w.WriteAt([]byte("line"), 0); err != nil {
+				return err
+			}
+			f.(*writeFile).handler.testBeforeInPlaceMutation = func(_, _ string) error { return failed }
+			if _, err := w.WriteAt([]byte("line"), 4); !errors.Is(err, failed) {
+				return fmt.Errorf("the second write: %v", err)
+			}
+			return nil
+		},
+	} {
+		t.Run(how, func(t *testing.T) {
+			jfs, store, root := newIntegrityHarness(t)
+			t.Cleanup(func() { discardFailedNamespaceForTest(jfs.handler) })
+			seedFile(t, jfs, store, root, "reel.mov", patternedPayload(4096, 7))
+			f, err := jfs.OpenFile("reel.mov", os.O_RDWR, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := change(f); err != nil {
+				t.Fatal(err)
+			}
+			if op := jfs.handler.namespace.begin([]string{"reel.mov"}); op != nil {
+				defer op.finish(nil)
+			}
+			if err := f.Close(); err == nil {
+				t.Error("the end of the request says that all is done")
+			}
+		})
+	}
+}
