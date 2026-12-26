@@ -249,11 +249,6 @@ type Drainer struct {
 	// (defensive; production always wires it when the flag is on).
 	onBatchDrainComplete func([]metadata.DrainCommitItem) ([]metadata.DrainCommitResult, error)
 
-	// streamer holds live streaming-copy sessions. Nil unless StartStreamer ran,
-	// which only happens when JM_SPOOL_STREAM_DRAIN=1 — a disabled feature
-	// allocates nothing and starts no goroutine.
-	streamer *streamer
-
 	// Uploads whose last step failed (spool_set_aside.go).
 	heldOnce  sync.Once
 	sweep     stageSweep // stages of earlier processes (stage_sweep.go)
@@ -446,6 +441,8 @@ func NewDrainer(spool *SpoolStore, cfg DrainerConfig) (*Drainer, error) {
 	if err := d.bindSpoolInstance(); err != nil {
 		return nil, err
 	}
+	spool.fronts.dirty.Store(true) // of an earlier process
+	spool.fronts.drainer.Store(d)
 	return d, nil
 }
 
@@ -501,6 +498,11 @@ func (d *Drainer) Start() {
 	go func() {
 		defer d.inFlight.Done()
 		d.spool.checkUnread(d.stop)
+	}()
+	d.inFlight.Add(1)
+	go func() {
+		defer d.inFlight.Done()
+		d.moveFronts()
 	}()
 	d.startReplacementDispatch()
 	d.wakeNonBlocking()
@@ -1715,6 +1717,10 @@ func (d *Drainer) drainRow(rt drainRoute, row *metadata.SpoolRow) {
 		ph.main = d.lookAtMainFile(rt, main)
 	}
 	defer d.writers.end(row.ID)
+	// Before the look whether the save has a hidden file: from here on it gets none, until
+	// the bytes are read (front.go).
+	bytesRead := d.spool.fronts.whole.add(row.SpoolFile)
+	defer bytesRead()
 	tgt, ok := d.openDrainTargetRoute(rt, row, dest, lease, spoolMtime)
 	if !ok {
 		return
@@ -1726,7 +1732,7 @@ func (d *Drainer) drainRow(rt drainRoute, row *metadata.SpoolRow) {
 		// bytes are needed only for a sidecar body (small files); an adopted
 		// install can be a large file that must not be read into memory.
 		var data []byte
-		if row.Size <= sidecarMaxFile {
+		if row.Size <= sidecarMaxFile && row.PunchedEnd == 0 {
 			if data, _, ok = d.directReadSpool(row, src); !ok {
 				return
 			}
@@ -1736,6 +1742,10 @@ func (d *Drainer) drainRow(rt drainRoute, row *metadata.SpoolRow) {
 			mtime = time.Now()
 		}
 		d.finishPublished(rt, row, dest, tgt.adoptIno, tgt.adoptDev, mtime, data, ph)
+		return
+	}
+	if tgt.stage != nil && tgt.stage.parts != nil {
+		d.finishFront(rt, row, tgt, dest, spoolMtime, tainted, ph)
 		return
 	}
 	if tgt.direct {
@@ -1804,7 +1814,7 @@ func (d *Drainer) drainRow(rt drainRoute, row *metadata.SpoolRow) {
 		copyDst = &resumeWriter{durableSyncWriter: copyDst, skip: tgt.keep}
 	}
 	takenBack := func() bool { return d.spool.isTakenBack(row.ID) }
-	copyDst = supersededWriter{copyDst, func() bool { uploadStep("send", row); return takenBack() }, func() (bool, error) { return d.drainStillClaimed(row) }}
+	copyDst = supersededWriter{copyDst, func() bool { uploadStep("send", row); return takenBack() }, func() (bool, error) { return d.drainStillClaimed(row) }, d.spool.roomMoves}
 	copyResult, copyErr := copyWithDurableCheckpoints(copyDst, src, syncInterval, buf)
 	n := copyResult.Bytes
 	uploadStep("sent", row)
@@ -1888,6 +1898,8 @@ func (d *Drainer) drainRow(rt drainRoute, row *metadata.SpoolRow) {
 		tgt.abandon()
 		return
 	}
+
+	bytesRead()
 
 	// HIGH-1 fix (slice B reviewer): re-read the destination through
 	// the FUSE mount and re-hash, then compare. The streaming hash
@@ -2198,7 +2210,7 @@ func (d *Drainer) scheduleDelayedWake(delay time.Duration) {
 // counter negative.
 func (d *Drainer) failPermanent(row *metadata.SpoolRow, reason string) {
 	transitioned, err := d.spool.Meta().FailClaimedDrain(row.ID, row.NFSPath, row.SpoolFile, reason, false, func() error {
-		d.spool.afterClaimedFailure(row.ID, row.NFSPath, row.Size)
+		d.spool.afterClaimedFailure(row.ID, row.NFSPath, row.SpoolFile, row.Size)
 		return nil
 	})
 	if err != nil {

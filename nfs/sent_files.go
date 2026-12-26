@@ -353,6 +353,7 @@ type supersededWriter struct {
 	durableSyncWriter
 	takenBack func() bool
 	claimed   func() (bool, error)
+	arrived   func() // bytes are on the server
 }
 
 func (w supersededWriter) Write(p []byte) (int, error) {
@@ -369,6 +370,7 @@ func (w supersededWriter) Sync() error {
 	if err := w.durableSyncWriter.Sync(); err != nil {
 		return err
 	}
+	w.arrived()
 	if ok, err := w.claimed(); err == nil && !ok {
 		return errSuperseded
 	}

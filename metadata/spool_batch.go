@@ -160,7 +160,8 @@ func (s *Store) completeDrains(items []DrainCommitItem, exactSize bool) ([]Drain
 		for _, it := range items {
 			var eligible int
 			if err := s.db.QueryRow(`SELECT count(*) FROM spool_entries r WHERE r.id=? AND r.nfs_path=?
- AND r.spool_file=? AND r.size=? AND r.drain_state='draining' AND r.punched_end=0
+ AND r.spool_file=? AND r.size=? AND r.drain_state='draining'
+ AND (r.punched_end=0 OR r.spool_file IN (SELECT spool_file FROM spool_fronts WHERE placed=1))
  AND NOT EXISTS (SELECT 1 FROM spool_bindings b WHERE b.spool_id=r.id)`,
 				it.SpoolID, it.NFSPath, it.SpoolFile, it.Size).Scan(&eligible); err != nil {
 				return nil, err

@@ -129,9 +129,6 @@ func runApp(raw string) int {
 		return refuse("recover local spool", err)
 	}
 	srv.Handler().SetSpool(spool, drainer)
-	if err := drainer.SweepStreamPartials(); err != nil {
-		fmt.Fprintln(os.Stderr, "sweep:", err)
-	}
 	if !cfg.NoDrain {
 		drainer.Start()
 	}

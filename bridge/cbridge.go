@@ -2607,47 +2607,13 @@ func nfsServerStartSerialized(configJSON *C.char, recovery *servingDesiredRecord
 						rc.SetSpoolGuard(spool.KeepsName)
 						rc.SetUploadProbe(spool.HasPending)
 
-						// Check cold-start custody after recovery and before draining. Orphan stage
-						// deletion is deferred until backend writer ownership is fenced.
-						// OFF THE STARTUP CRITICAL PATH (2026-08-19, live incident).
-						// The old sweep statted EVERY not-done spool row against the
-						// FUSE mount, serialized. That was O(pending rows) metadata
-						// round trips on the system's slowest resource. It ran inline here —
-						// which is ~180 lines BEFORE the control plane binds — so a
-						// 16,150-row backlog from an ordinary Finder copy stopped
-						// JuiceMount from finishing startup at all: juicefs mounted,
-						// NFS listened on :11049, and :11050 never opened. The app
-						// looked hung; it was counting.
-						//
-						// Keep the check before the drainer, while allowing the
-						// control plane to bind independently.
-						//
-						// drainer.Start() therefore moves INTO this goroutine. Stop()
-						// is safe against a drainer that was never started — its
-						// `started` flag gates the wait on d.done — so a shutdown
-						// racing a long sweep cannot hang.
+						// Beside the start: connecting the lease client takes round trips, and the
+						// control plane binds only after this function. Stop() is safe for a
+						// drainer that was never started.
 						sweepDone := make(chan struct{})
 						globalSpoolSweepDone = sweepDone
 						go func() {
 							defer close(sweepDone)
-							checkComplete := true
-							if err := drainer.SweepStreamPartials(); err != nil {
-								var pending *metadata.PendingPunchedSpool
-								if errors.As(err, &pending) {
-									jmlog.Error("stream custody check refused unresolved punched spool; drainer stopped",
-										"error", err.Error())
-									return
-								}
-								var deferred *jmnfs.DeferredStreamCleanup
-								if errors.As(err, &deferred) {
-									jmlog.Warn("stream cleanup deferred; possible orphan stages preserved",
-										"candidate_rows", deferred.Candidates)
-								} else {
-									checkComplete = false
-									jmlog.Warn("stream custody check failed (proceeding anyway)",
-										"error", err.Error())
-								}
-							}
 							// H-8B: wire the project-lease client before the first
 							// drain, so the drainer acquires (or parks) per project
 							// from its very first row.
@@ -2656,7 +2622,7 @@ func nfsServerStartSerialized(configJSON *C.char, recovery *servingDesiredRecord
 								globalProjectLeases.Store(leases)
 							}
 							drainer.Start()
-							jmlog.Info("drainer started", "stream_custody_check_complete", checkComplete)
+							jmlog.Info("drainer started")
 						}()
 
 						used, total := spool.Capacity()

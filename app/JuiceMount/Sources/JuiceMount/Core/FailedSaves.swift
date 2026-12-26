@@ -19,12 +19,16 @@ struct FailedSave: Decodable, Equatable {
     var size: Int64
     var allocated: Int64
     var mayBeIncomplete: Bool
+    /// Bytes of a large save that are only in a hidden file on the storage. "Save to this
+    /// Mac" gets them back first.
+    var onServer: Int64 = 0
     /// An upload stopped while it rewrote the file on the storage.
     var serverIncomplete: Bool
 
     enum CodingKeys: String, CodingKey {
         case path, kind, size, allocated
         case mayBeIncomplete = "may_be_incomplete"
+        case onServer = "on_server"
         case serverIncomplete = "server_incomplete"
     }
 
@@ -45,6 +49,7 @@ struct FailedSave: Decodable, Equatable {
         size = try c.decode(Int64.self, forKey: .size)
         allocated = try c.decodeIfPresent(Int64.self, forKey: .allocated) ?? size
         mayBeIncomplete = try c.decodeIfPresent(Bool.self, forKey: .mayBeIncomplete) ?? (allocated < size)
+        onServer = try c.decodeIfPresent(Int64.self, forKey: .onServer) ?? 0
         serverIncomplete = try c.decodeIfPresent(Bool.self, forKey: .serverIncomplete) ?? false
     }
 }
@@ -147,6 +152,9 @@ enum FailedSaves {
         var line = "\(save.path), \(size(save.size))"
         if save.mayBeIncomplete {
             line += " (may be incomplete: the disk holds \(size(save.allocated)) of it)"
+        }
+        if save.onServer > 0 {
+            line += " (\(size(save.onServer)) of it is on the storage and comes back first)"
         }
         return line
     }

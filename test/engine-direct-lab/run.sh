@@ -23,8 +23,9 @@
 # Cases: rewrite kill busy flags pins replace rename spool freeze linkdown
 # restart, and by themselves pinchange, folders, reopen, offlinesave, offlinemove,
 # cutduringsave, writeaftercut, cutduringchanges, begunupload, manysaves, saveinplace,
-# killsave, killhalf, longcopy, inside, insidekill, newdatabase and oldnumber (README.md
-# says what each checks). saveinplace and longcopy also take the link thin-far (10 Mbit/s, 200 ms).
+# killsave, killhalf, longcopy, inside, insidekill, newdatabase, oldnumber, largesave,
+# largekill and largecut (README.md says what each checks). saveinplace and longcopy also
+# take the link thin-far (10 Mbit/s, 200 ms), and the large ones far-20 (20 Mbit/s, 200 ms).
 # Results: ED_OUT (default results/<time>, git-ignored): results.jsonl and each
 # run's logs.
 #
@@ -170,7 +171,7 @@ one() {
 }
 
 shape() {
-  case "$1" in lan|abroad|thin-far) ;; *) die "the link is lan, abroad or thin-far" ;; esac
+  case "$1" in lan|abroad|thin-far|far-20) ;; *) die "the link is lan, abroad, thin-far or far-20" ;; esac
   "$LAB" shape "$1" >/dev/null
 }
 

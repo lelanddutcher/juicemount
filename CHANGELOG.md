@@ -4,6 +4,23 @@
 
 ### App
 
+- A file that is larger than the free space of the Mac can be saved, exported and
+  copied. It ended with "no space left" after hours. Now the first part of a large
+  file goes up to the server while the program still writes, into a hidden file, and
+  its space on the Mac is free again. The file gets its name when all of it is there:
+  until then every Mac shows the old version, or none. The program can go back and
+  change what it wrote before, as `ffmpeg -movflags +faststart` does. After a crash
+  of the app the program goes on; after a power cut the part that came is in the list
+  of failed saves, and "Save to this Mac" puts it together. A file that fits is saved
+  as before.
+- A copy that waits for space on the Mac no longer blocks everything else. Small saves
+  keep a part of the space, and a request waits for 8 s at most before the Mac is told
+  to try again. A Mac sends only 128 writes of a volume at once, and a large file that
+  waits had them all: no other program could save. Now four of them get an answer in
+  each second, as long as a last part of the space lasts. When not one byte reaches the
+  server for 12 minutes, or for 3 when that part is used up, the program gets "no space
+  left", and the app says that the server was the reason, how much of the file is safe
+  and what to do. Before, offline copies waited without an end.
 - A program that empties a file and writes it again (`cat > x`, `cp` over a file,
   many editors and exporters) no longer waits for the server. Such a save changed
   the server's file directly: on a slow link it took minutes or failed, and it
@@ -16,10 +33,9 @@
   meanwhile, that change stays and the save becomes a conflict copy beside it. The
   file keeps its mode, group, Finder tags and other attributes. The server is
   changed directly, as before, for a file with several hard links, a file of
-  another user, a file larger than the space for local copies, and for logs, lock
-  files and database journals (`.log`, `.lock`, `.pid`, `-journal`, `-wal` and the
-  like). If this Mac's disk gets full during the save, the program gets "no space
-  left" and the server keeps the old file.
+  another user, and for logs, lock files and database journals (`.log`, `.lock`,
+  `.pid`, `-journal`, `-wal` and the like). If this Mac's disk gets full during the
+  save, the program gets "no space left" and the server keeps the old file.
 - A program that keeps a file open can go on with it after the upload, also when
   another program on this Mac saved over that file, as in `: > output.txt` under a
   running job. The file got a new number after the upload, and Linux clients
