@@ -108,3 +108,34 @@ func TestForcedEjectOfALargeNewFileInParts(t *testing.T) {
 		})
 	}
 }
+
+// The same after an eject that macOS refused: it had written all out and sent a COMMIT. The
+// part does not count as the whole file, while the app runs or after a kill.
+func TestARefusedEjectInALargeNewFileInParts(t *testing.T) {
+	for _, kill := range []bool{false, true} {
+		t.Run(map[bool]string{false: "then by force", true: "then a kill"}[kill], func(t *testing.T) {
+			eachSmallRoom(t, func(t *testing.T, a *offlineApp) {
+				body := patternedPayload(testLarge, 1)
+				fh := a.created("x.mov")
+				stop := a.watched("x.mov")
+				a.put(fh, 0, body)
+				a.movedAlready("x.mov")
+				a.spool.EjectAsked(time.Minute)
+				if a.c.commit(fh) != stOK {
+					t.Fatal(a.c.log)
+				}
+				if kill {
+					a.stopAndStart(theStop{})
+				} else {
+					a.srv.Handler().VolumeLeft(false)
+				}
+				untilTrue(t, "it is set aside", func() bool { a.send(); f, _ := a.spool.FailedSaves(); return len(f) == 1 })
+				time.Sleep(3 * frontPoll)
+				stop()
+				if f, _ := a.spool.FailedSaves(); f[0].Path != "x.mov" || f[0].Size != testLarge || f[0].OnServer == 0 {
+					t.Errorf("set aside: %+v", f[0])
+				}
+			})
+		})
+	}
+}
