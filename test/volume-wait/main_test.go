@@ -40,9 +40,16 @@ func TestTheServerCanBeMounted(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	made, _, err := v.Lookup("held.bin")
+	if err != nil {
+		t.Fatal(err)
+	}
 	body := bytes.Repeat([]byte("held"), 1000)
 	if _, err := w.Write(body); err != nil {
 		t.Fatal(err)
+	}
+	if now, _, err := v.Lookup("held.bin"); err != nil || !now.ModTime().Equal(made.ModTime()) {
+		t.Fatalf("the first WRITE moved the date from %v: %v, %v", made.ModTime(), now, err)
 	}
 	if err := w.Close(); err != nil {
 		t.Fatal(err)
