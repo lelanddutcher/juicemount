@@ -3,6 +3,7 @@ package nfs
 import (
 	"bytes"
 	"io"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"testing"
@@ -487,6 +488,67 @@ func TestARoundBehindAFailedOneIsNotAnswered(t *testing.T) {
 	r.done(answers, place)
 	if marks := hp.count("marksofar"); marks < 3 {
 		t.Fatalf("%d rounds: the round behind the failed one was not on its way", marks)
+	}
+	r.same()
+}
+
+// WRITEs that ask to be durable went along in rounds. Each is told "done" at its first
+// try: "try later" would cost a program on a Mac 4 to 30 s for each. They do nothing
+// after their answer (the operation, or the next one, has the name then), so the turn
+// shows the date of the file for them when it ends, as a COMMIT would.
+func TestADurableWriteThatWentAlongIsDone(t *testing.T) {
+	r := rounds(t)
+	// A change just before, of a file that is a second old: the file has a new date, and
+	// the date of the next change within a second waits for the end of a save
+	// (in_place_date.go).
+	time.Sleep(time.Until(r.srv.Handler().store.LookupByPath("x").Mtime.Add(time.Second)))
+	last := func(int) int { return 63 }
+	r.done(r.send(1, last), last)
+	// The disk below the test dates a change with a clock that ticks every few
+	// milliseconds. Bytes that reach it in the tick in which their operation began
+	// have a date before that beginning, and then no date waits.
+	var first sync.Once
+	late := func(uint64, int) error {
+		first.Do(func() { time.Sleep(10 * time.Millisecond) })
+		return nil
+	}
+	r.helper().refuse.Store(&late)
+	held, let := r.holdRound(2)
+	free := r.holdLine("x")
+	r.bound(8 * roundPiece)           // the WRITE before measured the link, and the bound followed it
+	answers := r.send(1, inFileOrder) // the WRITE that leads asks for nothing
+	for i := 1; i < 40; i++ {
+		piece := bytes.Repeat([]byte{byte('a' + i%26)}, roundPiece)
+		copy(r.want[i*roundPiece:], piece)
+		durable := writeCallAt(r.fh, uint64(i*roundPiece), piece).(*struct {
+			rpc.Header
+			FH            []byte
+			Offset        uint64
+			Count, Stable uint32
+			Data          []byte
+		})
+		durable.Stable = 2
+		answers = append(answers, r.callInLine(r.c, durable))
+	}
+	free()
+	<-held
+	untilTrue(t, "the WRITEs of the first round have no answer while the operation has the name", func() bool {
+		return haveAnswer(answers[:8]) == 8
+	})
+	let()
+	for i, answer := range answers {
+		if st := <-answer; st != stOK {
+			t.Errorf("WRITE %d: status %d, want done at the first try", i, st)
+		}
+	}
+	r.lineIsEmpty()
+	dates := &r.srv.Handler().inPlaceDates
+	dates.mu.Lock()
+	f := dates.files["x"]
+	waits := f != nil && !f.at.Equal(f.row.Mtime)
+	dates.mu.Unlock()
+	if waits {
+		t.Error("the date of the file is not shown after durable WRITEs: nobody did what a COMMIT does")
 	}
 	r.same()
 }

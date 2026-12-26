@@ -312,6 +312,9 @@ func (f *writeFile) writeRounds(op *namespaceOperation, m metadata.OnlineMutatio
 		if r != first || done {
 			// Each one answers now. A look at the name gets the attributes of
 			// before the operation until the turn ends.
+			if done {
+				lead.answered(r.with)
+			}
 			gate.settle(lead.name, r.with, done, !done && refused(why))
 		}
 		if r == first && done && lead.answer != nil && lead.answer() {

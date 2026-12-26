@@ -73,6 +73,10 @@ type gatherPart struct {
 	file uint64 // of the handle that it came through
 	off  int64
 	data []byte
+	// durable: the WRITE asks to be safe when it is answered (FILE_SYNC), as after
+	// a COMMIT. The server has its bytes when it is answered in any case; the
+	// turn that took it along then shows the date of the file (writeLead.end).
+	durable bool
 }
 
 func (p *gatherPart) end() int64 { return p.off + int64(len(p.data)) }
@@ -198,6 +202,8 @@ type writeLead struct {
 	// answer, when set, answers the WRITE that has the turn before the turn ends
 	// (write_rounds.go). false: it could not, and the WRITE is answered at the end.
 	answer func() bool
+	// durable: a WRITE that asked to be durable went along and has its answer.
+	durable bool
 }
 
 // refusal reports that err is an answer of the server that can be about the bytes
@@ -222,17 +228,38 @@ func (l *writeLead) took(with []*continuationWaiter, done, refused bool) {
 	l.h.writeTurns.settle(l.name, with, false, refused)
 }
 
+// end is the end of the turn. The WRITE that had it has done its own last step
+// (internal/nfs writeOnce: a durable one shows the date of the file, as a COMMIT
+// does). WRITEs that went along do nothing after their answer, so when one of them
+// asked to be durable, the turn shows the date for them: once, and before the next
+// operation has the name.
 func (l *writeLead) end() {
+	l.answered(l.with)
+	if l.durable {
+		l.durable = false
+		if err := l.h.showInPlaceDate(l.name); err != nil {
+			jmlog.Warn("the date of a change in place is not shown yet; the next COMMIT shows it", "path", l.name, "error", err.Error())
+		}
+	}
 	l.h.writeTurns.settle(l.name, l.with, true, false)
 	l.with = nil
 }
 
+// answered takes note of WRITEs that went along and are told "done".
+func (l *writeLead) answered(with []*continuationWaiter) {
+	for _, w := range with {
+		if w.part != nil && w.part.durable {
+			l.durable = true
+		}
+	}
+}
+
 // GatherTurn implements internal/nfs.WriteGatherer: WriteTurn for a WRITE of data
 // at offset. taken: the WRITE that had the turn before wrote these bytes too.
-func (jfs *juiceFS) GatherTurn(ctx context.Context, filename string, offset uint64, data []byte, waits func()) (done func(), taken bool, err error) {
+func (jfs *juiceFS) GatherTurn(ctx context.Context, filename string, offset uint64, data []byte, durable bool, waits func()) (done func(), taken bool, err error) {
 	var part *gatherPart
 	if jfs.file != 0 && len(data) > 0 && offset <= math.MaxInt64-uint64(len(data)) {
-		part = &gatherPart{file: jfs.file, off: int64(offset), data: data}
+		part = &gatherPart{file: jfs.file, off: int64(offset), data: data, durable: durable}
 	}
 	return jfs.writeTurn(ctx, filename, part, waits)
 }

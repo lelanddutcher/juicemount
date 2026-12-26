@@ -54,7 +54,7 @@ type WriteGatherer interface {
 	// GatherTurn is WriteTurn for a WRITE of data at offset. taken: the WRITE that
 	// had the turn before this one wrote these bytes too. The file has them as
 	// that one's own, and this one holds no turn.
-	GatherTurn(ctx context.Context, filename string, offset uint64, data []byte, waits func()) (done func(), taken bool, err error)
+	GatherTurn(ctx context.Context, filename string, offset uint64, data []byte, durable bool, waits func()) (done func(), taken bool, err error)
 	// WriteAlone reports whether the WRITE of this request, which just failed,
 	// had others with it. Its error can then be about their bytes, and it is
 	// done once more by itself, with the turn that it still has.
@@ -101,7 +101,7 @@ func onWrite(ctx context.Context, w *response, userHandle Handler) error {
 			var taken bool
 			var err error
 			if gatherer != nil {
-				turn, taken, err = gatherer.GatherTurn(ctx, fs.Join(path...), req.Offset, req.bytes(), w.slot.leave)
+				turn, taken, err = gatherer.GatherTurn(ctx, fs.Join(path...), req.Offset, req.bytes(), req.How != uint32(unstable), w.slot.leave)
 			} else {
 				turn, err = o.WriteTurn(ctx, fs.Join(path...), w.slot.leave)
 			}
@@ -111,8 +111,13 @@ func onWrite(ctx context.Context, w *response, userHandle Handler) error {
 			if taken {
 				writtenCount = len(req.bytes())
 				dataXferCount.Add(1)
-				stability, err = stableWrite(fs, fs.Join(path...), &req)
-				return err
+				// The server has the bytes, as durable as the WRITE asked. What a
+				// durable WRITE does after its bytes (the date of the file, as a
+				// COMMIT) the turn that wrote them does once for all of them: here
+				// the next operation can have the name already, and "try later"
+				// would cost a Mac 4 to 30 s for each such WRITE.
+				stability = writeStability(req.How)
+				return nil
 			}
 			done = turn
 			if err := w.slot.comeBack(ctx); err != nil {
