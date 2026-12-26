@@ -108,6 +108,8 @@ process of the machine that asks for memory. If `ps` hangs during a run, kill th
 | `insidekill` | A database (SQLite, 500 transactions) while the helper is killed five times. Then lines are added to a log for two minutes with a kill every 5 s. On `fuse` without the kills. | No error. The database is whole and has every transaction. No line is lost or there twice. |
 | `newdatabase` | Programs make 10 databases (SQLite) with each of the two kinds of journal, and keep them open. They write in 5 groups of ten transactions, with a pause (`-pause 20s`) in which the files are uploaded. `-files`, `-rounds`: other counts. `-again`: the server is killed in the middle, and the mount stays (on `direct` only: a start after a kill needs macOS for the mount). | No transaction is refused. Each file has its first number by its name, by the open file and in the list. After each pause the server's file is whole and has every row. |
 | `oldnumber` | A program has a file open that it made. The file is uploaded and renamed, another file is made at its first name, and a teammate replaces or deletes the renamed one. The program reads for a minute. Four rounds: opened when it was made, or after the rename. | The open file gives its own bytes, the file that took its name, or an error. It never gives the other file at the first name. |
+| `openproject` | An editor opens a project: 500 small files (`-files`) at the same moment, all in the cache. Right after a start of the app, after a teammate and after this machine has saved the project (the folder has a new date, so each path must be proven again), 31 s later, one file after the other, and 200 files beside four clips that play. | No READ is told "try later", the bytes are right, and no READ of a clip waits more than 0.2 s. The numbers are the times. |
+| `opencold` | 300 small files (`-files`) at the same moment that this machine has never read. | No file ends in an error. |
 | `restart` | Save 30 times, quit at once, start again. | All 30 are there. No error, no call longer than 90 s. |
 | `crash` | `kill -9` the server itself (`jm5`) every 30 s, and start it again 2 s later, during a copy of 40 files, 40 project saves in four ways of real programs, and a render that writes one file the whole time. The kernel's mount stays. `-long`: 10 minutes, 200 files up to 1 GiB, 100 saves. `-again`: the same work without a kill, to compare. | 0 application errors, every file with the right bytes in its folder and on the server, no conflict copy, nothing set aside, the volume back within 10 s each time. |
 | `crashdone` | Four copies of 100 MiB, a new folder and a rename end. Two seconds later the server is killed. `-again`: the mount goes too, as after a start of the machine. | All four are in their folders with the right bytes, and on the server. Nothing is set aside. |
@@ -168,7 +170,7 @@ Most cases take one to two minutes. `pins` takes up to four: the app makes its
 cache larger for a pinned set on a pass that runs once a minute. A case that
 fails can take longer, because it waits 60 s for uploads and 90 s for a call.
 
-`pinchange`, `folders`, `reopen`, `offlinesave`, `offlinemove`, `cutduringsave`, `writeaftercut`, `cutduringchanges`, `begunupload`, `manysaves`, `longcopy`, `inside`, `insidekill`, `newdatabase` and `oldnumber` are not part of `all` and `selfcheck`; run them with `case`.
+`pinchange`, `folders`, `reopen`, `offlinesave`, `offlinemove`, `cutduringsave`, `writeaftercut`, `cutduringchanges`, `begunupload`, `manysaves`, `longcopy`, `inside`, `insidekill`, `newdatabase`, `oldnumber`, `openproject` and `opencold` are not part of `all` and `selfcheck`; run them with `case`.
 `pinchange` asks for one
 change at a time: `./run.sh case pinchange lan fuse -change add`. With `folder`
 it passes when no file is ready under the old name. On `abroad` its files are 1 MiB
@@ -186,6 +188,7 @@ Flags after the arm change a case, for example
 | `-again` | `busy`: at the end, stop the server and start it on the same state. `crash`: no kill. `crashdone`: take the mount away too. |
 | `-then LEVEL` | `restart`: start again at this level. With `-then fuse` on the direct arm, the saves that wait must survive the change of level. |
 | `-settle D` | `replace`: wait before the first read, to see if the new bytes come at all. `reopen`: the pause. |
+| `-link-later` | `openproject`, `opencold`: make the files, then wait until the link was changed and `/var/ed-link-changed` is there. On a far link the files alone take minutes. |
 | `-spool-gb N` | `spool`: the write buffer. With `3` the file fits, and the case must pass. |
 | `-hang-limit D` | The longest that one call may take. |
 | `-change WHAT` | `pinchange`: `replace` (the default), `add`, `rename` or `delete` one file, `storm` (small new files for 10 s), `folder` (rename the pinned folder), `none`, or `fresh` (no change, but the folder was filled a moment ago). |

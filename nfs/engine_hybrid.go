@@ -498,7 +498,7 @@ func (h *doorReadHandle) ReadAt(ctx context.Context, p []byte, off int64) (int, 
 			return total, err
 		}
 		chunk := p[total : total+min(len(p)-total, wire.MaxReadLength)]
-		n, err := h.cl.ReadInto(ctx, h.ino, h.fh, uint64(off)+uint64(total), chunk)
+		n, err := readWhenFree(ctx, func() (int, error) { return h.cl.ReadInto(ctx, h.ino, h.fh, uint64(off)+uint64(total), chunk) })
 		if err != nil {
 			if cerr := ctx.Err(); cerr != nil {
 				err = cerr
@@ -547,7 +547,7 @@ func (h *doorReadHandle) Stat(ctx context.Context) (EngineAttr, error) {
 	if err := h.live(ctx); err != nil {
 		return EngineAttr{}, err
 	}
-	attr, err := attrCtx(ctx, h.cl, h.ino)
+	attr, err := readWhenFree(ctx, func() (wire.Attr, error) { return attrCtx(ctx, h.cl, h.ino) })
 	if err != nil {
 		return EngineAttr{}, mapErr(err)
 	}

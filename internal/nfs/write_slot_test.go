@@ -10,7 +10,7 @@ import (
 func TestAWaitingWriteGivesItsPlaceAway(t *testing.T) {
 	sem := make(chan struct{}, 1)
 	sem <- struct{}{}
-	s := &writeSlot{sem: sem, held: true}
+	s := &callSlot{sem: sem, held: true}
 	s.track("a WRITE")
 	s.leave()
 	s.leave()
@@ -34,7 +34,7 @@ func TestAWaitingWriteGivesItsPlaceAway(t *testing.T) {
 	if len(sem) != 0 {
 		t.Fatal("the place is still taken")
 	}
-	var none *writeSlot // a server without a limit
+	var none *callSlot // a server without a limit
 	none.leave()
 	if err := none.comeBack(context.Background()); err != nil {
 		t.Fatal(err)
