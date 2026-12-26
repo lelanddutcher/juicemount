@@ -78,6 +78,27 @@ func (h Heard) wcc() *FileCacheAttribute {
 	return &FileCacheAttribute{Filesize: uint64(h.Size), Mtime: at, Ctime: at}
 }
 
+// WriteGatherer is a WriteOrderer in which the WRITE that has the turn can take
+// those along that wait behind it, and write their bytes with its own in one
+// operation.
+type WriteGatherer interface {
+	WriteOrderer
+	// GatherTurn is WriteTurn for a WRITE of data at offset. taken: the WRITE that
+	// had the turn before this one wrote these bytes too. The file has them as
+	// that one's own, and this one holds no turn.
+	GatherTurn(ctx context.Context, filename string, offset uint64, data []byte, durable bool, waits func()) (done func(), taken bool, err error)
+	// WriteAlone reports whether the WRITE of this request, which just failed,
+	// had others with it. Its error can then be about their bytes, and it is
+	// done once more by itself, with the turn that it still has.
+	WriteAlone() bool
+	// AnswerEarly gives the file system the way to answer the WRITE that has
+	// the turn before its operation ends: when the server has its bytes, and the
+	// operation goes on with the bytes of other WRITEs. answer reports whether
+	// the client has its answer then. Without it the WRITE is answered when the
+	// operation ends.
+	AnswerEarly(answer func() bool)
+}
+
 func onWrite(ctx context.Context, w *response, userHandle Handler) error {
 	w.errorFmt = wccDataErrorFormatter
 	var req writeArgs
@@ -98,22 +119,68 @@ func onWrite(ctx context.Context, w *response, userHandle Handler) error {
 	stability := unstable
 	done := func() {}
 	defer func() { done() }()
+	// early: the client has its answer, and the handler goes on with the bytes of
+	// other WRITEs.
+	early := false
 	if err := followRename(userHandle, req.Handle, func(at billy.Filesystem, name []string) (err error) {
 		fs, path = at, name
 		if !billy.CapabilityCheck(fs, billy.WriteCapability) {
 			return &NFSStatusError{NFSStatusROFS, os.ErrPermission}
 		}
+		gatherer, _ := fs.(WriteGatherer)
 		if o, ok := fs.(WriteOrderer); ok {
-			turn, err := o.WriteTurn(ctx, fs.Join(path...), w.slot.leave)
+			var turn func()
+			var taken bool
+			var err error
+			if gatherer != nil {
+				turn, taken, err = gatherer.GatherTurn(ctx, fs.Join(path...), req.Offset, req.bytes(), req.How != uint32(unstable), w.slot.leave)
+			} else {
+				turn, err = o.WriteTurn(ctx, fs.Join(path...), w.slot.leave)
+			}
 			if err != nil {
 				return nfsStatusErrorFrom(err)
+			}
+			if taken {
+				writtenCount = len(req.bytes())
+				dataXferCount.Add(1)
+				// The server has the bytes, as durable as the WRITE asked. What a
+				// durable WRITE does after its bytes (the date of the file, as a
+				// COMMIT) the turn that wrote them does once for all of them: here
+				// the next operation can have the name already, and "try later"
+				// would cost a Mac 4 to 30 s for each such WRITE.
+				stability = writeStability(req.How)
+				return nil
 			}
 			done = turn
 			if err := w.slot.comeBack(ctx); err != nil {
 				return &NFSStatusError{NFSStatusJukebox, err}
 			}
+			if gatherer != nil && req.How == uint32(unstable) {
+				gatherer.AnswerEarly(func() bool {
+					if early || writeReply(w, fs, path, len(req.bytes()), unstable) != nil || w.answerNow(ctx) != nil {
+						return early
+					}
+					early = true
+					dataXferCount.Add(1)
+					// It is no request that can hang any more, and it needs no
+					// place among the WRITEs that run: the lanes to the server
+					// bound it (nfs/engine_inplace.go).
+					w.slot.leave()
+					return true
+				})
+			}
 		}
-		if writtenCount, stability, err = writeOnce(ctx, w, fs, fs.Join(path...), &req); err != nil {
+		writtenCount, stability, err = writeOnce(ctx, w, fs, fs.Join(path...), &req)
+		if err != nil && !early && gatherer != nil && gatherer.WriteAlone() && !tryLater(err) {
+			writtenCount, stability, err = writeOnce(ctx, w, fs, fs.Join(path...), &req)
+		}
+		if early {
+			if err != nil {
+				Log.Errorf("write: after its answer, the operation of %s ended with: %v", fullPathOf(fs, path), err)
+			}
+			return nil // the client has "done" for these bytes, and the server has them
+		}
+		if err != nil {
 			done() // not while the reason is looked for
 			done = func() {}
 		}
@@ -121,8 +188,23 @@ func onWrite(ctx context.Context, w *response, userHandle Handler) error {
 	}); err != nil {
 		return err
 	}
+	if early {
+		return nil
+	}
 
 	return writeReply(w, fs, path, writtenCount, stability)
+}
+
+func fullPathOf(fs billy.Filesystem, path []string) string {
+	if fs == nil {
+		return ""
+	}
+	return fs.Join(path...)
+}
+
+// bytes is what the request writes.
+func (req *writeArgs) bytes() []byte {
+	return req.Data[:min(int(req.Count), len(req.Data))]
 }
 
 // writeOnce writes the request's bytes to the file at fullPath, as durable as the
@@ -229,26 +311,33 @@ func writeOnce(ctx context.Context, w *response, fs billy.Filesystem, fullPath s
 		dataXferCount.Add(1)
 	}
 
-	// Honor the requested write stability. UNSTABLE (the default, and what
-	// macOS uses for buffered copies) defers durability to a later COMMIT. But
-	// if the client asked for DATA_SYNC/FILE_SYNC it expects these bytes durable
-	// NOW, so force the spool fsync barrier before acking that stability —
-	// otherwise we'd claim a durability level we didn't provide and a power
-	// loss would lose acknowledged data.
-	stability := unstable
-	if req.How != uint32(unstable) {
-		var cErr error
-		if c, ok := fs.(StableWriter); ok {
-			cErr = c.CommitWrite(fullPath)
-		} else if c, ok := fs.(Committer); ok {
-			cErr = c.CommitFile(fullPath)
-		}
-		if cErr != nil {
-			return 0, unstable, writeRefusalStatus(cErr, NFSStatusIO)
-		}
-		stability = writeStability(req.How)
+	stability, err := stableWrite(fs, fullPath, req)
+	if err != nil {
+		return 0, unstable, err
 	}
 	return writtenCount, stability, nil
+}
+
+// stableWrite honors the requested write stability. UNSTABLE (the default, and
+// what macOS uses for buffered copies) defers durability to a later COMMIT. But
+// if the client asked for DATA_SYNC/FILE_SYNC it expects these bytes durable
+// NOW, so force the spool fsync barrier before acking that stability —
+// otherwise we'd claim a durability level we didn't provide and a power loss
+// would lose acknowledged data.
+func stableWrite(fs billy.Filesystem, fullPath string, req *writeArgs) (writeStability, error) {
+	if req.How == uint32(unstable) {
+		return unstable, nil
+	}
+	var cErr error
+	if c, ok := fs.(StableWriter); ok {
+		cErr = c.CommitWrite(fullPath)
+	} else if c, ok := fs.(Committer); ok {
+		cErr = c.CommitFile(fullPath)
+	}
+	if cErr != nil {
+		return unstable, writeRefusalStatus(cErr, NFSStatusIO)
+	}
+	return writeStability(req.How), nil
 }
 
 func writeReply(w *response, fs billy.Filesystem, path []string, writtenCount int, stability writeStability) error {

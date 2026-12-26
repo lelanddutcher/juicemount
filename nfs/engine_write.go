@@ -840,6 +840,69 @@ func (h *doorWriteHandle) Sync(ctx context.Context, flush bool) error {
 	return writeErr(ctx, h.cl.Fsync(ctx, h.fh, h.ino, flush))
 }
 
+// soFarClient is a helper that can flush what was written so far while more is
+// written (juicefs patch 0055).
+type soFarClient interface {
+	SupportsSyncNow() bool
+	MarkSoFar(ctx context.Context, fh, ino uint64) (uint64, error)
+	SentSoFar(ctx context.Context, fh, ino, mark uint64) error
+	KeptSoFar(ctx context.Context, fh, ino, mark uint64) error
+}
+
+// soFarHandle is a WriteHandle of such a helper.
+type soFarHandle interface {
+	WriteHandle
+	// CanMark reports whether the helper has the two calls.
+	CanMark() bool
+	// MarkSoFar closes what was written through the handle before the call and
+	// starts its upload. It does not wait.
+	MarkSoFar(ctx context.Context) (mark uint64, err error)
+	// SentSoFar returns when the blocks of all up to mark are uploaded, and
+	// KeptSoFar when the server has all of it. A WriteAt after the mark is not
+	// held, and is not part of it. Only KeptSoFar tells an error of the bytes.
+	SentSoFar(ctx context.Context, mark uint64) error
+	KeptSoFar(ctx context.Context, mark uint64) error
+}
+
+func (h *doorWriteHandle) CanMark() bool {
+	cl, ok := h.cl.(soFarClient)
+	return ok && cl.SupportsSyncNow()
+}
+
+func (h *doorWriteHandle) MarkSoFar(ctx context.Context) (uint64, error) {
+	if err := h.live(ctx); err != nil {
+		return 0, err
+	}
+	cl, ok := h.cl.(soFarClient)
+	if !ok {
+		return 0, syscall.ENOSYS
+	}
+	mark, err := cl.MarkSoFar(ctx, h.fh, h.ino)
+	return mark, writeErr(ctx, err)
+}
+
+func (h *doorWriteHandle) SentSoFar(ctx context.Context, mark uint64) error {
+	if err := h.live(ctx); err != nil {
+		return err
+	}
+	cl, ok := h.cl.(soFarClient)
+	if !ok {
+		return syscall.ENOSYS
+	}
+	return writeErr(ctx, cl.SentSoFar(ctx, h.fh, h.ino, mark))
+}
+
+func (h *doorWriteHandle) KeptSoFar(ctx context.Context, mark uint64) error {
+	if err := h.live(ctx); err != nil {
+		return err
+	}
+	cl, ok := h.cl.(soFarClient)
+	if !ok {
+		return syscall.ENOSYS
+	}
+	return writeErr(ctx, cl.KeptSoFar(ctx, h.fh, h.ino, mark))
+}
+
 func (h *doorWriteHandle) Stat(ctx context.Context) (EngineMetaAttr, error) {
 	if err := h.live(ctx); err != nil {
 		return EngineMetaAttr{}, err
