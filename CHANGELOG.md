@@ -881,6 +881,8 @@
 - A folder list no longer misses files. Before, when programs made or deleted files in
   a folder while another program listed it, the list could leave out files that were
   there, and a backup or a sync program could take them for deleted.
+- A folder list no longer ends with an I/O error when a file goes away and comes back
+  while two programs list its folder, as with temporary files of a render.
 
 ### Server
 
