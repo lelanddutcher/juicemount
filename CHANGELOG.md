@@ -66,8 +66,8 @@
 - The same goes for a new file of more than 16 MB. Before, half of an export stood on
   the server under its final name, and nothing showed that it was half. Now it is in the
   menu's list, unless something shows that its program was done: it set the date, gave
-  the file another name, or ended in the middle of a block. A smaller file goes up as
-  its program left it.
+  the file another name, or ended in the middle of a block. A smaller file is in the
+  list when its program still had it open and more bytes had come.
 - A program that saves over a file and pauses in the middle shows others no cut file
   while the new one is still much shorter than the old one (by more than a tenth and
   by more than 1 MB). The app then waits 30 seconds, not five, before it takes the

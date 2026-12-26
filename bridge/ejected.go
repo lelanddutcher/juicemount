@@ -99,7 +99,7 @@ func (volumeEjection) Kernel() (known, silent bool) {
 	if err != nil || s.BootID != r.BootID || s.FSID != r.Mount.FSID {
 		return false, false
 	}
-	return !s.Dead, s.Dead || s.Waiting
+	return !s.Dead, s.Dead || noAnswer(s)
 }
 
 func (volumeEjection) Waits() bool {
