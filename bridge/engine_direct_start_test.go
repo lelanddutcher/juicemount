@@ -1,3 +1,5 @@
+//go:build !serviceclient
+
 package main
 
 import (

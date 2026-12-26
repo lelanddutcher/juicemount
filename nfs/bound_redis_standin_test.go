@@ -124,6 +124,24 @@ func (s *standInRedis) do(a []string) any {
 			delete(s.list, k)
 		}
 		return n
+	case "RENAME":
+		from, to := a[1], a[2]
+		str, isStr := s.str[from]
+		if !isStr && s.hash[from] == nil && s.list[from] == nil {
+			return errors.New("ERR no such key")
+		}
+		hash, list := s.hash[from], s.list[from]
+		s.do([]string{"DEL", from, to})
+		if isStr {
+			s.str[to] = str
+		}
+		if hash != nil {
+			s.hash[to] = hash
+		}
+		if list != nil {
+			s.list[to] = list
+		}
+		return "OK"
 	case "HSET":
 		if s.hash[a[1]] == nil {
 			s.hash[a[1]] = map[string]string{}
@@ -136,6 +154,8 @@ func (s *standInRedis) do(a []string) any {
 	case "RPUSH":
 		s.list[a[1]] = append(s.list[a[1]], a[2:]...)
 		return len(s.list[a[1]])
+	case "LRANGE": // the tests ask for whole lists
+		return append([]string{}, s.list[a[1]]...)
 	case "EVAL", "EVALSHA":
 		if cmd == "EVALSHA" && !s.loaded[a[1]] {
 			return errors.New("NOSCRIPT No matching script. Please use EVAL.")

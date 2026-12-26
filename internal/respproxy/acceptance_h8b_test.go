@@ -16,13 +16,13 @@ package respproxy
 // these tests FAIL rather than skip.
 
 import (
-	"bytes"
 	"context"
 	"fmt"
 	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -114,7 +114,7 @@ func newH8BEnv(t *testing.T, mode Mode, mut ...func(*LeaseConfig)) *h8bEnv {
 		env.engMut = mut[0]
 	}
 	ctx := ctx5(t)
-	rdb.Del(ctx, LeaseLogKey)
+	rdb.Del(ctx, LeaseLogKey, volumeFormatKey) // juicefs keeps a format that it finds
 	out, err := exec.Command(juicefsBin(t), "format", "--storage", "file",
 		"--bucket", filepath.Join(env.dir, "bucket")+"/", "--trash-days", "1", "--no-update",
 		fmt.Sprintf("redis://%s/%d", addr, testDB), "h8b").CombinedOutput()
@@ -191,19 +191,11 @@ type jfsMount struct {
 	exited chan struct{}
 }
 
-func cstr(b []byte) string {
-	if i := bytes.IndexByte(b, 0); i >= 0 {
-		b = b[:i]
-	}
-	return string(b)
-}
-
+// mountedAt: another device than the folder above, and inode 1, the root of a
+// juicefs volume.
 func mountedAt(mp string) bool {
-	var st unix.Statfs_t
-	if err := unix.Statfs(mp, &st); err != nil {
-		return false
-	}
-	return cstr(st.Mntonname[:]) == mp && strings.Contains(cstr(st.Fstypename[:]), "fuse")
+	var st, above unix.Stat_t
+	return unix.Stat(mp, &st) == nil && unix.Stat(filepath.Dir(mp), &above) == nil && st.Dev != above.Dev && st.Ino == 1
 }
 
 func (env *h8bEnv) mount(name string) *jfsMount {
@@ -217,10 +209,13 @@ func (env *h8bEnv) mount(name string) *jfsMount {
 	if err != nil {
 		t.Fatal(err)
 	}
-	m.cmd = exec.Command(juicefsBin(t), "mount", "--no-bgjob", "--no-usage-report", "--enable-xattr",
+	args := []string{"mount", "--no-bgjob", "--no-usage-report", "--enable-xattr",
 		"--attr-cache", "0", "--entry-cache", "0", "--dir-entry-cache", "0",
-		"--cache-dir", filepath.Join(env.dir, "cache-"+name), "-o", "nobrowse",
-		fmt.Sprintf("redis://%s@%s/%d", name, env.proxyAddr, testDB), mp)
+		"--cache-dir", filepath.Join(env.dir, "cache-"+name)}
+	if runtime.GOOS == "darwin" {
+		args = append(args, "-o", "nobrowse")
+	}
+	m.cmd = exec.Command(juicefsBin(t), append(args, fmt.Sprintf("redis://%s@%s/%d", name, env.proxyAddr, testDB), mp)...)
 	m.cmd.Env = append(os.Environ(), "META_PASSWORD="+passOf(name))
 	m.cmd.Stdout, m.cmd.Stderr = lf, lf
 	if err := m.cmd.Start(); err != nil {
@@ -254,8 +249,15 @@ func (m *jfsMount) tail() string {
 // unmount unmounts only this test's own mountpoint.
 func (m *jfsMount) unmount() {
 	if mountedAt(m.mp) {
+		// Our juicefs refuses to unmount by path; the mount belongs to this test.
+		how := []string{"umount"}
+		if runtime.GOOS == "linux" {
+			how = []string{"fusermount3", "-u"}
+		}
 		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-		exec.CommandContext(ctx, juicefsBin(m.env.t), "umount", m.mp).Run()
+		if out, err := exec.CommandContext(ctx, how[0], append(how[1:], m.mp)...).CombinedOutput(); err != nil {
+			m.env.t.Logf("unmount %s: %v %s", m.mp, err, out)
+		}
 		cancel()
 	}
 	select {
