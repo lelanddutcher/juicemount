@@ -34,6 +34,10 @@
   replaced or deleted `out_old.mov`. A player or a copy that still had the old one open
   then got the bytes of the new `out.mov`, with no error. Files on the server were never
   damaged this way.
+- Copies to the volume are faster, most of all on a Mac with little memory, where macOS
+  sends many small writes. For each write the app asked its own database four to six
+  questions, and the database read their text anew each time. In a test on Linux with
+  writes of 128 KB: about 190 MB/s before, 360 MB/s after.
 - After such a save an open program could still read the old bytes of the file
   for some seconds. The app now closes the replaced file when the upload ends.
 - When a Mac's disk is full and a program sends only some of the refused parts

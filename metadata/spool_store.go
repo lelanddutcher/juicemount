@@ -71,6 +71,7 @@ type SpoolRow struct {
 // serializes writes via WAL; the mutex is a contention-tracking aid.)
 type SpoolStore struct {
 	db      *sql.DB
+	kept    keptRows
 	writeMu sync.Mutex
 	owner   atomic.Pointer[Store]
 	// Test-only reply-loss seam after a real READY COMMIT, before admission.
