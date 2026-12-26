@@ -51,6 +51,17 @@ struct RecheckSingleFlightProbe {
         let unmounted = await VolumeAccessProbe.probe(path: "/fixture", timeout: 1, isMounted: { _ in false }, openRoot: { _ in 0 })
         check(unmounted == .notMounted, "not mounted never opens")
 
+        // 3. Only the word of the service is an answer.
+        let silent = await VolumeAccessProbe.probe(path: "/fixture", timeout: 1, isMounted: { _ in true }, openRoot: { _ in ETIMEDOUT })
+        check(silent == .timedOut, "a mount that macOS has given up has not answered")
+        let folder = FileManager.default.temporaryDirectory.path + "/ask-" + UUID().uuidString
+        try? FileManager.default.createDirectory(atPath: folder, withIntermediateDirectories: false)
+        check(VolumeAccessProbe.openAndAsk(folder) == 0, "\"no such file\" is an answer")
+        chmod(folder, 0o444)
+        check(VolumeAccessProbe.openAndAsk(folder) == ETIMEDOUT, "another error is no answer")
+        rmdir(folder)
+        check(VolumeAccessProbe.openAndAsk(folder) == ENOENT, "a folder that does not open says why")
+
         if failures > 0 { exit(1) }
         print("PASS: re-check single-flight")
     }

@@ -36,14 +36,15 @@ enum VolumeAccessProbe {
     /// (nfs_use_cache in Apple's NFS client; our mount has `deadtimeout`). It can do the
     /// same with the list of a folder that Finder shows. A name that nobody has asked for
     /// before is in no memory. The service answers for it from its own list, also
-    /// offline, and "no such file" is as good an answer as any.
+    /// offline, and says "no such file". Any other error can be the word of macOS alone
+    /// (an interrupted call, a mount that it has given up): ETIMEDOUT, no answer.
     static func openAndAsk(_ path: String) -> Int32 {
         let fd = open(path, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
         guard fd >= 0 else { return errno }
         defer { close(fd) }
         var info = stat()
-        _ = fstatat(fd, ".juicemount-" + UUID().uuidString, &info, AT_SYMLINK_NOFOLLOW)
-        return 0
+        let asked = fstatat(fd, ".juicemount-" + UUID().uuidString, &info, AT_SYMLINK_NOFOLLOW)
+        return asked == 0 || errno == ENOENT ? 0 : ETIMEDOUT
     }
 
     static func probe(path: String,
@@ -59,7 +60,7 @@ enum VolumeAccessProbe {
             Thread.detachNewThread {
                 let code = openRoot(path)
                 release()
-                once.resume(code == 0 ? .opened : .failed(errno: code))
+                once.resume(code == 0 ? .opened : code == ETIMEDOUT ? .timedOut : .failed(errno: code))
             }
             DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + timeout) {
                 once.resume(.timedOut)
