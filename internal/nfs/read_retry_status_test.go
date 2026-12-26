@@ -9,6 +9,7 @@ import (
 	"os"
 	"syscall"
 	"testing"
+	"time"
 
 	billy "github.com/go-git/go-billy/v5"
 	"github.com/lelanddutcher/juicemount/internal/cache/pin"
@@ -115,6 +116,7 @@ func TestReadRetryStatusOnWire(t *testing.T) {
 			w.req.Header.Prog, w.req.Header.Proc = nfsServiceID, uint32(NFSProcedureRead)
 			key := inflightOpName(w.req)
 			before := snapshotJukebox()[key]
+			lastLater.Store(nil)
 			err := onRead(context.Background(), w, &mockHandler{fs: tc.makeFS()})
 			var status *NFSStatusError
 			if !errors.As(err, &status) || status.NFSStatus != tc.want || w.writer.Len() != 0 {
@@ -125,6 +127,9 @@ func TestReadRetryStatusOnWire(t *testing.T) {
 			}
 			if got := snapshotJukebox()[key] - before; got != tc.juke {
 				t.Fatalf("JUKEBOX delta=%d want=%d", got, tc.juke)
+			}
+			if later := SaidLater(time.Minute); later != (tc.want == NFSStatusJukebox) || SaidLater(0) {
+				t.Fatalf("SaidLater: %v", later)
 			}
 			body := replyBodyAfterRPCHeader(t, w.writer.Bytes())
 			if len(body) != 8 || binary.BigEndian.Uint32(body[:4]) != uint32(tc.want) || binary.BigEndian.Uint32(body[4:]) != 0 {

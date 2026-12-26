@@ -469,6 +469,21 @@ func TestASaveWaitsUntilMacOSSays(t *testing.T) {
 	}
 }
 
+// The kernel says "not responding" also while a call of another program is told to come
+// again, which can last for hours when the room for uploads is full.
+func TestASaveEndsWhileAnotherProgramIsToldToComeAgain(t *testing.T) {
+	was := saidLater
+	t.Cleanup(func() { saidLater = was })
+	saidLater = func(time.Duration) bool { return true }
+	m := newSaveMac(t)
+	m.waiting.Store(true)
+	m.over("clip.mov")
+	m.until("the save is on the server", func() bool { return m.open() == 0 && bytes.Equal(m.server("clip.mov"), halfNew) })
+	if known, silent := (volumeEjection{}).Kernel(); !known || silent {
+		t.Errorf("the mount is known: %v, silent: %v", known, silent)
+	}
+}
+
 // A new file has nothing to spoil: it goes up as its program left it, and costs no question.
 func TestANewFileGoesUpWithoutAQuestion(t *testing.T) {
 	m := newSaveMac(t)
