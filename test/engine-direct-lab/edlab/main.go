@@ -77,7 +77,10 @@ type options struct {
 	mb, pauses   int      // longcopy: the size in MB, and how often the writer stops
 	part         int      // longcopy: the KB of one WRITE
 	pause        time.Duration
-	over         bool // longcopy: over a file that the server has
+	over         bool   // longcopy: over a file that the server has
+	way          string // insidespeed: prepare, mac, dd or small
+	atOnce       int    // insidespeed: how many WRITEs wait for an answer at most
+	bin          string // the folder under /lab/bin with another build of jm5 and juicefs
 }
 
 type caseFunc func(*lab, *result)
@@ -117,6 +120,7 @@ var cases = map[string]caseFunc{
 	"insidekill":  caseInsideKill,
 	"newdatabase": caseNewDatabase,
 	"oldnumber":   caseOldNumber,
+	"insidespeed": caseInsideSpeed,
 
 	"cutduringsave": caseCutDuringSave,
 	"writeaftercut": caseWriteAfterCut,
@@ -137,6 +141,10 @@ func main() {
 		}
 	case "hold":
 		hold(os.Args[2:])
+	case "trips": // count this machine's link for 5 s, to try the counter by hand
+		c := countLink()
+		time.Sleep(5 * time.Second)
+		fmt.Printf("%+v\n", c.stop())
 	case "noio":
 		noIO(os.Args[2:])
 	case "mv":
@@ -207,6 +215,9 @@ func runCase(args []string) int {
 	fs.IntVar(&o.pauses, "pauses", 2, "longcopy: how often the writer sends a COMMIT and stops")
 	fs.DurationVar(&o.pause, "pause", 6500*time.Millisecond, "longcopy: for how long")
 	fs.BoolVar(&o.over, "over", false, "longcopy: write over a file that the server has")
+	fs.StringVar(&o.way, "way", "mac", "insidespeed: prepare (make -files files), mac (send the WRITEs as macOS does), dd (through the kernel's mount) or small (-rounds small writes)")
+	fs.StringVar(&o.bin, "bin", "", "run the jm5 and juicefs of this folder under /lab/bin, for example a build of before a change")
+	fs.IntVar(&o.atOnce, "at-once", 128, "insidespeed: how many WRITEs wait for an answer at most")
 	fs.Func("env", "NAME=VALUE for the server (repeatable), for example JM_NFS_TRACE=1", func(v string) error {
 		o.env = append(o.env, v)
 		return nil
