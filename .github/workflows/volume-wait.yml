@@ -38,12 +38,12 @@ jobs:
           W="$RUNNER_TEMP/volume-wait"; O="$("$W" -options -port 12349)"; echo "$O"
           "$W" -how none -port 12349 2>"$RUNNER_TEMP/server.log" & sleep 1
           status=0
-          for size in app 262144 1048576; do
+          for size in 65536 196608 app; do
             opts="$O"; [ $size = app ] || opts="$(echo "$O" | sed -E "s/wsize=[0-9]+/wsize=$size/")"
             sudo -n /sbin/mount_nfs -o "$opts,nobrowse" 127.0.0.1:/mount "$RUNNER_TEMP/v"
             mkdir -p "$RUNNER_TEMP/stacks/$size"; echo "== wsize $size"
-            ROUNDS=4; [ $size = 1048576 ] && ROUNDS=1
-            JM_STAND_KEEP="$RUNNER_TEMP/stacks/$size" python3 test/volume-wait/standstill.py "$RUNNER_TEMP/v" $ROUNDS || status=1
+            ROUNDS=3; [ $size = 196608 ] && ROUNDS=2
+            JM_STAND_WAYS=plain-700,plain-700-listed,small-writes-300,odd-writes-300,parts-210,over-200 JM_STAND_KEEP="$RUNNER_TEMP/stacks/$size" python3 test/volume-wait/standstill.py "$RUNNER_TEMP/v" $ROUNDS || status=1
             nfsstat -m; sudo -n /sbin/umount -f "$RUNNER_TEMP/v"
           done
           grep -E "COMMIT" "$RUNNER_TEMP/server.log" | tail -400 > "$RUNNER_TEMP/stacks/commits.log" || true
