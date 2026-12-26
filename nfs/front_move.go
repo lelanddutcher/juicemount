@@ -477,6 +477,9 @@ func (d *Drainer) frontOf(rt drainRoute, e *SpoolEntry) (*front, error) {
 	if d.spool.pendingAncestor(name) || d.spool.waitsForServer(name) {
 		return nil, errors.New("its folder is not on the server yet")
 	}
+	if !d.folderReady(rt, name) { // as for an upload: its folder can be closed on the server still
+		return nil, errFolderNotReady
+	}
 	if ok, err := d.makeParentOfSave(rt, e); err != nil || !ok {
 		return nil, errors.Join(err, errors.New("its folder is not on the server yet"))
 	}
@@ -535,6 +538,7 @@ func (d *Drainer) makeFront(rt drainRoute, e *SpoolEntry, f *front) error {
 		}
 	}
 	stage := d.destOf(rec.Stage)
+	done := d.ownChanges.begin(rec.Stage) // the new name moves the date of its folder
 	w, attr, err := d.nsCreateExclusive(rt, stage, 0o666)
 	if errors.Is(err, os.ErrExist) {
 		// An earlier try made it, and its number was never known. No byte was sent into it.
@@ -542,6 +546,7 @@ func (d *Drainer) makeFront(rt drainRoute, e *SpoolEntry, f *front) error {
 			w, attr, err = d.nsCreateExclusive(rt, stage, 0o666)
 		}
 	}
+	done(err)
 	if missing(err) {
 		return d.wholeAgain(rt, e, f) // its folder has another name by now, and so must the next one
 	}
