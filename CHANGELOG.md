@@ -232,10 +232,11 @@
   to 500 MB/s: on such a Mac macOS sends smaller writes.
 - A program that writes a large file no longer stands still for 20 to 30 seconds. When
   that same room is used up, macOS puts the program to sleep and can forget to wake it.
-  A test Mac with 8 GB stood still in 3 of 24 files. All writes together now take at most
-  half of the room: macOS sends 128 KB at a time on a Mac with 8 GB, 256 KB with 16 GB
-  and 1 MB, as before, with 32 GB or more. It is less when something else on the Mac holds much of
-  the room all the time, such as the driver of the network card in a virtual Mac.
+  A test Mac with 8 GB stood still in 3 of 24 files. All writes together now leave enough
+  of the room for others: macOS sends 128 KB at a time on a Mac with 8 GB, 256 KB with
+  16 GB and 1 MB, as before, with 32 GB or more. It is less when something else on the Mac
+  holds much of the room all the time, such as the driver of the network card in a virtual
+  Mac.
   A change inside a file on the server sends these one after the other and gets slower
   for now: in a test without a network by 42 %, 30 % and 11 %. A save of a whole file does
   not.
