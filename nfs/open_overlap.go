@@ -89,9 +89,16 @@ func (f *cachedFile) startOverlappedOpen(off int64) {
 		!farLink() || !f.overlapOpen.CompareAndSwap(false, true) {
 		return
 	}
+	if farLineOn && farOpensAhead.Add(1) > farOpensAheadMax {
+		farOpensAhead.Add(-1)
+		return // many files at once: each is opened by its question for the size, or in its turn (far_read.go)
+	}
 	reads, ref := f.reads, f.readRef()
 	overlapOpenStarted.Add(1)
 	go func() {
+		if farLineOn {
+			defer farOpensAhead.Add(-1)
+		}
 		if l, err, ok := readHandleOpenWithTimeout(reads, ref, readOpenTimeout()); ok && err == nil {
 			l.Release()
 		}

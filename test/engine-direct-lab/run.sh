@@ -18,6 +18,7 @@
 #   run.sh power half [ROUNDS]    the cut in the middle of a save in place over a
 #                                 file of 50 MB that the server has (20)
 #   run.sh summary [FILE...]      the table of $ED_OUT/results.jsonl
+#   run.sh link PROFILE           change only the link (for a case with -link-later)
 #   run.sh down                   remove every container, network and volume
 #
 # Cases: rewrite kill busy flags pins replace rename spool freeze linkdown
@@ -25,9 +26,9 @@
 # offlinefolders, offlinerandom, onlinecost,
 # cutduringsave, writeaftercut, cutduringchanges, begunupload, manysaves, saveinplace,
 # killsave, killhalf, longcopy, inside, insidekill, newdatabase, oldnumber, openproject,
-# opencold, largesave, largekill and largecut (README.md says what each checks).
-# saveinplace and longcopy also take the link thin-far (10 Mbit/s, 200 ms), and the large
-# ones far-20 (20 Mbit/s, 200 ms).
+# opencold, farfolder, largesave, largekill and largecut (README.md says what each checks).
+# saveinplace and longcopy also take the link thin-far (10 Mbit/s, 200 ms), the large
+# ones far-20 (20 Mbit/s, 200 ms), and farfolder far-100 (100 Mbit/s, 200 ms).
 # Results: ED_OUT (default results/<time>, git-ignored): results.jsonl and each
 # run's logs.
 #
@@ -164,6 +165,8 @@ one() {
   shift 3
   mkdir -p "$OUT"
   label="$name-$profile-$arm-$(date +%H%M%S)"
+  : > "$OUT/$label.log"
+  case " $* " in *" -link-later "*) "$LAB" shape lan >/dev/null; later "$profile" "$arm" "$OUT/$label.log" & ;; esac
   line="$(docker exec "$P-$arm" /lab/bin/edlab case -name "$name" -profile "$profile" -arm "$arm" "$@" 2>"$OUT/$label.log")" || status=$?
   if [ -z "$line" ]; then tail -n 5 "$OUT/$label.log" >&2; die "$label: no result"; fi
   printf '%s\n' "$line" >> "$OUT/results.jsonl"
@@ -172,8 +175,21 @@ one() {
   return 0
 }
 
+# later PROFILE ARM LOG: a case with -link-later makes its files on the near link and
+# says READY. Then the link gets its profile, and the case goes on.
+later() {
+  local i
+  for i in $(seq 6000); do
+    if grep -q 'READY: change the link' "$3" 2>/dev/null; then
+      "$LAB" shape "$1" >/dev/null && docker exec "$P-$2" touch /var/ed-link-changed
+      return
+    fi
+    sleep 0.2
+  done
+}
+
 shape() {
-  case "$1" in lan|abroad|thin-far|far-20) ;; *) die "the link is lan, abroad, thin-far or far-20" ;; esac
+  case "$1" in lan|abroad|thin-far|far-20|far-100) ;; *) die "the link is lan, abroad, thin-far, far-20 or far-100" ;; esac
   "$LAB" shape "$1" >/dev/null
 }
 
@@ -353,6 +369,7 @@ case "$cmd" in
     for name in $LAN_CASES; do selfcheck "$name"; done
     summary ;;
   summary) summary "$@" ;;
+  link) shape "${1:-lan}"; log "the link is ${1:-lan}" ;; # only the link, for a case with -link-later
   down)
     for arm in fuse direct; do
       docker exec "$P-$arm" sh -c 'umount -f -l /vol; pkill -9 jm5; pkill -9 jmapp; umount -l /mate; pkill -9 juicefs' >/dev/null 2>&1 || true

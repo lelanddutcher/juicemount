@@ -772,6 +772,11 @@ func (e *metaEngine) StatFS(ctx context.Context) (wire.StatFSReply, syscall.Errn
 }
 
 func TestClientMetaRoundTripAndCapabilities(t *testing.T) {
+	// The app sends the helper as many reads as the helper works on at once: a
+	// folder of small files on a far link needs them (nfs/far_line.go).
+	if got, helper := DefaultClassLimits()[wire.ClassRead], jmengine.DefaultClassCaps()[wire.ClassRead]; got != helper || got != 96 {
+		t.Fatalf("DefaultClassLimits()[ClassRead] = %d, want the helper's %d (96)", got, helper)
+	}
 	if got := DefaultClassLimits()[wire.ClassCtl]; got != 16 {
 		t.Fatalf("DefaultClassLimits()[ClassCtl] = %d, want 16", got)
 	}

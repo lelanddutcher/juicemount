@@ -356,6 +356,7 @@ type Registry struct {
 	// already imports metrics — the reverse would be a cycle).
 	dataGateMu sync.RWMutex
 	dataGateFn func() *FUSEDataGateSnapshot
+	farLineFn  func() *FarLineSnapshot // under dataGateMu
 
 	// Stall hook — set by package internal/nfs so /metrics can report live
 	// in-flight RPCs and per-op JUKEBOX totals. Same provider rationale as the
@@ -678,6 +679,32 @@ func (r *Registry) SetFUSEDataGateProvider(fn func() *FUSEDataGateSnapshot) {
 	r.dataGateFn = fn
 }
 
+// FarLineSnapshot is the line of small reads that wait for a far server
+// (nfs/far_line.go): how wide it is now, and what it has learned.
+type FarLineSnapshot struct {
+	// Width is how many small reads may be at the server at once. The line
+	// learns it from the link, between 4 and the limit of the engine.
+	Width int `json:"width"`
+	// Running is how many are there now, and Waiting how many wait in the line.
+	Running int `json:"running"`
+	Waiting int `json:"waiting"`
+	// BestMS is the fastest trip for the bytes of a file of late: what one
+	// costs when the link has room. 0: nothing learned yet.
+	BestMS int64 `json:"best_ms"`
+	// OpensAhead is how many files are opened ahead of the turn of their read.
+	OpensAhead int64 `json:"opens_ahead"`
+	// LongWaiting is how many long reads wait for a bulk place.
+	LongWaiting int64 `json:"long_waiting"`
+}
+
+// SetFarLineProvider registers the callback for FarLineSnapshot. Package nfs
+// does so from an init().
+func (r *Registry) SetFarLineProvider(fn func() *FarLineSnapshot) {
+	r.dataGateMu.Lock()
+	defer r.dataGateMu.Unlock()
+	r.farLineFn = fn
+}
+
 // SetRedisProvider registers a callback used by /metrics to report Redis
 // round trips. Safe to leave unset (the field is then omitted).
 func (r *Registry) SetRedisProvider(fn func() *RedisSnapshot) {
@@ -995,6 +1022,8 @@ type Snapshot struct {
 	// FUSEDataGate reports the post-panic concurrency ceiling. See
 	// FUSEDataGateSnapshot.
 	FUSEDataGate *FUSEDataGateSnapshot `json:"fuse_data_gate,omitempty"`
+	// FarLine is the line of small reads that wait for a far server.
+	FarLine *FarLineSnapshot `json:"far_line,omitempty"`
 
 	// FDPool reports descriptor + memory-buffer occupancy. See FDPoolSnapshot.
 	FDPool *FDPoolSnapshot `json:"fd_pool,omitempty"`
@@ -1102,10 +1131,13 @@ func (r *Registry) Snapshot() Snapshot {
 	}
 
 	r.dataGateMu.RLock()
-	dataGateFn := r.dataGateFn
+	dataGateFn, farLineFn := r.dataGateFn, r.farLineFn
 	r.dataGateMu.RUnlock()
 	if dataGateFn != nil {
 		out.FUSEDataGate = dataGateFn()
+	}
+	if farLineFn != nil {
+		out.FarLine = farLineFn()
 	}
 
 	r.redisMu.RLock()

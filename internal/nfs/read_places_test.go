@@ -21,16 +21,20 @@ type askingFS struct {
 	billy.Filesystem
 	ask  func() error
 	read func()
+	far  bool // the READs wait for a far server: they give their places back first
 }
 
 type askingFile struct {
 	billy.File
-	fs *askingFS
+	fs    *askingFS
+	leave func()
 }
+
+func (f *askingFile) GiveReadPlace(leave func()) { f.leave = leave }
 
 func (f *askingFS) Open(name string) (billy.File, error) {
 	fh, err := f.Filesystem.Open(name)
-	return &askingFile{fh, f}, err
+	return &askingFile{File: fh, fs: f}, err
 }
 
 func (f *askingFile) ServerQuestion(uint64, uint32) func() error {
@@ -41,6 +45,9 @@ func (f *askingFile) ServerQuestion(uint64, uint32) func() error {
 }
 
 func (f *askingFile) ReadAt(p []byte, off int64) (int, error) {
+	if f.fs.far && f.leave != nil {
+		f.leave()
+	}
 	if f.fs.read != nil {
 		f.fs.read()
 	}
@@ -216,4 +223,59 @@ func TestReadsThatFindNoPlace(t *testing.T) {
 		}
 	}
 	s.leftNothing(t)
+}
+
+// READs that wait for a far server give their places back: more of them than
+// the server has places wait at once, a READ beside them is answered, and so is
+// each of them when its bytes are there.
+func TestAReadThatWaitsForAFarServerHoldsNoPlace(t *testing.T) {
+	const n = 3 * DataReadRPCSemaphoreSize
+	var waiting atomic.Int64
+	release := make(chan struct{})
+	fs := &askingFS{far: true}
+	fs.read = func() {
+		if waiting.Add(1) <= n {
+			<-release
+		}
+	}
+	s := newReadStorm(t, fs)
+	s.reads(t, n)
+	for end := time.Now().Add(5 * time.Second); waiting.Load() < n; time.Sleep(time.Millisecond) {
+		if time.Now().After(end) {
+			t.Fatalf("only %d READs wait at once, with %d places", waiting.Load(), DataReadRPCSemaphoreSize)
+		}
+	}
+	if places := len(s.server.dataReadSem); places != 0 {
+		t.Fatalf("%d places are held by READs that only wait", places)
+	}
+	s.send(t, 7777, uint32(NFSProcedureRead), nfsReadArgs{Handle: []byte{1}, Count: 64})
+	if xid, status := s.answer(t); xid != 7777 || status != NFSStatusOk {
+		t.Fatalf("answer %d: %v", xid, status)
+	}
+	close(release)
+	for range n {
+		if xid, status := s.answer(t); status != NFSStatusOk {
+			t.Fatalf("READ %d: %v", xid, status)
+		}
+	}
+	s.leftNothing(t)
+}
+
+// A small READ has a buffer of its own length, and a long one a buffer of the
+// pool: hundreds of small READs that wait must not keep 1 MiB each.
+func TestASmallReadTakesNoBufferOfThePool(t *testing.T) {
+	for _, count := range []uint32{1, 40_000, smallReadData} {
+		data, giveBack := readData(count)
+		if len(data) != int(count) || cap(data) != int(count) || giveBack != nil {
+			t.Fatalf("a READ of %d bytes has a buffer of %d (cap %d), from the pool: %v", count, len(data), cap(data), giveBack != nil)
+		}
+	}
+	data, giveBack := readData(smallReadData + 1)
+	if len(data) != smallReadData+1 || cap(data) != 1<<20 || giveBack == nil {
+		t.Fatalf("a READ of %d bytes: buffer of %d (cap %d), from the pool: %v", smallReadData+1, len(data), cap(data), giveBack != nil)
+	}
+	giveBack()
+	if data, giveBack := readData(2 << 20); len(data) != 2<<20 || giveBack != nil {
+		t.Fatalf("a READ of 2 MiB: %d bytes, from the pool: %v", len(data), giveBack != nil)
+	}
 }
