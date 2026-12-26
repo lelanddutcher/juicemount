@@ -25,8 +25,6 @@ import re
 import subprocess
 import sys
 
-import yaml
-
 ROOT = Path(__file__).resolve().parents[1]
 _spec = importlib.util.spec_from_file_location("wired", Path(__file__).with_name("check-fork-tests-wired.py"))
 wired = importlib.util.module_from_spec(_spec)
@@ -121,6 +119,8 @@ def read_script(root: Path, text: str) -> list[Path]:
 
 def ci_runs(root: Path):
     """The runs of all jobs, the scripts that they start, and the text of their steps."""
+    import yaml  # only here: `tagged-tests.py run` works without it
+
     runs, scripts, steps = [], [], []
     for workflow in sorted((root / ".github/workflows").glob("*.y*ml")):
         for name, job in (yaml.safe_load(workflow.read_text()).get("jobs") or {}).items():
