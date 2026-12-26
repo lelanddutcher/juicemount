@@ -3,6 +3,8 @@ package nfs
 import (
 	"bytes"
 	"io"
+	"os"
+	"path/filepath"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -330,6 +332,157 @@ func TestALookEndsTheRounds(t *testing.T) {
 	if got := r.ops.Load(); got < 2 {
 		t.Errorf("%d operation for 48 WRITEs and a look that waited: the turn did not end for the look", got)
 	}
+	r.same()
+}
+
+// lookWaits reports whether a look waits at path for the turn to end.
+func (g *continuationGate) lookWaits(path string) bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	lane := g.lanes[path]
+	return lane != nil && len(lane.queue) > 0 && lane.queue[0].look
+}
+
+// A change of another file that finds no lane to the server ends the turn too. Four
+// files that are changed over a slow link hold all of the lanes, and one line in a fifth
+// one took a minute.
+func TestAnotherFileEndsTheRounds(t *testing.T) {
+	r := rounds(t)
+	other := r.onVolume(r.c, "/small", patternedPayload(8<<10, 5))
+	h := r.srv.Handler()
+	for range cap(h.inPlaceLanes) - roundsAtOnce {
+		h.inPlaceLanes <- struct{}{}
+	}
+	held, let := r.holdRound(1)
+	free := r.holdLine("x")
+	answers := r.send(48, inFileOrder)
+	free()
+	<-held
+	untilTrue(t, "the second round did not begin", func() bool { return r.helper().count("marksofar") >= 2 })
+	small := make(chan uint32, 1)
+	writer := r.dial()
+	go func() { small <- writer.writeOnceAt(other, 0, []byte("hello")) }()
+	untilTrue(t, "the change of the other file does not wait for a lane", func() bool { return h.inPlaceWaits.Load() == 1 })
+	let()
+	if st := <-small; st != stOK {
+		t.Errorf("the change of the other file: status %d", st)
+	}
+	r.done(answers, inFileOrder)
+	for range cap(h.inPlaceLanes) - roundsAtOnce {
+		<-h.inPlaceLanes
+	}
+	if got := r.ops.Load(); got < 3 { // one of them for the other file
+		t.Errorf("%d operations for 48 WRITEs and a change of another file that waited: the turn did not end for it", got)
+	}
+	if n := h.inPlaceWaits.Load(); n != 0 {
+		t.Errorf("%d changes still wait for a lane", n)
+	}
+	r.same()
+}
+
+// A WRITE through the handle of the file that had the name before stands in the line
+// where the second round would take it. It must not go into the file of today.
+func TestALaterRoundTakesNoWriteOfAnotherHandle(t *testing.T) {
+	r := rounds(t)
+	old := r.fh
+	if !r.c.save("/next", r.want) || !r.c.rename("/next", "/x") || r.finish() != 0 {
+		t.Fatal(r.c.log)
+	}
+	st, fh := r.c.lookup("/x")
+	if st != stOK || bytes.Equal(fh, old) {
+		t.Fatalf("status %d, the same handle: %v", st, bytes.Equal(fh, old))
+	}
+	r.fh = fh
+	r.bound(8 * roundPiece)
+	free := r.holdLine("x")
+	answers := r.send(10, inFileOrder)
+	theirs := bytes.Repeat([]byte{'!'}, roundPiece)
+	stale := r.inLine(r.c, old, 60*roundPiece, theirs)
+	more := r.send(20, inFileOrder)
+	free()
+	if got := <-stale; got == stOK {
+		t.Error("the WRITE of the old file is told as done")
+	}
+	r.done(answers, inFileOrder)
+	r.done(more, inFileOrder)
+	if bytes.Contains(r.volume("x"), theirs) {
+		t.Error("the bytes of the old file's WRITE are in the new file")
+	}
+	r.same()
+}
+
+// A teammate makes the file longer while the rounds are on their way. The turn ends: its
+// WRITEs would be answered with a length that is no longer true. Nobody loses a byte.
+func TestAnotherLengthEndsTheRounds(t *testing.T) {
+	r := rounds(t)
+	held, let := r.holdRound(1)
+	free := r.holdLine("x")
+	answers := r.send(48, inFileOrder)
+	free()
+	<-held
+	more := []byte("a line of a teammate")
+	f, err := os.OpenFile(filepath.Join(r.dir, "nas", "x"), os.O_WRONLY|os.O_APPEND, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.Write(more); err != nil || f.Close() != nil {
+		t.Fatal(err)
+	}
+	r.want = append(r.want, more...)
+	let()
+	r.done(answers, inFileOrder)
+	if got := r.ops.Load(); got < 2 {
+		t.Errorf("%d operation: the turn went on with a length that is not the file's", got)
+	}
+	r.same()
+}
+
+// One turn sends less than what makes JuiceFS take the writer for a large upload.
+func TestTheBytesOfOneTurnHaveABound(t *testing.T) {
+	if roundsMostBytes+gatherMostBytes > writerOfAnUpload {
+		t.Errorf("one turn can send %d bytes, want %d at most", roundsMostBytes+gatherMostBytes, writerOfAnUpload)
+	}
+	was := roundsMostBytes
+	roundsMostBytes = 16 * roundPiece
+	defer func() { roundsMostBytes = was }()
+	r := rounds(t)
+	free := r.holdLine("x")
+	answers := r.send(48, inFileOrder)
+	free()
+	r.done(answers, inFileOrder)
+	if got := r.ops.Load(); got < 2 {
+		t.Errorf("%d operation for 48 WRITEs with room for 16 in one turn", got)
+	}
+	r.same()
+}
+
+// The helper says that the time of the call is over, for the round of a WRITE that leads
+// alone and a moment before the app's own clock does. That is "try later": an I/O error
+// would make macOS throw the bytes away.
+func TestARoundThatRanOutOfTimeIsTriedLater(t *testing.T) {
+	r := rounds(t)
+	r.bound(roundPiece) // the first WRITE fills its round
+	var once atomic.Bool
+	over := func(uint64) error {
+		if once.CompareAndSwap(false, true) {
+			return syscall.ETIMEDOUT
+		}
+		return nil
+	}
+	r.helper().onKept.Store(&over)
+	free := r.holdLine("x")
+	answers := r.send(6, inFileOrder)
+	free()
+	for i, answer := range answers {
+		st := <-answer
+		if answer <- st; st != stOK && st != stJukebox {
+			t.Errorf("WRITE %d: status %d", i, st)
+		}
+	}
+	if !once.Load() {
+		t.Error("no round ran out of time")
+	}
+	r.done(answers, inFileOrder)
 	r.same()
 }
 

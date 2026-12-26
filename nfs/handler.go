@@ -202,6 +202,7 @@ type JuiceMountHandler struct {
 	// inPlaceLanes limits the changes in files of the server that are under way
 	// without a mount (engine_inplace.go).
 	inPlaceLanes chan struct{}
+	inPlaceWaits atomic.Int32 // changes that wait for one of them
 
 	phantomPurgeMu       sync.Mutex
 	phantomPurgeInFlight map[string]struct{}

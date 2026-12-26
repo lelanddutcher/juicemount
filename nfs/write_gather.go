@@ -149,14 +149,6 @@ func (g *continuationGate) claim(path string, fits func(*gatherPart) bool, room 
 	return claimed, false, false
 }
 
-// lookWaits reports whether a look waits at path for the turn to end.
-func (g *continuationGate) lookWaits(path string) bool {
-	g.mu.Lock()
-	defer g.mu.Unlock()
-	lane := g.lanes[path]
-	return lane != nil && len(lane.queue) > 0 && lane.queue[0].look
-}
-
 // settle ends a claim. done: the server has the bytes, and each one leaves the
 // line with that answer. Else they wait on. alone: the next turns then go one by
 // one, as many as were let go.

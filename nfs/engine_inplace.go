@@ -9,6 +9,7 @@ import (
 	"os"
 	"path"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -68,8 +69,9 @@ var inPlaceTimeout = 2 * time.Minute
 type inPlaceFile struct {
 	eng    *DirectEngine
 	lanes  chan struct{}
-	parent NodeRef // the folder where the file was found
-	name   string  // its name there
+	waits  *atomic.Int32 // the changes that wait for a lane
+	parent NodeRef       // the folder where the file was found
+	name   string        // its name there
 	ino    uint64
 	h      WriteHandle // nil after a failure: the next try opens the file again
 	seen   *engineFileInfo
@@ -80,7 +82,7 @@ type inPlaceFile struct {
 // openInPlace opens the file that filename leads to on the server.
 func (jfs *juiceFS) openInPlace(filename string) (*inPlaceFile, error) {
 	h := jfs.handler
-	f := &inPlaceFile{eng: h.engine.(*DirectEngine), lanes: h.inPlaceLanes}
+	f := &inPlaceFile{eng: h.engine.(*DirectEngine), lanes: h.inPlaceLanes, waits: &h.inPlaceWaits}
 	ctx, cancel := foregroundCtx() // the caller answers before that (turnOpenWait)
 	defer cancel()
 	err := f.steady(ctx, func() error {
@@ -302,9 +304,17 @@ func (f *inPlaceFile) Stat() (info os.FileInfo, err error) {
 // hold takes a lane to the server for one change, for inPlaceTimeout at most.
 func (f *inPlaceFile) hold() (ctx context.Context, release func(), err error) {
 	ctx, cancel := context.WithTimeout(context.Background(), inPlaceTimeout)
+	release = func() { <-f.lanes; cancel() }
 	select {
 	case f.lanes <- struct{}{}:
-		return ctx, func() { <-f.lanes; cancel() }, nil
+		return ctx, release, nil
+	default:
+	}
+	f.waits.Add(1) // an operation of several rounds ends for it (write_rounds.go)
+	defer f.waits.Add(-1)
+	select {
+	case f.lanes <- struct{}{}:
+		return ctx, release, nil
 	case <-ctx.Done():
 		cancel()
 		return nil, nil, errFUSETimeout
@@ -464,7 +474,7 @@ func (f *inPlaceFile) once(ctx context.Context, err error) error {
 		return nil
 	case ctxEnd(ctx) == nil && f.eng.lost(err):
 		return fmt.Errorf("%w: the engine helper is not there: %v", errFUSETimeout, err)
-	case ctxEnd(ctx) != nil || errors.Is(err, syscall.ETIMEDOUT):
+	case ctxEnd(ctx) != nil || errors.Is(err, syscall.ETIMEDOUT) || errors.Is(err, context.DeadlineExceeded):
 		return fmt.Errorf("%w: %v", errFUSETimeout, err)
 	case errors.Is(err, syscall.ENOENT) || errors.Is(err, syscall.EBADF) || errors.Is(err, syscall.ESTALE):
 		return fmt.Errorf("%w: the open file is gone: %v", metadata.ErrMirrorConflict, err)

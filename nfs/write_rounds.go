@@ -50,8 +50,9 @@ import (
 //   - The whole operation is one row of the journal and one date, as one WRITE of
 //     its bytes would be.
 //   - The turn ends when no WRITE waits, when a look waits (it came before the
-//     WRITEs that are still in the line, or wants to see what these did), after
-//     roundsFor, and after roundsMostBytes.
+//     WRITEs that are still in the line, or wants to see what these did), when a
+//     change of another file waits for a lane, after roundsFor, and after
+//     roundsMostBytes.
 //   - The second round that is on the way takes a second lane to the server
 //     (inPlaceAtOnce) when one is free, and none when not: other files go first.
 
@@ -79,11 +80,15 @@ const (
 	// roundsAtOnce: one round uploads while the server commits the one before.
 	// One more can be loaded.
 	roundsAtOnce = 2
-	// roundsMostBytes bounds one turn. JuiceFS treats a writer that has sent
-	// 64 MiB as a large upload, which waits for a link that is gone and does not
-	// end (jmWorthKeeping); a change in place must end.
-	roundsMostBytes = 48 << 20
+	// writerOfAnUpload: JuiceFS treats a writer that has sent as much as a large
+	// upload, which waits for a link that is gone and does not end (jmWorthKeeping).
+	// A change in place must end.
+	writerOfAnUpload = 64 << 20
 )
+
+// roundsMostBytes bounds one turn. The round that begins below it can still be of
+// gatherMostBytes, and the two together stay under writerOfAnUpload.
+var roundsMostBytes int64 = 48 << 20
 
 // writeRound is the WRITEs that go to the server together.
 type writeRound struct {
@@ -247,7 +252,7 @@ func (f *writeFile) writeRounds(op *namespaceOperation, m metadata.OnlineMutatio
 			start(r)
 			continue
 		}
-		if loaded == nil && room && failed == math.MaxInt && sent < roundsMostBytes && time.Since(from) < limit {
+		if loaded == nil && room && failed == math.MaxInt && sent < roundsMostBytes && time.Since(from) < limit && in.waits.Load() == 0 {
 			// The next WRITEs of the line.
 			if lanes < roundsAtOnce {
 				select {
