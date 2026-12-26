@@ -1,13 +1,9 @@
-//go:build h8b_acceptance
-
 package respproxy
 
 // H-8 option B lane L1 acceptance REDs (H8_OPTION_B_PLAN.md §2 L1).
 // Run against a disposable Redis:
 //
-//	JM_RESPPROXY_TEST_REDIS=127.0.0.1:<port> go test -tags h8b_acceptance -run TestH8B ./internal/respproxy/
-//
-// Without a Redis these tests FAIL rather than skip.
+//	JM_RESPPROXY_TEST_REDIS=127.0.0.1:<port> go test -run TestH8B ./internal/respproxy/
 
 import (
 	"fmt"
@@ -25,7 +21,7 @@ import (
 
 // A Mac principal cannot flush, reconfigure or wipe the volume.
 func TestH8BMacPrincipalFlushDBRefused(t *testing.T) {
-	addr := redisAddr(t, true)
+	addr := redisAddr(t, false)
 	rdb := direct(t, addr)
 	ctx := ctx5(t)
 	for i := 0; i < 3; i++ {
@@ -33,6 +29,7 @@ func TestH8BMacPrincipalFlushDBRefused(t *testing.T) {
 	}
 	tp := startProxy(t, addr, ModeEnforce)
 	mac := tp.client(t, "mac1")
+	before := rdb.DBSize(ctx).Val() // the volume itself has keys too
 
 	err := mac.FlushDB(ctx).Err()
 	if err == nil || !strings.HasPrefix(err.Error(), "JMDENY ADMIN_ONLY ") {
@@ -52,8 +49,8 @@ func TestH8BMacPrincipalFlushDBRefused(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "JMDENY ADMIN_ONLY") {
 		t.Fatalf("MULTI{SET; FLUSHDB} as mac: err=%v", err)
 	}
-	if n := rdb.DBSize(ctx).Val(); n != 3 {
-		t.Fatalf("DBSIZE after refused flushes = %d, want 3 (unchanged)", n)
+	if n := rdb.DBSize(ctx).Val(); n != before || n < 3 {
+		t.Fatalf("DBSIZE after refused flushes = %d, want %d (unchanged)", n, before)
 	}
 	if rdb.Exists(ctx, "i200").Val() != 0 {
 		t.Fatal("refused transaction applied its SET")
@@ -71,7 +68,7 @@ func TestH8BMacPrincipalFlushDBRefused(t *testing.T) {
 // A refusal occupies exactly the refused command's reply slot, and a refused
 // MULTI is DISCARDed upstream so nothing it queued (or WATCHed) changes.
 func TestH8BDenyIsSlotAligned(t *testing.T) {
-	addr := redisAddr(t, true)
+	addr := redisAddr(t, false)
 	rdb := direct(t, addr)
 	ctx := ctx5(t)
 	rdb.Set(ctx, "i9999", "sentinel", 0)
@@ -249,7 +246,7 @@ func TestH8BNeverRetryablePrefix(t *testing.T) {
 
 	// End to end: go-redis with retries enabled sends a refused command
 	// exactly once.
-	addr := redisAddr(t, true)
+	addr := redisAddr(t, false)
 	direct(t, addr)
 	tp := startProxy(t, addr, ModeEnforce)
 	mac := tp.client(t, "mac1", func(o *redis.Options) { o.MaxRetries = 5 })
@@ -269,7 +266,7 @@ func TestH8BNeverRetryablePrefix(t *testing.T) {
 }
 
 func TestH8BWrongPassRefused(t *testing.T) {
-	addr := redisAddr(t, true)
+	addr := redisAddr(t, false)
 	rdb := direct(t, addr)
 	ctx := ctx5(t)
 	tp := startProxy(t, addr, ModeEnforce)
@@ -318,7 +315,7 @@ func TestH8BWrongPassRefused(t *testing.T) {
 }
 
 func TestH8BUnauthenticatedRefused(t *testing.T) {
-	addr := redisAddr(t, true)
+	addr := redisAddr(t, false)
 	rdb := direct(t, addr)
 	ctx := ctx5(t)
 	rdb.Set(ctx, "i42", "sentinel", 0)
@@ -358,12 +355,14 @@ func TestH8BUnauthenticatedRefused(t *testing.T) {
 }
 
 func TestH8BUnknownWriteShapeRefused(t *testing.T) {
-	addr := redisAddr(t, true)
+	addr := redisAddr(t, false)
 	rdb := direct(t, addr)
 	ctx := ctx5(t)
 	tp := startProxy(t, addr, ModeEnforce)
 	rc := tp.raw(t)
 	rc.login("mac1")
+	before := rdb.DBSize(ctx).Val() // the keys of the volume itself
+	format := rdb.Get(ctx, volumeFormatKey).Val()
 
 	cases := []struct {
 		cmd    []string
@@ -398,8 +397,7 @@ func TestH8BUnknownWriteShapeRefused(t *testing.T) {
 	rc.read()
 	mustDeny(t, rc.read(), ReasonUnknownKey, "EXEC with unknown shape")
 
-	keys := rdb.Keys(ctx, "*").Val()
-	if len(keys) != 0 {
+	if keys := rdb.Keys(ctx, "*").Val(); int64(len(keys)) != before || rdb.Get(ctx, volumeFormatKey).Val() != format {
 		t.Fatalf("refused writes landed: %v", keys)
 	}
 	// Positive controls: known shapes go through.

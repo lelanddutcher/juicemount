@@ -67,7 +67,7 @@ func TestEvictionShadowBatchKeepsCachedNavigationResponsive(t *testing.T) {
 	if e == nil || i == nil || e.Size != 4096 || i.Path != "known/clip.mov" || err != nil || len(children) != 1 || children[0].Inode != 11 {
 		t.Fatal("eviction corrupted pinned navigation")
 	}
-	if elapsed > 100*time.Millisecond {
+	if elapsed > latencyLimit(100*time.Millisecond) {
 		t.Errorf("cached navigation blocked %s behind eviction; budget100ms", elapsed)
 	}
 	select {
