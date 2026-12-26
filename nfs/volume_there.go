@@ -134,8 +134,8 @@ func (e *SpoolEntry) inPlace() bool { return e.over || intoServerFile(e.base) }
 
 // halfDoesHarm: an upload of this save needs more than silence, because half of it would
 // replace a whole file of the server, or stand there as a large new file that nothing
-// marks as half. A small new file ends with the silence: many are made at once, and a
-// program writes them in one piece. The caller holds e.mu.
+// marks as half. A small new file ends with the silence when its program closed it: many
+// are made at once, and each has its COMMIT (bytesFollow). The caller holds e.mu.
 func (e *SpoolEntry) halfDoesHarm() bool {
 	return e.inPlace() || e.writtenEnd > smallSpoolFinalizeBytes
 }
@@ -146,10 +146,16 @@ func (e *SpoolEntry) bytesFollow() bool {
 	return e.parked > 0 || e.rec.open || len(e.rec.fresh) != 0
 }
 
+// stillOpen: its program had not closed it. A "._" file is whole after each step of the
+// system. The caller holds e.mu.
+func (e *SpoolEntry) stillOpen() bool {
+	return e.bytesFollow() && !e.rec.adopt && !isAppleDoubleNFSPath(e.nfsPath)
+}
+
 // unsureLocked: the save was silent for `quiet`, and it is not known whether the volume
 // was still there at the end of that. The next look asks. The caller holds e.mu.
 func (e *SpoolEntry) unsureLocked(quiet time.Duration) bool {
-	if e.programDone || e.rec.adopt || !e.halfDoesHarm() || e.store == nil {
+	if e.programDone || e.rec.adopt || !e.halfDoesHarm() && !e.stillOpen() || e.store == nil {
 		return false // adopt: it was closed, and no byte came since
 	}
 	h := e.store.handler.Load()
@@ -235,10 +241,8 @@ func (s *SpoolStore) setAsideCut(e *SpoolEntry, by time.Time) {
 		e.mu.Unlock()
 		return
 	}
-	// Known to be by force: a small new file with bytes after its last COMMIT was still open.
-	// A "._" file is whole after each step of the system.
-	follow := e.bytesFollow() && !e.rec.adopt && !isAppleDoubleNFSPath(e.nfsPath)
-	if !e.cut && !follow && e.endedForQuit() { // cut: judged before, and only the move into the list failed
+	// Known to be by force, so a small new file must have been closed, too.
+	if !e.cut && !e.stillOpen() && e.endedForQuit() { // cut: judged before, and only the move into the list failed
 		e.programDone = true
 		e.mu.Unlock()
 		return

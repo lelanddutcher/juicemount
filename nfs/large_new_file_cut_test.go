@@ -58,15 +58,15 @@ func TestHalfOfALargeNewFileNeedsASignOfItsEnd(t *testing.T) {
 			if what == "force, another name at its end" {
 				name = "y"
 			}
-			isSmall := tc.size <= smallSpoolFinalizeBytes
-			if !isSmall {
-				a.spool.sweepOnce(0)
+			closed := tc.size <= smallSpoolFinalizeBytes && tc.commit
+			if !closed {
+				a.spool.sweepOnce(0) // the silence comes before the news of the eject
 			}
 			if save, open := a.spool.LookupActive(name); !open || save.IsClosed() {
 				t.Error("it ended before macOS had said whether the volume is there")
 			}
 			a.mac(tc.state)
-			if isSmall { // the silence would end it without a question; the eject comes first
+			if closed { // the silence would end it without a question; the eject comes first
 				a.srv.Handler().VolumeLeft(tc.state == VolumeLeftCleanly)
 			}
 			untilTrue(t, "the uploads end", func() bool { a.send(); return a.waiting() == 0 && a.spool.namesToShow.empty() })
