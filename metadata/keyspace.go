@@ -747,6 +747,8 @@ func (rc *RedisClient) runKeyspaceSubscribe() (established bool) {
 	urgent := requeueFunc(co.addNow)
 	rc.keyspaceUrgent.Store(&urgent)
 	defer rc.keyspaceUrgent.Store(nil)
+	rc.dirFeed.Store(co) // requests wait for its reads (fresh_folder.go)
+	defer rc.dirFeed.Store(nil)
 	if attrCo != nil {
 		attrRequeue := requeueFunc(attrCo.add)
 		rc.attrRequeue.Store(&attrRequeue)
@@ -1024,6 +1026,14 @@ type inodeCoalescer struct {
 	// request at once.
 	due   time.Time
 	asked map[uint64]time.Time
+	// The folders of the flush that runs now, until each one is read
+	// (fresh_folder.go). read is closed and made anew when one of them is.
+	running map[uint64]struct{}
+	read    chan struct{}
+	took    map[uint64]time.Duration // how long the last read of a folder took
+	hurried map[uint64]time.Time     // when a request last had a folder read
+	late    map[uint64]time.Time     // when a request waited for a folder in vain
+	unread  atomic.Int64             // len(dirty) + len(running), for a look without the lock
 
 	// tuningFn and apply turn this into another feed's coalescer (the file
 	// attribute push, keyspace_attr.go). Nil means the directory feed:
@@ -1060,6 +1070,7 @@ func (c *inodeCoalescer) add(inode uint64) {
 	}
 	wasEmpty := len(c.dirty) == 0
 	c.dirty[inode] = struct{}{}
+	c.countLocked()
 	if wasEmpty {
 		c.batchStart = time.Now()
 	}
@@ -1116,6 +1127,7 @@ func (c *inodeCoalescer) addNow(inode uint64) {
 		c.batchStart = now
 	}
 	c.dirty[inode] = struct{}{}
+	c.countLocked()
 	if c.due.IsZero() {
 		c.due = now.Add(urgentDelay)
 	}
@@ -1140,7 +1152,15 @@ func (c *inodeCoalescer) flush() {
 	c.dirty = make(map[uint64]struct{})
 	c.batchStart, c.due = time.Time{}, time.Time{}
 	tuning := c.tuning()
+	// A request can wait for one of these folders (fresh_folder.go): they
+	// count as not read until each one is.
+	c.running = make(map[uint64]struct{}, len(batch))
+	for inode := range batch {
+		c.running[inode] = struct{}{}
+	}
+	wanted := c.wantedFirstLocked(batch)
 	c.mu.Unlock()
+	defer c.allRead()
 
 	if c.apply != nil {
 		inodes := make([]uint64, 0, len(batch))
@@ -1158,7 +1178,8 @@ func (c *inodeCoalescer) flush() {
 		return
 	}
 
-	for inode := range batch {
+	for _, inode := range wanted {
+		began := time.Now()
 		if err := c.rc.keyspaceReconcileDirWithBackend(inode, c.backendGeneration); err != nil {
 			jmlog.Warn("metadata keyspace push: reconcileDir failed",
 				"inode", inode, "error", err.Error())
@@ -1166,6 +1187,7 @@ func (c *inodeCoalescer) flush() {
 				c.rc.deferOwnedDir(inode) // nothing else asks for this folder again
 			}
 		}
+		c.oneRead(inode, time.Since(began))
 	}
 }
 
@@ -1185,6 +1207,8 @@ func (c *inodeCoalescer) stop() {
 		c.timer.Stop()
 	}
 	c.dirty = make(map[uint64]struct{})
+	c.countLocked()
+	c.wakeLocked() // nobody reads what a request waits for
 	c.mu.Unlock()
 
 	// Wait for any callback that passed the stopped check before us. Callbacks

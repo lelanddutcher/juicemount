@@ -360,6 +360,11 @@ type RedisClient struct {
 	folderMoves     folderMoves                 // renames by other clients (peer_move.go)
 	leftovers       leftoverMoves               // what they left at the old name (saved_names.go)
 	ghosts          ghostFolders                // folders to read again (ghost_sidecar.go)
+
+	// dirFeed is the live session's coalescer of changed folders, whose reads
+	// a request can wait for (fresh_folder.go); nil without a session.
+	dirFeed atomic.Pointer[inodeCoalescer]
+
 	// attrRequeue re-enqueues a file inode into the live attr coalescer; nil
 	// while no session runs or the attr push is off. ownedDeferrals waits
 	// out paths a foreground mutation owns (owned_deferral.go).

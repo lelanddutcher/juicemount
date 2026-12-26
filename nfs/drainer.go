@@ -1598,6 +1598,10 @@ func (d *Drainer) drainOneRoute(rt drainRoute, row *metadata.SpoolRow) {
 }
 
 func (d *Drainer) drainRow(rt drainRoute, row *metadata.SpoolRow) {
+	if d.ns != nil { // the feed's news of a folder is this upload's own (fresh_folder.go)
+		d.ns.own.begin()
+		defer d.ns.own.end()
+	}
 	if d.onDrainCommit == nil && (d.batch == nil || d.onBatchDrainComplete == nil) {
 		d.holdCompletion(row, errors.New("exact-size completion hook not wired"))
 		return
