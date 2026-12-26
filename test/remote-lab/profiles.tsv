@@ -27,3 +27,5 @@ down        0       0          100       0          0
 thin-far    200     0          0         10         10
 # far-20: the same with twice the rate, for saves of hundreds of megabytes.
 far-20      200     0          0         20         20
+# far-100: far, with the rate of a good office line. The pauses inside a large save use it.
+far-100     200     0          0         100        100

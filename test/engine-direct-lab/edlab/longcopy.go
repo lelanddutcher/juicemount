@@ -338,8 +338,8 @@ func caseLongCopy(l *lab, r *result) {
 
 	// The upload of a file of this size alone takes size/rate.
 	own := time.Duration(0)
-	if l.profile == "thin-far" {
-		own = time.Duration(float64(size) * 8 / 10e6 * float64(time.Second))
+	if mbit := map[string]float64{"thin-far": 10, "far-20": 20, "far-100": 100}[l.profile]; mbit != 0 {
+		own = time.Duration(float64(size) * 8 / (mbit * 1e6) * float64(time.Second))
 	}
 	r.set("seconds_of_one_upload_at_full_rate", round(own.Seconds()))
 	whole := false
@@ -385,6 +385,7 @@ func caseLongCopy(l *lab, r *result) {
 	r.check("the volume and other files answer", len(slow) == 0, "%s", strings.Join(slow, "; "))
 	looks, bad, what := seen.end()
 	r.set("looks_at_the_server", looks)
+	r.set("looks_that_saw_a_half_file", bad)
 	r.check("nobody sees a half file", bad == 0, "%d of %d looks: %s", bad, looks, what)
 	drained := l.drained(l.drainLimit())
 	entries, _ := os.ReadDir(filepath.Join(mate, l.dir))

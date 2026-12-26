@@ -26,6 +26,8 @@
 # killsave, killhalf, longcopy, inside, insidekill, newdatabase, oldnumber, largesave,
 # largekill and largecut (README.md says what each checks). saveinplace and longcopy also
 # take the link thin-far (10 Mbit/s, 200 ms), and the large ones far-20 (20 Mbit/s, 200 ms).
+# longcopy with a pause in a large file (-mb 512 -pauses 1 -pause 40s) takes far-100
+# (100 Mbit/s, 200 ms).
 # Results: ED_OUT (default results/<time>, git-ignored): results.jsonl and each
 # run's logs.
 #
@@ -171,7 +173,7 @@ one() {
 }
 
 shape() {
-  case "$1" in lan|abroad|thin-far|far-20) ;; *) die "the link is lan, abroad, thin-far or far-20" ;; esac
+  case "$1" in lan|abroad|thin-far|far-20|far-100) ;; *) die "the link is lan, abroad, thin-far, far-20 or far-100" ;; esac
   "$LAB" shape "$1" >/dev/null
 }
 
