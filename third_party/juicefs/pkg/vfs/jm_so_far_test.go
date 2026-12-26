@@ -99,7 +99,21 @@ func (f *soFarFile) flush() chan syscall.Errno {
 	if e != 0 {
 		f.t.Fatal(e)
 	}
+	w := f.v.findHandle(f.ino, f.fh).writer.(*fileWriter)
+	w.Lock()
+	before := w.jmWaits
+	w.Unlock()
 	go func() { ended <- f.v.JMKeptSoFar(f.ctx, f.ino, f.fh, mark) }()
+	// The wait has begun when flush returns: a write after it is a write during it.
+	for n := 0; n < 5000 && len(ended) == 0; n++ {
+		w.Lock()
+		in := w.jmWaits > before
+		w.Unlock()
+		if in {
+			break
+		}
+		time.Sleep(time.Millisecond)
+	}
 	return ended
 }
 

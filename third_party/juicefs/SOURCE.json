@@ -1240,7 +1240,7 @@
     "pkg/vfs/jm_rename_expect.go": "e8a2c20836558a4ff5df94c04fc6a130ca31947593e5409b5dd64fe2465a1855",
     "pkg/vfs/jm_rename_expect_test.go": "b0ee244fc73894118debe5eba7c5fcee3f5de3600942d91a9a306b4af8c6efb9",
     "pkg/vfs/jm_so_far.go": "2a8560fc9cd52996a6976aa90be66727d7cba2ceedbcfa93923eebf03fe1aa51",
-    "pkg/vfs/jm_so_far_test.go": "711226a0d07a484c62dd4bb241e62b7780439362dfcab0daca21ae232670a741",
+    "pkg/vfs/jm_so_far_test.go": "2d1627aba9b86f521d62b692cdcadb37f7c6ced058be884362b3fbb2e36fff18",
     "pkg/vfs/jm_upload_lane.go": "c35d3cda2fa958933f21e1e39a2f48ce4605ccb2e6d2e6e53fe6ceaecbf670b1",
     "pkg/vfs/jm_upload_lane_test.go": "62897a114b7032f6cc195232ed275ab92c8725a57ecd1152499a9c2c6856af44",
     "pkg/vfs/jm_writer_length.go": "aae260783a00750c8779869c216ab108e5aadf28b519f1efa93ed3484a286830",

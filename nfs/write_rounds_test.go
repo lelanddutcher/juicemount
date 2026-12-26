@@ -405,3 +405,88 @@ func TestTheTurnOfRoundsEnds(t *testing.T) {
 	}
 	r.same()
 }
+
+// One WRITE alone asks the helper for what it asked before WRITEs went together: the
+// file once, its bytes once, one flush that waits, and no round. Twice, so that the
+// second one shows what a WRITE costs after an operation before it.
+func TestOneWriteAloneCostsWhatItDid(t *testing.T) {
+	r := rounds(t)
+	place := func(i int) int { return 5 }
+	for range 2 {
+		calls := map[string]int64{}
+		for _, op := range []string{"lookup", "openwrite", "write", "fsync", "release", "marksofar", "sentsofar", "keptsofar"} {
+			calls[op] = r.helper().count(op)
+		}
+		ops := r.ops.Load()
+		r.done(r.send(1, place), place)
+		for op, want := range map[string]int64{"openwrite": 1, "write": 1, "fsync": 1, "release": 1, "marksofar": 0, "sentsofar": 0, "keptsofar": 0} {
+			if got := r.helper().count(op) - calls[op]; got != want {
+				t.Errorf("one WRITE alone: %d calls %q to the helper, want %d", got, op, want)
+			}
+		}
+		if got := r.helper().count("lookup") - calls["lookup"]; got > 3 {
+			t.Errorf("one WRITE alone: %d looks at the server", got)
+		}
+		if got := r.ops.Load() - ops; got != 1 {
+			t.Errorf("one WRITE alone: %d operations", got)
+		}
+	}
+	r.same()
+}
+
+// A teammate puts another file at the name while the rounds are on their way. No WRITE
+// is told "done": its bytes went into a file that has no name any more. The
+// teammate's file keeps its bytes.
+func TestATeammatesFileAtTheNameEndsTheRounds(t *testing.T) {
+	r := rounds(t)
+	theirs := patternedPayload(len(r.want), 9) // as long as ours: only the file's number tells them apart
+	held, let := r.holdRound(1)
+	free := r.holdLine("x")
+	answers := r.send(40, inFileOrder)
+	free()
+	<-held
+	r.replaceThere("x", theirs)
+	let()
+	for i, answer := range answers {
+		piece := bytes.Repeat([]byte{byte('a' + i%26)}, roundPiece)
+		if st := r.resend(r.c, r.fh, uint64(i*roundPiece), piece, <-answer); st == stOK {
+			t.Errorf("WRITE %d is told as done", i)
+		}
+	}
+	if got := r.volume("x"); !bytes.Equal(got, theirs) {
+		t.Errorf("the teammate's file is not what the teammate wrote: the first other byte is at %d", firstOther(got, theirs))
+	}
+}
+
+// A round fails for a reason that is over at once, and the server keeps the round
+// after it. That one is not answered either: the WRITEs of the round that failed are
+// written again, and the bytes of the later round at the same places must still win.
+func TestARoundBehindAFailedOneIsNotAnswered(t *testing.T) {
+	r := rounds(t)
+	hp := r.helper()
+	var once atomic.Bool
+	refuse := func(mark uint64) error {
+		if mark != 16 || !once.CompareAndSwap(false, true) {
+			return nil
+		}
+		for n := 0; n < 400 && hp.count("marksofar") < 3; n++ { // the third round is on its way
+			time.Sleep(5 * time.Millisecond)
+		}
+		return syscall.EIO // the second round; the helper keeps its bytes
+	}
+	hp.onKept.Store(&refuse)
+	place := func(i int) int { // the third round writes over the second
+		if i < 8 {
+			return i
+		}
+		return 8 + i%8
+	}
+	free := r.holdLine("x")
+	answers := r.send(24, place)
+	free()
+	r.done(answers, place)
+	if marks := hp.count("marksofar"); marks < 3 {
+		t.Fatalf("%d rounds: the round behind the failed one was not on its way", marks)
+	}
+	r.same()
+}
