@@ -141,11 +141,12 @@ final class MenuBarController: NSObject {
         guard let button = statusItem.button else { return }
         let glance = server.glanceState
         let uploads = uploadsActive
+        let versions = TwoVersions.open(server.spoolStatus?.fileConflicts ?? [])
 
         if let logo = logoImage(for: asset(for: glance)) {
             // Color IS the signal: never let macOS template-invert it.
             let alpha: CGFloat = (glance == .idle) ? 0.5 : 1.0
-            let image = compositeLogoIcon(logo, alpha: alpha, uploadBadge: uploads)
+            let image = compositeLogoIcon(logo, alpha: alpha, uploadBadge: uploads, versionsBadge: !versions.isEmpty)
             image.isTemplate = false
             image.accessibilityDescription = accessibilityLabel(for: glance, uploads: uploads)
             button.image = image
@@ -198,6 +199,9 @@ final class MenuBarController: NSObject {
         } else {
             label = "JuiceMount: \(server.glanceLabel)"
         }
+        if let text = TwoVersions.iconText(TwoVersions.open(server.spoolStatus?.fileConflicts ?? [])) {
+            label += " · \(text)"
+        }
         if let sp = server.spoolStatus {
             let n = sp.pendingFiles + Int(sp.inProgress)
             if uploads {
@@ -237,9 +241,9 @@ final class MenuBarController: NSObject {
     /// Draw the logo into a padded canvas (same technique as the legacy
     /// dot composite) applying the idle alpha and, when uploads are
     /// active, a small blue bottom-right badge with a tiny up-arrow.
-    private func compositeLogoIcon(_ base: NSImage, alpha: CGFloat, uploadBadge: Bool) -> NSImage {
+    private func compositeLogoIcon(_ base: NSImage, alpha: CGFloat, uploadBadge: Bool, versionsBadge: Bool) -> NSImage {
         // Fast path: untouched logo keeps its @1x/@2x reps intact.
-        if alpha >= 1.0 && !uploadBadge { return base }
+        if alpha >= 1.0 && !uploadBadge && !versionsBadge { return base }
 
         let baseSize = base.size
         let canvas = NSImage(size: NSSize(width: baseSize.width + 2, height: baseSize.height + 2))
@@ -249,7 +253,17 @@ final class MenuBarController: NSObject {
         base.draw(in: NSRect(x: 1, y: 1, width: baseSize.width, height: baseSize.height),
                   from: .zero, operation: .sourceOver, fraction: alpha)
 
-        if uploadBadge {
+        if versionsBadge {
+            // Amber circle + "!", in the same corner. It comes before the upload badge:
+            // an upload ends by itself, and this waits for the person.
+            let d: CGFloat = 8
+            let badgeRect = NSRect(x: canvas.size.width - d - 0.5, y: 0.5, width: d, height: d)
+            NSColor.systemOrange.setFill()
+            NSBezierPath(ovalIn: badgeRect).fill()
+            NSColor.white.setFill()
+            NSBezierPath(rect: NSRect(x: badgeRect.midX - 0.6, y: badgeRect.midY - 0.6, width: 1.2, height: 3)).fill()
+            NSBezierPath(rect: NSRect(x: badgeRect.midX - 0.6, y: badgeRect.midY - 2.6, width: 1.2, height: 1.2)).fill()
+        } else if uploadBadge {
             // Blue circle + up-arrow, bottom-right — the corner the legacy
             // status dot used, so muscle memory carries over.
             let d: CGFloat = 8

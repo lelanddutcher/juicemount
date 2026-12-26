@@ -1829,11 +1829,51 @@ struct MenuPopoverView: View {
             }
             cacheGlanceRow
             uploadsGlanceRow
+            twoVersionsRows
             mountRemedyRow
             localNetworkRemedyRow
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 8)
+    }
+
+    /// A save that went beside somebody else's version. The window that made it still
+    /// shows the old name, so nothing else tells the person.
+    @ViewBuilder
+    private var twoVersionsRows: some View {
+        let open = TwoVersions.open(server.spoolStatus?.fileConflicts ?? [])
+        ForEach(open.prefix(TwoVersions.shown)) { item in
+            HStack(alignment: .firstTextBaseline, spacing: 6) {
+                Image(systemName: "doc.on.doc.fill")
+                    .font(.caption)
+                    .foregroundStyle(Self.glanceAmber)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(item.title)
+                        .font(.caption)
+                        .foregroundStyle(Self.glanceAmber)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                    Text(TwoVersions.text)
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                Spacer()
+                Button {
+                    NSWorkspace.shared.activateFileViewerSelecting(item.files(in: server.preferences.mountPoint))
+                } label: {
+                    Text("Show Both").font(.caption)
+                }
+                .disabled(!server.volumeMounted)
+                .help("Shows both files in Finder.")
+            }
+            .help(item.detail)
+        }
+        if let more = TwoVersions.more(open) {
+            Text(more)
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+        }
     }
 
     /// True for the states where a missing volume is a REMEDY situation
