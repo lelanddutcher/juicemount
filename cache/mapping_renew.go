@@ -142,6 +142,7 @@ func (r *Reader) renewAround(ctx context.Context, inode uint64, first, last int6
 		if err != nil {
 			continue
 		}
+		r.noteCtime(d.inode, rows[0])
 		r.sliceMu.Lock()
 		if r.remoteEpoch != remoteEpoch || r.stopped.Load() {
 			r.sliceMu.Unlock()
