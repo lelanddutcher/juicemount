@@ -202,6 +202,7 @@ type conn struct {
 	*Server
 	writeSerializer chan []byte
 	net.Conn
+	answered atomic.Uint32 // the newest request that got an answer
 }
 
 func (c *conn) serve(ctx context.Context) {
@@ -665,6 +666,7 @@ type response struct {
 	resentFile uint64
 	noteFile   func(file uint64)
 	slot       *callSlot // of a WRITE or a READ; nil: the server has no limit for them
+	before     Heard     // of a WRITE: what clients knew of the file until then
 }
 
 // callSlot is the place of a WRITE or a READ among those that run. A WRITE that
@@ -790,7 +792,19 @@ func (w *response) drain(ctx context.Context) error {
 	return io.ErrUnexpectedEOF
 }
 
+// newest reports whether no request after this one has got an answer. The numbers of a
+// client go up by one, and round.
+func (w *response) newest() bool {
+	last := w.conn.answered.Load()
+	return last == 0 || int32(w.req.xid-last) > 0
+}
+
 func (w *response) finish(ctx context.Context) error {
+	for last := w.conn.answered.Load(); last == 0 || int32(w.req.xid-last) > 0; last = w.conn.answered.Load() {
+		if w.conn.answered.CompareAndSwap(last, w.req.xid) {
+			break
+		}
+	}
 	// Copy bytes before returning buffer to pool, since the
 	// writeSerializer consumer reads asynchronously.
 	data := make([]byte, w.writer.Len())

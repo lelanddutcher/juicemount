@@ -42,6 +42,10 @@
   of the app the program goes on; after a power cut the part that came is in the list
   of failed saves, and "Save to this Mac" puts it together. A file that fits is saved
   as before.
+- `ls` and Finder answer at once beside a program that writes a large file. macOS took
+  each new date of that file for a change by another computer: it wrote out all that it
+  held of the file before it answered, up to 18 s on a slow link. JuiceMount now tells it
+  which changes are its own.
 - A copy that waits for space on the Mac no longer blocks everything else. Small saves
   keep a part of the space, and a request waits for 8 s at most before the Mac is told
   to try again. A Mac sends only 128 writes of a volume at once, and a large file that
@@ -303,8 +307,14 @@
   connections, and has room for 32 to 85 MB of them on a Mac with less than 32 GB.
   The app let macOS keep up to 128 MB there. On a test Mac with 7 GB a copy of 500
   MB then ran at 5 MB/s or stopped, although nothing was slow. Now it runs at 200
-  to 500 MB/s: on such a Mac macOS sends smaller writes, which take at most three
-  quarters of that room.
+  to 500 MB/s: on such a Mac macOS sends smaller writes.
+- A program that writes a large file no longer stands still for 20 to 30 seconds. When
+  that same room is used up, macOS puts the program to sleep and can forget to wake it.
+  A test Mac with 8 GB stood still in 3 of 24 files. All writes together now leave enough
+  of the room for others: macOS sends 64 KB at a time on a Mac with 8 GB, 256 KB with
+  16 GB and 1 MB, as before, with 32 GB or more.
+  A change inside a file on the server sends these one after the other and gets slower
+  for now on such a Mac. A save of a whole file does not.
 - The upload of a large file over a slow link no longer begins again from its first
   byte. JuiceFS ended an upload with an error when 16 MB took longer than five
   minutes, also while the bytes were still moving. Bundled JuiceFS patch 0053,
@@ -682,6 +692,11 @@
   there, and a backup or a sync program could take them for deleted.
 - A folder list no longer ends with an I/O error when a file goes away and comes back
   while two programs list its folder, as with temporary files of a render.
+- For developers, no change for users: the safe-save lab (`test/safe-save`) no longer
+  fails by chance at its end. A look at a folder of the second client that read a file
+  just before the file's last save arrived, and then waited a minute for the next file,
+  counted the first file as wrong. The lab now also tells which save a reader got, and
+  asks the second client's server itself beside its kernel.
 
 ### Server
 
