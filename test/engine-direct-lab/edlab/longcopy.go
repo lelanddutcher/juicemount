@@ -315,14 +315,17 @@ func caseLongCopy(l *lab, r *result) {
 	fh, err := calls.lookupIn(dir, film)
 	must(err, "the copy")
 	seen := look(rel, false)
+	if !l.over {
+		// Before allow, which holds the lock while it sums the file: else the first look
+		// can come between the two and count "no such file" as a half file.
+		seen.mu.Lock()
+		seen.ok["stat "+filepath.Join(watchDir, rel)+": no such file or directory"] = true
+		seen.mu.Unlock()
+	}
 	seen.allow(body)
 	if l.over {
 		seen.allow(old)
 		must(calls.empty(fh), "empty the file")
-	} else {
-		seen.mu.Lock()
-		seen.ok["stat "+filepath.Join(watchDir, rel)+": no such file or directory"] = true
-		seen.mu.Unlock()
 	}
 	stop := make(chan struct{})
 	beside := calls.besides(t, root, dir, other, film, stop)
