@@ -1613,16 +1613,6 @@ func (h *JuiceMountHandler) SetSpool(spool *SpoolStore, drainer *Drainer) {
 		h.spoolSweeperStop = spool.StartSweeper(idle, 0)
 	}
 
-	if drainer != nil && drainer.replacementDispatch != nil {
-		drainer.replacementDispatch.resume = func(ctx context.Context, id int64) error {
-			return h.resumeQueuedReplacement(ctx, drainer, id, func(w metadata.SpoolReplacementWitness) (replacementPublishIO, func(), error) {
-				if h.mountless() {
-					return nil, nil, syscall.EIO // the replacement publish is FUSE-only
-				}
-				return openReplacementFUSE(drainer.fuseRoot, w)
-			})
-		}
-	}
 	// Publish the configured objects only after every callback and the sweeper
 	// are wired. NFS begins accepting requests before optional bridge services
 	// finish startup, so readers must see either nil or a complete spool setup.
@@ -5671,24 +5661,11 @@ func (jfs *juiceFS) rename(oldpath, newpath string, op *namespaceOperation) erro
 	}
 	sourceToken, destinationToken, destinationParentToken := tokens.source, tokens.destination, tokens.destinationParent
 
-	if alone == nil && keepAcceptedImages {
-		if handled, err := jfs.acceptOfflineReplacement(oldEntry, destEntry, op); handled {
-			if err == nil {
-				jfs.handler.noteEnded(destEntry)
-			}
-			return err
-		}
-	}
 	// From here on the volume is asked. Through the mount, the kernel's
 	// questions about both paths get their answers in one round trip, ahead
 	// (ask_ahead.go). The question travels during the local steps below;
 	// asked() waits for its answer before the first step that needs the kernel.
 	asked := jfs.handler.askAheadRename(oldpath, newpath, oldEntry, destEntry)
-	if spool := jfs.handler.spool.Load(); spool != nil {
-		if err := spool.meta.CheckReplacementUnder(oldpath, newpath); err != nil {
-			return err
-		}
-	}
 	// Spooled folders (spooled_mkdir.go). A pending folder moves by its rows
 	// alone. A destination that is, or holds, a pending folder, and a pending
 	// folder replacing an existing name, wait for the drainer to create the

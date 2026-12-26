@@ -53,8 +53,7 @@ func readPostponed(err error) bool {
 
 // markUnread blocks the name of a save that was not read. Its row is failed, so
 // that no path uploads it; retry and discard leave it alone (isUnread). A row
-// that the database keeps queued (an accepted replacement) stays ready, and the
-// dispatchers leave it alone.
+// that the database keeps queued stays ready, and the dispatcher leaves it alone.
 func (s *SpoolStore) markUnread(r *metadata.SpoolRow, cause error) {
 	s.blockRead(r.NFSPath, r.ID)
 	s.unread.Store(r.ID, unreadReason(cause))
@@ -309,19 +308,13 @@ func (s *SpoolStore) waitingEntry(r *metadata.SpoolRow) (_ *SpoolEntry, reason s
 	if mirror == nil || mirror.Inode == 0 || mirror.IsDir {
 		return nil, savedButNameless, errors.New("no mirror entry")
 	}
-	witness, err := s.meta.ReplacementWitness(r)
-	if err != nil {
-		return nil, savedButUnproved, err
-	}
 	e := &SpoolEntry{id: r.ID, nfsPath: r.NFSPath, spoolFile: r.SpoolFile,
-		contiguousEnd: r.Size, closed: true, store: s, replacement: witness}
+		contiguousEnd: r.Size, closed: true, store: s}
 	e.setEndLocked(r.Size)
 	e.cohortID.Store(r.ID)
 	e.SetInode(mirror.Inode)
 	e.lastWrite.Store(r.UpdatedAt)
-	if witness == nil {
-		s.applyNotedDate(r.SpoolFile)
-	}
+	s.applyNotedDate(r.SpoolFile)
 	e.restoreDate()
 	return e, "", nil
 }

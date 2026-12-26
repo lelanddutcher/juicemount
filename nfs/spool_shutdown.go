@@ -61,7 +61,7 @@ func (s *SpoolStore) finalizeQuiescentEntry(ctx context.Context, e *SpoolEntry) 
 		return nil
 	}
 	current, ok := s.index.Lookup(path)
-	if !ok || current != e || e.retired.Load() || e.readBlocked.Load() || e.replacement != nil || e.refcount != 0 ||
+	if !ok || current != e || e.retired.Load() || e.readBlocked.Load() || e.refcount != 0 ||
 		e.file == nil || e.initialIdentity == "" || e.shutdownSealed || e.coverageLost || e.writeFailed.Load() || e.streamDest != "" || e.punchedEnd != 0 ||
 		e.contiguousEnd != e.writtenEnd || len(e.writtenExtents) != 0 {
 		e.mu.Unlock()

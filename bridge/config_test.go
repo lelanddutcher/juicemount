@@ -184,28 +184,3 @@ func TestReplacementRecoveryPreservesHistoricalConfigDigest(t *testing.T) {
 		t.Fatalf("enabled option did not change digest: %s %v", active, err)
 	}
 }
-
-func TestReplacementRecoveryRequiresEffectiveSpool(t *testing.T) {
-	for _, tc := range []struct {
-		name                             string
-		recovery, configSpool, legacyEnv bool
-		wantAllowed                      bool
-	}{
-		{"default-off", false, false, false, true},
-		{"recovery-without-spool", true, false, false, false},
-		{"configured-spool", true, true, false, true},
-		{"legacy-env-spool", true, false, true, true},
-		{"both-spool-inputs", true, true, true, true},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			cfg := ServerConfig{ReplacementRecovery: tc.recovery, SpoolEnable: tc.configSpool}
-			configured := cfg.spoolConfigured(tc.legacyEnv)
-			if configured != (tc.configSpool || tc.legacyEnv) {
-				t.Fatalf("effective spool=%t", configured)
-			}
-			if allowed := cfg.validateReplacementRecoveryConfig(configured) == nil; allowed != tc.wantAllowed {
-				t.Fatalf("allowed=%t, want %t", allowed, tc.wantAllowed)
-			}
-		})
-	}
-}

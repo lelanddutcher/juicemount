@@ -773,28 +773,6 @@ func TestSidecarPersistKeepsNanoseconds(t *testing.T) {
 	}
 }
 
-// An offline save by rename is proven by the date of its local copy: the copy
-// keeps it, and the wanted date shows. (TestDateOfAnOfflineSaveOverAFile settles
-// one on a volume.)
-func TestWantedDateOfAnOfflineSaveShows(t *testing.T) {
-	jfs, spool, _, _ := newSpoolWiredHandlerNoDrain(t)
-	simulateNFSCreateThenWrite(t, jfs, "f.mov", []byte("abc"), 3)
-	save, _ := spool.LookupActive("f.mov")
-	spool.sweepOnce(0)
-	was := dateOnDisk(t, save.SpoolFilePath())
-	save.replacement = &metadata.SpoolReplacementWitness{}
-	defer func() { save.replacement = nil }()
-	if err := jfs.handler.Change(jfs).Chtimes("f.mov", chosenDate, chosenDate); err != nil {
-		t.Fatal(err)
-	}
-	if fi, err := jfs.Lstat("f.mov"); err != nil || !fi.ModTime().Equal(chosenDate) {
-		t.Errorf("the date shown is %v, %v", fi.ModTime(), err)
-	}
-	if now := dateOnDisk(t, save.SpoolFilePath()); !now.Equal(was) {
-		t.Errorf("the accepted copy has another date: %v", now)
-	}
-}
-
 func must2(f *os.File, err error) *os.File {
 	if err != nil {
 		panic(err)

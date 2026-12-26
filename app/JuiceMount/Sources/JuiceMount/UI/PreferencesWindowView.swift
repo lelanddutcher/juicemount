@@ -750,14 +750,6 @@ struct PreferencesWindowView: View {
                         .font(.caption)
                         .foregroundStyle(MenuPopoverView.glanceAmber)
                 }
-                Toggle("Automatically recover saved files", isOn: $preferences.replacementRecovery)
-                    .disabled(!preferences.spoolEnabled)
-                footnote("An accepted save stays readable on this Mac while it waits. Automatic recovery needs support from the storage provider. This saved choice applies after Stop everything, then Start.")
-                if let status = server.recoveryConfigurationStatus {
-                    Label(status, systemImage: "clock.arrow.circlepath")
-                        .font(.caption)
-                        .foregroundStyle(MenuPopoverView.glanceAmber)
-                }
                 Toggle("Auto-size spool to free disk", isOn: Binding(
                     get: { preferences.spoolCapacityGB == 0 },
                     set: { preferences.spoolCapacityGB = $0 ? 0 : 200 }

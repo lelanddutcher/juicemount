@@ -142,18 +142,6 @@ public final class Preferences {
     public var spoolEnabled: Bool {
         didSet { save() }
     }
-    /// Automatically resume accepted replacement saves when the provider can
-    /// prove stage birth. A saved change takes effect after Stop everything → Start.
-    /// The old replacementRecovery key was autosaved even without a user choice,
-    /// so its false value cannot distinguish a legacy default from an opt-out.
-    /// Only the new override records an explicit choice; ordinary saves leave
-    /// both its absence and the old raw value intact.
-    public var replacementRecovery: Bool {
-        didSet {
-            Self.defaults.set(replacementRecovery, forKey: Key.replacementRecoveryOverride.rawValue)
-            save()
-        }
-    }
     /// Local-SSD spool capacity in GB (`JM_SPOOL_SIZE_GB`). 0 = Auto: the Go
     /// core normally sizes the buffer to free disk minus a 20 GB preferred
     /// safety floor. If the machine is already below that floor, a bounded
@@ -204,7 +192,6 @@ public final class Preferences {
         nativePreviewWarm: Bool = false,
         s3EndpointOverride: String = "",
         spoolEnabled: Bool = true,
-        replacementRecovery: Bool = true,
         spoolCapacityGB: Int = 0, // 0 = Auto (size to free disk minus a safety floor)
         hasCompletedOnboarding: Bool = false,
         useExistingPrivateNetwork: Bool = true,
@@ -226,7 +213,6 @@ public final class Preferences {
         self.nativePreviewWarm = nativePreviewWarm
         self.s3EndpointOverride = s3EndpointOverride
         self.spoolEnabled = spoolEnabled
-        self.replacementRecovery = replacementRecovery
         self.spoolCapacityGB = spoolCapacityGB
         self.hasCompletedOnboarding = hasCompletedOnboarding
         self.useExistingPrivateNetwork = useExistingPrivateNetwork
@@ -368,7 +354,7 @@ public final class Preferences {
             bucketOverride: s3EndpointOverride,
             spoolEnable: spoolEnabled,
             spoolSizeGB: spoolCapacityGB,
-            replacementRecovery: spoolEnabled && replacementRecovery,
+            replacementRecovery: spoolEnabled,
             // LB-4: previously saved-but-ignored; now consumed by the Go
             // side (membuf construction + reconcile loop) at server start.
             memoryBufferMB: memoryBufferMB,
@@ -495,8 +481,6 @@ public final class Preferences {
         case nativePreviewWarm
         case s3EndpointOverride
         case spoolEnabled, spoolCapacityGB
-        case replacementRecovery
-        case replacementRecoveryOverride
         case hasCompletedOnboarding
         case useExistingPrivateNetwork
         case openCacheTTL
@@ -554,7 +538,6 @@ public final class Preferences {
             nativePreviewWarm: d.bool(forKey: Key.nativePreviewWarm.rawValue),
             s3EndpointOverride: d.string(forKey: Key.s3EndpointOverride.rawValue) ?? "",
             spoolEnabled:       d.object(forKey: Key.spoolEnabled.rawValue) as? Bool ?? true,
-            replacementRecovery: Self.savedReplacementRecovery(in: d),
             spoolCapacityGB:    d.object(forKey: Key.spoolCapacityGB.rawValue) as? Int ?? 0, // 0 = Auto
             hasCompletedOnboarding: d.bool(forKey: Key.hasCompletedOnboarding.rawValue),
             useExistingPrivateNetwork: d.object(forKey: Key.useExistingPrivateNetwork.rawValue) as? Bool ?? true,
@@ -567,12 +550,6 @@ public final class Preferences {
             prefs.resumeEnrollmentIfNeeded()
         }
         return prefs
-    }
-
-    private static func savedReplacementRecovery(in d: any PreferenceValues) -> Bool {
-        guard let value = d.object(forKey: Key.replacementRecoveryOverride.rawValue) else { return true }
-        guard CFGetTypeID(value as CFTypeRef) == CFBooleanGetTypeID() else { return false }
-        return (value as! NSNumber).boolValue
     }
 
     /// The one store read per launch (main thread at startup, never a render

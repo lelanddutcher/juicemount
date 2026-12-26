@@ -199,9 +199,6 @@ func (s *SpoolStore) reopenSave(r *metadata.SpoolRow) (_ *SpoolEntry, reason str
 	if _, err := s.meta.InspectSpoolContinuation(r.ID, r.NFSPath, r.SpoolFile); err != nil {
 		return nil, savedButUnproved, err
 	}
-	if witness, err := s.meta.ReplacementWitness(r); err != nil || witness != nil {
-		return nil, savedButUnproved, errors.Join(err, errors.New("a replacement in progress"))
-	}
 	mirror := owner.LookupByPath(r.NFSPath)
 	fi, err := os.Lstat(r.SpoolFile)
 	if err != nil || !fi.Mode().IsRegular() {

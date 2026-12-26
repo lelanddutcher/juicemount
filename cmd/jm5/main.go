@@ -68,7 +68,8 @@ func splitNonEmpty(s, sep string) []string {
 
 func main() {
 	buildInfo := flag.Bool("build-info", false, "print release version and source commit, then exit")
-	replacementRecovery := flag.Bool("replacement-recovery", false, "Recover accepted atomic saves (requires spool and enforcing lease proxy)")
+	// The name is from versions that also had another way for offline saves.
+	projectLeases := flag.Bool("replacement-recovery", false, "Take part in the project leases of the Redis proxy: one Mac at a time saves into a project (requires the spool)")
 	redisURL := flag.String("redis", "redis://127.0.0.1:6379/1", "Redis URL; when it names a user only, the password comes from the environment, META_PASSWORD")
 	fusePath := flag.String("fuse-path", "", "Path to JuiceFS FUSE mount (auto-detected if empty)")
 	mountPoint := flag.String("mount", "/Volumes/zpool", "Mount point for NFS volume")
@@ -95,7 +96,7 @@ func main() {
 	}
 
 	spoolEnabled := os.Getenv("JM_SPOOL_ENABLE") == "1"
-	if err := serve.ValidateReplacementRecovery(*replacementRecovery, spoolEnabled); err != nil {
+	if err := serve.ValidateProjectLeases(*projectLeases, spoolEnabled); err != nil {
 		log.Fatal(err)
 	}
 
@@ -170,26 +171,26 @@ func main() {
 	)
 
 	cfg := serve.Config{
-		RedisURL:            *redisURL,
-		BucketOverride:      *bucketOverride,
-		DBPath:              *dbPath,
-		MountPoint:          *mountPoint,
-		FUSEPath:            *fusePath,
-		CacheSizeMB:         cacheSizeMB,
-		FreeSpaceRatio:      serve.DefaultFreeSpaceRatio,
-		NFSListenAddr:       *listenAddr,
-		MetricsAddr:         *metricsAddr,
-		MinIOURL:            *managerMinIOURL,
-		SpoolEnabled:        spoolEnabled,
-		SpoolDir:            os.Getenv("JM_SPOOL_DIR"),
-		SpoolMaxBytes:       spoolMaxBytes,
-		ReplacementRecovery: *replacementRecovery,
-		NoFUSE:              *noFuse,
-		ExternalBundled:     *externalBundled,
-		EngineShadow:        engineShadow,
-		EngineLevel:         engineLevel,
-		SkipNFSMount:        *noMount,
-		AutoMountNFS:        !*noMount,
+		RedisURL:        *redisURL,
+		BucketOverride:  *bucketOverride,
+		DBPath:          *dbPath,
+		MountPoint:      *mountPoint,
+		FUSEPath:        *fusePath,
+		CacheSizeMB:     cacheSizeMB,
+		FreeSpaceRatio:  serve.DefaultFreeSpaceRatio,
+		NFSListenAddr:   *listenAddr,
+		MetricsAddr:     *metricsAddr,
+		MinIOURL:        *managerMinIOURL,
+		SpoolEnabled:    spoolEnabled,
+		SpoolDir:        os.Getenv("JM_SPOOL_DIR"),
+		SpoolMaxBytes:   spoolMaxBytes,
+		ProjectLeases:   *projectLeases,
+		NoFUSE:          *noFuse,
+		ExternalBundled: *externalBundled,
+		EngineShadow:    engineShadow,
+		EngineLevel:     engineLevel,
+		SkipNFSMount:    *noMount,
+		AutoMountNFS:    !*noMount,
 	}
 
 	if engineLevel == enginehost.LevelDirect.String() {

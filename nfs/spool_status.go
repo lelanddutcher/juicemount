@@ -46,14 +46,16 @@ type SpoolStatusResponse struct {
 	FolderConflicts []FolderConflictView `json:"folder_conflicts,omitempty"`
 	// FileConflicts lists (newest first, at most 20) the saves that went to a
 	// conflict copy. Each of them is an ordinary save, and none is a failed one.
-	FileConflicts        []FileConflictView `json:"file_conflicts,omitempty"`
-	PendingBytes         int64              `json:"pending_bytes"`
-	InProgress           int64              `json:"in_progress"`
-	Succeeded            int64              `json:"succeeded"`
-	Failed               int64              `json:"failed"`
-	Quarantined          int64              `json:"quarantined"`
-	ReplacementConflicts int                `json:"replacement_conflicts"`
-	ReplacementWaiting   int                `json:"replacement_waiting"`
+	FileConflicts []FileConflictView `json:"file_conflicts,omitempty"`
+	PendingBytes  int64              `json:"pending_bytes"`
+	InProgress    int64              `json:"in_progress"`
+	Succeeded     int64              `json:"succeeded"`
+	Failed        int64              `json:"failed"`
+	Quarantined   int64              `json:"quarantined"`
+	// The two that follow are always 0. Versions 0.5.0 to 0.5.2 counted the saves of
+	// a second way there, and programs that read this answer can still ask for them.
+	ReplacementConflicts int `json:"replacement_conflicts"`
+	ReplacementWaiting   int `json:"replacement_waiting"`
 	// SidecarsSkipped counts ._ AppleDouble rows completed WITHOUT writing a
 	// backend file (the empty-sidecar elision, JM_DRAIN_SKIP_EMPTY_SIDECARS).
 	//
@@ -108,13 +110,12 @@ type SpoolStatusResponse struct {
 
 // SpoolEntryView is a single row's worth of UI-facing state.
 type SpoolEntryView struct {
-	Path             string `json:"path"`
-	Size             int64  `json:"size"`
-	DrainState       string `json:"drain_state"`
-	DrainAttempts    int    `json:"drain_attempts"`
-	LastError        string `json:"last_error,omitempty"`
-	ReplacementState string `json:"replacement_state,omitempty"`
-	UpdatedAtUnix    int64  `json:"updated_at_unix"`
+	Path          string `json:"path"`
+	Size          int64  `json:"size"`
+	DrainState    string `json:"drain_state"`
+	DrainAttempts int    `json:"drain_attempts"`
+	LastError     string `json:"last_error,omitempty"`
+	UpdatedAtUnix int64  `json:"updated_at_unix"`
 	// AgeSec is now - updated_at, floored at 0.
 	AgeSec int64 `json:"age_sec"`
 	// Stalled means this entry is making no progress and won't without
@@ -181,8 +182,8 @@ func BuildSpoolStatus(spool *SpoolStore, drainer *Drainer) (SpoolStatusResponse,
 	// error returns below (pending-stats / list failures) emit `"entries": []`
 	// rather than null — same roots:null decode-abort guard as the branch above.
 	resp := SpoolStatusResponse{Enabled: true, Entries: []SpoolEntryView{}}
-	if drainer != nil && drainer.replacementDispatch != nil && drainer.replacementDispatch.resume != nil {
-		enabled := drainer.replacementDispatch.enabled
+	if drainer != nil {
+		enabled := true // every save goes up in one way
 		resp.RecoveryEnabled = &enabled
 	}
 
@@ -237,17 +238,6 @@ func BuildSpoolStatus(spool *SpoolStore, drainer *Drainer) (SpoolStatusResponse,
 		resp.Error = "list entries: " + listErr.Error()
 		// Continue — counters above are still useful for the UI.
 	}
-	dispositions, dispositionErr := spool.Meta().ReplacementDispositionsForStatus(rows)
-	if dispositionErr != nil {
-		resp.Error = "replacement dispositions: " + dispositionErr.Error()
-		return resp, dispositionErr
-	}
-	publications, publicationErr := spool.Meta().ReplacementPublicationsForStatus(rows)
-	if publicationErr != nil {
-		resp.Error = "replacement status: " + publicationErr.Error()
-		return resp, publicationErr
-	}
-
 	// maxAttempts mirrors the drainer's retry ceiling for the
 	// attempts-exhausted stalled signal. With no drainer wired (status
 	// built between Stop and Start) fall back to the DrainerConfig
@@ -292,35 +282,6 @@ func BuildSpoolStatus(spool *SpoolStore, drainer *Drainer) (SpoolStatusResponse,
 			// #104 zero-tail suspect marker, persisted at finalize.
 			SuspectZeroTail:       r.SuspectZeroTail != "",
 			SuspectZeroTailDetail: r.SuspectZeroTail,
-		}
-		if disposition := dispositions[r.ID]; disposition != nil {
-			v.ReplacementState = disposition.State
-			switch disposition.State {
-			case metadata.ReplacementWaitingWriter:
-				resp.ReplacementWaiting++
-			case metadata.ReplacementWriterChanged:
-				resp.ReplacementConflicts++
-			}
-		}
-		if p, ok := publications[r.ID]; ok {
-			switch p.Phase {
-			case metadata.ReplacementPublicationCommitted, metadata.ReplacementPublicationSettled, metadata.ReplacementPublicationCleaning:
-				v.ReplacementState = "finishing"
-			case metadata.ReplacementPublicationQueued, metadata.ReplacementPublicationIntent,
-				metadata.ReplacementPublicationArming, metadata.ReplacementPublicationArmed:
-				if v.ReplacementState == "" {
-					switch {
-					case resp.RecoveryEnabled != nil && !*resp.RecoveryEnabled:
-						v.ReplacementState = "recovery_disabled"
-					case resp.Offline:
-						v.ReplacementState = "offline"
-					case drainer != nil && drainer.replacementDispatch != nil && drainer.replacementDispatch.recentlyUnavailable(p):
-						v.ReplacementState = "provider_unavailable"
-					default:
-						v.ReplacementState = "queued"
-					}
-				}
-			}
 		}
 		if unread != "" {
 			// It waits for its check after the start (spool_unread.go).
@@ -372,9 +333,6 @@ func BuildSpoolStatus(spool *SpoolStore, drainer *Drainer) (SpoolStatusResponse,
 			// key in the contract's closed /spool schema.
 			if isDrainPaused(r.LastError) {
 				v.Stalled = true
-			}
-			if v.ReplacementState != "" {
-				v.Stalled = false
 			}
 			if v.Stalled {
 				resp.StalledFiles++

@@ -178,14 +178,14 @@ func RunStartup(prepareSpool, prepareFUSE func() error, syncMirror func(), start
 	return nil
 }
 
-// NewReplacementLeases constructs and attaches the replacement-recovery lease
-// client without dialing.
-func NewReplacementLeases(enabled bool, redisURL string, spool *jmnfs.SpoolStore, drainer *jmnfs.Drainer) (*jmnfs.ProjectLeaseClient, error) {
+// NewProjectLeases constructs and attaches the project-lease client without
+// dialing.
+func NewProjectLeases(enabled bool, redisURL string, spool *jmnfs.SpoolStore, drainer *jmnfs.Drainer) (*jmnfs.ProjectLeaseClient, error) {
 	if !enabled {
 		return nil, nil
 	}
 	if spool == nil || drainer == nil {
-		return nil, errors.New("replacement recovery requires a spool and drainer")
+		return nil, errors.New("project leases require a spool and drainer")
 	}
 	leases, err := jmnfs.NewProjectLeaseClient(jmnfs.ProjectLeaseConfig{RedisURL: redisURL, Spool: spool})
 	if err != nil {
@@ -622,7 +622,7 @@ func (r *Runtime) prepareSpool(h *jmnfs.JuiceMountHandler) error {
 		return fmt.Errorf("open spool store before serving: %w", err)
 	}
 	r.cleanup.Add(ss.Stop)
-	dcfg := jmnfs.DrainerConfig{FuseRoot: cfg.FUSEPath, ReplacementRecovery: cfg.ReplacementRecovery}
+	dcfg := jmnfs.DrainerConfig{FuseRoot: cfg.FUSEPath}
 	if r.directEng != nil {
 		dcfg.Engine = r.directEng // no mount: the drainer publishes over the helper socket
 	}
@@ -640,9 +640,9 @@ func (r *Runtime) prepareSpool(h *jmnfs.JuiceMountHandler) error {
 			"orphan_rows_failed", rep.OrphanRowsFailed, "writing_failed", rep.WritingFailedRows,
 			"draining_reset", rep.DrainingReset, "ready_resumed", rep.ReadyResumed, "set_aside", rep.SetAside, "unread", rep.Unread)
 	}
-	leases, err := NewReplacementLeases(cfg.ReplacementRecovery, cfg.RedisURL, ss, dr)
+	leases, err := NewProjectLeases(cfg.ProjectLeases, cfg.RedisURL, ss, dr)
 	if err != nil {
-		return fmt.Errorf("configure replacement recovery: %w", err)
+		return fmt.Errorf("configure project leases: %w", err)
 	}
 	if leases != nil {
 		r.leases = leases

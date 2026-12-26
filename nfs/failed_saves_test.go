@@ -469,12 +469,10 @@ func TestTakeOutOfAFileThatIsNowhereKeepsItsEntry(t *testing.T) {
 	}
 }
 
-// It is not decided yet what this save replaces on the server. It is not moved.
+// The end of an upload of this save is not recorded yet. It is not moved.
 func TestTakeOutLeavesASaveWithAnOpenQuestion(t *testing.T) {
 	jfs, spool, _, _ := stoppedSaves(t, map[string][]byte{"a.mov": []byte("aaaa"), "b.mov": []byte("bb")})
-	if _, err := jfs.handler.store.DB().Exec(`UPDATE spool_entries SET replacement_witness=x'00' WHERE nfs_path='a.mov'`); err != nil {
-		t.Fatal(err)
-	}
+	holdSave(t, jfs, "a.mov")
 	res, err := spool.TakeOutKept(t.TempDir(), "Studio", keptAt)
 	if err != nil || len(res.Saved) != 1 || res.Saved[0].Path != "b.mov" || len(res.Left) != 1 || res.Left[0].Path != "a.mov" {
 		t.Fatalf("%+v %v", res, err)
@@ -485,6 +483,15 @@ func TestTakeOutLeavesASaveWithAnOpenQuestion(t *testing.T) {
 	}
 	if got, err := os.ReadFile(saves[0].file); err != nil || string(got) != "aaaa" {
 		t.Fatalf("its local copy: %q %v", got, err)
+	}
+}
+
+// holdSave keeps a save where it is, as an upload does whose end is not recorded yet.
+func holdSave(t *testing.T, jfs *juiceFS, name string) {
+	t.Helper()
+	if _, err := jfs.handler.store.DB().Exec(`INSERT INTO spool_completion_holds(completion_id,spool_id,nfs_path,spool_file,size)
+ SELECT 'held',id,nfs_path,spool_file,size FROM spool_entries WHERE nfs_path=?`, name); err != nil {
+		t.Fatal(err)
 	}
 }
 

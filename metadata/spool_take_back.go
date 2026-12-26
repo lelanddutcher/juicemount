@@ -22,9 +22,6 @@ import (
 func (s *SpoolStore) TakeBackDraining(id int64) (newID int64, _ error) {
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
-	if err := s.checkReplacementLocked(id); err != nil {
-		return 0, err
-	}
 	if err := rejectCompletionHold(s.db, id); err != nil {
 		return 0, err
 	}

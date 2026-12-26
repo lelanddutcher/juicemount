@@ -86,7 +86,7 @@ func TestSpoolNoLeaseClaimKeepsOrdinaryCustodyGuards(t *testing.T) {
 		{"newer", func(t *testing.T, s *SpoolStore, id int64) {
 			// Production Insert correctly refuses a same-name writer while the
 			// accepted ready row owns the path. Construct the guarded database
-			// state directly, as the replacement dispatch tests do.
+			// state directly.
 			res, err := s.db.Exec(`INSERT INTO spool_entries(nfs_path,spool_file,drain_state,created_at,updated_at)
 			 VALUES (?,?,'writing',0,0)`, "Film/ProjA/card/A001.mov", "/spool/newer")
 			if err != nil {
@@ -95,11 +95,6 @@ func TestSpoolNoLeaseClaimKeepsOrdinaryCustodyGuards(t *testing.T) {
 			newID, err := res.LastInsertId()
 			if err != nil || newID <= id {
 				t.Fatalf("newer fixture id=%d older=%d err=%v", newID, id, err)
-			}
-		}},
-		{"replacement", func(t *testing.T, s *SpoolStore, id int64) {
-			if _, err := s.db.Exec(`UPDATE spool_entries SET replacement_witness=X'00' WHERE id=?`, id); err != nil {
-				t.Fatal(err)
 			}
 		}},
 		{"completion", func(t *testing.T, s *SpoolStore, id int64) {

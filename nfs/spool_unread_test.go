@@ -277,7 +277,7 @@ func TestUnreadSaveIsProvenBeforeItGoesOn(t *testing.T) {
 }
 
 // A save that start-up had no time to read is not uploaded before its bytes are
-// checked, also when its row is still queued (an accepted replacement).
+// checked, also when its row is still queued.
 func TestUnreadSaveIsNotUploaded(t *testing.T) {
 	jfs, spool, d, root := newSpoolWiredHandlerNoDrain(t)
 	for i, name := range []string{"unread.mov", "read.mov"} {

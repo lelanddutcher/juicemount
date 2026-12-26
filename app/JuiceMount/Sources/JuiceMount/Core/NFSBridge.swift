@@ -44,7 +44,8 @@ public enum NFSBridge {
         public var netNASAddr: String = ""
         public var spoolEnable: Bool
         public var spoolSizeGB: Int
-        /// Explicit replacement recovery opt-in. Older config JSON stays off.
+        /// Always the same as spoolEnable. Versions 0.5.0 to 0.5.2 had a switch for
+        /// it; their saved start records are compared with this config.
         public var replacementRecovery: Bool
         /// LB-4 (Phase 3b) tuning knobs. 0 means "Go-side default"
         /// (2048 MB membuf budget / 128 MB file limit / 30 s reconcile)

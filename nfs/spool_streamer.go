@@ -120,7 +120,7 @@ func (d *Drainer) streamEntryOnce(e *SpoolEntry) {
 	e.streamAdmission.Lock()
 	defer e.streamAdmission.Unlock()
 	e.mu.RLock()
-	blocked := e.replacement != nil || e.retired.Load() || (e.store != nil && e.store.hasPendingBoundContinuation(e.id))
+	blocked := e.retired.Load() || (e.store != nil && e.store.hasPendingBoundContinuation(e.id))
 	e.mu.RUnlock()
 	if blocked {
 		return

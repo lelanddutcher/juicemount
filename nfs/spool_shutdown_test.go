@@ -152,7 +152,7 @@ func TestOfflineShutdownPreservesReceivedImages(t *testing.T) {
 
 func TestShutdownImageCoverageAndCustody(t *testing.T) {
 	shutdownOffline(t)
-	for _, kind := range []string{"coalesced", "empty", "gap", "preallocated", "failed_write", "live_handle", "replacement", "retired", "unlinked", "replaced", "hardlink", "superseded", "stream", "punched", "pending", "missing_initial", "mirror_replaced", "sync", "hash", "cas"} {
+	for _, kind := range []string{"coalesced", "empty", "gap", "preallocated", "failed_write", "live_handle", "retired", "unlinked", "replaced", "hardlink", "superseded", "stream", "punched", "pending", "missing_initial", "mirror_replaced", "sync", "hash", "cas"} {
 		t.Run(kind, func(t *testing.T) {
 			f := newShutdownFixture(t)
 			e := f.create(t, "image.bin", nil)
@@ -188,8 +188,6 @@ func TestShutdownImageCoverageAndCustody(t *testing.T) {
 				wf.ReleaseHandle()
 			}
 			switch kind {
-			case "replacement":
-				e.replacement = &metadata.SpoolReplacementWitness{}
 			case "retired":
 				e.retired.Store(true)
 			case "unlinked":

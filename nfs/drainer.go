@@ -111,9 +111,7 @@ type Drainer struct {
 	// Dormant bound predecessor-FD phases share Stop's lifecycle barrier.
 	boundPhases *boundFDPhaseRegistry
 
-	inFlight            sync.WaitGroup
-	replacementWorkers  replacementWorkers
-	replacementDispatch *replacementDispatch
+	inFlight sync.WaitGroup
 
 	// H-8 publication state (drainer_publish.go).
 	instanceOnce      sync.Once
@@ -267,8 +265,6 @@ type Drainer struct {
 // production-sensible defaults documented per field.
 type DrainerConfig struct {
 	Engine Engine
-	// ReplacementRecovery opts into the reviewed queue path. Default false.
-	ReplacementRecovery bool
 
 	// FuseRoot is the absolute path to the JuiceFS FUSE mount root.
 	// Drained files land at FuseRoot/<nfs_path>.
@@ -407,19 +403,18 @@ func NewDrainer(spool *SpoolStore, cfg DrainerConfig) (*Drainer, error) {
 		}
 	}
 	d := &Drainer{
-		spool:               spool,
-		replacementDispatch: &replacementDispatch{enabled: cfg.ReplacementRecovery, notify: make(chan struct{}, 1), localNotify: make(chan struct{}, 1)},
-		fuseRoot:            cfg.FuseRoot,
-		engine:              cfg.Engine,
-		workers:             cfg.Workers,
-		maxAttempts:         cfg.MaxAttempts,
-		backoffBase:         cfg.BackoffBase,
-		pollFallback:        cfg.PollFallback,
-		syncIntervalBytes:   syncIntervalBytes,
-		atRestVerify:        os.Getenv("JM_DRAIN_ATREST_VERIFY") == "1",
-		batchInsert:         os.Getenv("JM_DRAIN_BATCH_INSERT") == "1",
-		skipEmptySidecars:   drainSkipEmptySidecarsEnabled(),
-		sem:                 make(chan struct{}, cfg.Workers),
+		spool:             spool,
+		fuseRoot:          cfg.FuseRoot,
+		engine:            cfg.Engine,
+		workers:           cfg.Workers,
+		maxAttempts:       cfg.MaxAttempts,
+		backoffBase:       cfg.BackoffBase,
+		pollFallback:      cfg.PollFallback,
+		syncIntervalBytes: syncIntervalBytes,
+		atRestVerify:      os.Getenv("JM_DRAIN_ATREST_VERIFY") == "1",
+		batchInsert:       os.Getenv("JM_DRAIN_BATCH_INSERT") == "1",
+		skipEmptySidecars: drainSkipEmptySidecarsEnabled(),
+		sem:               make(chan struct{}, cfg.Workers),
 		smallSem: func() chan struct{} {
 			if smallWorkers <= 0 {
 				return nil // lane disabled; everything uses sem
@@ -502,7 +497,6 @@ func (d *Drainer) Start() {
 		defer d.inFlight.Done()
 		d.spool.checkUnread(d.stop)
 	}()
-	d.startReplacementDispatch()
 	d.wakeNonBlocking()
 	go d.dispatchLoop()
 }
@@ -518,9 +512,6 @@ func (d *Drainer) Stop(deadline time.Duration) bool {
 	firstStop := !d.stopping
 	if !d.stopping {
 		d.stopping = true
-		if q := d.replacementDispatch; q != nil && q.cancel != nil {
-			q.cancel()
-		}
 		if d.boundPhases != nil {
 			d.boundPhases.stopAccepting()
 		}
@@ -528,7 +519,7 @@ func (d *Drainer) Stop(deadline time.Duration) bool {
 		if d.started {
 			go d.awaitShutdown()
 		} else {
-			if d.replacementWorkers.isEmpty() && (d.boundPhases == nil || d.boundPhases.isEmpty()) {
+			if d.boundPhases == nil || d.boundPhases.isEmpty() {
 				close(d.shutdownDone)
 			} else {
 				go func() {
@@ -582,14 +573,9 @@ func (d *Drainer) Stop(deadline time.Duration) bool {
 }
 
 func (d *Drainer) awaitShutdown() {
-	// Stop seals replacement admission under lifecycleMu. The dispatcher
-	// owns ordinary worker additions; join it before waiting so no claimed
+	// The dispatcher owns worker additions; join it before waiting so no claimed
 	// worker can start after Wait observes zero.
 	<-d.done
-	if q := d.replacementDispatch; q != nil && q.done != nil {
-		<-q.done
-		<-q.localDone
-	}
 	d.inFlight.Wait()
 	// Workers can enqueue into the coalescer until Wait completes. Final flush
 	// is part of shutdown, and may itself be blocked on a storage operation.
@@ -758,16 +744,6 @@ func (d *Drainer) flushBatch() {
 // already pending a wake, the signal is collapsed (we only need to know
 // "there's something to do", not how many things).
 func (d *Drainer) wakeNonBlocking() {
-	if q := d.replacementDispatch; q != nil {
-		select {
-		case q.notify <- struct{}{}:
-		default:
-		}
-		select {
-		case q.localNotify <- struct{}{}:
-		default:
-		}
-	}
 	select {
 	case d.notify <- struct{}{}:
 	default:

@@ -302,9 +302,7 @@ func TestHalfWrittenFileEndsWithTheSaveThatWasTold(t *testing.T) {
 			if _, err := db.Exec(`UPDATE spool_entries SET base_ino=0,base_mtime_ns=0,base_ctime_ns=0,base_len=0 WHERE nfs_path=?`, halfFile); err != nil {
 				t.Fatal(err)
 			}
-			if _, err := db.Exec(`UPDATE spool_entries SET replacement_witness=x'00' WHERE nfs_path='other.mov'`); err != nil {
-				t.Fatal(err) // it can be neither moved nor deleted
-			}
+			holdSave(t, next, "other.mov") // it can be neither moved nor deleted
 			requireRefused(t, next, halfFile, "before")
 			if how == "saved" {
 				if res, err := spool2.TakeOutKept(t.TempDir(), "Studio", keptAt); err != nil || len(res.Saved) != 1 || !res.Saved[0].ServerIncomplete {

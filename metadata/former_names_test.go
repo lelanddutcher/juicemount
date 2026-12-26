@@ -128,36 +128,6 @@ func TestFolderReadsWhileThisClientSaves(t *testing.T) {
 	}
 }
 
-// While a save of this Mac is being accepted, the Store takes no change of a
-// folder it has. What a teammate added next to it is shown all the same.
-func TestFolderReadDuringAnAcceptedSave(t *testing.T) {
-	f, _, _ := acceptedPublicationFixture(t)
-	r := newPeerRig(t, f.store)
-	r.put(t, MakeEntry("known", true, 0, peerMtime.Add(-time.Hour), 704))
-	kids, err := f.store.ListChildren(".")
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, k := range kids {
-		r.list(1, k.Name, k.Inode, k.IsDir, k.Size)
-	}
-	r.list(1, "new folder", 705, true, 0)
-	r.list(1, "new.mov", 706, false, 9)
-	if err := r.rc.reconcileDir(1); err != nil {
-		t.Fatalf("folder read: %v", err)
-	}
-	for _, name := range []string{"new folder", "new.mov"} {
-		if f.store.LookupByPath(name) == nil {
-			t.Errorf("%q is not listed", name)
-		}
-	}
-	for end := time.Now().Add(20 * time.Second); !r.wasRequeued(1); time.Sleep(10 * time.Millisecond) {
-		if time.Now().After(end) {
-			t.Fatal("the folder is not read again")
-		}
-	}
-}
-
 // A rename is applied while the folder's older listing is on the way: the
 // listing must not undo it.
 func TestFolderReadDoesNotUndoAFreshRename(t *testing.T) {
