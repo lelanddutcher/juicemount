@@ -23,9 +23,10 @@ import "encoding/binary"
 //	 79 %                   4 in two copies (128 KB, 8 GB, 40 % in use at rest)
 //	100 % and more         19 of 58  (256 KB and 1 MB)
 //
-// So there must be room for all WRITEs together below 60 %, and they get at most half of
-// the clusters. The rest is for the other programs and for our own uploads, which take
-// from the same store.
+// So all WRITEs together get at most half of the clusters, and stay below 60 % with those
+// in use. The rest is for the other programs and for our own uploads, which take from the
+// same store. In numbers and not in shares, others need about 24 MB: an upload over a slow
+// link had 15 MB on its way. A Mac with much memory has that beside WRITEs of 1 MB, too.
 
 const (
 	macWritesAtOnce  = 128 // vfs.generic.nfs.client.max_async_writes
@@ -33,6 +34,7 @@ const (
 	defaultWriteSize = 128 << 10 // when the number of buffers is not known
 	maxWriteSize     = 1 << 20
 	clusterSize      = 16 << 10
+	leftForOthers    = 24 << 20
 )
 
 // writeSizeFor is the size for a Mac with pool bytes of network buffers, a power of two.
@@ -46,6 +48,9 @@ func writeSizeFor(pool, inUse uint64) int {
 	room := clusters / 2
 	if most := clusters / 5 * 3; most < inUse+room {
 		room = max(most, inUse) - inUse
+	}
+	if taken := inUse + leftForOthers; clusters > taken {
+		room = max(room, clusters-taken)
 	}
 	size := maxWriteSize
 	for size > leastWriteSize && uint64(size)*macWritesAtOnce > room {

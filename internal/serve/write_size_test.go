@@ -23,14 +23,17 @@ func TestTheWritesOfAMountLeaveNetworkBuffersForTheMac(t *testing.T) {
 		{"8 GB, nearly all in use", 128 * mb, 2700 * cl, 64 << 10},
 		{"16 GB", 256 * mb, 60 * cl, 256 << 10},
 		{"16 GB, a driver holds many", 256 * mb, 1100 * cl, 256 << 10},
-		{"32 GB and more", 512 * mb, 1100 * cl, 512 << 10},
+		{"32 GB and more", 512 * mb, 14 * cl, 1 << 20},
+		{"32 GB and more, a driver holds many", 512 * mb, 1300 * cl, 512 << 10},
 		{"set by hand", 2048 * mb, 0, 1 << 20},
 	} {
 		got := writeSizeFor(tc.pool, tc.inUse)
 		if got != tc.want {
 			t.Errorf("%s: %d KB, want %d KB", tc.memory, got>>10, tc.want>>10)
 		}
-		if all, clusters := uint64(got)*macWritesAtOnce, tc.pool/3; tc.pool != 0 && got > leastWriteSize && (all > clusters/2 || all+tc.inUse > clusters*3/5) {
+		all, clusters := uint64(got)*macWritesAtOnce, tc.pool/3
+		small, others := all <= clusters/2 && all+tc.inUse <= clusters*3/5, all+tc.inUse+24*mb <= clusters
+		if tc.pool != 0 && got > leastWriteSize && !small && !others {
 			t.Errorf("%s: the WRITEs can take %d MB of the %d MB in large clusters, and %d MB are in use", tc.memory, all/mb, clusters/mb, tc.inUse/mb)
 		}
 	}
