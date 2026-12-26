@@ -183,7 +183,7 @@ func TestTheMenuOnASilentVolume(t *testing.T) {
 	if menu == "" {
 		t.Skip("set JM_SILENT_VOLUME_PROBE")
 	}
-	v := newSuspendable(t, "")
+	v := newSuspendable(t, ",deadtimeout=300") // as in the app
 	run := func(state string) {
 		t.Helper()
 		ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
@@ -208,4 +208,44 @@ func TestTheMenuOnASilentVolume(t *testing.T) {
 	v.signal(syscall.SIGSTOP)
 	defer v.signal(syscall.SIGCONT)
 	run("silent")
+	// From here on macOS answers an open and a stat of the volume from its memory.
+	v.waitFor(true)
+	// An app that takes such an open for a word of the volume then hangs in its file panel.
+	if err := within(time.Second, func() error { d, err := os.Open(v.dir); _ = d.Close(); return err }); err != nil {
+		t.Errorf("macOS did not open the silent volume from its memory, so this proves nothing: %v", err)
+	}
+	run("silent")
+	v.signal(syscall.SIGCONT)
+	v.waitFor(false)
+	run("answers")
+}
+
+// waitFor waits until the kernel counts the volume as silent, or no longer.
+func (v *suspendable) waitFor(silent bool) {
+	v.t.Helper()
+	exe, _ := os.Executable()
+	probe := filepath.Join(filepath.Dir(exe), "juicemount-mount-probe")
+	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+	defer cancel()
+	list, err := mounttable.SnapshotFromHelper(ctx, probe)
+	if err != nil {
+		v.t.Fatal(err)
+	}
+	var fsid [2]int32
+	for _, e := range list.Entries {
+		if e.Path == v.dir {
+			fsid = e.FSID
+		}
+	}
+	go func() { _, _ = os.Lstat(filepath.Join(v.dir, "asked "+time.Now().String())) }() // without a call nothing notices
+	for began := time.Now(); ; time.Sleep(200 * time.Millisecond) {
+		s, err := mounttable.NFSStateFromHelper(ctx, probe, fsid)
+		if err != nil {
+			v.t.Fatalf("the kernel's word about %v: %v", fsid, err)
+		}
+		if s.Waiting == silent {
+			v.t.Logf("silent %v after %v", silent, time.Since(began).Round(100*time.Millisecond))
+			return
+		}
+	}
 }
