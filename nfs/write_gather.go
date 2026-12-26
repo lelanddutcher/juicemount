@@ -2,6 +2,7 @@ package nfs
 
 import (
 	"context"
+	"errors"
 	"math"
 	"slices"
 	"sync"
@@ -101,34 +102,55 @@ func inOrder(parts []*gatherPart) []*gatherPart {
 // claim gives the holder of the turn at path the WRITEs that wait behind it and
 // that fits accepts, the first ones of the line, up to room bytes and most of
 // them. They stay in the line and do not give up until settle. full: more of
-// them wait than the bound lets in.
-func (g *continuationGate) claim(path string, fits func(*gatherPart) bool, room int64, most int) (claimed []*continuationWaiter, full bool) {
+// them wait than the bound lets in. alone: this holder takes nobody along, because
+// an operation of several failed before it.
+//
+// again: the holder has taken some before, in this turn (write_rounds.go). It
+// gets none while a look waits: the look came before the WRITEs that are still in
+// the line, or wants to see what these did, and the turn has to end for it.
+func (g *continuationGate) claim(path string, fits func(*gatherPart) bool, room int64, most int, again bool) (claimed []*continuationWaiter, full, alone bool) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	lane := g.lanes[path]
 	if lane == nil || !lane.held || g.stopping {
-		return nil, false
+		return nil, false, false
 	}
 	if lane.alone > 0 {
-		lane.alone--
-		return nil, false
+		if !again {
+			lane.alone--
+		}
+		return nil, false, true
 	}
 	for _, w := range lane.queue {
+		if w.look && again {
+			return nil, false, false
+		}
 		if w.look {
 			continue // it came after the WRITEs behind it, and waits for one operation
+		}
+		if w.claimed {
+			continue // a round before this one has it, and it is still on its way
 		}
 		if w.part == nil || !fits(w.part) {
 			break
 		}
-		if n := int64(len(w.part.data)); n > room || len(claimed) == most {
-			return claimed, true
+		if n := int64(len(w.part.data)); len(claimed) == most || n > room && (len(claimed) > 0 || !again) {
+			return claimed, true, false
 		} else {
 			room -= n
 		}
 		w.claimed = true
 		claimed = append(claimed, w)
 	}
-	return claimed, false
+	return claimed, false, false
+}
+
+// lookWaits reports whether a look waits at path for the turn to end.
+func (g *continuationGate) lookWaits(path string) bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	lane := g.lanes[path]
+	return lane != nil && len(lane.queue) > 0 && lane.queue[0].look
 }
 
 // settle ends a claim. done: the server has the bytes, and each one leaves the
@@ -141,6 +163,9 @@ func (g *continuationGate) settle(path string, claimed []*continuationWaiter, do
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	lane := g.lanes[path]
+	if done && lane != nil {
+		lane.moved = time.Now() // the line moves: those behind wait on (writeTurnPatience)
+	}
 	for _, w := range claimed {
 		w.claimed = false
 		if !done {
@@ -170,12 +195,21 @@ type writeLead struct {
 	// with are the WRITEs whose bytes the server has. They get their answer when
 	// the turn ends: the row and the name are free for their replies then.
 	with []*continuationWaiter
+	// answer, when set, answers the WRITE that has the turn before the turn ends
+	// (write_rounds.go). false: it could not, and the WRITE is answered at the end.
+	answer func() bool
 }
 
-// took ends the claim of one operation. refused: it failed with an answer of the
-// server that can be about the bytes of one of them, and not with "try later":
-// then each of them gets a turn of its own. After "try later" (a helper that
-// died, a link that is gone) the next turn takes the others along again.
+// refusal reports that err is an answer of the server that can be about the bytes
+// of one WRITE, and not "try later" (a helper that died, a link that is gone, a
+// server that is away for a moment).
+func refusal(err error) bool {
+	return err != nil && !errors.Is(err, errFUSETimeout) && !errors.Is(err, errBackendBlip)
+}
+
+// took ends the claim of one operation. refused: it failed with a refusal: then
+// each of them gets a turn of its own. After "try later" the next turn takes the
+// others along again.
 func (l *writeLead) took(with []*continuationWaiter, done, refused bool) {
 	if len(with) == 0 {
 		return
@@ -201,6 +235,13 @@ func (jfs *juiceFS) GatherTurn(ctx context.Context, filename string, offset uint
 		part = &gatherPart{file: jfs.file, off: int64(offset), data: data}
 	}
 	return jfs.writeTurn(ctx, filename, part, waits)
+}
+
+// AnswerEarly implements internal/nfs.WriteGatherer.
+func (jfs *juiceFS) AnswerEarly(answer func() bool) {
+	if jfs.lead != nil {
+		jfs.lead.answer = answer
+	}
 }
 
 // WriteAlone implements internal/nfs.WriteGatherer. It reports whether the WRITE

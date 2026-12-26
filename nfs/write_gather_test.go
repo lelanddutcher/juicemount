@@ -60,9 +60,15 @@ func (a *timeoutApp) entered() uint64 {
 // status comes on the channel; 1<<31 is a lost connection.
 func (a *timeoutApp) inLine(c *macClient, fh []byte, off uint64, body []byte) chan uint32 {
 	a.t.Helper()
+	return a.callInLine(c, writeCallAt(fh, off, body))
+}
+
+// callInLine is inLine for any WRITE call.
+func (a *timeoutApp) callInLine(c *macClient, call any) chan uint32 {
+	a.t.Helper()
 	before, status := a.entered(), make(chan uint32, 1)
 	go func() {
-		r, err := c.v.Call(writeCallAt(fh, off, body))
+		r, err := c.v.Call(call)
 		if err != nil {
 			status <- 1 << 31
 			return
@@ -207,7 +213,8 @@ func TestThePartsOfOneOperation(t *testing.T) {
 
 // The bound of one operation: 40 WRITEs wait and 16 fit. The first operation takes 16.
 // It was fast and more waited, so the bound is twice as large then, and the second
-// one takes the other 24.
+// one takes the other 24. A helper that can flush what is written so far goes on
+// with the others in the same operation (write_rounds.go).
 func TestOneOperationHasABound(t *testing.T) {
 	bothEngines(t, func(t *testing.T, direct bool) {
 		const n, size = 40, 4 << 10
@@ -231,8 +238,8 @@ func TestOneOperationHasABound(t *testing.T) {
 				t.Errorf("WRITE %d: status %d", i, st)
 			}
 		}
-		if got := ops.Load(); got != 2 {
-			t.Errorf("%d operations for %d WRITEs with room for 16 in the first one, want 2", got, n)
+		if got, want := ops.Load(), map[bool]int32{false: 2, true: 1}[direct]; got != want {
+			t.Errorf("%d operations for %d WRITEs with room for 16 in the first one, want %d", got, n, want)
 		}
 		if got := a.volume("x"); !bytes.Equal(got, want) {
 			t.Error("the server does not have the bytes that were written")
@@ -523,17 +530,17 @@ func TestTheHolderTakesTheFirstWritesOfTheLine(t *testing.T) {
 	wait("other file", gateWait{part: part(2, 100)})
 	wait("w4", gateWait{part: part(1, 100)})
 	same := func(p *gatherPart) bool { return p.file == 1 }
-	if claimed, full := g.claim("a", same, 250, 10); len(claimed) != 2 || !full {
+	if claimed, full, _ := g.claim("a", same, 250, 10, false); len(claimed) != 2 || !full {
 		t.Fatalf("with room for 250 bytes %d are taken along (full: %v), want 2 and more that wait", len(claimed), full)
 	} else {
 		g.settle("a", claimed, false, true)
 	}
 	for range 2 { // each of the two that were let go has a turn of its own first
-		if claimed, _ := g.claim("a", same, 1000, 10); len(claimed) != 0 {
+		if claimed, _, alone := g.claim("a", same, 1000, 10, false); len(claimed) != 0 || !alone {
 			t.Fatalf("after a failure %d are taken along, want none", len(claimed))
 		}
 	}
-	claimed, full := g.claim("a", same, 1000, 10)
+	claimed, full, _ := g.claim("a", same, 1000, 10, false)
 	if len(claimed) != 3 || full {
 		t.Fatalf("%d are taken along (full: %v), want the 3 before the WRITE of another file", len(claimed), full)
 	}
@@ -584,7 +591,7 @@ func TestAWriteThatIsLetGoGivesUpAsBefore(t *testing.T) {
 		}()
 		<-queued
 	}
-	claimed, _ := g.claim("a", func(*gatherPart) bool { return true }, 100, 10)
+	claimed, _, _ := g.claim("a", func(*gatherPart) bool { return true }, 100, 10, false)
 	if len(claimed) != 2 {
 		t.Fatalf("%d are taken along, want 2", len(claimed))
 	}
@@ -657,6 +664,12 @@ func TestRandomWritesInsideAFile(t *testing.T) {
 		seed := uint64(time.Now().UnixNano())
 		t.Logf("seed %d", seed)
 		rng := rand.New(rand.NewPCG(seed, 7))
+		var rmu sync.Mutex // the WRITEs that come again and the faults ask too
+		intn := func(n int) int {
+			rmu.Lock()
+			defer rmu.Unlock()
+			return rng.IntN(n)
+		}
 		a, c := startQuietApp(t)
 		truth := patternedPayload(200<<10, 3)
 		fh := a.onVolume(c, "/x", truth)
@@ -672,28 +685,45 @@ func TestRandomWritesInsideAFile(t *testing.T) {
 				return f.Sync()
 			}
 		}
-		h.gatherPace.mu.Lock()
-		h.gatherPace.room = 64 << 10
-		h.gatherPace.mu.Unlock()
+		marks := folderMarks.Load()
 		for round := range rounds {
 			for direct && a.helper() == nil {
 				time.Sleep(time.Millisecond)
 			}
+			// The bound of one operation, below the smallest one of the app: with a
+			// small one the WRITEs of a round go to the server in several rounds
+			// (write_rounds.go).
+			h.gatherPace.mu.Lock()
+			h.gatherPace.room = []int64{8 << 10, 24 << 10, 64 << 10}[intn(3)]
+			h.gatherPace.mu.Unlock()
 			// What fails in this round.
-			switch fault := rng.IntN(10); {
+			switch fault := intn(10); {
 			case fault == 0 && direct:
-				op := []string{"write", "fsync", "lookup", "openwrite"}[rng.IntN(4)]
+				op := []string{"write", "fsync", "lookup", "openwrite", "marksofar", "keptsofar"}[intn(6)]
 				old := a.helper()
-				old.at(op, int64(1+rng.IntN(6)), func() error {
+				old.at(op, int64(1+intn(6)), func() error {
 					failures.Add(1)
 					again := old.die()
 					old.onCall.Store(nil)
-					time.AfterFunc(time.Duration(20+rng.IntN(60))*time.Millisecond, again)
+					time.AfterFunc(time.Duration(20+intn(60))*time.Millisecond, again)
 					return io.EOF
 				})
+			case fault == 1 && direct && intn(2) == 0:
+				// The server refuses the bytes of a round, and of those after it.
+				old, no := a.helper(), []syscall.Errno{syscall.EIO, syscall.ENOSPC}[intn(2)]
+				from, once := uint64(1+intn(12)), new(atomic.Bool)
+				refuse := func(mark uint64) error {
+					if mark < from || !once.CompareAndSwap(false, true) {
+						return nil
+					}
+					failures.Add(1)
+					old.lose(no)
+					return no
+				}
+				old.onKept.Store(&refuse)
 			case fault == 1 && direct:
-				old, no := a.helper(), []syscall.Errno{syscall.EIO, syscall.ENOSPC}[rng.IntN(2)]
-				old.at("fsync", int64(1+rng.IntN(3)), func() error {
+				old, no := a.helper(), []syscall.Errno{syscall.EIO, syscall.ENOSPC}[intn(2)]
+				old.at("fsync", int64(1+intn(3)), func() error {
 					failures.Add(1)
 					old.mu.Lock()
 					for _, f := range old.files {
@@ -713,10 +743,10 @@ func TestRandomWritesInsideAFile(t *testing.T) {
 				piece []byte
 			}
 			var free func()
-			if rng.IntN(3) > 0 {
+			if intn(3) > 0 {
 				free = a.holdLine("x") // they wait together
 			}
-			n := 1 + rng.IntN(16)
+			n := 1 + intn(16)
 			var mu sync.Mutex // one WRITE comes to the line at a time, and the truth has its order
 			var wg sync.WaitGroup
 			send := func(w write) {
@@ -735,7 +765,7 @@ func TestRandomWritesInsideAFile(t *testing.T) {
 							t.Errorf("round %d: a WRITE at %d was never told as done: status %d", round, w.off, st)
 							return
 						}
-						time.Sleep(time.Duration(5+rng.IntN(30)) * time.Millisecond)
+						time.Sleep(time.Duration(5+intn(30)) * time.Millisecond)
 						mu.Lock()
 						answer = a.inLine(c, fh, w.off, w.piece)
 						apply(&truth, w.off, w.piece)
@@ -744,9 +774,9 @@ func TestRandomWritesInsideAFile(t *testing.T) {
 				}()
 			}
 			for i := 0; i < n; i++ {
-				w := write{off: uint64(rng.IntN(220 << 10)), piece: make([]byte, 1+rng.IntN(12<<10))}
-				if rng.IntN(4) == 0 && len(truth) > 0 { // beside the last one, or over it
-					w.off = uint64(max(0, len(truth)/2+rng.IntN(8<<10)-4<<10))
+				w := write{off: uint64(intn(220 << 10)), piece: make([]byte, 1+intn(12<<10))}
+				if intn(4) == 0 && len(truth) > 0 { // beside the last one, or over it
+					w.off = uint64(max(0, len(truth)/2+intn(8<<10)-4<<10))
 				}
 				for j := range w.piece {
 					w.piece[j] = byte(round*31 + i*7 + j)
@@ -755,7 +785,7 @@ func TestRandomWritesInsideAFile(t *testing.T) {
 				apply(&truth, w.off, w.piece)
 				mu.Unlock()
 				send(w)
-				if rng.IntN(8) == 0 {
+				if intn(8) == 0 {
 					go func() { _, _ = c.v.GetAttr(fh) }() // a look
 				}
 			}
@@ -774,10 +804,11 @@ func TestRandomWritesInsideAFile(t *testing.T) {
 				failNext.Store(0)
 			} else if hp := a.helper(); hp != nil {
 				hp.onCall.Store(nil)
+				hp.onKept.Store(nil)
 			}
 			// A new length, as a program sets it: when its WRITEs are answered.
-			if rng.IntN(5) == 0 {
-				size := uint64(rng.IntN(260 << 10))
+			if intn(5) == 0 {
+				size := uint64(intn(260 << 10))
 				for tries := 0; !c.cutAt(fh, size); tries++ {
 					if tries == 100 {
 						t.Fatalf("round %d: the new length %d was refused", round, size)
@@ -803,7 +834,11 @@ func TestRandomWritesInsideAFile(t *testing.T) {
 				t.Fatalf("round %d: this Mac shows %d bytes, the truth has %d", round, shown, len(truth))
 			}
 		}
-		t.Logf("RESULT random run | %d rounds | %d failures of the server | %d rounds with WRITEs that waited together | not one difference", rounds, failures.Load(), together.Load())
+		t.Logf("RESULT random run | %d rounds | %d failures of the server | %d rounds with WRITEs that waited together | %d flushes of what was written so far | not one difference",
+			rounds, failures.Load(), together.Load(), folderMarks.Load()-marks)
+		if direct && folderMarks.Load()-marks < int64(rounds/10) {
+			t.Errorf("only %d operations had rounds", folderMarks.Load()-marks)
+		}
 		if together.Load() < int32(rounds/4) {
 			t.Errorf("only %d of %d rounds had WRITEs that waited together", together.Load(), rounds)
 		}

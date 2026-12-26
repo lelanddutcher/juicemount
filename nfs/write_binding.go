@@ -11,7 +11,6 @@ import (
 
 	"github.com/lelanddutcher/juicemount/internal/cache/pin"
 	"github.com/lelanddutcher/juicemount/internal/jmlog"
-	"github.com/lelanddutcher/juicemount/internal/metrics"
 	"github.com/lelanddutcher/juicemount/metadata"
 )
 
@@ -643,17 +642,30 @@ func (f *writeFile) writeBound(p []byte, off int64, positioned bool) (n int, err
 	// From here on they are one operation; with nobody else it is what it was.
 	own := &gatherPart{file: f.file, off: off, data: p}
 	parts, first, end, bytes, full := []*gatherPart{own}, off, own.end(), int64(len(p)), false
-	if lead := f.lead; lead != nil && positioned && !lead.alone && f.file != 0 {
-		var with []*continuationWaiter
-		with, full = f.handler.writeTurns.claim(lead.name, func(other *gatherPart) bool { return other.file == f.file },
-			f.handler.gatherPace.most()-bytes, gatherMostParts-1)
+	var with []*continuationWaiter
+	lead, alone := f.lead, false
+	if lead != nil && positioned && !lead.alone && f.file != 0 {
+		with, full, alone = f.handler.writeTurns.claim(lead.name, func(other *gatherPart) bool { return other.file == f.file },
+			f.handler.gatherPace.most()-bytes, gatherMostParts-1, false)
 		for _, w := range with {
 			parts = append(parts, w.part)
 			first, end, bytes = min(first, w.part.off), max(end, w.part.end()), bytes+int64(len(w.part.data))
 		}
-		defer func() { lead.took(with, err == nil, !errors.Is(err, errFUSETimeout)) }()
 	}
+	// settled: the claim of with has its end (lead.took, or the rounds).
+	settled := false
+	defer func() {
+		if !settled && lead != nil {
+			lead.took(with, err == nil, refusal(err))
+		}
+	}()
 	op.checkpoint("write", f.name)
+	// An operation of several rounds (write_rounds.go) takes more WRITEs along
+	// later, anywhere inside the file: the row names all of it.
+	rounds := !alone && f.goesInRounds(lead, positioned, end > oldEOF, full)
+	if rounds {
+		first, end = 0, oldEOF
+	}
 	m, err := f.beginMutation(expected, metadata.OnlineMutation{
 		Kind: "write", Path: f.name, BackingIdentity: backing, MountGeneration: mount,
 		OldEOF: oldEOF, TargetEOF: max(oldEOF, end),
@@ -672,46 +684,17 @@ func (f *writeFile) writeBound(p []byte, off int64, positioned bool) (n int, err
 	}
 	from := time.Now()
 	parts = inOrder(parts)
+	if rounds {
+		settled = true
+		return f.writeRounds(op, m, lead, own, &writeRound{with: with, parts: parts, bytes: bytes, full: full, since: from}, from)
+	}
 	wrote, err := f.put(parts, !positioned)
-	for i, part := range parts {
-		if wrote[i] == 0 {
-			continue
-		}
-		if !op.mutated {
-			op.mutated = true
-			if hook := f.handler.testAfterInPlaceMutation; hook != nil {
-				hook(f.name, "write")
-			}
-		}
-		f.noteHole(part.off, part.off+int64(wrote[i]))
-		metrics.Default().AddBytesWritten(int64(wrote[i]))
-		if part == own {
-			n = wrote[i]
-		}
-	}
-	for i, part := range parts {
-		if err == nil && wrote[i] != len(part.data) {
-			err = io.ErrShortWrite
-		}
-	}
-	if errors.Is(err, io.ErrShortWrite) {
+	if n, err = f.noted(op, parts, wrote, own, err); err != nil {
 		return n, err
 	}
-	if err != nil {
-		return n, f.handler.classifyBlipError(err)
-	}
-	if err = f.sync(); err != nil { // no stat before it: operationDate
-		return n, f.handler.classifyBlipError(err)
-	}
-	to := time.Now()
-	if err = f.verifyMutation(m); err != nil {
+	if err = f.finish(op, m, from); err != nil {
 		return n, err
 	}
-	if err = f.publishMutation(m, from, to); err != nil {
-		return n, err
-	}
-	f.handler.refusedWrites.worked(f.file)
-	op.poison = false
 	if f.lead != nil {
 		took := time.Since(from)
 		f.handler.gatherPace.note(bytes, took, full)

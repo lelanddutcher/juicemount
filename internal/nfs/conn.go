@@ -643,6 +643,7 @@ type response struct {
 	*conn
 	writer    *bytes.Buffer
 	responded bool
+	sent      bool // answerNow has sent the answer
 	err       error
 	errorFmt  func(error) RPCError
 	req       *request
@@ -778,7 +779,22 @@ func (w *response) drain(ctx context.Context) error {
 	return io.ErrUnexpectedEOF
 }
 
+// answerNow sends the answer that the handler has written, before the handler
+// returns. A WRITE that goes on with the bytes of other WRITEs uses it
+// (nfs/write_rounds.go). What the handler writes after it goes nowhere.
+func (w *response) answerNow(ctx context.Context) error {
+	if w.sent {
+		return nil
+	}
+	err := w.finish(ctx)
+	w.sent, w.writer = true, new(bytes.Buffer)
+	return err
+}
+
 func (w *response) finish(ctx context.Context) error {
+	if w.sent {
+		return nil
+	}
 	// Copy bytes before returning buffer to pool, since the
 	// writeSerializer consumer reads asynchronously.
 	data := make([]byte, w.writer.Len())

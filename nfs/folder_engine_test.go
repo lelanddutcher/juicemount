@@ -38,6 +38,12 @@ type folderHelper struct {
 	onCall atomic.Pointer[func(op string) error] // before each call; its error is the answer
 	// refuse, when set, is asked about the bytes of each write; its error is the answer.
 	refuse atomic.Pointer[func(off uint64, n int) error]
+	// noMarks: a helper without the flush of what is written so far (juicefs patch 0055).
+	noMarks atomic.Bool
+	// onKept, when set, runs before the wait for a mark; its error is the answer.
+	onKept atomic.Pointer[func(mark uint64) error]
+	// onSent, when set, runs in the wait for the upload of a mark: the upload takes that long.
+	onSent atomic.Pointer[func(mark uint64)]
 	calls  sync.Map // op -> *atomic.Int64
 }
 
@@ -46,6 +52,9 @@ type folderHandle struct {
 	f       *os.File
 	write   bool
 	pending []folderPiece
+	wrote   uint64 // pieces that came through the handle, and how many of them are in the file
+	applied uint64
+	fail    error // the first error of the file, which it keeps as JuiceFS does
 }
 
 type folderPiece struct {
@@ -58,6 +67,9 @@ var onFolderHelper atomic.Bool
 
 // folderChanges counts what reached a folderHelper to change a file.
 var folderChanges atomic.Int64
+
+// folderMarks counts the rounds that folderHelpers were asked to flush (MarkSoFar).
+var folderMarks atomic.Int64
 
 // folderEngine is nil when the app runs over the folder as a mount.
 func folderEngine(t *testing.T, root string) Engine {
@@ -99,6 +111,9 @@ func (c *folderHelper) die() (again func()) {
 		n := &folderHelper{t: c.t, root: c.root, src: c.src, paths: map[uint64]string{}, files: map[uint64]*folderHandle{}}
 		n.onCall.Store(c.onCall.Load())
 		n.refuse.Store(c.refuse.Load())
+		n.noMarks.Store(c.noMarks.Load())
+		n.onKept.Store(c.onKept.Load())
+		n.onSent.Store(c.onSent.Load())
 		c.src.mu.Lock()
 		c.src.cl, c.src.status.State = n, enginehost.StateReady
 		var told []func(uint64)
@@ -309,14 +324,82 @@ func (c *folderHelper) flushLocked(ino uint64) error {
 		if h.ino != ino {
 			continue
 		}
-		for _, p := range h.pending {
-			if _, err := h.f.WriteAt(p.body, p.off); err != nil {
-				return bare(err)
-			}
+		if err := h.apply(h.wrote); err != nil {
+			return err
 		}
-		h.pending = nil
 	}
 	return nil
+}
+
+// lose is a refusal of the server: the bytes that wait are gone, and each open file
+// keeps the error.
+func (c *folderHelper) lose(err error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for _, h := range c.files {
+		h.pending, h.applied, h.fail = nil, h.wrote, err
+	}
+}
+
+// apply puts the waiting pieces up to mark in the file, in the order in which they came.
+func (h *folderHandle) apply(mark uint64) error {
+	if h.fail != nil {
+		return h.fail
+	}
+	for h.applied < mark && len(h.pending) > 0 {
+		p := h.pending[0]
+		if _, err := h.f.WriteAt(p.body, p.off); err != nil {
+			return bare(err)
+		}
+		h.pending, h.applied = h.pending[1:], h.applied+1
+	}
+	return nil
+}
+
+func (c *folderHelper) SupportsSyncNow() bool { return !c.noMarks.Load() }
+
+// MarkSoFar and KeptSoFar are the flush of what is written so far. As in JuiceFS the
+// pieces reach the file in the order in which they came, whichever call waits for them.
+func (c *folderHelper) MarkSoFar(ctx context.Context, fh, ino uint64) (uint64, error) {
+	if err := c.begin(ctx, "marksofar"); err != nil {
+		return 0, err
+	}
+	folderMarks.Add(1)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	h, err := c.handle(fh)
+	if err != nil {
+		return 0, err
+	}
+	return h.wrote, nil
+}
+
+func (c *folderHelper) SentSoFar(ctx context.Context, fh, ino, mark uint64) error {
+	if err := c.begin(ctx, "sentsofar"); err != nil {
+		return err
+	}
+	if f := c.onSent.Load(); f != nil {
+		(*f)(mark)
+	}
+	return nil
+}
+
+func (c *folderHelper) KeptSoFar(ctx context.Context, fh, ino, mark uint64) error {
+	if err := c.begin(ctx, "keptsofar"); err != nil {
+		return err
+	}
+	if f := c.onKept.Load(); f != nil {
+		if err := (*f)(mark); err != nil {
+			return err
+		}
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	h, err := c.handle(fh)
+	if err != nil {
+		return err
+	}
+	return h.apply(mark)
 }
 
 func (c *folderHelper) ReadInto(ctx context.Context, ino, fh, off uint64, dst []byte) (int, error) {
@@ -351,10 +434,14 @@ func (c *folderHelper) Write(ctx context.Context, fh, off uint64, data []byte) (
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	h, err := c.handle(fh)
+	if err == nil {
+		err = h.fail
+	}
 	if err != nil {
 		return 0, err
 	}
 	h.pending = append(h.pending, folderPiece{int64(off), slices.Clone(data)})
+	h.wrote++
 	return uint32(len(data)), nil
 }
 

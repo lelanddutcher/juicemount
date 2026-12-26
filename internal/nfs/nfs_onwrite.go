@@ -59,6 +59,12 @@ type WriteGatherer interface {
 	// had others with it. Its error can then be about their bytes, and it is
 	// done once more by itself, with the turn that it still has.
 	WriteAlone() bool
+	// AnswerEarly gives the file system the way to answer the WRITE that has
+	// the turn before its operation ends: when the server has its bytes, and the
+	// operation goes on with the bytes of other WRITEs. answer reports whether
+	// the client has its answer then. Without it the WRITE is answered when the
+	// operation ends.
+	AnswerEarly(answer func() bool)
 }
 
 func onWrite(ctx context.Context, w *response, userHandle Handler) error {
@@ -81,6 +87,9 @@ func onWrite(ctx context.Context, w *response, userHandle Handler) error {
 	stability := unstable
 	done := func() {}
 	defer func() { done() }()
+	// early: the client has its answer, and the handler goes on with the bytes of
+	// other WRITEs.
+	early := false
 	if err := followRename(userHandle, req.Handle, func(at billy.Filesystem, name []string) (err error) {
 		fs, path = at, name
 		if !billy.CapabilityCheck(fs, billy.WriteCapability) {
@@ -109,10 +118,30 @@ func onWrite(ctx context.Context, w *response, userHandle Handler) error {
 			if err := w.slot.comeBack(ctx); err != nil {
 				return &NFSStatusError{NFSStatusJukebox, err}
 			}
+			if gatherer != nil && req.How == uint32(unstable) {
+				gatherer.AnswerEarly(func() bool {
+					if early || writeReply(w, fs, path, len(req.bytes()), unstable) != nil || w.answerNow(ctx) != nil {
+						return early
+					}
+					early = true
+					dataXferCount.Add(1)
+					// It is no request that can hang any more, and it needs no
+					// place among the WRITEs that run: the lanes to the server
+					// bound it (nfs/engine_inplace.go).
+					w.slot.leave()
+					return true
+				})
+			}
 		}
 		writtenCount, stability, err = writeOnce(w, fs, fs.Join(path...), &req)
-		if err != nil && gatherer != nil && gatherer.WriteAlone() && !isTryLater(err) {
+		if err != nil && !early && gatherer != nil && gatherer.WriteAlone() && !tryLater(err) {
 			writtenCount, stability, err = writeOnce(w, fs, fs.Join(path...), &req)
+		}
+		if early {
+			if err != nil {
+				Log.Errorf("write: after its answer, the operation of %s ended with: %v", fullPathOf(fs, path), err)
+			}
+			return nil // the client has "done" for these bytes, and the server has them
 		}
 		if err != nil {
 			done() // not while the reason is looked for
@@ -122,18 +151,23 @@ func onWrite(ctx context.Context, w *response, userHandle Handler) error {
 	}); err != nil {
 		return err
 	}
+	if early {
+		return nil
+	}
 
 	return writeReply(w, fs, path, writtenCount, stability)
+}
+
+func fullPathOf(fs billy.Filesystem, path []string) string {
+	if fs == nil {
+		return ""
+	}
+	return fs.Join(path...)
 }
 
 // bytes is what the request writes.
 func (req *writeArgs) bytes() []byte {
 	return req.Data[:min(int(req.Count), len(req.Data))]
-}
-
-func isTryLater(err error) bool {
-	var status *NFSStatusError
-	return errors.As(err, &status) && status.NFSStatus == NFSStatusJukebox
 }
 
 // writeOnce writes the request's bytes to the file at fullPath, as durable as the
