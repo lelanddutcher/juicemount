@@ -126,6 +126,22 @@ func (c *roomClock) away() (n int64) {
 	return n
 }
 
+// sleeps reports whether a WRITE of the save id was told to come later and did not come yet,
+// also when there is room for it now.
+func (c *roomClock) sleeps(id int64) bool {
+	if c.telln.Load() == 0 {
+		return false
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for call, at := range c.told {
+		if call.id == id && time.Since(at) < refusedWriteGap {
+			return true
+		}
+	}
+	return false
+}
+
 // roomMoves says that an upload brought bytes to the server.
 func (s *SpoolStore) roomMoves() {
 	now := time.Now()

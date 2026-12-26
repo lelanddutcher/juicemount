@@ -41,6 +41,33 @@ func (e *SpoolEntry) ModTime() time.Time {
 	return e.LastWrite()
 }
 
+// stillFor: after this time without a WRITE a large save shows its real date.
+const stillFor = 2 * time.Second
+
+// ShownDate is what a client hears about the date of the save. It is ModTime, but the date
+// of a large one stands still while its WRITEs come, and moves once: at the COMMIT that ends
+// them, or when they pause.
+//
+// macOS takes a date that it did not expect for a change by somebody else: before it
+// answers `ls` it writes out all that it holds of the file. While the WRITEs wait for room
+// that takes as long as the uploads, and each look at the folder waited 10 s. The end of a
+// save must show the real date, because the program remembers it (above).
+func (e *SpoolEntry) ShownDate() time.Time {
+	at := e.still.Load()
+	if at == nil {
+		return e.ModTime()
+	}
+	if e.writing.Load() && (time.Since(e.LastWrite()) < stillFor || time.Since(e.ModTime()).Abs() < stillFor || e.store.clock.sleeps(e.id)) {
+		return *at
+	}
+	e.still.CompareAndSwap(at, nil)
+	return e.ModTime()
+}
+
+// moreWaitsLocked: a WRITE waits for room, or was told to come later. A COMMIT is not the
+// end of the save then. The caller holds e.mu.
+func (e *SpoolEntry) moreWaitsLocked() bool { return e.parked > 0 || e.store.clock.sleeps(e.id) }
+
 // readDateLocked takes the date from the local copy, which was just written or
 // cut. The caller holds e.mu, or e is not published yet.
 func (e *SpoolEntry) readDateLocked() {
@@ -100,6 +127,7 @@ func (e *SpoolEntry) setDate(t time.Time, writingOnly bool) (done bool, err erro
 		// the server's file gets the wanted one at the end (settledDate). A stop
 		// of the app before that loses it.
 		e.wanted.Store(&t)
+		e.still.Store(nil)
 		return true, nil
 	}
 	if e.file != nil {
@@ -110,6 +138,7 @@ func (e *SpoolEntry) setDate(t time.Time, writingOnly bool) (done bool, err erro
 	if err == nil {
 		e.dated = true
 		e.noteDate(t)
+		e.still.Store(nil)
 		e.noteDateLocked(t)
 	}
 	return true, err

@@ -3886,7 +3886,7 @@ func (jfs *juiceFS) readDir(dirname string) ([]os.FileInfo, error) {
 				// it gives.
 				if active, ok := spool.LookupActive(e.Path); ok {
 					saved := *e
-					saved.Size, saved.Mtime = active.WrittenEnd(), active.ModTime()
+					saved.Size, saved.Mtime = active.WrittenEnd(), active.ShownDate()
 					saved.ResetGetAttrCache()
 					if inode := jfs.handler.ownInode(e.Path); inode != 0 {
 						saved.Inode = inode // its handle's, not the replaced file's
