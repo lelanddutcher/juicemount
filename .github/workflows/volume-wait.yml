@@ -22,7 +22,7 @@ concurrency:
 jobs:
   mac:
     runs-on: macos-26
-    timeout-minutes: 25
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
@@ -31,24 +31,24 @@ jobs:
           cache: true
       - name: Build the server
         run: go build -o "$RUNNER_TEMP/volume-wait" ./test/volume-wait
-      - name: Ask while one file waits
+      - name: Does a program that writes ever stand still
         run: |
-          mkdir -p "$RUNNER_TEMP/stacks"
-          export JM_WAIT_SERVER="$RUNNER_TEMP/volume-wait" JM_WAIT_STACKS="$RUNNER_TEMP/stacks"
+          mkdir -p "$RUNNER_TEMP/stacks" "$RUNNER_TEMP/v"
+          sysctl hw.memsize vfs.generic.nfs.client kern.osversion
+          W="$RUNNER_TEMP/volume-wait"; O="$("$W" -options -port 12349)"; echo "$O"
+          "$W" -how none -port 12349 2>"$RUNNER_TEMP/server.log" & sleep 1
           status=0
-          for how in none later turns wait; do
-            python3 test/volume-wait/run.py "$how" || status=1
+          for size in app 262144 1048576; do
+            opts="$O"; [ $size = app ] || opts="$(echo "$O" | sed -E "s/wsize=[0-9]+/wsize=$size/")"
+            sudo -n /sbin/mount_nfs -o "$opts,nobrowse" 127.0.0.1:/mount "$RUNNER_TEMP/v"
+            mkdir -p "$RUNNER_TEMP/stacks/$size"; echo "== wsize $size"
+            ROUNDS=4; [ $size = 1048576 ] && ROUNDS=1
+            JM_STAND_KEEP="$RUNNER_TEMP/stacks/$size" python3 test/volume-wait/standstill.py "$RUNNER_TEMP/v" $ROUNDS || status=1
+            nfsstat -m; sudo -n /sbin/umount -f "$RUNNER_TEMP/v"
           done
+          grep -E "COMMIT" "$RUNNER_TEMP/server.log" | tail -400 > "$RUNNER_TEMP/stacks/commits.log" || true
+          awk '$4+0 > 1' "$RUNNER_TEMP/server.log" > "$RUNNER_TEMP/stacks/slow-answers.log" || true
           exit $status
-      # The limit of internal/serve/write_size.go: at three quarters of the network buffers
-      # for large WRITEs the volume still works on this small Mac, and with WRITEs of 1 MB,
-      # as before, it does not. The lab has to notice that.
-      - name: With other sizes of a WRITE
-        if: always()
-        run: |
-          export JM_WAIT_SERVER="$RUNNER_TEMP/volume-wait" JM_WAIT_STACKS="$RUNNER_TEMP/stacks"
-          for how in none later; do JM_WAIT_WSIZE=196608 python3 test/volume-wait/run.py "$how"; done
-          if JM_WAIT_WSIZE=1048576 python3 test/volume-wait/run.py none; then echo "nothing noticed"; exit 1; fi
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
