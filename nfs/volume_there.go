@@ -119,7 +119,7 @@ func (h *JuiceMountHandler) SavesThatCanBeCut() bool {
 	}
 	for _, e := range s.index.Snapshot() {
 		e.mu.RLock()
-		open := !e.closed && (e.halfDoesHarm() || e.bytesFollow() || e.openAtEject && !e.dated) && !e.programDone
+		open := !e.closed && (e.halfDoesHarm() || e.bytesFollow() || e.maybeOpen()) && !e.programDone
 		e.mu.RUnlock()
 		if open {
 			return true
@@ -146,11 +146,20 @@ func (e *SpoolEntry) bytesFollow() bool {
 	return e.parked > 0 || e.rec.open || len(e.rec.fresh) != 0
 }
 
-// EjectAsked: somebody ejects the volume, and macOS has not begun yet. Before macOS refuses
-// an eject because a file is open, it writes out all that it holds and sends a COMMIT for
-// each file. So for a save that is open now, a COMMIT no longer shows that its program
-// closed the file. The save asks for the volume then, and ends when that stays.
-func (s *SpoolStore) EjectAsked() {
+// EjectAsked: somebody ejects the volume, which takes that long at most. macOS or the app
+// begins after this. Before macOS refuses an unmount because a file is open, it writes out
+// all that it holds and sends a COMMIT for each file. So until the eject is over a COMMIT no
+// longer shows that a program closed its file, neither for a save that is open now nor for
+// one that begins meanwhile (syncAs). Such a save asks for the volume, and ends when that
+// stays.
+func (s *SpoolStore) EjectAsked(takes time.Duration) {
+	until := time.Now().Add(takes)
+	for {
+		was := s.ejectUntil.Load()
+		if was != nil && was.After(until) || s.ejectUntil.CompareAndSwap(was, &until) {
+			break
+		}
+	}
 	for _, e := range s.index.Snapshot() {
 		e.mu.Lock()
 		if !e.closed && !e.programDone && !e.rec.adopt && (!e.committed || e.bytesFollow()) {
@@ -160,10 +169,27 @@ func (s *SpoolStore) EjectAsked() {
 	}
 }
 
-// stillOpen: its program had not closed it, or nobody can say so. A date is what programs
-// set last. A "._" file is whole after each step of the system. The caller holds e.mu.
+// EjectOver: that eject has ended, or somebody took it back, and its last COMMITs come
+// within the time after. The volume is there, or mounted again.
+func (s *SpoolStore) EjectOver(after time.Duration) {
+	until := time.Now().Add(after)
+	s.ejectUntil.Store(&until)
+}
+
+// EjectUnderWay reports whether the volume can go at any moment, although it is there now.
+func (s *SpoolStore) EjectUnderWay() bool {
+	until := s.ejectUntil.Load()
+	return until != nil && time.Now().Before(*until)
+}
+
+// maybeOpen: nobody can say whether its program closed it, because the last COMMIT can be
+// macOS's own (EjectAsked). A date is what programs set last. The caller holds e.mu.
+func (e *SpoolEntry) maybeOpen() bool { return e.openAtEject && !e.dated }
+
+// stillOpen: its program had not closed it, or nobody can say so. A "._" file is whole
+// after each step of the system. The caller holds e.mu.
 func (e *SpoolEntry) stillOpen() bool {
-	return (e.bytesFollow() || e.openAtEject && !e.dated) && !e.rec.adopt && !isAppleDoubleNFSPath(e.nfsPath)
+	return (e.bytesFollow() || e.maybeOpen()) && !e.rec.adopt && !isAppleDoubleNFSPath(e.nfsPath)
 }
 
 // unsureLocked: the save was silent for `quiet`, and it is not known whether the volume

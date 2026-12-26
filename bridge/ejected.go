@@ -135,17 +135,15 @@ func ejectAsked(path string) {
 		return
 	}
 	jmlog.Info("somebody ejects the volume", "mount_point", path)
-	now := time.Now()
-	ejectAskedAt.Store(&now)
 	if mon != nil {
 		mon.NoteNFSEjectAsked()
 	}
 	if spool == nil {
 		return
 	}
-	spool.EjectAsked()
 	held := spool.StallWaiters() > 0
 	spool.EndWaits(jmnfs.WaitsEndedByEject)
+	spool.EjectAsked(ejectTakes)
 	if !held {
 		return
 	}

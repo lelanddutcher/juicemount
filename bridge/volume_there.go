@@ -3,7 +3,6 @@ package main
 import (
 	"context"
 	"strings"
-	"sync/atomic"
 	"time"
 
 	jmnfs "github.com/lelanddutcher/juicemount/nfs"
@@ -61,14 +60,33 @@ func noteNFSGoodbye() {
 // asks each program that wants to know, and gives up after ten seconds on one that is silent.
 // All that time the volume is there. A save that is silent has not ended then: the unmount
 // can go by force, and it first writes out what macOS still holds of an open file.
+//
+// An unmount of our own (Eject and Quit in the menu, Stop) goes through the helper, and
+// macOS announces nothing. It does the same with open files, at each try. So it is announced
+// here, for as long as the helper can go on with it (ejectNowTakes).
 const ejectTakes = 30 * time.Second
 
-// ejectAskedAt is when somebody announced an eject of the volume last.
-var ejectAskedAt atomic.Pointer[time.Time]
+func ejectBegins(takes time.Duration) {
+	if s := savesOnThisMac(); s != nil {
+		s.EjectAsked(takes)
+	}
+}
+
+func ejectEnds(after time.Duration) {
+	if s := savesOnThisMac(); s != nil {
+		s.EjectOver(after)
+	}
+}
 
 func ejectUnderWay() bool {
-	at := ejectAskedAt.Load()
-	return at != nil && time.Since(*at) < ejectTakes
+	s := savesOnThisMac()
+	return s != nil && s.EjectUnderWay()
+}
+
+func savesOnThisMac() *jmnfs.SpoolStore {
+	globalMu.Lock()
+	defer globalMu.Unlock()
+	return globalSpool
 }
 
 // volumeState answers for the mount of this service. It can take some seconds.
@@ -189,7 +207,7 @@ var tellVolumeLeft = func(clean bool) {
 }
 
 func tellVolumeMounted() {
-	ejectAskedAt.Store(nil) // that eject is over
+	ejectEnds(0) // an eject of the mount before
 	if h := fileService(); h != nil {
 		h.VolumeMounted()
 	}

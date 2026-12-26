@@ -334,6 +334,7 @@ func handleEjectNowHTTP(w http.ResponseWriter, r *http.Request) {
 		ordinary = rc.StartRetireWithHelperAt
 	}
 	alive := !saveCanBeCut() || volumeAlive(c) // before the unmount: a dead mount is no clean exit
+	ejectBegins(ejectNowTakes())
 	out, err := ordinary(ctx, gen, client.RetireRequest{Liveness: client.LivenessAlive}, ejectNowOrdinaryWait)
 	if errors.Is(err, nfscustody.ErrHelperRetireWithdrawn) {
 		writeEjectNowWithdrawn(w, op)
@@ -363,6 +364,7 @@ func handleEjectNowHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !errors.Is(err, client.ErrPending) {
+		ejectEnds(ejectTakes)
 		writeEjectNow(w, http.StatusBadGateway, ejectNowReply{Error: err.Error(), State: out.State, OpID: op})
 		return
 	}
@@ -395,6 +397,7 @@ func handleEjectNowHTTP(w http.ResponseWriter, r *http.Request) {
 		if len(out.Descendants) > 0 {
 			msg += fmt.Sprintf(" (%d volume(s) mounted inside; eject them first)", len(out.Descendants))
 		}
+		ejectEnds(ejectTakes)
 		jmlog.Warn("eject-now: helper did not retire the NFS mount", "op", op, "state", out.State, "error", msg)
 		writeEjectNow(w, status, ejectNowReply{Error: msg, State: out.State, OpID: op})
 		return
@@ -407,11 +410,16 @@ func handleEjectNowHTTP(w http.ResponseWriter, r *http.Request) {
 	writeEjectNow(w, http.StatusOK, ejectNowReply{OK: true, State: out.State, OpID: op})
 }
 
+// ejectNowTakes is how long the helper can go on with the ordinary unmount that one request
+// started: the countdown, the next request, and the force that it can ask for.
+func ejectNowTakes() time.Duration { return ejectNowFloor + ejectNowOrdinaryWait + ejectNowWait }
+
 // writeEjectNowWithdrawn answers a POST that the user's DELETE overtook:
 // nothing was forced, and any ordinary job it started was withdrawn again.
 // Only a user withdrawal reaches here (nfscustody.ErrHelperRetireWithdrawn);
 // JuiceMount's own withdrawals never refuse a POST.
 func writeEjectNowWithdrawn(w http.ResponseWriter, op string) {
+	ejectEnds(ejectTakes)
 	jmlog.Info("eject-now: request withdrawn while in flight; nothing forced", "op", op)
 	writeEjectNow(w, http.StatusConflict, ejectNowReply{State: "withdrawn", OpID: op,
 		Error: "the eject was withdrawn (Quit was cancelled) while this request was in flight; nothing was forced"})
@@ -447,6 +455,7 @@ func handleEjectNowWithdraw(w http.ResponseWriter, r *http.Request) {
 		noteVolumeEjected()
 		writeEjectNow(w, http.StatusOK, ejectNowReply{OK: true, State: out.State, OpID: op})
 	default:
+		ejectEnds(ejectTakes)
 		jmlog.Info("eject-now: ordinary helper retirement withdrawn", "op", op, "state", out.State)
 		writeEjectNow(w, http.StatusOK, ejectNowReply{OK: true, State: out.State, OpID: op})
 	}
