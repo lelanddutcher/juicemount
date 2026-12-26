@@ -2427,7 +2427,7 @@ func (s *Store) bulkInsertBatchWithEpoch(batch []*Entry, incremental bool, expec
 					return StoreEpoch{}, err
 				}
 			}
-			if !held && (gone || old.present && e.overtaken(old.version, old.inode, old.span.size)) {
+			if !held && (gone || old.present && (e.overtaken(old.version, old.inode, old.span.size) || s.undoesOwnDate(e, old.version, old.span))) {
 				held, e.span.again = true, true // the caller has the same span
 			}
 			if held {
