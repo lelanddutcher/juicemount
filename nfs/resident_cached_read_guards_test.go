@@ -120,9 +120,7 @@ func TestResidentMissingOrCorruptTailDoesNotClampFallback(t *testing.T) {
 			}
 			// The old mirror says 64 KiB; a declined preparation must leave the
 			// original 64 KiB request intact so authoritative fallback sees growth.
-			if err := os.WriteFile(filepath.Join(x.fuseRoot, "media/clip.mov"), bytes.Repeat([]byte{'F'}, 131072), 0600); err != nil {
-				t.Fatal(err)
-			}
+			x.grows(t, bytes.Repeat([]byte{'F'}, 131072))
 			client := localSidecarLoopback(t, x.jfs.handler)
 			residentWireRead(t, client, x.jfs.handler, 61440, 65536, bytes.Repeat([]byte{'F'}, 65536), 0)
 		})
