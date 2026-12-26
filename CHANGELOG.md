@@ -4,6 +4,16 @@
 
 ### App
 
+- A program that pauses in the middle of a large new file no longer shows teammates
+  half of it. NFS has no "close": a flush and five seconds of silence counted as the
+  end of a save, so the half file got its name on the server, and teammates watched it
+  grow for a minute. Now a file of more than 16 MiB that shows no sign of its end goes
+  up after the same silence as before, but into a hidden file, and gets its name after
+  45 s of silence. A program that goes on in that time loses nothing: only what it
+  changes goes up again. Signs of an end are a date that the program sets, a new name,
+  a last block that is not full, and an ordinary unmount; a file with one of them gets
+  its name as fast as before. The Mac itself shows the file all the time and reads it
+  from its own disk. Smaller files are saved as before.
 - A file that is larger than the free space of the Mac can be saved, exported and
   copied. It ended with "no space left" after hours. Now the first part of a large
   file goes up to the server while the program still writes, into a hidden file, and

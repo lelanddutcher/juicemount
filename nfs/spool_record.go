@@ -128,6 +128,7 @@ type recordState struct {
 	reopened   bool
 	reopenedAt time.Time
 	idleSaid   bool // endIfIdle ran since the last change
+	renamed    bool // the save got another name since its last byte (endSignLocked)
 }
 
 // spoolRecord is the attribute's content.
@@ -373,7 +374,7 @@ func (e *SpoolEntry) noteFreshLocked(off int64, p []byte) {
 // local copy. After an error the copy must not change: its record would be a
 // false proof. The caller holds e.mu.
 func (e *SpoolEntry) beforeChangeLocked() error {
-	e.rec.idleSaid = false
+	e.rec.idleSaid, e.rec.renamed = false, false
 	if e.rec.adopt {
 		// A closed save that is written again. All of it was flushed when it
 		// closed, and its record of that time, if it has one, is still exact.

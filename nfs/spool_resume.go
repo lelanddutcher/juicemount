@@ -82,6 +82,8 @@ func (h *JuiceMountHandler) VolumeLeft(clean bool) {
 	}
 	s.leftCleanly.Store(clean)
 	if clean {
+		now := time.Now()
+		s.fronts.left.Store(&now) // a sign of the end of each save that is open (endSignLocked)
 		return
 	}
 	for _, e := range s.index.Snapshot() {

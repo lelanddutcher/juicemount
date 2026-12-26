@@ -1,0 +1,487 @@
+//go:build linux || darwin
+
+package nfs
+
+import (
+	"bytes"
+	"os"
+	"path/filepath"
+	"slices"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/lelanddutcher/juicemount/internal/cache/pin"
+)
+
+// The tests of front_early.go run the app with the times of the product: a save ends 5 s
+// after a COMMIT, and one that waits for its name after 45 s. They do not wait so long.
+// They move the last WRITE of a save into the past (silentFor).
+
+const (
+	usualIdle = 30 * time.Second
+	early     = 6 * time.Second  // more than the 5 s after a COMMIT
+	notYet    = 44 * time.Second // less than the 45 s
+	nameTime  = 46 * time.Second
+)
+
+func pauseApp(t *testing.T, direct bool) *offlineApp {
+	t.Helper()
+	noFrontSteps(t)
+	a := startStoppableApp(t, direct)
+	a.stop()
+	t.Setenv("JM_SPOOL_SWEEP_IDLE_SEC", "30")
+	a.run()
+	return a
+}
+
+func eachPauseApp(t *testing.T, run func(t *testing.T, a *offlineApp)) {
+	for what, direct := range map[string]bool{"fuse": false, "direct": true} {
+		t.Run(what, func(t *testing.T) { run(t, pauseApp(t, direct)) })
+	}
+}
+
+func (a *offlineApp) save(name string) *SpoolEntry {
+	a.t.Helper()
+	e, ok := a.spool.LookupActive(name)
+	if !ok {
+		a.t.Fatalf("%s does not wait on this Mac; %s", name, a.rows())
+	}
+	return e
+}
+
+// silentFor: the last WRITE of the save came so long ago.
+func silentFor(e *SpoolEntry, d time.Duration) { e.lastWrite.Store(time.Now().Add(-d)) }
+
+// committed writes body at off and sends the COMMIT that a flush of the program brings.
+func (a *offlineApp) committed(fh []byte, off int, body []byte) {
+	a.t.Helper()
+	a.put(fh, off, body)
+	if a.c.commit(fh) != stOK {
+		a.t.Fatal(a.c.log)
+	}
+}
+
+// teammateSees looks at name on the server all the time, as a second Mac does. It fails the
+// test when that Mac sees anything but one of the versions. None: no file. It returns the
+// sizes that were seen.
+func (a *offlineApp) teammateSees(name string, versions ...[]byte) (stop func() []int) {
+	done, end := make(chan struct{}), make(chan struct{})
+	var seen []int
+	go func() {
+		defer close(done)
+		for {
+			if got, there := a.atName(name); there {
+				if !slices.Contains(seen, len(got)) {
+					seen = append(seen, len(got))
+				}
+				if !slices.ContainsFunc(versions, func(v []byte) bool { return bytes.Equal(v, got) }) {
+					if _, there := a.atName(name); there { // else it went between the two looks
+						a.t.Errorf("a teammate sees %d bytes of %s that are no version of it", len(got), name)
+						return
+					}
+				}
+			}
+			select {
+			case <-end:
+				return
+			case <-time.After(20 * time.Millisecond):
+			}
+		}
+	}()
+	over := sync.OnceFunc(func() { close(end); <-done })
+	a.t.Cleanup(over)
+	return func() []int { over(); return seen }
+}
+
+// atName reads the server's file at name. While the link is cut nobody sees it change.
+func (a *offlineApp) atName(name string) (body []byte, there bool) {
+	if a.cl != nil {
+		if !slices.Contains(a.cl.listNames(""), name) {
+			return nil, false
+		}
+		body, _ = a.cl.fileBytes(name)
+		return body, true
+	}
+	if a.cut.Load() {
+		return nil, false
+	}
+	body, err := os.ReadFile(filepath.Join(a.nas, name))
+	return body, err == nil
+}
+
+// sentBytes counts what goes into hidden files.
+func (a *offlineApp) sentBytes() *atomic.Int64 {
+	var n atomic.Int64
+	count := func(step string, e *SpoolEntry) {
+		if step == "sent" { // f.step is held, e.mu is not
+			e.mu.RLock()
+			n.Add(extentBytes(e.front.sending))
+			e.mu.RUnlock()
+		}
+	}
+	testFrontStep.Store(&count)
+	return &n
+}
+
+// allUp waits until all that the save has is in its hidden file.
+func (a *offlineApp) allUp(e *SpoolEntry) {
+	a.t.Helper()
+	untilTrue(a.t, "the bytes of the save go up ahead of its name", func() bool { return e.MovedBytes() == e.WrittenEnd() })
+}
+
+// wholeHere checks that this Mac has every block of the save, so that a read needs no link.
+func (a *offlineApp) wholeHere(e *SpoolEntry) {
+	a.t.Helper()
+	e.mu.RLock()
+	away, freed := extentBytes(e.awayLocked()), extentBytes(e.freed)
+	e.mu.RUnlock()
+	if away != 0 || freed != 0 {
+		a.t.Errorf("%d bytes of the save are only on the server, and %d have no block here, though there is room", away, freed)
+	}
+	f, err := os.Open(e.spoolFile)
+	if err != nil {
+		a.t.Fatal(err)
+	}
+	defer f.Close()
+	if holes := holesOf(f, e.WrittenEnd()); len(holes) != 0 {
+		a.t.Errorf("the local copy has holes: %v", holes)
+	}
+}
+
+// A program writes half of a large new file, flushes it, pauses for 40 s and writes the
+// rest. No teammate sees the half. The bytes go up in the pause, and none goes up twice.
+// This Mac shows the file all the time and reads it from its own disk.
+func TestPauseInALargeSaveShowsNoHalfFile(t *testing.T) {
+	eachPauseApp(t, func(t *testing.T, a *offlineApp) {
+		body := patternedPayload(testLarge, 1)
+		sent := a.sentBytes()
+		stop := a.teammateSees("x.mov", body)
+		fh := a.created("x.mov")
+		a.committed(fh, 0, body[:testHalf])
+		e := a.save("x.mov")
+
+		silentFor(e, 4*time.Second)
+		time.Sleep(3 * frontPoll)
+		if n := e.MovedBytes(); n != 0 || len(a.fronts()) != 0 {
+			t.Errorf("%d bytes went up before the usual silence was over", n)
+		}
+		silentFor(e, early)
+		a.allUp(e)
+		a.wholeHere(e)
+		a.holds(a.c, "in the pause", "/x.mov", body[:testHalf], false)
+		silentFor(e, notYet)
+		a.spool.sweepOnce(usualIdle)
+		if e.IsClosed() {
+			t.Fatal("the save ended after 44 s of silence")
+		}
+
+		a.committed(fh, testHalf, body[testHalf:]) // the program goes on
+		a.holds(a.c, "after the pause", "/x.mov", body, false)
+		silentFor(e, early)
+		a.allUp(e)
+		a.wholeHere(e)
+		if names, _ := a.server(); slices.Contains(names, "x.mov") {
+			t.Error("the file has its name before the 45 s are over")
+		}
+		silentFor(e, nameTime)
+		untilTrue(t, "the save ends after 45 s of silence", func() bool { return e.IsClosed() })
+		a.allSent(map[string][]byte{"x.mov": body})
+		if seen := stop(); !slices.Equal(seen, []int{len(body)}) {
+			t.Errorf("a teammate saw the sizes %v, want only %d", seen, len(body))
+		}
+		if n := sent.Load(); n != int64(len(body)) {
+			t.Errorf("%d bytes went up for a file of %d: some went twice, or not ahead", n, len(body))
+		}
+		a.holds(a.c, "at the end", "/x.mov", body, false)
+	})
+}
+
+// A large save with a sign of its end gets its name after the usual silence, as before:
+// nothing of it goes into a hidden file, and it does not wait 45 s.
+func TestLargeSaveWithASignOfItsEndDoesNotWait(t *testing.T) {
+	body := patternedPayload(testLarge, 1)
+	for sign, save := range map[string]func(a *offlineApp) []byte{
+		"a date": func(a *offlineApp) []byte {
+			fh := a.created("x.mov")
+			a.committed(fh, 0, body)
+			if _, err := a.c.v.SetAttr(fh, dateAttr(1e18+5)); err != nil {
+				a.t.Fatal(err)
+			}
+			return body
+		},
+		"a new name": func(a *offlineApp) []byte {
+			a.committed(a.created("x.mov.tmp"), 0, body)
+			if !a.c.rename("/x.mov.tmp", "/x.mov") {
+				a.t.Fatal(a.c.log)
+			}
+			return body
+		},
+		"a last block that is not full": func(a *offlineApp) []byte {
+			a.committed(a.created("x.mov"), 0, body[:testLarge-100])
+			return body[:testLarge-100]
+		},
+		"an ordinary unmount": func(a *offlineApp) []byte {
+			a.committed(a.created("x.mov"), 0, body)
+			a.srv.Handler().VolumeLeft(true)
+			return body
+		},
+	} {
+		t.Run(sign, func(t *testing.T) {
+			eachPauseApp(t, func(t *testing.T, a *offlineApp) {
+				sent := a.sentBytes()
+				want := save(a)
+				e := a.save("x.mov")
+				silentFor(e, early)
+				untilTrue(t, "the save ends after the usual silence", e.IsClosed)
+				a.allSent(map[string][]byte{"x.mov": want})
+				if n := sent.Load(); n != 0 {
+					t.Errorf("%d bytes went into a hidden file", n)
+				}
+			})
+		})
+	}
+}
+
+// The same when the save has a hidden file from a pause before: the sign ends it after
+// the usual silence, and the hidden file gets the name.
+func TestLargeSaveThatPausedEndsWithASign(t *testing.T) {
+	eachPauseApp(t, func(t *testing.T, a *offlineApp) {
+		body := patternedPayload(testLarge-100, 1)
+		sent := a.sentBytes()
+		stop := a.teammateSees("x.mov", body)
+		fh := a.created("x.mov")
+		a.committed(fh, 0, body[:testHalf])
+		e := a.save("x.mov")
+		silentFor(e, early)
+		a.allUp(e)
+		a.committed(fh, testHalf, body[testHalf:]) // the last block is not full
+		silentFor(e, early)
+		untilTrue(t, "the save ends after the usual silence", e.IsClosed)
+		a.allSent(map[string][]byte{"x.mov": body})
+		stop()
+		if n := sent.Load(); n != int64(len(body)) {
+			t.Errorf("%d bytes went up for a file of %d", n, len(body))
+		}
+	})
+}
+
+// A file of 16 MiB or less ends as before, and never waits for its name.
+func TestSmallSaveDoesNotWaitForItsName(t *testing.T) {
+	eachPauseApp(t, func(t *testing.T, a *offlineApp) {
+		body := patternedPayload(largeSaveBytes, 1)
+		sent := a.sentBytes()
+		a.committed(a.created("x.mov"), 0, body)
+		e := a.save("x.mov")
+		e.mu.RLock()
+		waits := e.waitsForNameLocked()
+		e.mu.RUnlock()
+		if waits {
+			t.Error("a save of 16 MiB waits for its name")
+		}
+		silentFor(e, early)
+		untilTrue(t, "the save ends after the usual silence", e.IsClosed)
+		a.allSent(map[string][]byte{"x.mov": body})
+		if n := sent.Load(); n != 0 {
+			t.Errorf("%d bytes went into a hidden file", n)
+		}
+	})
+}
+
+// The person quits the app while a save waits for its name. Its program had closed the
+// file, or macOS would not have let the volume go. So the name comes at the next start,
+// without the 45 s, and what is on the server already is not sent again.
+func TestQuitEndsASaveThatWaitsForItsName(t *testing.T) {
+	eachPauseApp(t, func(t *testing.T, a *offlineApp) {
+		body := patternedPayload(testLarge, 1)
+		stop := a.teammateSees("x.mov", body)
+		a.committed(a.created("x.mov"), 0, body)
+		e := a.save("x.mov")
+		silentFor(e, early)
+		a.allUp(e)
+		a.restart()
+		sent := a.sentBytes()
+		a.allSent(map[string][]byte{"x.mov": body})
+		stop()
+		if n := sent.Load(); n != 0 {
+			t.Errorf("%d bytes went up again after the start", n)
+		}
+		a.holds(a.c, "after the start", "/x.mov", body, false)
+	})
+}
+
+// The room gets short while a save waits for its name. The blocks that it kept go at once,
+// without a byte sent, and another save goes on. The file is still right on this Mac.
+func TestShortRoomTakesTheKeptBlocks(t *testing.T) {
+	eachPauseApp(t, func(t *testing.T, a *offlineApp) {
+		a.room(64 << 20)
+		body, other := patternedPayload(testLarge, 1), patternedPayload(24<<20, 2)
+		stop := a.teammateSees("x.mov", body)
+		a.committed(a.created("x.mov"), 0, body)
+		e := a.save("x.mov")
+		silentFor(e, early)
+		a.allUp(e)
+		a.wholeHere(e)
+		if used := a.spool.used.Load(); used != testLarge {
+			t.Fatalf("%d bytes of the room are taken, want %d", used, testLarge)
+		}
+		sent := a.sentBytes()
+		a.committed(a.created("y.mov"), 0, other[:len(other)-100]) // less than a quarter of the room is left
+		untilTrue(t, "the kept blocks go", func() bool {
+			e.mu.RLock()
+			defer e.mu.RUnlock()
+			return extentBytes(e.awayLocked()) == testLarge && extentBytes(e.freed) == testLarge
+		})
+		if n := sent.Load(); n != 0 {
+			t.Errorf("%d bytes went up to make room", n)
+		}
+		if used := a.spool.used.Load(); used > int64(len(other)) {
+			t.Errorf("%d bytes of the room are taken, want the %d of the other save", used, len(other))
+		}
+		a.holds(a.c, "from the server", "/x.mov", body, false)
+		silentFor(e, nameTime)
+		untilTrue(t, "the save ends after 45 s of silence", e.IsClosed)
+		a.allSent(map[string][]byte{"x.mov": body, "y.mov": other[:len(other)-100]})
+		stop()
+	})
+}
+
+// A teammate saves a file under the name while the save waits for it. Both stay.
+func TestTeammateTakesTheNameOfASaveThatWaits(t *testing.T) {
+	a := pauseApp(t, false)
+	body, theirs := patternedPayload(testLarge, 1), patternedPayload(4096, 9)
+	a.committed(a.created("x.mov"), 0, body)
+	e := a.save("x.mov")
+	silentFor(e, early)
+	a.allUp(e)
+	a.teammate("x.mov", theirs)
+	silentFor(e, nameTime)
+	untilTrue(t, "the save ends after 45 s of silence", e.IsClosed)
+	a.serverHasBoth("x.mov", theirs, body)
+}
+
+// The date of a save that waits for its name is the one of its last WRITE, to the
+// nanosecond: in the pause, when the hidden file has all of it, and under the name.
+func TestSaveThatWaitsForItsNameKeepsItsDate(t *testing.T) {
+	eachPauseApp(t, func(t *testing.T, a *offlineApp) {
+		body := patternedPayload(testLarge, 1)
+		fh := a.created("x.mov")
+		a.committed(fh, 0, body)
+		date := func(when string) int64 {
+			at, err := a.c.v.GetAttr(fh)
+			if err != nil {
+				t.Fatalf("%s: %v", when, err)
+			}
+			return nfsDate(at.Mtime)
+		}
+		first := date("after the last WRITE")
+		e := a.save("x.mov")
+		silentFor(e, early)
+		a.allUp(e)
+		if at := date("when all of it is up"); at != first {
+			t.Errorf("the date moved by %d ns while the save went up", at-first)
+		}
+		silentFor(e, nameTime)
+		untilTrue(t, "the save ends after 45 s of silence", e.IsClosed)
+		a.allSent(map[string][]byte{"x.mov": body})
+		_, named, err := a.c.v.Lookup("/x.mov")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if at, err := a.c.v.GetAttr(named); err != nil || nfsDate(at.Mtime) != first {
+			t.Errorf("the date under the name differs by %d ns (%v)", nfsDate(at.Mtime)-first, err)
+		}
+		if a.cl == nil {
+			fi, err := os.Stat(filepath.Join(a.nas, "x.mov"))
+			if err != nil || fi.ModTime().UnixNano() != first {
+				t.Errorf("the server's file has another date: %v, %v, want %d", fi.ModTime().UnixNano(), err, first)
+			}
+		}
+	})
+}
+
+// The app stops while a save waits for its name: a kill, a kill with the mount still there,
+// a power cut. No teammate ever sees the half. A program whose mount is still there goes on,
+// and what went up ahead is not sent again. Otherwise the save is in the list with all of it.
+func TestStopWhileASaveWaitsForItsName(t *testing.T) {
+	for what, direct := range map[string]bool{"fuse": false, "direct": true} {
+		for stopName, how := range everyStop {
+			t.Run(what+"/"+stopName, func(t *testing.T) {
+				a := pauseApp(t, direct)
+				body := patternedPayload(testLarge, 1)
+				stop := a.teammateSees("x.mov", body)
+				fh := a.created("x.mov")
+				a.committed(fh, 0, body[:testHalf])
+				e := a.save("x.mov")
+				silentFor(e, early)
+				a.allUp(e)
+				a.stopAndStart(how)
+				if names, _ := a.server(); slices.Contains(names, "x.mov") {
+					t.Fatal("the half file has the name after the start")
+				}
+				if !how.kept {
+					// Its program is gone, and nothing says that the file was whole: in the list,
+					// with what is on the server and what is here.
+					untilTrue(t, "the save is in the list", func() bool { a.send(); return a.waiting() == 0 && a.spool.namesToShow.empty() })
+					saves, err := a.spool.FailedSaves()
+					if err != nil || len(saves) != 1 || saves[0].Path != "x.mov" || saves[0].Size != testHalf || saves[0].LastError != savedHalfUp {
+						t.Fatalf("the list: %+v, %v; %s", saves, err, a.rows())
+					}
+					res, err := a.spool.TakeOutKept(t.TempDir(), "Studio", keptAt)
+					if err != nil || len(res.Saved) != 1 || len(res.Left) != 0 {
+						t.Fatalf("Save to this Mac: %+v, %v", res, err)
+					}
+					if got, err := os.ReadFile(res.Saved[0].File); err != nil || !bytes.Equal(got, body[:testHalf]) {
+						t.Errorf("the file on this Mac has %d bytes, %v", len(got), err)
+					}
+					a.allSent(nil)
+					if seen := stop(); len(seen) != 0 {
+						t.Errorf("a teammate saw a file of %v bytes", seen)
+					}
+					return
+				}
+				sent := a.sentBytes()
+				a.committed(fh, testHalf, body[testHalf:])
+				a.holds(a.c, "after the start", "/x.mov", body, false)
+				a.allSent(map[string][]byte{"x.mov": body})
+				stop()
+				if n := sent.Load(); n != testLarge-testHalf {
+					t.Errorf("%d bytes went up after the start, want only the second part (%d)", n, testLarge-testHalf)
+				}
+			})
+		}
+	}
+}
+
+// The link dies while a save goes up ahead of its name. Nothing gets the name, and with
+// the link back the save goes on and ends.
+func TestLinkDiesWhileASaveGoesUpAhead(t *testing.T) {
+	eachPauseApp(t, func(t *testing.T, a *offlineApp) {
+		body := patternedPayload(testLarge, 1)
+		stop := a.teammateSees("x.mov", body)
+		var once sync.Once
+		cut := func(step string, e *SpoolEntry) {
+			if step == "written" {
+				once.Do(a.offline)
+			}
+		}
+		testFrontStep.Store(&cut)
+		fh := a.created("x.mov")
+		a.committed(fh, 0, body[:testHalf])
+		e := a.save("x.mov")
+		a.spool.fronts.rate.Store(1) // small pieces: the link dies after the first
+		silentFor(e, early)
+		untilTrue(t, "the link dies in the upload", pin.IsOffline)
+		a.committed(fh, testHalf, body[testHalf:]) // offline, the program goes on
+		a.holds(a.c, "offline", "/x.mov", body, false)
+		testFrontStep.Store(nil)
+		a.online()
+		silentFor(e, early)
+		a.allUp(e)
+		silentFor(e, nameTime)
+		untilTrue(t, "the save ends after 45 s of silence", e.IsClosed)
+		a.allSent(map[string][]byte{"x.mov": body})
+		stop()
+	})
+}
