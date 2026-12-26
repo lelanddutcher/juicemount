@@ -42,6 +42,10 @@
   server for 12 minutes, or for 3 when that part is used up, the program gets "no space
   left", and the app says that the server was the reason, how much of the file is safe
   and what to do. Before, offline copies waited without an end.
+- Without macFUSE, a read over a slow link could end in "input/output error" about a
+  second after it began. The helper process saw the end of the time for the call a
+  moment before the app did, and the app took that for an error of the file. Now the
+  Mac asks again, as after every other answer that comes too late.
 - A program that empties a file and writes it again (`cat > x`, `cp` over a file,
   many editors and exporters) no longer waits for the server. Such a save changed
   the server's file directly: on a slow link it took minutes or failed, and it
