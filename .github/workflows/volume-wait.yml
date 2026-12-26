@@ -22,7 +22,7 @@ concurrency:
 jobs:
   mac:
     runs-on: macos-26
-    timeout-minutes: 25
+    timeout-minutes: 35
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
@@ -40,15 +40,33 @@ jobs:
             python3 test/volume-wait/run.py "$how" || status=1
           done
           exit $status
-      # The limit of internal/serve/write_size.go: at three quarters of the network buffers
-      # for large WRITEs the volume still works on this small Mac, and with WRITEs of 1 MB,
-      # as before, it does not. The lab has to notice that.
+      # A copy of 500 MB with the control still ends at three quarters of the network buffers
+      # for large WRITEs, and with WRITEs of 1 MB, as before, it does not. The lab has to
+      # notice that.
       - name: With other sizes of a WRITE
         if: always()
         run: |
           export JM_WAIT_SERVER="$RUNNER_TEMP/volume-wait" JM_WAIT_STACKS="$RUNNER_TEMP/stacks"
           for how in none later; do JM_WAIT_WSIZE=196608 python3 test/volume-wait/run.py "$how"; done
           if JM_WAIT_WSIZE=1048576 python3 test/volume-wait/run.py none; then echo "nothing noticed"; exit 1; fi
+      # The limit of internal/serve/write_size.go. With WRITEs of 256 KB macOS lets a program
+      # stand still for 20 to 30 s in nearly each file of 700 MB on this Mac: the probe has to
+      # notice that, too.
+      - name: Does a program that writes ever stand still
+        if: always()
+        run: |
+          W="$RUNNER_TEMP/volume-wait"; V="$RUNNER_TEMP/v"; O="$("$W" -options -port 12350)"
+          mkdir -p "$V" "$RUNNER_TEMP/stacks/standstill"
+          "$W" -how none -port 12350 2>/dev/null & sleep 1
+          stand() { # options, rounds, ways
+            sudo -n /sbin/mount_nfs -o "$1,nobrowse" 127.0.0.1:/mount "$V"
+            JM_STAND_LIMIT=10 JM_STAND_WAYS=$3 python3 test/volume-wait/standstill.py "$V" "$2"; local end=$?
+            sudo -n /sbin/umount -f "$V"; return $end
+          }
+          status=0
+          JM_STAND_KEEP="$RUNNER_TEMP/stacks/standstill" stand "$O" 3 plain-700,plain-700-listed,small-writes-300,parts-210,over-200 || status=1
+          if stand "$(echo "$O" | sed -E 's/wsize=[0-9]+/wsize=262144/')" 1 plain-700,plain-700-listed; then echo "nothing noticed"; status=1; fi
+          exit $status
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
