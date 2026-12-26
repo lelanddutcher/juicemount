@@ -11,6 +11,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/juicedata/juicefs/pkg/meta"
+
 	"github.com/lelanddutcher/juicemount/cache"
 	nfslib "github.com/lelanddutcher/juicemount/internal/nfs"
 )
@@ -123,8 +125,20 @@ func TestResidentMissingOrCorruptTailDoesNotClampFallback(t *testing.T) {
 			if err := os.WriteFile(filepath.Join(x.fuseRoot, "media/clip.mov"), bytes.Repeat([]byte{'F'}, 131072), 0600); err != nil {
 				t.Fatal(err)
 			}
+			if name == "unqualified" {
+				x.serverSays(t, 131072) // the first read of a file asks it
+			}
 			client := localSidecarLoopback(t, x.jfs.handler)
 			residentWireRead(t, client, x.jfs.handler, 61440, 65536, bytes.Repeat([]byte{'F'}, 65536), 0)
 		})
+	}
+}
+
+// serverSays changes the server's record of the file as a teammate's write does.
+func (x *boundCacheFixture) serverSays(t *testing.T, size uint64) {
+	t.Helper()
+	attr := meta.Attr{Typ: meta.TypeFile, Parent: 2, Length: size, Mtime: 1700000001}
+	if err := x.rdb.Set(t.Context(), boundInodeKey(), attr.Marshal(), 0).Err(); err != nil {
+		t.Fatal(err)
 	}
 }
