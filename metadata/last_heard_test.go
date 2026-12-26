@@ -1,0 +1,146 @@
+package metadata
+
+import (
+	"path/filepath"
+	"strconv"
+	"testing"
+	"time"
+
+	"github.com/lelanddutcher/juicemount/internal/cache/pin"
+)
+
+// What a run of the app that has heard nothing yet goes by, for a save without a link.
+func TestLastHeardOfTheRunBefore(t *testing.T) {
+	never := time.Unix(0, neverHeard)
+	heard := time.Now().Add(-time.Hour)
+	for name, tc := range map[string]struct {
+		before func(t *testing.T, s *Store)
+		want   time.Time
+	}{
+		"the app stopped":    {func(_ *testing.T, s *Store) { s.NoteHeard(heard.Add(-time.Hour)); s.NoteHeard(heard); s.SaveHeard() }, heard},
+		"the app was killed": {func(_ *testing.T, s *Store) { s.NoteHeard(heard); s.NoteHeard(heard.Add(time.Second)) }, heard},
+		"no run wrote it":    {func(*testing.T, *Store) {}, never},
+		"an older version": {func(t *testing.T, s *Store) {
+			if err := s.SetMeta(metaKeyLastSyncTime, strconv.FormatInt(heard.Unix(), 10)); err != nil {
+				t.Fatal(err)
+			}
+		}, time.Unix(heard.Unix(), 0).Add(-scanLongest)},
+		"the clock was set back": {func(_ *testing.T, s *Store) { s.NoteHeard(time.Now().Add(time.Hour)) }, never},
+		"it is damaged": {func(t *testing.T, s *Store) {
+			if err := s.SetMeta(metaKeyLastHeard, "yesterday"); err != nil {
+				t.Fatal(err)
+			}
+		}, never},
+	} {
+		t.Run(name, func(t *testing.T) {
+			db := filepath.Join(t.TempDir(), "m.db")
+			s, err := Open(db)
+			if err != nil {
+				t.Fatal(err)
+			}
+			tc.before(t, s)
+			if err := s.Close(); err != nil {
+				t.Fatal(err)
+			}
+			if s, err = Open(db); err != nil {
+				t.Fatal(err)
+			}
+			defer s.Close()
+			start := time.Now()
+			rc, err := NewRedisClientDeferred("redis://127.0.0.1:1/1", s)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer rc.Stop()
+			if got := s.HeardUntil(7, start); !got.Equal(tc.want) {
+				t.Errorf("heard until %v, want %v", got, tc.want)
+			}
+			if got := s.HeardUntil(7, tc.want.Add(-1)); !got.Equal(tc.want.Add(-1)) {
+				t.Errorf("the link went before that, and the answer is %v", got)
+			}
+			s.NoteUploaded(7)
+			if got := s.HeardUntil(7, start); !got.Equal(start) {
+				t.Errorf("its own upload: heard until %v, want %v", got, start)
+			}
+			if got := s.HeardUntil(8, start); !got.Equal(tc.want) {
+				t.Errorf("another file than the upload: heard until %v, want %v", got, tc.want)
+			}
+			s.NoteHeard(start.Add(-time.Minute)) // from now on it goes by its own link
+			if got := s.HeardUntil(8, start); !got.Equal(start) {
+				t.Errorf("after the server answered this run: heard until %v, want %v", got, start)
+			}
+		})
+	}
+}
+
+func (l *feedLab) lastHeard() time.Time {
+	l.rc.store.heard.mu.Lock()
+	defer l.rc.store.heard.mu.Unlock()
+	return time.Unix(0, l.rc.store.heard.at)
+}
+
+func (l *feedLab) lastHeardOnDisk() time.Time {
+	l.t.Helper()
+	return time.Unix(0, l.rc.store.heardBefore(time.Now()))
+}
+
+// The time goes on with each answer of a feed that is trusted, also of a busy one. It
+// stops with the answers, at the time of the last question that was answered, and not when
+// the app notices; then it is on the disk. It stands still while the feed is not trusted
+// and in offline mode.
+func TestLastHeardFollowsTheFeed(t *testing.T) {
+	l := newFeedLab(t)
+	l.start()
+	began := time.Now()
+	stop, done := make(chan struct{}), make(chan struct{})
+	go func() { // a teammate is at work all the time
+		defer close(done)
+		for {
+			select {
+			case <-stop:
+				return
+			case <-time.After(5 * time.Millisecond):
+				l.srv.event("i11")
+			}
+		}
+	}()
+	l.wait("a busy feed says up to when it was heard", func() bool { return l.lastHeard().After(began) })
+	close(stop)
+	<-done
+
+	was := pin.IsUserOffline()
+	defer pin.SetOffline(was)
+	pin.SetOffline(true)
+	at := time.Now()
+	l.wait("offline mode writes it down", func() bool { h := l.lastHeard(); return h.Equal(l.lastHeardOnDisk()) })
+	time.Sleep(5 * testFeedPing)
+	if h := l.lastHeard(); h.After(at) {
+		t.Errorf("it went on in offline mode: %v after its beginning", h.Sub(at))
+	}
+	pin.SetOffline(false)
+	l.wait("it goes on after offline mode", func() bool { return l.lastHeard().After(at) })
+
+	hold := make(chan struct{})
+	l.onScan(func(int32) { <-hold }) // the next session is not trusted until then
+	l.srv.set(func(s *feedServer) { s.mute = true })
+	mute := time.Now()
+	l.wait("the app notices", func() bool { return l.state() == keyspaceDegraded })
+	l.wait("the time is on the disk", func() bool { return l.lastHeardOnDisk().Equal(l.lastHeard()) })
+	if h := l.lastHeard(); h.After(mute) {
+		t.Errorf("heard %v after the server's last answer", h.Sub(mute))
+	}
+	sessions := l.srv.sessions()
+	l.srv.set(func(s *feedServer) { s.mute = false })
+	l.wait("a new session", func() bool { return l.srv.sessions() > sessions })
+	time.Sleep(5 * testFeedPing)
+	if h := l.lastHeard(); h.After(mute) {
+		t.Errorf("a feed that is not trusted yet moved it by %v", h.Sub(mute))
+	}
+	close(hold)
+	l.onScan(nil)
+	l.wait("it goes on when the list is whole", func() bool { return l.lastHeard().After(mute) })
+	l.rc.Stop()
+	if disk, h := l.lastHeardOnDisk(), l.lastHeard(); !disk.Equal(h) {
+		t.Errorf("the app stopped, and the disk has %v instead of %v", disk, h)
+	}
+}

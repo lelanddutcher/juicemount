@@ -50,6 +50,10 @@ This Mac reads some files and loses its link. A program saves over them by renam
 link comes back. Every save must be on the server within `FL_WAIT` (15 s): at its name, or in a conflict copy when a teammate
 changed the file. The next save over the same file must work. The lab fails when one row fails.
 
+With `FL_RESTART` there are more rows: the first save, or the second one, comes after the start without a link. The app then
+has to know when the run before it last heard from the server. (The lab's Redis can still be reached at that start. So the app
+compares the lists of blocks that it kept with the server and drops the changed ones, and only the time can tell.)
+
 The app has its own cache reader here, as on a Mac, so it knows the blocks of the files that it read. The other labs start it
 without that reader. They did not see that versions 0.5.0 to 0.5.2 never sent such a save.
 

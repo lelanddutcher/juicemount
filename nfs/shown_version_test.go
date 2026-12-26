@@ -57,6 +57,7 @@ func readThenOffline(t *testing.T, unheard func(x *boundCacheFixture, dest strin
 	}
 	x.jfs.handler.SetSpool(spool, nil) // no upload before the link is back
 	d.ns = x.jfs.handler
+	x.store.NoteHeard(time.Now())
 	if unheard != nil {
 		unheard(x, dest)
 	}
@@ -256,5 +257,60 @@ func TestTeammatesVersionIsReadAgainAfterAStart(t *testing.T) {
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("the mount still has the old bytes")
+	}
+}
+
+// The kernel can describe a file as it was before a teammate's change. Which version it
+// is, is asked for the file that the server has.
+func TestTheServerSaysWhichFileIsCompared(t *testing.T) {
+	const name = "edit.prproj"
+	jfs, spool, d, root, k := startStaleVolume(t)
+	dest := filepath.Join(root, name)
+	putListed(t, jfs, dest, name, patternedPayload(900, 1))
+	changedAt := func() int64 {
+		var st unix.Stat_t
+		if err := unix.Lstat(dest, &st); err != nil {
+			t.Fatal(err)
+		}
+		return st.Ctim.Nano()
+	}
+	known := changedAt()
+	k.change(dest, func(dest string) { overwrite(t, dest, patternedPayload(900, 7), true) })
+	pin.SetOffline(true)
+	t.Cleanup(func() { pin.SetOffline(false) })
+	simulateNFSCreateThenWrite(t, jfs, name+".tmp", patternedPayload(900, 2), 1<<20)
+	if err := jfs.Rename(name+".tmp", name); err != nil {
+		t.Fatal(err)
+	}
+	pin.SetOffline(false)
+	finishSave(t, spool, name)
+	row, err := spool.Meta().LookupByPath(name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	base, _, err := spool.Meta().DrainBase(row.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	noteBlocks(t, jfs.handler.store, row.ID, base, known, make([]byte, 32))
+	if ok, err := spool.Meta().MarkDrainingWithoutProjectLease(row.ID); err != nil || !ok {
+		t.Fatal(ok, err)
+	}
+	_, compared, _, _ := d.openDrainTargetOnce(d.nsRoute(), mustRow(t, spool, row.ID), dest, leaseDecision{held: true}, time.Now(), &ownBytes{}, nil, "")
+	if compared == nil || compared.Ctim.Nano() != changedAt() {
+		t.Fatalf("the file that is compared is %+v, and the server's changed at %d", compared, changedAt())
+	}
+}
+
+// noteBlocks gives the save the lists and the change time that this Mac knew of the file
+// that it replaces (addShownBlocks).
+func noteBlocks(t *testing.T, store *metadata.Store, row int64, base metadata.SpoolBase, ctime int64, digest []byte) {
+	t.Helper()
+	var raw []byte
+	for _, v := range []int64{int64(base.Ino), base.MtimeNs, base.Len, ctime} { //nolint:gosec // read back the same way
+		raw = binary.BigEndian.AppendUint64(raw, uint64(v)) //nolint:gosec // the same
+	}
+	if _, err := store.DB().Exec(`UPDATE spool_entries SET base_blocks=? WHERE id=?`, append(raw, digest...), row); err != nil {
+		t.Fatal(err)
 	}
 }

@@ -59,16 +59,18 @@ func main() {
 }
 
 // feed forwards Redis connections. While it is off, the messages of a
-// connection that subscribed are dropped; its other answers go through.
+// connection that subscribed are dropped; its other answers go through. With mute=1 its
+// answers to "are you there" are dropped too, as on a link that is gone.
 func feed(args []string) error {
 	fs := flag.NewFlagSet("feed", flag.ExitOnError)
 	listen := fs.String("listen", "127.0.0.1:6380", "")
 	to := fs.String("to", "", "")
 	ctl := fs.String("ctl", "127.0.0.1:6381", "")
 	_ = fs.Parse(args)
-	var off atomic.Bool
+	var off, mute atomic.Bool
 	http.HandleFunc("/feed", func(w http.ResponseWriter, r *http.Request) {
 		off.Store(r.URL.Query().Get("on") == "0")
+		mute.Store(r.URL.Query().Get("mute") == "1")
 		fmt.Fprintln(w, !off.Load())
 	})
 	go func() { log.Fatal(http.ListenAndServe(*ctl, nil)) }()
@@ -81,11 +83,11 @@ func feed(args []string) error {
 		if err != nil {
 			return err
 		}
-		go forward(c, *to, &off)
+		go forward(c, *to, &off, &mute)
 	}
 }
 
-func forward(c net.Conn, to string, off *atomic.Bool) {
+func forward(c net.Conn, to string, off, mute *atomic.Bool) {
 	defer c.Close()
 	up, err := net.Dial("tcp", to)
 	if err != nil {
@@ -128,7 +130,7 @@ func forward(c net.Conn, to string, off *atomic.Bool) {
 		if err != nil {
 			return
 		}
-		if off.Load() && (kind == "message" || kind == "pmessage") {
+		if off.Load() && (kind == "message" || kind == "pmessage") || mute.Load() && kind == "pong" {
 			continue
 		}
 		if _, err := c.Write(msg); err != nil {

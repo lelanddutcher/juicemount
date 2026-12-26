@@ -151,7 +151,7 @@ if [ "${FL_RUN:-}" = offline ]; then
   A=""
   part() { # shellcheck disable=SC2046
     client /bin2/fresh-look offline-saves -part "$1" -a-export "$A" -dir "$DIR" -redis "$META" -wait "${FL_WAIT:-15s}" \
-      $([ -z "${FL_NEXT:-}" ] || echo -phases); }
+      $([ -z "${FL_NEXT:-}" ] || echo -phases) $([ -z "${FL_RESTART:-}" ] || echo -restart); }
   part files
   A="$(start a 21049 "$URL_A" JM_LAB_LISTEN=127.0.0.1:21051)"
   log "the saves"
@@ -166,6 +166,7 @@ if [ "${FL_RUN:-}" = offline ]; then
       docker cp -q "$FL_NEXT" "$NAME:/var/jm-next" && client sh -c 'cat /var/jm-next > /var/jm/jm5'
     fi
     A="$(start a 21049 "$URL_A" "JM_LAB_OFFLINE=1 JM_LAB_LISTEN=127.0.0.1:21051")"
+    [ -n "${FL_NEXT:-}" ] || { log "the saves after the start"; part save2; }
   fi
   log "the link is back"
   part online | tee "$OUT/table.md"

@@ -221,11 +221,11 @@ func (k *knownFile) over(now metadata.SpoolBase, epoch uint64) (metadata.SpoolBa
 // mirror has no change time. A teammate's change that keeps the length and the date
 // is found by its change time, which is after this Mac last heard of the file.
 func (h *JuiceMountHandler) knownBase(e *metadata.Entry, save localSave) metadata.SpoolBase {
-	heard := time.Now()
+	heard, ino := time.Now(), h.numberOnServer(e)
 	if since := pin.OfflineSince(); !since.IsZero() {
-		heard = since
+		heard = h.store.HeardUntil(ino, since) // an app that started without a link heard nothing since
 	}
-	fromRow := metadata.SpoolBase{Kind: metadata.SpoolBaseReplace, Ino: h.numberOnServer(e), MtimeNs: rowMtimeNs(e), Len: e.Size, CtimeNs: -heard.UnixNano()}
+	fromRow := metadata.SpoolBase{Kind: metadata.SpoolBaseReplace, Ino: ino, MtimeNs: rowMtimeNs(e), Len: e.Size, CtimeNs: -heard.UnixNano()}
 	if save.waits {
 		switch save.base.Kind {
 		case metadata.SpoolBaseAbsent, metadata.SpoolBasePresent, metadata.SpoolBaseReplace, metadata.SpoolBaseAtomicConflict:

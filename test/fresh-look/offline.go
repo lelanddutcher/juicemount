@@ -31,6 +31,7 @@ import (
 //
 //	offline-saves -part files     the old files, before the app starts
 //	offline-saves -part save      the reads, the lost link, the saves
+//	offline-saves -part save2     the saves after the app started again without a link
 //	offline-saves -part phases    puts the records of an old build into every phase
 //	offline-saves -part online    the link comes back; the table
 
@@ -54,6 +55,24 @@ var offlineCases = []offlineCase{
 	{"unread-team-rename", "the same; the file was not read before", theirs},
 	{"team-samedate", "a teammate writes into it meanwhile, with the old length and date", theirs},
 	{"team-unseen", "the same, just before the link is lost; this Mac did not hear of it", theirs},
+}
+
+// moreCases are for a build that makes the saves itself.
+var moreCases = []offlineCase{
+	{"big", "a file of two chunks with writes over writes, read before", ours},
+	{"big-unseen", "the same; a teammate wrote into the second chunk, old length and date, unheard", theirs},
+	{"unread-team-samedate", "not read before; a teammate writes into it meanwhile, with the old length and date", theirs},
+}
+
+// restartCases need a start of the app without a link. All but the first save come after it.
+var restartCases = []offlineCase{
+	{"twice-restart", "two saves offline, the app starts again between them", ours},
+	{"restart-save", "read; the app starts again; then the first save", ours},
+	{"unread-restart-save", "not read; the app starts again; then the first save", ours},
+	{"restart-save-unseen", "read; an unheard change with the old length and date; the app starts again; then the first save", theirs},
+	{"unread-restart-save-unseen", "the same; the file was not read", theirs},
+	{"restart-save-team-samedate", "read; a teammate writes meanwhile, with the old length and date; the app starts again; then the first save", theirs},
+	{"unread-restart-save-team-samedate", "the same; the file was not read", theirs},
 }
 
 // phaseCases are for a save that an old build made (0.5.0 to 0.5.2).
@@ -94,7 +113,8 @@ func offlineSaves(args []string) error {
 	fs.StringVar(&r.spool, "spool", "http://127.0.0.1:21050/spool", "")
 	fs.StringVar(&r.redis, "redis", "", "")
 	fs.DurationVar(&r.wait, "wait", 15*time.Second, "how long an upload may take")
-	part := fs.String("part", "", "files, save, phases or online")
+	part := fs.String("part", "", "files, save, save2, phases or online")
+	restart := fs.Bool("restart", false, "also the cases of a save after a start without a link")
 	fs.BoolVar(&r.phased, "phases", false, "also the cases of an old record")
 	_ = fs.Parse(args)
 	r.cases = slices.Clone(offlineCases)
@@ -105,8 +125,15 @@ func offlineSaves(args []string) error {
 			}
 		}
 		r.cases = append(r.cases, phaseCases...)
+	} else {
+		r.cases = append(r.cases, moreCases...)
+		if *restart {
+			r.cases = append(r.cases, restartCases...)
+		}
 	}
 	switch *part {
+	case "save2":
+		return r.save2()
 	case "files":
 		return r.files()
 	case "save":
@@ -139,6 +166,12 @@ func (r *offlineRun) at(name string) string { return filepath.Join(r.truth, r.di
 // only while no file is made in its folder.
 func (r *offlineRun) files() error {
 	for _, c := range r.cases {
+		if c.is("big") {
+			if err := r.bigFile(c); err != nil {
+				return err
+			}
+			continue
+		}
 		f, err := os.Create(r.at(c.file()))
 		if err != nil {
 			return err
@@ -180,11 +213,16 @@ func (r *offlineRun) save() error {
 				if err := c.read(f.file()); err != nil {
 					return fmt.Errorf("read %s: %w", f.file(), err)
 				}
+				if f.is("big") {
+					if err := c.readAt(f.file(), chunk+8192); err != nil {
+						return fmt.Errorf("read %s: %w", f.file(), err)
+					}
+				}
 			}
 		}
 		time.Sleep(2 * time.Second)
 	}
-	if _, err := get(r.feed + "?on=0"); err != nil { // the link is gone, and the app does not know it yet
+	if _, err := get(r.feed + "?on=0&mute=1"); err != nil { // the link is gone, and the app does not know it yet
 		return err
 	}
 	if err := r.teammate("unseen"); err != nil {
@@ -193,11 +231,17 @@ func (r *offlineRun) save() error {
 	if _, err := get(r.ctl + "?on=1"); err != nil {
 		return err
 	}
+	if _, err := get(r.feed + "?on=0"); err != nil { // the app knows; its feed need not end for this lab
+		return err
+	}
 	for _, f := range r.cases {
-		if f.name == "twice" {
+		if f.is("twice") {
 			if err := saveOver(c, f.file(), "a first save, longer than the last one, of "+f.file()+"\n"); err != nil {
 				return fmt.Errorf("first save of %s: %w", f.file(), err)
 			}
+		}
+		if f.is("restart") {
+			continue // save2
 		}
 		if err := saveOver(c, f.file(), ourText(f.file())); err != nil && r.phased && f.is("unread") {
 			if err := os.WriteFile(r.refused(f), []byte(err.Error()), 0o644); err != nil { // 0.5.2 takes no such save at all
@@ -208,6 +252,24 @@ func (r *offlineRun) save() error {
 		}
 	}
 	return errors.Join(r.teammate("team"), r.compact())
+}
+
+// save2 is the saves after the app started again without a link.
+func (r *offlineRun) save2() error {
+	c, err := dial(r.addr, r.exp, r.dir)
+	if err != nil {
+		return err
+	}
+	defer c.v.Close()
+	for _, f := range r.cases {
+		if !f.is("restart") {
+			continue
+		}
+		if err := saveOver(c, f.file(), ourText(f.file())); err != nil {
+			return fmt.Errorf("save of %s after the start: %w", f.file(), err)
+		}
+	}
+	return nil
 }
 
 func saveOver(c *client, name, text string) error {
@@ -235,7 +297,11 @@ func (r *offlineRun) teammate(part string) error {
 		} else {
 			var f *os.File
 			if f, err = os.OpenFile(p, os.O_WRONLY, 0); err == nil {
-				_, err = f.WriteString(teamText(c.file()))
+				at := int64(0)
+				if c.is("big") {
+					at = chunk + 1<<20
+				}
+				_, err = f.WriteAt([]byte(teamText(c.file())), at)
 				err = errors.Join(err, f.Close())
 			}
 		}
@@ -401,6 +467,13 @@ type answer struct {
 func (r *offlineRun) look(c offlineCase) (a answer) {
 	a.offlineCase = c
 	b, err := os.ReadFile(r.at(c.file()))
+	if c.is("big") && len(b) == bigLen { // which version it is, in a few words
+		if bytes.Contains(b[chunk:], []byte(teamText(c.file()))) {
+			b = []byte(teamText(c.file()))
+		} else {
+			b = []byte(oldText(c.file()))
+		}
+	}
 	if a.name = strings.TrimSpace(string(b)); err != nil {
 		a.name = err.Error()
 	}
@@ -504,6 +577,7 @@ func (r *offlineRun) here(c *client, now answer) (string, bool) {
 		last = "the same"
 		for _, name := range append([]string{now.file()}, now.copies...) {
 			there, _ := os.ReadFile(r.at(name))
+			there = there[:min(len(there), 64<<10)] // what one READ brings
 			if b, err := c.bytes(name); err != nil {
 				last = fmt.Sprintf("%s: %v", name, err)
 			} else if !bytes.Equal(b, there) {
@@ -545,4 +619,44 @@ func (c *client) bytes(name string) ([]byte, error) {
 		return nil, err
 	}
 	return xdr.ReadOpaque(r)
+}
+
+const (
+	chunk  = 64 << 20
+	bigLen = chunk + 3<<20
+)
+
+// bigFile makes a file of two chunks whose lists have writes over writes.
+func (r *offlineRun) bigFile(c offlineCase) error {
+	f, err := os.Create(r.at(c.file()))
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	if _, err := f.Write(bytes.Repeat([]byte("old "), bigLen/4)); err != nil {
+		return err
+	}
+	for i, off := range []int64{5, 1 << 20, chunk - 7, chunk + 4096, chunk + 4000} { // also over the border of the chunks
+		if err := f.Sync(); err != nil {
+			return err
+		}
+		if _, err := f.WriteAt(bytes.Repeat([]byte{byte('a' + i)}, 9000), off); err != nil {
+			return err
+		}
+	}
+	return f.Sync()
+}
+
+func (c *client) readAt(name string, off uint64) error {
+	fh, err := c.lookup(name)
+	if err != nil {
+		return err
+	}
+	_, err = c.call(&struct {
+		rpc.Header
+		FH     []byte
+		Offset uint64
+		Count  uint32
+	}{header(nfsc.NFSProc3Read), fh, off, 64 << 10})
+	return err
 }

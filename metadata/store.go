@@ -244,6 +244,7 @@ type Store struct {
 	attrObs                     attrObservations
 	waitingAttrs                waitingAttrs // waiting_attrs.go
 	own                         ownMarks     // this process's own changes (own_marks.go)
+	heard                       lastHeard    // last_heard.go
 	evictionMu                  sync.Mutex   // serializes bounded pressure passes; never acquired under mu/publication
 	nextCacheIdentity           uint64       // fresh RAM publication identity, guarded by mu
 	readDirAfterCacheCheckHook  func()       // deterministic completeness-race tests; nil in production

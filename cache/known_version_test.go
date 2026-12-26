@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"testing"
+	"time"
 
 	"github.com/redis/go-redis/v9"
 )
@@ -114,5 +115,27 @@ func TestVersionOnServerWithoutAnAnswer(t *testing.T) {
 	}
 	if _, err := VersionOnServer(t.Context(), nil, 77, 4096); !errors.Is(err, ErrNoBlockList) {
 		t.Fatalf("no server: %v", err)
+	}
+}
+
+// The change time also comes with the answer that renews a list, and goes with the list.
+func TestKnownVersionAfterARenewalAndADrop(t *testing.T) {
+	raw, attr := fileAttr(1700000000, 4096)
+	r, _, server := dueReader(t, 1)
+	server["100_0"] = attrChangedAt(raw, 5)
+	if err := r.RenewMappings(100, 0, 0, time.Second); err != nil {
+		t.Fatal(err)
+	}
+	if _, ctime, ok := r.KnownVersion(100, attr); !ok || ctime != 5e9 {
+		t.Fatalf("after the renewal: %d, %v", ctime, ok)
+	}
+	r.InvalidateSliceCache(100) // the file changed; what comes now is one version again
+	r.noteCtime(100, attrChangedAt(raw, 6))
+	r.testFetchMapping = func(string, uint64) ([]string, ResidentAttr, error) { return []string{listOf(9)}, attr, nil }
+	if _, err := r.getSlices(t.Context(), 100, 0); err != nil {
+		t.Fatal(err)
+	}
+	if _, ctime, ok := r.KnownVersion(100, attr); !ok || ctime != 6e9 {
+		t.Fatalf("after the drop: %d, %v", ctime, ok)
 	}
 }
