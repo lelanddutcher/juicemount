@@ -4,6 +4,7 @@ import (
 	"log"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -36,6 +37,9 @@ type shownNames struct {
 	mu   sync.Mutex
 	rows map[string]int64     // name -> newest row that was set aside
 	from map[string]time.Time // since when the name waits
+	// waiting counts the READs in awaitShown. Each keeps one of the service's places
+	// for READs while it waits (internal/nfs: 128 for the whole volume).
+	waiting atomic.Int32
 }
 
 func (n *shownNames) add(name string, id int64) {
@@ -106,15 +110,31 @@ func (n *shownNames) empty() bool {
 const (
 	shownWait = 2 * time.Second  // how long one call waits for the server's answer
 	shownSoon = 20 * time.Second // how long a program is told to come again
+	// shownWaiters is how many READs wait at once. The next ones are told to come again
+	// at once: with all places taken, a READ of any other file was refused for 2 s.
+	shownWaiters = 16
 )
 
 // awaitShown is for a call that opens name while its reads are blocked. The answer of the
 // server is probably on its way: a read waits for it, and a write, which owns the name
 // that the answer needs, is told to come again. nil: the name is free.
 func (s *SpoolStore) awaitShown(name string, isWrite bool) error {
+	waits := false
+	defer func() {
+		if waits {
+			s.namesToShow.waiting.Add(-1)
+		}
+	}()
 	for end := time.Now().Add(shownWait); !pin.IsOffline() && s.namesToShow.soon(name); time.Sleep(20 * time.Millisecond) {
 		if isWrite {
 			return errFUSETimeout // "try later" for every call that changes something
+		}
+		if !waits {
+			if s.namesToShow.waiting.Add(1) > shownWaiters {
+				s.namesToShow.waiting.Add(-1)
+				return syscall.EAGAIN // the places are for the other files
+			}
+			waits = true
 		}
 		if time.Now().After(end) {
 			return syscall.EAGAIN // the same for a READ
