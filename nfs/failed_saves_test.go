@@ -321,8 +321,8 @@ func TestHalfWrittenServerFileStaysBlocked(t *testing.T) {
 	_ = f.Close()
 }
 
-// While the server does not answer, a name that it may have is an error, not an
-// empty file, and a name that only this Mac made is gone.
+// While the server does not answer, a program that opens a name that it may have is told
+// to come again. It gets no empty file. A name that only this Mac made is gone.
 func TestSetAsideNameWhileTheServerIsAway(t *testing.T) {
 	jfs, spool, d, root := newSpoolWiredHandlerNoDrain(t)
 	simulateNFSCreateThenWrite(t, jfs, "both.prproj", []byte("on the server"), 64<<10)
@@ -345,7 +345,7 @@ func TestSetAsideNameWhileTheServerIsAway(t *testing.T) {
 	if next.handler.store.LookupByPath("new.mov") != nil {
 		t.Fatal("the folder shows a file that is not on the server")
 	}
-	if f, err := next.OpenFile("both.prproj", os.O_RDONLY, 0); !errors.Is(err, syscall.EIO) {
+	if f, err := next.OpenFile("both.prproj", os.O_RDONLY, 0); !errors.Is(err, syscall.EAGAIN) {
 		if err == nil {
 			_ = f.Close()
 		}
@@ -525,7 +525,7 @@ func TestNamesToShowFollowARenamedFolder(t *testing.T) {
 	if err := next.Rename("day", "day 1"); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := readsAs(next, "day 1/reel/a.prproj"); !errors.Is(err, syscall.EIO) {
+	if _, err := readsAs(next, "day 1/reel/a.prproj"); !errors.Is(err, syscall.EAGAIN) {
 		t.Fatalf("before the server was asked: %v", err)
 	}
 	drainPasses(t, d2, 2)

@@ -4734,7 +4734,9 @@ func (jfs *juiceFS) openFileExpected(op *namespaceOperation, filename string, fl
 	isWrite := flag&(os.O_WRONLY|os.O_RDWR|os.O_CREATE|os.O_TRUNC) != 0
 	if spool := jfs.handler.spool.Load(); spool != nil {
 		if spool.ReadFault(filename) {
-			return nil, syscall.EIO // never serve an older backend image
+			if err := spool.awaitShown(filename, isWrite); err != nil {
+				return nil, err
+			}
 		}
 		// O_EXCL is a change of the length (SETATTR): a program that starts the
 		// file again makes it its own.
@@ -5347,7 +5349,9 @@ func (jfs *juiceFS) CreateMode(filename string, how nfslib.CreateHow) (billy.Fil
 func (jfs *juiceFS) create(filename string, how nfslib.CreateHow, op *namespaceOperation) (billy.File, error) {
 	spool := jfs.handler.spool.Load()
 	if spool != nil && spool.ReadFault(filename) {
-		return nil, syscall.EIO
+		if err := spool.awaitShown(filename, true); err != nil {
+			return nil, err
+		}
 	}
 	// GUARDED and EXCLUSIVE refuse an existing name (RFC 1813 section 3.3.8).
 	// The operation owns the name, so the answer holds until it publishes. A
@@ -5612,8 +5616,17 @@ func (jfs *juiceFS) captureRename(oldEntry, destEntry *metadata.Entry, oldpath, 
 
 func (jfs *juiceFS) rename(oldpath, newpath string, op *namespaceOperation) error {
 	op.what = "rename"
-	if spool := jfs.handler.spool.Load(); spool != nil && (spool.ReadFaultUnder(oldpath) || spool.ReadFaultUnder(newpath)) {
-		return syscall.EIO // unresolved saved bytes require explicit recovery
+	if spool := jfs.handler.spool.Load(); spool != nil {
+		for _, name := range []string{oldpath, newpath} {
+			if spool.ReadFault(name) {
+				if err := spool.awaitShown(name, true); err != nil {
+					return err
+				}
+			}
+			if spool.ReadFaultUnder(name) {
+				return syscall.EIO // unresolved saved bytes require explicit recovery
+			}
+		}
 	}
 	save, offline := jfs.handler.localSave(oldpath), pin.IsOffline()
 	destSave := jfs.handler.localSave(newpath) // it ends below
