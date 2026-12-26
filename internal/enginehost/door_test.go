@@ -364,7 +364,8 @@ func TestDoorAbortAndStartFailure(t *testing.T) {
 	if l2.err == nil || d.Ready() {
 		t.Fatalf("failed start: err=%v ready=%v", l2.err, d.Ready())
 	}
-	if fds := openFDs(t); fds != baseFDs {
+	// Fewer is no leak: a door of an earlier test can still close its own.
+	if fds := openFDs(t); fds > baseFDs {
 		t.Fatalf("%d descriptors after (was %d)", fds, baseFDs)
 	}
 }
