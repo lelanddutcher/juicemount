@@ -99,6 +99,9 @@ func (l *storeFileLock) Close() error {
 	}
 	l.once.Do(func() {
 		if l.file != nil {
+			// A process that is just being started has a copy of the file, and with it the
+			// lock, until its program runs. The unlock ends it for all copies.
+			_ = unix.Flock(int(l.file.Fd()), unix.LOCK_UN)
 			l.err = l.file.Close()
 		}
 	})
