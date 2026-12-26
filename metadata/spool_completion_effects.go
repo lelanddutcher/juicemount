@@ -742,7 +742,8 @@ func (s *Store) boundModePreflightLocked(name string) (legacy bool, retErr error
 		return false, err
 	}
 	if pending != 0 {
-		return false, ErrMirrorConflict
+		// The caller can need to know that the last step of an upload is still open.
+		return false, errors.Join(ErrMirrorConflict, rejectCompletionPath(s.db, name, false))
 	}
 	var invalid int
 	if err := s.db.QueryRow(`SELECT count(*) FROM main.bound_completion_effects WHERE nfs_path=?
