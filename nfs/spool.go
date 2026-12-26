@@ -110,6 +110,7 @@ type SpoolStore struct {
 	takeoutMu   sync.Mutex                        // one TakeOutKept at a time
 	endedOver   endedOver                         // saves in place that ended without their bytes (save_in_place.go)
 	volume      volumeWatch                       // is the volume there? (volume_there.go)
+	ejectUntil  atomic.Pointer[time.Time]         // an eject is under way until then (EjectAsked)
 	handler     atomic.Pointer[JuiceMountHandler] // set before NFS serving
 	closed      atomic.Bool
 	// Prepared births retain their reservation even after their FDs close.
@@ -3099,7 +3100,7 @@ type SpoolEntry struct {
 	coverageLost   bool        // legacy finalization once advanced across unwritten gaps
 	over           bool        // it replaces a file of the server (save_in_place.go); never changes
 	programDone    bool        // the volume left, and the save had ended (volume_there.go); a WRITE takes it back
-	openAtEject    bool        // somebody ejected the volume while it was open (EjectAsked)
+	openAtEject    bool        // it was open, or had a COMMIT, while somebody ejected the volume (EjectAsked)
 	cut            bool        // the volume left in its middle: never uploaded (volume_there.go)
 	cutWhy         string      // what the menu's list says then
 	lost           lostWrites  // what found no room (save_in_place.go)
@@ -3249,6 +3250,9 @@ func (e *SpoolEntry) syncAs(byWrite bool) error {
 	}
 	e.noteReopenedBusy()
 	e.endDateLocked()
+	if !byWrite && e.store != nil && e.store.EjectUnderWay() {
+		e.openAtEject = true
+	}
 	return e.commitLocked(false)
 }
 

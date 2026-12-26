@@ -22,6 +22,7 @@ import (
 	"github.com/lelanddutcher/juicemount/health"
 	"github.com/lelanddutcher/juicemount/internal/cache/pin"
 	"github.com/lelanddutcher/juicemount/internal/mounttable"
+	"github.com/lelanddutcher/juicemount/internal/unmountd/client"
 	"github.com/lelanddutcher/juicemount/metadata"
 	jmnfs "github.com/lelanddutcher/juicemount/nfs"
 )
@@ -40,6 +41,7 @@ type saveMac struct {
 	leaving atomic.Bool // the kernel: the unmount runs
 	asked   atomic.Int32
 	gone    []mounttable.MountEntry
+	mounted nfsMountController // the real one, while a test puts another in its place
 	ended   bool
 }
 
@@ -518,7 +520,6 @@ func TestAnAnnouncedEjectDoesNotEndASave(t *testing.T) {
 		m := newSaveMac(t)
 		fh := m.file("new.mov", first, false)
 		ejectAsked(m.cfg.MountPoint)
-		t.Cleanup(func() { ejectAskedAt.Store(nil) })
 		before := m.asked.Load()
 		m.until("it is asked twice", func() bool { return m.asked.Load() >= before+2 || m.open() == 0 })
 		if m.open() != 1 || m.server("new.mov") != nil {
@@ -544,7 +545,6 @@ func TestAnAnnouncedEjectDoesNotEndASave(t *testing.T) {
 		m := newSaveMac(t)
 		fh := m.file("new.mov", first, false)
 		ejectAsked(m.cfg.MountPoint)
-		t.Cleanup(func() { ejectAskedAt.Store(nil) })
 		m.commit(fh) // macOS writes all out before it refuses
 		before := m.asked.Load()
 		m.until("it is asked twice", func() bool { return m.asked.Load() >= before+2 || m.open() == 0 })
@@ -555,14 +555,12 @@ func TestAnAnnouncedEjectDoesNotEndASave(t *testing.T) {
 			t.Fatalf("WRITE: %d", st)
 		}
 		m.commit(fh)
-		long := time.Now().Add(-ejectTakes)
-		ejectAskedAt.Store(&long)
+		m.spool.EjectOver(0)
 		m.until("the whole save is on the server", func() bool { return m.open() == 0 && bytes.Equal(m.server("new.mov"), all) })
 	})
 	t.Run("another program objects", func(t *testing.T) {
 		m, _ := begin(t)
-		long := time.Now().Add(-ejectTakes)
-		ejectAskedAt.Store(&long)
+		m.spool.EjectOver(0)
 		m.until("the save is on the server", func() bool { return m.open() == 0 && bytes.Equal(m.server("new.mov"), first) })
 	})
 	t.Run("the volume was mounted again", func(t *testing.T) {
@@ -644,5 +642,92 @@ func TestOneLookAtTheVolume(t *testing.T) {
 		if flights.busy() {
 			flights.end()
 		}
+	}
+}
+
+func nfsController() nfsMountController {
+	globalMu.Lock()
+	defer globalMu.Unlock()
+	return globalNFSController
+}
+
+// quiet waits three times the silence that ends a save here, and reports what the server has
+// of new.mov then, and how many saves are open.
+func (m *saveMac) quiet() ([]byte, int) {
+	for end := time.Now().Add(3 * time.Second); time.Now().Before(end) && m.open() == 1; {
+		time.Sleep(20 * time.Millisecond)
+	}
+	if m.open() == 0 {
+		time.Sleep(200 * time.Millisecond)
+	}
+	return m.server("new.mov"), m.open()
+}
+
+// Eject and Quit in the app's menu, and Stop, unmount through the helper. macOS announces
+// nothing then, but does the same as for Finder at each try: it writes out each open file and
+// sends its COMMIT before it says that the volume is busy.
+func TestTheAppsOwnEjectOfAnOpenNewFile(t *testing.T) {
+	first := halfNew[:len(halfNew)/2]
+	begin := func(t *testing.T, idle string) (*saveMac, *time.Time) {
+		m := newSaveMacIdle(t, idle)
+		fh := m.file("new.mov", first, false) // its program has it open, and pauses
+		m.mounted = nfsController()
+		useFakeServiceHelper(t, &fakeServiceHelper{})
+		now := fakeEjectClock(t)
+		ctl := &helperNFSCustody{fakeNFSCustody: fakeNFSCustody{path: m.cfg.MountPoint}, ordinaryErr: client.ErrPending, out: client.Outcome{State: "BACKOFF"}}
+		ctl.onOrdinary = func() { m.commit(fh) } // the kernel, inside each ordinary unmount that it refuses
+		publishNFSController(t, ctl)
+		if code, body := doEjectNowPhase(t, "start"); code != http.StatusAccepted {
+			t.Fatalf("start: %d %v", code, body)
+		}
+		return m, now
+	}
+	t.Run("while the panel counts its 30 s", func(t *testing.T) {
+		m, _ := begin(t, "1")
+		if got, open := m.quiet(); open != 1 || got != nil {
+			t.Fatalf("the volume is still there, the program has the file open, and the server has %d of %d bytes as a finished file; %d saves are open", len(got), len(halfNew), open)
+		}
+	})
+	t.Run("the user takes it back", func(t *testing.T) {
+		m, _ := begin(t, "1")
+		if code, body := doEjectNow(t, http.MethodDelete, true); code != http.StatusOK {
+			t.Fatalf("withdraw: %d %v", code, body)
+		}
+		publishNFSController(t, m.mounted) // the volume is there
+		if got, open := m.quiet(); open != 1 || got != nil {
+			t.Fatalf("the last try was a moment ago, and the server has %d of %d bytes; %d saves are open", len(got), len(halfNew), open)
+		}
+		m.spool.EjectOver(0)
+		m.until("the save is on the server", func() bool { return m.open() == 0 && bytes.Equal(m.server("new.mov"), first) })
+	})
+	t.Run("then by force", func(t *testing.T) {
+		m, now := begin(t, "30")
+		*now = now.Add(31 * time.Second)
+		if code, body := doEjectNowPhase(t, "escalate"); code != http.StatusOK {
+			t.Fatalf("escalate: %d %v", code, body)
+		}
+		m.until("the save is over", func() bool { return m.open() == 0 })
+		saves, err := m.spool.FailedSaves()
+		if got := m.server("new.mov"); got != nil || err != nil || len(saves) != 1 {
+			t.Fatalf("after the forced eject the server has %d of %d bytes as a finished file, and the list has %d saves (%v)", len(got), len(halfNew), len(saves), err)
+		}
+	})
+}
+
+// A Stop that the volume refuses.
+func TestARefusedStopLeavesNoHalfFile(t *testing.T) {
+	m := newSaveMac(t)
+	fh := m.file("new.mov", halfNew[:len(halfNew)/2], false)
+	m.mounted = nfsController()
+	publishNFSController(t, &fakeNFSCustody{path: m.cfg.MountPoint, stop: func() error {
+		m.commit(fh) // the kernel, before it refuses
+		return errors.New("the volume is busy")
+	}})
+	if stopOwnedNFSMount(m.cfg.MountPoint) {
+		t.Fatal("stopped")
+	}
+	publishNFSController(t, m.mounted) // the volume is there
+	if got, open := m.quiet(); open != 1 || got != nil {
+		t.Fatalf("the server has %d of %d bytes as a finished file; %d saves are open", len(got), len(halfNew), open)
 	}
 }

@@ -532,13 +532,16 @@ func crcOfRange(f io.ReaderAt, start, end int64) (uint32, error) {
 // last block that is half full says something then. And while a WRITE of the save
 // was told to come later, a client can ask for a COMMIT of the ones before it.
 //
+// Nor does a COMMIT that comes while somebody ejects the volume say anything: macOS
+// sends one for each open file before it refuses (EjectAsked).
+//
 // A "._" file is the exception. The system writes the tags of a file into it one
 // after the other, each with its own COMMIT, and it is whole after each.
 func (e *SpoolEntry) askedLocked(r *spoolRecord) bool {
 	if isAppleDoubleNFSPath(e.nfsPath) {
 		return r.Size > 0 && r.whole()
 	}
-	return !e.rec.goesOn && !e.rec.grown && r.Size > 0 && r.whole() && !e.awaitsWrite() &&
+	return !e.rec.goesOn && !e.rec.grown && !e.maybeOpen() && r.Size > 0 && r.whole() && !e.awaitsWrite() &&
 		(r.Size < unaskedCommitMin && !e.rec.byWrite || r.Size%unaskedCommitBlock != 0)
 }
 

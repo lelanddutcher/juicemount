@@ -58,13 +58,13 @@ func TestHalfOfALargeNewFileNeedsASignOfItsEnd(t *testing.T) {
 				a.write(fh, off, body[off:min(off+block, len(body))], stOK)
 			}
 			if tc.eject == "open" {
-				a.spool.EjectAsked()
+				a.spool.EjectAsked(time.Minute)
 			}
 			if tc.commit && a.c.commit(fh) != stOK {
 				t.Fatal(a.c.log)
 			}
 			if tc.eject == "closed" {
-				a.spool.EjectAsked()
+				a.spool.EjectAsked(time.Minute)
 			}
 			name := "x"
 			if tc.then != nil {
