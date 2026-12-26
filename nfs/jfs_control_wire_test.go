@@ -581,7 +581,7 @@ func TestDrainDirectMeetsItsOwnFirstSend(t *testing.T) {
 			drainOnce(t, d)
 			row := mustRow(t, spool, e.ID())
 			entries, _ := os.ReadDir(filepath.Dir(dest))
-			if len(entries) != 1+tc.copies || (row.DrainState == metadata.DrainDone) != (tc.copies == 0) {
+			if len(entries) != 1+tc.copies || row.DrainState != metadata.DrainDone {
 				t.Errorf("row %s (%s), %d names in the folder, want %d", row.DrainState, row.LastError, len(entries), 1+tc.copies)
 			}
 			if got, _ := os.ReadFile(dest); !bytes.Equal(got, tc.there) {
@@ -649,8 +649,8 @@ func TestDrainDirectConflictCopyWithAnUnknownAnswer(t *testing.T) {
 	drainOnce(t, d)
 	row := mustRow(t, spool, e.ID())
 	entries, _ := os.ReadDir(filepath.Dir(dest))
-	if len(entries) != 2 || row.DrainState != metadata.DrainFailed {
-		t.Fatalf("row %s (%s), %d names, want failed with the file and one copy", row.DrainState, row.LastError, len(entries))
+	if len(entries) != 2 || row.DrainState != metadata.DrainDone {
+		t.Fatalf("row %s (%s), %d names, want the file and one copy", row.DrainState, row.LastError, len(entries))
 	}
 }
 
@@ -1008,38 +1008,17 @@ func TestDrainDirectSameBytesAfterAnotherMac(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if !d.drainDirect(d.nsRoute(), mustRow(t, spool, e.ID()), src, dest, time.Time{}, tainted, &drainPhases{}) {
+		row := mustRow(t, spool, e.ID())
+		if !d.drainDirect(d.nsRoute(), row, src, dest, time.Time{}, tainted, &drainPhases{}) {
 			t.Error("sent on to the stage path")
 		}
 		_ = src.Close()
+		if next, ok := d.besideNext.LoadAndDelete(row.ID); ok { // what drainOneRoute does after it
+			d.drainOne(next.(*metadata.SpoolRow))
+		}
 		if entries, _ := os.ReadDir(filepath.Dir(dest)); (len(entries) == 2) != tainted {
 			t.Errorf("tainted=%v: %d names", tainted, len(entries))
 		}
-	}
-}
-
-// The conflict name is taken by the copy of an earlier try, whose answer was
-// lost. It is not made twice.
-func TestDrainDirectConflictCopyThatIsThere(t *testing.T) {
-	fixConflictClock(t)
-	spool, d := newTestDrainer(t, DrainerConfig{})
-	fake := withFakeCreateFiles(t, d)
-	d.dirInodes = nil
-	const name = "/proj/both.xmp"
-	dest := filepath.Join(d.fuseRoot, name)
-	payload := patternedPayload(5000, 17)
-	e := writeSpoolEntry(t, spool, name, payload)
-	fake.before = func([]jfsNewFile) error {
-		fake.before = nil
-		if err := os.WriteFile(conflictCopyPath(dest, drainConflictHost(), drainConflictNow(), 1), payload, 0o644); err != nil {
-			return err
-		}
-		return os.WriteFile(dest, []byte("theirs"), 0o644)
-	}
-	drainOnce(t, d)
-	row := mustRow(t, spool, e.ID())
-	if entries, _ := os.ReadDir(filepath.Dir(dest)); len(entries) != 2 || row.DrainState != metadata.DrainFailed {
-		t.Fatalf("row %s (%s), %d names, want the file and one copy", row.DrainState, row.LastError, len(entries))
 	}
 }
 

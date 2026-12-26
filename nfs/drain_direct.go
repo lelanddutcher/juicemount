@@ -20,7 +20,7 @@ package nfs
 // claim recheck, the base decision (only an absent name takes this path), the
 // spool SHA check, a no-replace publish (EEXIST: retry in place for our own
 // older row, otherwise a conflict copy beside it), the installed-identity
-// record and ClaimDrainBase, the FUSE identity of the published file, the
+// record and ClaimDrainBaseNew, the FUSE identity of the published file, the
 // optional at-rest re-read, the mount-device check, and the same completion.
 //
 // JM_DRAIN_DIRECT_CREATE=0 turns it off (the stage path for every file). When
@@ -239,7 +239,7 @@ func (d *Drainer) directMode(row *metadata.SpoolRow) os.FileMode {
 }
 
 // directInode returns the inode number the file is sent with, recorded as
-// the row's claimed base before the message leaves (ClaimDrainBase), so every
+// the row's claimed base before the message leaves (ClaimDrainBaseNew), so every
 // retry and every restart recognises the file as its own whatever happened to
 // the reply. A row that already claimed a number keeps it: an earlier send may
 // have committed, or may still be running in juicefs. 0: no number (no
@@ -258,7 +258,7 @@ func (d *Drainer) directInode(row *metadata.SpoolRow, fresh bool) (ino uint64, c
 	if !ok {
 		return 0, false
 	}
-	if err := d.spool.Meta().ClaimDrainBase(row.ID, ino); err != nil {
+	if err := d.spool.Meta().ClaimDrainBaseNew(row.ID, ino); err != nil {
 		log.Printf("drainer: row %d record reserved inode: %v", row.ID, err)
 		return 0, false
 	}
@@ -431,18 +431,8 @@ func (d *Drainer) drainDirect(rt drainRoute, row *metadata.SpoolRow, src *os.Fil
 				break
 			}
 		}
-		cfile := file
-		cfile.preIno = 0
-		published, cerr := d.directConflictCopy(rt, cfile, dest, sum[:])
-		if cerr == nil && op != nil {
-			op.mutated = true
-		}
 		finish()
-		if cerr != nil {
-			d.failTransient(row, fmt.Errorf("install conflict copy: %w", cerr))
-			return true
-		}
-		d.failPermanent(row, fmt.Sprintf("name created elsewhere while this new file drained; %s %q", conflictCopyMarker, filepath.Base(published)))
+		d.saveBeside(rt, row, nil, dest, "the name was created elsewhere while this new file drained")
 		return true
 	case !res.refused:
 		// The transaction may have committed, or may still. With a recorded
@@ -481,11 +471,12 @@ func (d *Drainer) drainDirect(rt drainRoute, row *metadata.SpoolRow, src *os.Fil
 	d.recordPlacedIdentity(row.ID, dev, res.ino, 0)
 	// H-8B: the name now holds THIS row's inode; a retry recognises it.
 	if res.ino != file.preIno {
-		if cerr := d.spool.Meta().ClaimDrainBase(row.ID, res.ino); cerr != nil {
+		if cerr := d.spool.Meta().ClaimDrainBaseNew(row.ID, res.ino); cerr != nil {
 			log.Printf("drainer: row %d claim installed inode: %v", row.ID, cerr)
 		}
 	}
 	finish()
+	uploadStep("named", row)
 	d.finishPublished(rt, row, dest, res.ino, dev, mtime, data, ph)
 	return true
 }
@@ -760,33 +751,6 @@ func (d *Drainer) directAdoptTarget(rt drainRoute, row *metadata.SpoolRow, dest 
 	}
 	ino, same := d.directAdoptIdenticalRoute(rt, dest, row.Size, row.SHA256)
 	return same && ino == uint64(st.Ino)
-}
-
-// directConflictCopy publishes the bytes beside dest under a conflict name.
-// Only this Mac uses that name, so a file there with exactly these bytes is
-// the copy, whatever became of the answer.
-func (d *Drainer) directConflictCopy(rt drainRoute, file jfsNewFile, dest string, sum []byte) (string, error) {
-	host, now := drainConflictHost(), drainConflictNow()
-	var last error
-	for n := 1; n <= 9; n++ {
-		target := conflictCopyPath(dest, host, now, n)
-		file.name = filepath.Base(target)
-		res := d.direct.publish(file)
-		if res.err == nil {
-			return target, nil
-		}
-		exists := res.refused && errors.Is(res.err, syscall.EEXIST)
-		if (exists || !res.refused) && len(file.data) > 0 {
-			if _, same := d.directAdoptIdenticalRoute(rt, target, int64(len(file.data)), sum); same {
-				return target, nil
-			}
-		}
-		if !exists {
-			return "", res.err
-		}
-		last = res.err
-	}
-	return "", fmt.Errorf("drain install: no free conflict name for %q: %w", dest, last)
 }
 
 // directAdoptIdentical reports whether dest is a regular file holding exactly

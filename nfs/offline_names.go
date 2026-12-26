@@ -26,7 +26,9 @@ import (
 //	                                 whole delete or rename, with or without a link
 //	it takes the name of a file      the upload replaces the file, if it is still
 //	  on the volume                  the one that this Mac shows (knownBase)
-//	a file on the volume, offline    refused at once, before anything changes
+//	a file on the volume, offline    a new name: the volume follows later
+//	                                 (waiting_moves.go). A delete, and a folder:
+//	                                 refused at once, before anything changes
 //	the same, to a ".nfs." name      "no such file" (see hiddenName)
 //
 // A READ follows the same rule (openFileExpected): from this Mac, or refused.
@@ -71,16 +73,17 @@ func (s localSave) onlyHere(offline bool) bool {
 
 // doneAlone reports that a change of the volume failed because the link went away,
 // and that the volume has no part in it: the save is on this Mac only.
-func (s localSave) doneAlone(err error) bool {
-	return s.onlyHere(true) && !os.IsNotExist(err) && endedOffline(err)
+func (s localSave) doneAlone(gone bool, err error) bool {
+	return s.onlyHere(true) && !os.IsNotExist(err) && endedOffline(gone, err)
 }
 
-// endedOffline reports that a call to the volume failed and the link is gone. A call
+// endedOffline reports that a call to the volume failed and the link is gone
+// (askAgain). A call
 // that only ran out of time does not count: it can still take effect later, on
 // whatever has the name then. Its names stay held.
-func endedOffline(err error) bool {
+func endedOffline(gone bool, err error) bool {
 	ended := !errors.Is(err, errFUSETimeout) || errors.Is(err, errCallEnded)
-	return err != nil && ended && pin.IsOffline()
+	return err != nil && ended && gone
 }
 
 // canMoveOffline reports whether the save can take a new name without the volume.
@@ -123,41 +126,50 @@ func (h *JuiceMountHandler) refuseOffline(what, name string) error {
 }
 
 // removeOffline decides about a REMOVE or RMDIR without a link: local when this
-// Mac can do it alone, or the refusal.
-func (h *JuiceMountHandler) removeOffline(name string, save localSave) (local bool, err error) {
+// Mac can do it alone, or the refusal. undo: see putMovesFor.
+func (h *JuiceMountHandler) removeOffline(name string, save localSave) (local bool, undo func() error, err error) {
+	undo = func() error { return nil }
 	if save.onlyHere(true) {
-		return true, nil
+		return true, undo, nil
 	}
 	spool := h.spool.Load()
 	if spool == nil {
-		return false, h.refuseOffline("remove", name)
+		return false, undo, h.refuseOffline("remove", name)
 	}
 	if _, ok := spool.pendingDir(name); ok {
-		return false, nil // remove has the rule for it
+		return false, undo, nil // remove has the rule for it
 	}
 	if err := spool.meta.CheckReplacementUnder(name); err != nil {
-		return false, err
+		return false, undo, err
+	}
+	if alone, back, err := h.deleteAlone(name, h.store.LookupByPath(name), save, false); alone || err != nil {
+		return alone, back, err
 	}
 	if target, err := spool.Meta().GetPendingSymlink(name); err == nil && target != "" {
-		return true, spool.Meta().DeletePendingSymlink(name) // a link that was made offline
+		return true, undo, spool.Meta().DeletePendingSymlink(name) // a link that was made offline
 	}
-	return false, h.refuseOffline("remove", name)
+	return false, undo, h.refuseOffline("remove", name)
 }
 
-// renameOffline refuses a RENAME without a link that needs the volume.
-func (h *JuiceMountHandler) renameOffline(oldpath, newpath string, save localSave) error {
-	if save.canMoveOffline() {
-		return nil
-	}
-	if spool := h.spool.Load(); spool != nil {
+// renameOffline decides about a RENAME without a link: nil when the volume has no part
+// in it, what the volume has to do later (waiting_moves.go), or the refusal.
+func (h *JuiceMountHandler) renameOffline(oldpath, newpath string, save localSave) (*serverChange, error) {
+	source := h.store.LookupByPath(oldpath)
+	spool := h.spool.Load()
+	if spool != nil && !save.waits {
 		if _, ok := spool.pendingDir(oldpath); ok {
-			return nil
+			return nil, nil
+		}
+		if source == nil || source.IsDir {
+			return nil, h.refuseOffline("rename", oldpath)
 		}
 	}
-	if hiddenName(newpath) {
-		return h.keepOpenFile(oldpath, newpath)
+	if hiddenName(newpath) && !save.canMoveOffline() {
+		if _, moved := spool.movedTo(oldpath); !moved && !h.movedForSave(oldpath) {
+			return nil, h.keepOpenFile(oldpath, newpath)
+		}
 	}
-	return h.refuseOffline("rename", oldpath)
+	return h.moveAlone(oldpath, newpath, source, h.store.LookupByPath(newpath), save)
 }
 
 func (h *JuiceMountHandler) keepOpenFile(name, hidden string) error {
@@ -170,8 +182,8 @@ func (h *JuiceMountHandler) keepOpenFile(name, hidden string) error {
 // failed and that there is no link now. The save that wants the name can go on: if
 // the volume did the rename after all, the name is free there, and macOS deletes the
 // hidden file when the program closes it.
-func hiddenRenameFailed(newpath string, err error) bool {
-	return hiddenName(newpath) && endedOffline(err)
+func hiddenRenameFailed(newpath string, gone bool, err error) bool {
+	return hiddenName(newpath) && endedOffline(gone, err)
 }
 
 // knownFile is the file that a save takes the name of, as this Mac knows it.
@@ -181,6 +193,8 @@ type knownFile struct {
 	waits bool // base and epoch are of the save that waits there
 	// offline: the rename is done without the volume.
 	offline bool
+	// own, when set, is the base of the save that moves, after the move.
+	own *metadata.SpoolBase
 }
 
 func (h *JuiceMountHandler) knownFile(name string, e *metadata.Entry, offline bool) *knownFile {
@@ -211,13 +225,7 @@ func (h *JuiceMountHandler) knownBase(e *metadata.Entry, save localSave) metadat
 	if since := pin.OfflineSince(); !since.IsZero() {
 		heard = since
 	}
-	fromRow := metadata.SpoolBase{Kind: metadata.SpoolBaseReplace, Ino: h.fileOf(e.Inode), MtimeNs: rowMtimeNs(e), Len: e.Size, CtimeNs: -heard.UnixNano()}
-	if syntheticInode(fromRow.Ino) {
-		fromRow.Ino = 0
-		if spool := h.spool.Load(); spool != nil { // after a restart only the last upload's row knows
-			fromRow.Ino, _ = spool.Meta().UploadedInode(e.Path, e.Size)
-		}
-	}
+	fromRow := metadata.SpoolBase{Kind: metadata.SpoolBaseReplace, Ino: h.numberOnServer(e), MtimeNs: rowMtimeNs(e), Len: e.Size, CtimeNs: -heard.UnixNano()}
 	if save.waits {
 		switch save.base.Kind {
 		case metadata.SpoolBaseAbsent, metadata.SpoolBasePresent, metadata.SpoolBaseReplace, metadata.SpoolBaseAtomicConflict:
@@ -241,10 +249,25 @@ func (h *JuiceMountHandler) knownBase(e *metadata.Entry, save localSave) metadat
 	return fromRow
 }
 
+// numberOnServer is the server's number of the file of row e, 0 when it is not known.
+// After a restart only the record of the last upload can know it.
+func (h *JuiceMountHandler) numberOnServer(e *metadata.Entry) (ino uint64) {
+	if ino = h.fileOf(e.Inode); !syntheticInode(ino) {
+		return ino
+	}
+	if spool := h.spool.Load(); spool != nil {
+		ino, _ = spool.Meta().UploadedInode(e.Path, e.Size)
+		return ino
+	}
+	return 0
+}
+
 // keepSent keeps what the uploads of two saves left on the volume when the first is
 // renamed over the second (over; nil: to a free name), before their rows change. The
 // caller calls moved when they have.
-func (h *JuiceMountHandler) keepSent(oldpath string, save localSave, newpath string, over *knownFile, unasked bool) (moved func(), _ error) {
+//
+// alone has made its own record already, and then has the lock (serverChange.record).
+func (h *JuiceMountHandler) keepSent(oldpath string, save localSave, newpath string, over *knownFile, unasked bool, alone *serverChange) (moved func(), _ error) {
 	left := unasked && save.waits && save.base.Kind == metadata.SpoolBaseClaimed
 	var there localSave
 	if over != nil && over.waits {
@@ -255,8 +278,11 @@ func (h *JuiceMountHandler) keepSent(oldpath string, save localSave, newpath str
 		return func() {}, nil
 	}
 	spool := h.spool.Load()
-	spool.sent.mu.Lock()
-	moved = sync.OnceFunc(spool.sent.mu.Unlock)
+	moved = func() {}
+	if alone == nil || alone.sent == nil {
+		spool.sent.mu.Lock()
+		moved = sync.OnceFunc(spool.sent.mu.Unlock)
+	}
 	var err error
 	if left {
 		err = spool.noteSent(oldpath, save, true)

@@ -1,7 +1,10 @@
 """Runs inside a client container of the history lab (lab.py)."""
+import errno
 import hashlib
 import json
 import os
+import random
+import shutil
 import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -58,23 +61,37 @@ def saves(vol, back, files, n):
 
 
 def inplace(vol, back, name, n):
+    out = []
     for k in range(n):
         body = b"%d" % k * 9000
+        out.append(hashlib.sha256(body).hexdigest())
         with open(vol + "/" + name, "wb") as f:
             f.write(body)
         end = time.time() + 60
-        while sha(back + "/" + name) != hashlib.sha256(body).hexdigest() and time.time() < end:
+        while sha(back + "/" + name) != out[-1] and time.time() < end:
             time.sleep(0.1)
-    return n
+    return out
 
 
-def tell(p):
-    """What a Mac's JuiceMount does before macOS hides a file: it writes the name down (internal/historypath)."""
-    d, n = os.path.split(p)
-    os.setxattr(p, "user.juicemount.former-name", b"%d/%s" % (os.stat(d).st_ino, n.encode()))
+ATTR = "user.juicemount.former-name"
 
 
-def programs(vol, back, n):
+def former(p):
+    """The name that JuiceMount wrote down with the rename to the hidden name p, "" for none. p is on the volume's own mount."""
+    end = time.time() + 20
+    while not os.path.lexists(p):
+        if time.time() > end:
+            raise SystemExit(p + " is not on the volume")
+        time.sleep(0.05)
+    try:
+        return os.getxattr(p, ATTR).decode()
+    except OSError as e:
+        if e.errno != errno.ENODATA:
+            raise
+        return ""
+
+
+def programs(vol, back, n, only=None):
     """Save n+1 times in the way of each program, as measured on a Mac (docs/HISTORY.md). -> name -> SHA-256 of each content"""
     os.makedirs(vol, exist_ok=True)
 
@@ -128,9 +145,9 @@ def programs(vol, back, n):
             move(p, was)
             on_server(was, out[p][-1])
         if k:
-            if says:
-                tell(back + "/" + was)
             move(was, hidden)
+            if not says and former(back + "/" + hidden):  # an older one does not write it down
+                os.removexattr(back + "/" + hidden, ATTR)
         move(p + ".new", p)
         if k:
             time.sleep(0.5)  # some seconds on a Mac
@@ -154,9 +171,82 @@ def programs(vol, back, n):
             on_server(p, want)
             out[p].append(want)
     jobs = [("note.txt", textedit), ("shot.psd", preview), ("proj.blend", blender), ("older app.psd", lambda p, k, b: preview(p, k, b, False))]
+    jobs = [j for j in jobs if not only or j[0] in only]
     with ThreadPoolExecutor(len(jobs)) as pool:
         list(pool.map(one, jobs))
     return out
+
+
+def put(vol, name, body, back=None):
+    """Write a file, and with back wait until the server has it."""
+    with open(vol + "/" + name, "wb") as f:
+        f.write(body)
+        f.flush()
+        os.fsync(f.fileno())
+    end = time.time() + 60
+    while back and sha(back + "/" + name) != hashlib.sha256(body).hexdigest():
+        if time.time() > end:
+            raise SystemExit(name + " did not arrive")
+        time.sleep(0.05)
+
+
+def rules(vol, back):
+    """Hide files of each kind through JuiceMount's server. -> what -> [the name that was written down, the right one]"""
+    os.makedirs(vol + "/sub", exist_ok=True)
+    os.makedirs(vol + "/folder.psd", exist_ok=True)
+    names = {"plain": "a.psd", "e and accent": "cafe\u0301.psd", "e with accent": "caf\u00e9 2.psd", "long": "n" * 200 + ".psd", "again": "b.psd",
+             "two names": "d.psd", "sidecar": "._f.psd", "hidden before": ".h.psd", "into another folder": "i.psd"}
+    with ThreadPoolExecutor(5) as pool:
+        list(pool.map(lambda n: put(vol, n, os.urandom(5000), back), names.values()))
+    top, out, i = os.stat(back).st_ino, {}, 0
+    os.link(back + "/d.psd", back + "/d too.psd")
+    names["folder"] = "folder.psd"
+    for what, name in names.items():
+        i += 1
+        hidden = ("sub/" if what == "into another folder" else "") + ".nfs.%08X" % (0x20051000 + i)
+        os.rename(vol + "/" + name, vol + "/" + hidden)
+        right = "" if what in ("two names", "sidecar", "hidden before", "into another folder", "folder") else "%d/%s" % (top, name)
+        out[what] = [former(back + "/" + hidden), right]
+        if what == "again":
+            os.rename(vol + "/" + hidden, vol + "/c.psd")
+            out["it has a normal name again"] = [former(back + "/c.psd"), ""]
+            os.rename(vol + "/c.psd", vol + "/" + hidden)
+            out["and is hidden once more"] = [former(back + "/" + hidden), "%d/c.psd" % top]
+        if what == "plain":  # what a program sees, and what a copy takes along
+            try:
+                seen = os.listxattr(vol + "/" + hidden)
+            except OSError as e:
+                seen = [] if e.errno == errno.EOPNOTSUPP else [str(e)]
+            shutil.copy2(vol + "/" + hidden, "/app/copy")
+            out["seen by programs"] = [" ".join(seen + os.listxattr("/app/copy")), ""]
+    return out
+
+
+def anytime(vol, back, files, n, pause):
+    """Save like Preview without a look at the server: the file is waiting, uploading or done when it is hidden. -> name -> SHA-256 of all"""
+    os.makedirs(vol, exist_ok=True)
+
+    def one(i):
+        name, out, rnd = "R%02d.psd" % i, [], random.Random(i)
+        for k in range(n):
+            body = b"%s %d " % (name.encode(), k) + os.urandom(4000)
+            put(vol, name + ".new", body)
+            hidden = "%s/.nfs.%04X%04X" % (vol, i + 1, k)
+            if k:
+                os.rename(vol + "/" + name, hidden)
+            os.rename(vol + "/" + name + ".new", vol + "/" + name)
+            out.append(hashlib.sha256(body).hexdigest())
+            time.sleep(rnd.uniform(0, pause))
+            if k:
+                os.remove(hidden)
+        end = time.time() + 60
+        while sha(back + "/" + name) != out[-1]:
+            if time.time() > end:
+                raise SystemExit("the last save of %s did not arrive" % name)
+            time.sleep(0.1)
+        return name, out
+    with ThreadPoolExecutor(files) as pool:
+        return dict(pool.map(one, range(files)))
 
 
 def replace(top, names, n, dirs=1):

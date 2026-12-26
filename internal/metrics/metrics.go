@@ -309,10 +309,10 @@ type Registry struct {
 	rpcAdmitWaitOver10ms atomic.Uint64
 
 	// readdirVerifierHit / readdirFsReaddir — grades whether a paged
-	// READDIR(PLUS) scroll was served from the verifier/cookie cache
-	// (DataForVerifier hit → no ReadDir ran) or fell to a full fs.ReadDir
+	// READDIR(PLUS) scroll was served from the list that is kept (DirLists →
+	// no ReadDir ran) or fell to a full fs.ReadDir
 	// (internal/nfs/nfs_onreaddir.go). A high fs-readdir share during a scroll =
-	// the verifier cache is missing paged reads.
+	// paged reads do not find the kept list.
 	readdirVerifierHit atomic.Uint64
 	readdirFsReaddir   atomic.Uint64
 
@@ -904,8 +904,8 @@ func (r *Registry) ObserveAdmitWait(d time.Duration) {
 
 // --- Paged-readdir cache grader (S6). ---
 
-// IncReaddirVerifierHit records a READDIR(PLUS) served from the verifier/cookie
-// cache (DataForVerifier hit — no fs.ReadDir ran).
+// IncReaddirVerifierHit records a READDIR(PLUS) served from the list that is
+// kept (DirLists — no fs.ReadDir ran).
 func (r *Registry) IncReaddirVerifierHit() { r.readdirVerifierHit.Add(1) }
 
 // IncReaddirFsReaddir records a READDIR(PLUS) that fell to a full fs.ReadDir.

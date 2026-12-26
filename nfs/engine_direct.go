@@ -4,13 +4,16 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"math"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
+	"time"
 
 	"github.com/juicedata/juicefs/pkg/jmengine/wire"
+	"github.com/lelanddutcher/juicemount/internal/cache/pin"
 	"github.com/lelanddutcher/juicemount/internal/enginehost"
 )
 
@@ -24,7 +27,8 @@ type DirectEngine struct {
 	cancelWatch  func()
 	closed       atomic.Bool
 	epoch        atomic.Uint64
-	notifyMu, mu sync.Mutex // notifyMu orders bumps; mu guards fns
+	awayAt       atomic.Int64 // the first call without a helper, 0 when there is one (restarts)
+	notifyMu, mu sync.Mutex   // notifyMu orders bumps; mu guards fns
 	fns          []func(uint64)
 }
 
@@ -60,6 +64,19 @@ func newDirectEngine(src directSource) *DirectEngine {
 	e.epoch.Store(1)
 	e.cancelWatch = src.OnEpochChangeCancel(func(uint64) { e.bump() })
 	return e
+}
+
+// firstEngineWait bounds awaitEngine. An engine that does not come up must not keep
+// the files of this Mac from their programs.
+const firstEngineWait = 5 * time.Second
+
+// awaitEngine returns when an engine without a mount can change files, when the
+// link is down, when on says that the server has stopped, or after limit.
+func (h *JuiceMountHandler) awaitEngine(limit time.Duration, on func() bool) {
+	e, ok := h.engine.(*DirectEngine)
+	for end := time.Now().Add(limit); ok && on() && !pin.IsOffline() && !e.Caps().SupportsWriteRPC && time.Now().Before(end); {
+		time.Sleep(5 * time.Millisecond)
+	}
 }
 
 func (e *DirectEngine) bump() {
@@ -161,6 +178,26 @@ func (e *DirectEngine) resolveIno(ctx context.Context, cl hybridClient, ref Node
 	return cur, nil
 }
 
+// errNoHelper is the EIO of a call that no helper took.
+var errNoHelper = fmt.Errorf("no engine helper: %w", syscall.EIO)
+
+// helperAway reports that the volume has no mount and its helper is not there now.
+func (h *JuiceMountHandler) helperAway() bool {
+	e, ok := h.engine.(*DirectEngine)
+	return ok && !e.closed.Load() && e.src.Client() == nil
+}
+
+// restarts reports that a read failed because its helper is gone and the next one is
+// expected (blipParkWindow): the read is good a moment later. An error would end the
+// program, and a database would call its file damaged.
+func (e *DirectEngine) restarts(err error) bool {
+	if err == nil || !blipParkEnabled || !e.lost(err) {
+		return false
+	}
+	at := e.awayAt.Load()
+	return at == 0 || time.Since(time.Unix(0, at)) < blipParkWindow
+}
+
 type directPair[A, B any] struct {
 	a A
 	b B
@@ -174,8 +211,12 @@ func directCall[T any](ctx context.Context, e *DirectEngine, check func(hybridCl
 	cl := e.src.Client()
 	switch {
 	case cl == nil:
-		return zero, syscall.EIO
-	case check != nil && !check(cl):
+		e.awayAt.CompareAndSwap(0, time.Now().UnixNano())
+		return zero, errNoHelper
+	case e.awayAt.Load() != 0:
+		e.awayAt.Store(0)
+	}
+	if check != nil && !check(cl) {
 		return zero, syscall.ENOSYS
 	}
 	inos := make([]uint64, len(refs))
@@ -246,7 +287,7 @@ func (e *DirectEngine) Control(ctx context.Context, _ ControlClass, msg []byte, 
 		send, limit, needWrite := hybridClient.Control, wire.MaxRequestBody-wire.ControlHeaderLen, false
 		switch {
 		case isDoorControlCmd(cmd):
-		case cmd >= jfsMsgReserveInodes && cmd <= jfsMsgReleaseInodes:
+		case cmd >= jfsMsgReserveInodes && cmd <= jfsMsgReleaseInodes, cmd == jfsMsgRenameExpect:
 			needWrite = true
 		case cmd == jfsMsgCreateFiles:
 			send, limit, needWrite = hybridClient.ControlBulk, wire.MaxBulkControlBody-wire.ControlHeaderLen, true

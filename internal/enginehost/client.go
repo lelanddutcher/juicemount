@@ -32,6 +32,10 @@ var ErrCallEnded = errors.New("engine call ended by its deadline")
 // with the 30 s read timeout of its Redis client.
 var answerWait = 35 * time.Second
 
+// ErrNoPlace marks a call that found no free place, here or in the helper. It was never
+// done. A plain EBUSY is an answer: a rename met another file than it may replace.
+var ErrNoPlace = fmt.Errorf("the engine has no place for one more call: %w", syscall.EBUSY)
+
 // StatusError is a non-zero reply status (an errno of this host).
 type StatusError struct {
 	Op     wire.Op
@@ -50,8 +54,8 @@ func DefaultClassLimits() map[wire.Class]int {
 	return map[wire.Class]int{
 		wire.ClassCtl:   16,
 		wire.ClassRead:  32,
-		wire.ClassMeta:  8,
-		wire.ClassWrite: 8,
+		wire.ClassMeta:  24, // eight files that are changed in place look at their names
+		wire.ClassWrite: 16, // a change in place holds one until the server has it
 		wire.ClassBulk:  12,
 	}
 }
@@ -77,6 +81,7 @@ type Client struct {
 	// The peer's protocol version and capabilities from its latest hello.
 	peerMajor, peerMinor atomic.Int32
 	peerControl          atomic.Bool
+	peerResolve          atomic.Bool // the peer resolves a path in one round trip (OpResolve)
 	peerMeta             atomic.Bool
 	peerWrites           atomic.Bool
 }
@@ -153,6 +158,7 @@ func (cl *Client) noteHello(h wire.HelloReply) {
 	cl.peerMajor.Store(int32(h.ProtoMajor))
 	cl.peerMinor.Store(int32(h.ProtoMinor))
 	cl.peerControl.Store(slices.Contains(h.Ops, wire.OpControl.String()))
+	cl.peerResolve.Store(slices.Contains(h.Ops, wire.OpResolve.String()))
 	cl.peerMeta.Store(
 		slices.Contains(h.Ops, wire.OpLookup.String()) &&
 			slices.Contains(h.Ops, wire.OpReadDir.String()) &&
@@ -190,6 +196,12 @@ func (cl *Client) SupportsControl() bool {
 // advertises lookup, readdir, readlink and statfs in its hello (engine-direct step 4).
 func (cl *Client) SupportsMeta() bool {
 	return cl.peerMajor.Load() == wire.ProtoMajor && cl.peerMinor.Load() >= 3 && cl.peerMeta.Load()
+}
+
+// SupportsResolve reports whether the peer resolves a whole path in one
+// metadata round trip (OpResolve in its hello; juicefs patch 0046).
+func (cl *Client) SupportsResolve() bool {
+	return cl.SupportsMeta() && cl.peerResolve.Load()
 }
 
 // SupportsWrites reports whether the peer speaks protocol 1.4 or later, is not
@@ -266,7 +278,7 @@ func (cl *Client) Call(class wire.Class, op wire.Op, req interface{}, timeout ti
 		case sem <- struct{}{}:
 			defer func() { <-sem }()
 		default:
-			return nil, &StatusError{Op: op, Status: syscall.EBUSY}
+			return nil, fmt.Errorf("engine %s: %w", op, ErrNoPlace)
 		}
 	}
 	deadline := time.Now().Add(timeout)
@@ -297,6 +309,9 @@ func (cl *Client) Call(class wire.Class, op wire.Op, req interface{}, timeout ti
 		c.Close()
 	} else {
 		cl.put(normClass, c)
+	}
+	if r.Flags&wire.ReplyFlagNoPlace != 0 {
+		return nil, fmt.Errorf("engine %s: %w", op, ErrNoPlace)
 	}
 	if r.Status != 0 {
 		return nil, &StatusError{Op: op, Status: syscall.Errno(r.Status)}
@@ -359,7 +374,7 @@ func (cl *Client) Close() {
 // (raw file bytes: no second buffer). ctx is the cancel: when it ends the
 // connection is closed, which cancels the blocked call in the helper at once
 // (design 2.9); a connection that was cut is never reused. A reply status is
-// returned as the bare syscall.Errno it carries; a full lane is EBUSY. A delete or
+// returned as the bare syscall.Errno it carries; a full lane is ErrNoPlace. A delete or
 // rename waits a little longer for its answer (ErrCallEnded).
 func (cl *Client) exchange(ctx context.Context, class wire.Class, op wire.Op, body, dst []byte, into bool) ([]byte, int, error) {
 	supported := cl.SupportsReads()
@@ -368,6 +383,8 @@ func (cl *Client) exchange(ctx context.Context, class wire.Class, op wire.Op, bo
 		supported = cl.SupportsControl()
 	case wire.OpLookup, wire.OpReadDir, wire.OpReadlink, wire.OpStatFS:
 		supported = cl.SupportsMeta()
+	case wire.OpResolve:
+		supported = cl.SupportsResolve()
 	case wire.OpMkdir, wire.OpUnlink, wire.OpRmdir, wire.OpRename, wire.OpSetAttr,
 		wire.OpSymlink, wire.OpLink, wire.OpCreate, wire.OpWrite, wire.OpFsync:
 		supported = cl.SupportsWrites()
@@ -386,7 +403,7 @@ func (cl *Client) exchange(ctx context.Context, class wire.Class, op wire.Op, bo
 	case cl.sems[class] <- struct{}{}:
 		defer func() { <-cl.sems[class] }()
 	default:
-		return nil, 0, syscall.EBUSY
+		return nil, 0, ErrNoPlace
 	}
 	c, err := cl.getCtx(ctx, class)
 	if err != nil {
@@ -405,15 +422,17 @@ func (cl *Client) exchange(ctx context.Context, class wire.Class, op wire.Op, bo
 		ms = uint32(min(max(time.Until(dl)/time.Millisecond, 1), math.MaxUint32))
 	}
 	var status uint32
+	var noPlace bool
 	var n int
 	var rbody []byte
 	err = wire.WriteRequest(c, wire.Request{Op: op, Class: class, DeadlineMs: ms, Body: body})
 	if err == nil && into {
 		status, n, err = wire.ReadReplyInto(c, dst)
+		noPlace = syscall.Errno(status) == syscall.EBUSY // a read has no other EBUSY
 	} else if err == nil {
 		var r wire.Reply
 		r, err = wire.ReadReply(c)
-		status, rbody = r.Status, r.Body
+		status, rbody, noPlace = r.Status, r.Body, r.Flags&wire.ReplyFlagNoPlace != 0
 	}
 	// stop() false: ctx ended and its func closes (or closed) the connection.
 	// A reply read in full is still a good answer.
@@ -427,6 +446,9 @@ func (cl *Client) exchange(ctx context.Context, class wire.Class, op wire.Op, bo
 			err = cerr
 		}
 		return nil, 0, err
+	}
+	if noPlace {
+		return nil, 0, ErrNoPlace
 	}
 	if status != 0 {
 		// The helper's own timer can be a moment before ctx.
@@ -545,6 +567,13 @@ func (cl *Client) Lookup(ctx context.Context, parent uint64, name string) (wire.
 	return r.Attr, nil
 }
 
+// Resolve walks path (names separated by "/") from parent in one metadata
+// round trip. ENOTSUP: the helper cannot, and the caller walks by Lookup.
+func (cl *Client) Resolve(ctx context.Context, parent uint64, path string) (wire.Attr, error) {
+	r, err := exchangeJSON[wire.LookupReply](cl, ctx, wire.ClassMeta, wire.OpResolve, wire.ResolveRequest{Parent: parent, Path: []byte(path)})
+	return r.Attr, err
+}
+
 // ReadDir lists directory entries on ClassMeta using snapshot cookies and
 // AfterName fallback. For the initial call pass offset=0, cookieVerf=0,
 // afterName=nil; for subsequent pages pass the previous reply's NextOffset,
@@ -661,6 +690,17 @@ func (cl *Client) Rmdir(ctx context.Context, parent uint64, name string) error {
 func (cl *Client) Rename(ctx context.Context, parent uint64, name string, newParent uint64, newName string, flags uint32) error {
 	return cl.exchangeEmpty(ctx, wire.ClassMeta, wire.OpRename, wire.RenameRequest{
 		Parent: parent, Name: []byte(name), NewParent: newParent, NewName: []byte(newName), Flags: flags,
+	})
+}
+
+// RenameGuessed is Rename with the inodes that the caller has for the old name
+// (src) and the new one (dst; 0: none). The helper then reads what the rename
+// needs in one round trip. A wrong guess costs round trips and changes nothing
+// else; a helper without juicefs patch 0046 ignores it.
+func (cl *Client) RenameGuessed(ctx context.Context, parent uint64, name string, newParent uint64, newName string, flags uint32, src, dst uint64, dstDir bool) error {
+	return cl.exchangeEmpty(ctx, wire.ClassMeta, wire.OpRename, wire.RenameRequest{
+		Parent: parent, Name: []byte(name), NewParent: newParent, NewName: []byte(newName), Flags: flags,
+		Guess: src != 0, Src: src, Dst: dst, DstDir: dstDir,
 	})
 }
 

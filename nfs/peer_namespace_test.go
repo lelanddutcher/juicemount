@@ -997,9 +997,23 @@ func TestAWriteWhoseFileMovesBeforeTheOpen(t *testing.T) {
 // A refused WRITE to a save of this Mac does not go looking for the version
 // that the save replaced: a teammate has renamed that one.
 func TestARefusedWriteToASaveStaysWithTheSave(t *testing.T) {
+	for what, madeHere := range map[string]bool{"a file of the server": false, "a file that was made here": true} {
+		t.Run(what, func(t *testing.T) { refusedWriteToASave(t, madeHere) })
+	}
+}
+
+func refusedWriteToASave(t *testing.T, madeHere bool) {
 	v := newPeerVolume(t)
 	shortWait(t, 150*time.Millisecond)
 	ino := v.write("clip.mov", []byte("former"))
+	if madeHere { // its handle has the local number for good
+		local := metadata.NewSyntheticInode()
+		if err := v.h.store.Insert(metadata.MakeEntry("clip.mov", false, 6, time.Now(), local)); err != nil {
+			t.Fatal(err)
+		}
+		v.h.store.NoteFileInode("clip.mov", local, ino)
+		v.mirror("clip.mov")
+	}
 	handle := v.h.ToHandle(v.fs, []string{"clip.mov"})
 	if err := os.Rename(filepath.Join(v.root, "clip.mov"), filepath.Join(v.root, "clip_v1.mov")); err != nil {
 		t.Fatal(err)

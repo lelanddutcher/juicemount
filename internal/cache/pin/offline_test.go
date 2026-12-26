@@ -230,3 +230,30 @@ func TestOffline_StateSinceSec(t *testing.T) {
 		t.Errorf("expected SinceSec >= 1 after 1.1s, got %d", s.SinceSec)
 	}
 }
+
+func TestWasOffline(t *testing.T) {
+	SetOffline(false)
+	SetAutoOffline(false, "")
+	t.Cleanup(func() { SetOffline(false); SetAutoOffline(false, "") })
+	for name, set := range map[string]func(bool){
+		"the monitor": func(on bool) { SetAutoOffline(on, "test") }, "the user": SetOffline,
+	} {
+		before := time.Now()
+		if WasOffline(before) {
+			t.Errorf("%s: nobody was offline", name)
+		}
+		set(true)
+		if !WasOffline(time.Now()) {
+			t.Errorf("%s: it is offline now", name)
+		}
+		set(false)
+		if !WasOffline(before) {
+			t.Errorf("%s: it was offline in between", name)
+		}
+		after := time.Now()
+		set(false) // a second time changes nothing
+		if WasOffline(after) {
+			t.Errorf("%s: that was before", name)
+		}
+	}
+}

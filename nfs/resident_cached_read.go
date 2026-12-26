@@ -40,6 +40,9 @@ func (f *cachedFile) PrepareResidentRead(offset uint64, count uint32) (*nfslib.R
 		}
 	}
 	r, err := f.prepareResidentRoute(offset, count)
+	if r != nil && err == nil {
+		f.noteRead(int64(offset), len(r.Data)) // these READs never reach ReadAt
+	}
 	if r != nil && err == nil && r.Check != nil {
 		inner := r.Check
 		r.Check = func() error {

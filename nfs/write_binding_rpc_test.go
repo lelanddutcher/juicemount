@@ -172,6 +172,7 @@ func TestWriteBindingRPCActiveMutationRetriesAndPoisonFails(t *testing.T) {
 			for op := range jfs.handler.namespace.active {
 				op.failedAt = op.failedAt.Add(-settleGrace)
 			}
+			jfs.handler.namespace.linkBack = func() time.Time { return time.Time{} }
 			jfs.handler.namespace.mu.Unlock()
 		}
 		status, err := bindingRPCStatus(address, tc.proc, tc.args)

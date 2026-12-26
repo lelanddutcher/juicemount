@@ -78,6 +78,18 @@ type MetaBackend interface {
 	StatFS(ctx context.Context) (wire.StatFSReply, syscall.Errno)
 }
 
+// PathBackend (patch 0046) resolves a whole path in one metadata round trip.
+// An engine without it does not list OpResolve in its hello.
+type PathBackend interface {
+	Resolve(ctx context.Context, parent uint64, path []byte) (wire.Attr, syscall.Errno)
+}
+
+// RenameGuessBackend (patch 0046) takes the app's guess of the two inodes of
+// the rename that follows at once, so its reads take one round trip.
+type RenameGuessBackend interface {
+	RenameGuess(parent uint64, name []byte, src uint64, newParent uint64, newName []byte, dst uint64, dstDir bool)
+}
+
 // WriteBackend is the write and namespace-mutation path of step 5 (protocol 1.4);
 // an engine without it (or with ReadOnly() == true) answers ENOSYS / EROFS.
 type WriteBackend interface {
@@ -547,6 +559,9 @@ func (s *Server) helloReply() []byte {
 	}
 	if s.metaBackend() != nil {
 		all = append(all, MetaOps...)
+		if _, ok := s.cfg.Engine.(PathBackend); ok {
+			all = append(all, wire.OpResolve)
+		}
 	}
 	if s.writeBackend() != nil {
 		all = append(all, WriteOps...)
@@ -634,7 +649,7 @@ func (s *Server) handle(parentCtx context.Context, req wire.Request) (wire.Reply
 	if !ok {
 		count(&s.refused, "busy")
 		count(&s.refused, "busy:"+className(normalizeClass(opClass(req))))
-		return errReply(syscall.EBUSY), false, nil
+		return wire.Reply{Status: uint32(syscall.EBUSY), Flags: wire.ReplyFlagNoPlace}, false, nil
 	}
 	defer release()
 
@@ -690,7 +705,7 @@ func (s *Server) handle(parentCtx context.Context, req wire.Request) (wire.Reply
 		ctx, cancel := context.WithTimeout(parentCtx, s.deadline(req))
 		defer cancel()
 		return s.control(ctx, cb, req), false, nil
-	case wire.OpLookup, wire.OpReadDir, wire.OpReadlink, wire.OpStatFS:
+	case wire.OpLookup, wire.OpReadDir, wire.OpReadlink, wire.OpStatFS, wire.OpResolve:
 		mb := s.metaBackend()
 		if mb == nil {
 			return errReply(syscall.ENOSYS), false, nil
@@ -698,6 +713,12 @@ func (s *Server) handle(parentCtx context.Context, req wire.Request) (wire.Reply
 		ctx, cancel := context.WithTimeout(parentCtx, s.deadline(req))
 		defer cancel()
 		switch req.Op {
+		case wire.OpResolve:
+			pb, ok := s.cfg.Engine.(PathBackend)
+			if !ok {
+				return errReply(syscall.ENOSYS), false, nil
+			}
+			return s.resolve(ctx, parentCtx, pb, req), false, nil
 		case wire.OpLookup:
 			return s.lookup(ctx, parentCtx, mb, req), false, nil
 		case wire.OpReadDir:
@@ -741,7 +762,7 @@ func opClass(req wire.Request) wire.Class {
 		return wire.ClassCtl
 	case wire.OpOpen, wire.OpRead, wire.OpRelease:
 		return wire.ClassRead
-	case wire.OpLookup, wire.OpReadDir, wire.OpReadlink, wire.OpStatFS,
+	case wire.OpLookup, wire.OpReadDir, wire.OpReadlink, wire.OpStatFS, wire.OpResolve,
 		wire.OpMkdir, wire.OpUnlink, wire.OpRmdir, wire.OpRename, wire.OpSetAttr, wire.OpSymlink, wire.OpLink:
 		return wire.ClassMeta
 	case wire.OpCreate, wire.OpWrite, wire.OpFsync:
@@ -1101,6 +1122,40 @@ func (s *Server) lookup(ctx, parentCtx context.Context, mb MetaBackend, req wire
 	return jsonReply(wire.LookupReply{Attr: a})
 }
 
+// resolve answers OpResolve. Every name is checked as lookup checks its one
+// name. A path with "." or "..", and one of more than 4096 bytes, is left to the
+// caller's walk (ENOTSUP).
+func (s *Server) resolve(ctx, parentCtx context.Context, pb PathBackend, req wire.Request) wire.Reply {
+	var r wire.ResolveRequest
+	if json.Unmarshal(req.Body, &r) != nil || badMetaInode(r.Parent) || bytes.IndexByte(r.Path, 0) >= 0 {
+		return errReply(syscall.EINVAL)
+	}
+	if len(r.Path) > 4096 {
+		return errReply(syscall.ENOTSUP) // the walk has no limit for the whole path
+	}
+	parent := r.Parent
+	for _, name := range bytes.Split(r.Path, []byte{'/'}) {
+		switch {
+		case len(name) == 0 || string(name) == "." || string(name) == "..":
+			return errReply(syscall.ENOTSUP)
+		case len(name) > 255:
+			return errReply(syscall.ENAMETOOLONG)
+		case IsForbiddenMetaName(parent, string(name)):
+			return errReply(syscall.ENOENT)
+		}
+		parent = 0 // only the first folder is known; 0 is no special folder
+	}
+	a, st := pb.Resolve(ctx, r.Parent, r.Path)
+	if st != 0 {
+		return s.metaErr(parentCtx, st)
+	}
+	if badMetaInode(a.Inode) {
+		return errReply(syscall.ENOENT)
+	}
+	s.NoteMetaOK()
+	return jsonReply(wire.LookupReply{Attr: a})
+}
+
 func (s *Server) readDir(ctx, parentCtx context.Context, mb MetaBackend, req wire.Request) wire.Reply {
 	var r wire.ReadDirRequest
 	if json.Unmarshal(req.Body, &r) != nil || badMetaInode(r.Ino) {
@@ -1199,6 +1254,9 @@ func (s *Server) handleWrite(ctx, parentCtx context.Context, wb WriteBackend, re
 		}
 		if st := validateMutateName(r.NewParent, r.NewName); st != 0 {
 			return errReply(st), false, nil
+		}
+		if gb, ok := s.cfg.Engine.(RenameGuessBackend); ok && r.Guess && !badMetaInode(r.Src) && (r.Dst == 0 || !badMetaInode(r.Dst)) {
+			gb.RenameGuess(r.Parent, r.Name, r.Src, r.NewParent, r.NewName, r.Dst, r.DstDir)
 		}
 		return s.errOrEmpty(parentCtx, wb.Rename(ctx, r.Parent, r.Name, r.NewParent, r.NewName, r.Flags)), false, nil
 	case wire.OpSetAttr:

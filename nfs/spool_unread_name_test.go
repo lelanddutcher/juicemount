@@ -192,17 +192,16 @@ func TestDiscardLeavesASaveThatChangedMeanwhile(t *testing.T) {
 		shard := next.pathShard("earlier.mov")
 		shard.Lock()
 		type result struct {
-			items []ClearFailedItem
-			n     int
-			err   error
+			n   int
+			err error
 		}
 		done := make(chan result, 1)
 		go func() {
-			items, n, _, err := next.ClearFailed(true)
-			done <- result{items, n, err}
+			n, err := discardAll(next)
+			done <- result{n, err}
 		}()
 		time.Sleep(200 * time.Millisecond)
-		if runningGoroutines("(*SpoolStore).ClearFailed") != 1 {
+		if runningGoroutines("(*SpoolStore).DiscardFailed") != 1 {
 			t.Fatal("the discard does not wait at the first row")
 		}
 		if err := next.settleUnread(take.ID); err != nil {
@@ -210,7 +209,7 @@ func TestDiscardLeavesASaveThatChangedMeanwhile(t *testing.T) {
 		}
 		shard.Unlock()
 		got := <-done
-		if got.err != nil || got.n != 1 || len(got.items) != 1 || got.items[0].Path != "earlier.mov" {
+		if got.err != nil || got.n != 1 {
 			t.Fatalf("damaged=%v: discarded %+v", damaged, got)
 		}
 		if kept, err := os.ReadFile(take.SpoolFile); err != nil || !bytes.Equal(kept, body) {

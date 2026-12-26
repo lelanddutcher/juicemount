@@ -155,7 +155,7 @@ func newBoundContinuationFixture(t *testing.T, ready bool) boundContinuationFixt
 	}
 	e := &SpoolEntry{id: r.SpoolID, nfsPath: path, spoolFile: file, file: fd, store: spool, refcount: 1}
 	e.SetInode(born.Inode)
-	e.lastWrite.Store(time.Now().UnixNano())
+	e.lastWrite.Store(time.Now())
 	spool.index.Insert(path, e)
 	body := "original whole image"
 	if n, err := e.WriteAt([]byte(body), 0); err != nil || n != len(body) {

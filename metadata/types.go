@@ -117,6 +117,7 @@ func (e *Entry) snapshot() *Entry {
 type FileInfo struct {
 	entry         *Entry
 	mtimeOverride time.Time
+	number        uint64 // the file number that is shown, if it is not the row's
 }
 
 func (e *Entry) FileInfo() *FileInfo {
@@ -130,6 +131,18 @@ func (e *Entry) FileInfo() *FileInfo {
 func (e *Entry) FileInfoWithModTime(mtime time.Time) *FileInfo {
 	return &FileInfo{entry: e, mtimeOverride: mtime}
 }
+
+// WithNumber shows the file under another number than its row has
+// (file_identity.go). The row's pre-serialized GETATTR is not for it.
+func (fi *FileInfo) WithNumber(number uint64) *FileInfo {
+	if number != fi.entry.Inode {
+		fi.number = number
+	}
+	return fi
+}
+
+// Renumbered reports that the row's number is not the one that is shown.
+func (fi *FileInfo) Renumbered() bool { return fi.number != 0 }
 
 // Entry returns the underlying metadata Entry.
 func (fi *FileInfo) Entry() *Entry { return fi.entry }
@@ -150,8 +163,12 @@ func (fi *FileInfo) IsDir() bool { return fi.entry.IsDir }
 // user's identity instead of root:wheel. This is what makes Finder show
 // folders as accessible instead of showing the red minus badge.
 func (fi *FileInfo) Sys() any {
+	number := fi.entry.Inode
+	if fi.number != 0 {
+		number = fi.number
+	}
 	return &syscall.Stat_t{
-		Ino:   fi.entry.Inode,
+		Ino:   number,
 		Uid:   currentUID,
 		Gid:   currentGID,
 		Nlink: 1,

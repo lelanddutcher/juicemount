@@ -74,6 +74,8 @@ var (
 	// auto fields. Used by WithinOfflineReadStallWindow to bound how long an
 	// in-flight read is JUKEBOX-stalled after going offline.
 	userOfflineSince time.Time
+	// offlineEnded is when an offline time last ended. Protected by autoOfflineMu.
+	offlineEnded time.Time
 )
 
 // V2.3 U3 (field report: "clicking the offline toggle doesn't just start it
@@ -220,6 +222,9 @@ func SetOffline(on bool) {
 	} else {
 		userOfflineFlag.Store(0)
 		autoOfflineMu.Lock()
+		if !userOfflineSince.IsZero() {
+			offlineEnded = time.Now()
+		}
 		userOfflineSince = time.Time{}
 		autoOfflineMu.Unlock()
 	}
@@ -247,6 +252,9 @@ func SetAutoOffline(on bool, reason string) {
 	} else {
 		autoOfflineFlag.Store(0)
 		autoOfflineMu.Lock()
+		if !autoOfflineSince.IsZero() {
+			offlineEnded = time.Now()
+		}
 		autoOfflineReason = ""
 		autoOfflineSince = time.Time{}
 		autoOfflineMu.Unlock()
@@ -290,6 +298,24 @@ var OfflineReadStallWindow = 90 * time.Second
 func WithinOfflineReadStallWindow() bool {
 	since := OfflineSince()
 	return !since.IsZero() && time.Since(since) < OfflineReadStallWindow
+}
+
+// WasOffline reports that this Mac is offline, or was at some moment since then. A
+// call that ran in that time can have ended because of it.
+func WasOffline(since time.Time) bool {
+	if IsOffline() {
+		return true
+	}
+	autoOfflineMu.RLock()
+	defer autoOfflineMu.RUnlock()
+	return offlineEnded.After(since)
+}
+
+// OfflineEnded is when an offline time last ended, zero when there was none.
+func OfflineEnded() time.Time {
+	autoOfflineMu.RLock()
+	defer autoOfflineMu.RUnlock()
+	return offlineEnded
 }
 
 // OfflineSince is when the offline time that lasts now began, zero when online.

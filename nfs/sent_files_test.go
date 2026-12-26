@@ -99,6 +99,16 @@ func (a *offlineApp) noneKept() {
 	})
 }
 
+// twoNames gives the server's file a second name, outside the volume. The upload of a
+// save in place then writes into the file, so it can be half there. Any other file
+// gets the whole new one in one step (save_in_place.go).
+func (a *offlineApp) twoNames(name string) {
+	a.t.Helper()
+	if err := os.Link(filepath.Join(a.nas, name), filepath.Join(a.dir, "second-"+name)); err != nil {
+		a.t.Fatal(err)
+	}
+}
+
 func firstPart(t *testing.T) func(string) {
 	return func(file string) {
 		if err := os.Truncate(file, 3000); err != nil {
@@ -147,6 +157,9 @@ func TestSavesAroundABegunUpload(t *testing.T) {
 				a := startSentApp(t, start)
 				a.onServer("/x", sentOld)
 				a.known("x")
+				if tc.half {
+					a.twoNames("x")
+				}
 				a.offline()
 				tc.before(a)
 				var cut func(string)
@@ -190,6 +203,9 @@ func TestTeammateWritesIntoABegunUpload(t *testing.T) {
 			a := startSentApp(t, startOfflineApp)
 			a.onServer("/x", sentOld)
 			a.known("x")
+			if tc.upload == "x" {
+				a.twoNames("x")
+			}
 			a.offline()
 			a.quick("save", func() bool { return a.c.save("/"+tc.upload, sentFirst) })
 			a.begunUpload(tc.upload, func(file string) { overwrite(t, file, sentTheir, false) })
@@ -220,6 +236,7 @@ func TestTeammateWritesIntoABegunUpload(t *testing.T) {
 func TestNewNameOfABegunUploadIsTaken(t *testing.T) {
 	a := startSentApp(t, startOfflineApp)
 	a.onServer("/x", sentOld)
+	a.twoNames("x")
 	a.offline()
 	a.quick("save in place", func() bool { return a.c.save("/x", sentFirst) })
 	a.begunUpload("x", func(file string) {
@@ -277,6 +294,7 @@ func TestLinkDiesBeforeTheFirstByte(t *testing.T) {
 			a.hang = 50 * time.Millisecond
 			a.onServer("/x", sentOld)
 			a.known("x")
+			a.twoNames("x")
 			a.offline()
 			a.quick("save in place", func() bool { return a.c.save("/x", sentFirst) })
 			a.online()
@@ -292,7 +310,7 @@ func TestLinkDiesBeforeTheFirstByte(t *testing.T) {
 	}
 }
 
-// Two saves by rename wait, the first one finished, as behind a long queue. This Mac
+// Two saves, by rename or in place, wait, the first one finished, as behind a long queue. This Mac
 // has not written into the server's file. When a teammate writes into it, it is
 // theirs, also while it is empty or has only the part that all versions begin with.
 func TestTeammatesFileBeginsLikeOurSave(t *testing.T) {
@@ -300,8 +318,8 @@ func TestTeammatesFileBeginsLikeOurSave(t *testing.T) {
 	head := patternedPayload(3000, 9)
 	first, next := with(head, sentFirst), with(head, sentNext)
 	for name, theirs := range map[string][]byte{"empty": {}, "the common beginning": head, "no teammate": nil} {
-		for _, late := range []bool{false, true} {
-			t.Run(fmt.Sprintf("%s, after both saves %v", name, late), func(t *testing.T) {
+		for _, way := range []struct{ late, inPlace bool }{{false, false}, {true, false}, {false, true}, {true, true}} {
+			t.Run(fmt.Sprintf("%s, after both saves %v, in place %v", name, way.late, way.inPlace), func(t *testing.T) {
 				a := startOfflineApp(t)
 				a.onServer("/x", with(head, sentOld))
 				a.known("x")
@@ -319,6 +337,10 @@ func TestTeammatesFileBeginsLikeOurSave(t *testing.T) {
 					}
 				}
 				save := func(body []byte) {
+					if way.inPlace {
+						a.saveOver("x", body)
+						return
+					}
 					if !a.c.save("/x.tmp", body) || !a.c.rename("/x.tmp", "/x") {
 						t.Fatal(a.c.log)
 					}
@@ -329,9 +351,9 @@ func TestTeammatesFileBeginsLikeOurSave(t *testing.T) {
 					row, err := a.spool.Meta().LookupByPath("x")
 					return err == nil && row != nil && len(row.SHA256) > 0
 				})
-				teammate(!late)
+				teammate(!way.late)
 				save(next)
-				teammate(late)
+				teammate(way.late)
 				hold.Store(false)
 				untilTrue(t, "the upload ends", func() bool { a.send(); return a.waiting() == 0 })
 				names, read := a.server()
@@ -537,6 +559,7 @@ func TestUploadsWaitForTheFormerName(t *testing.T) {
 	a := startSentApp(t, startOfflineApp)
 	a.onServer("/x", sentOld)
 	a.known("x")
+	a.twoNames("x")
 	a.offline()
 	a.quick("save in place", func() bool { return a.c.save("/x", sentFirst) })
 	a.begunUpload("x", firstPart(t))
@@ -581,6 +604,7 @@ func TestSaveWhileAnOlderUploadStillWrites(t *testing.T) {
 	a := startSentApp(t, startOfflineApp)
 	a.onServer("/x", sentOld)
 	a.known("x")
+	a.twoNames("x")
 	a.offline()
 	a.quick("save in place", func() bool { return a.c.save("/x", sentFirst) })
 	sent, goOn := make(chan struct{}), make(chan struct{})
@@ -625,6 +649,7 @@ func TestSentFileGrowsBeforeItIsReplaced(t *testing.T) {
 	a := startSentApp(t, startOfflineApp)
 	a.onServer("/x", sentOld)
 	a.known("x")
+	a.twoNames("x")
 	a.offline()
 	a.quick("save in place", func() bool { return a.c.save("/x", sentFirst) })
 	a.begunUpload("x", firstPart(t))
@@ -653,6 +678,7 @@ func TestSupersededUploadStops(t *testing.T) {
 	a := startOfflineApp(t)
 	a.onServer("/x", sentOld)
 	a.known("x")
+	a.twoNames("x")
 	a.offline()
 	a.quick("save in place", func() bool { return a.c.save("/x", make([]byte, 2*drainSyncMinBytes)) })
 	a.online()

@@ -378,6 +378,43 @@ func (e *jmDoorVFS) Lookup(ctx context.Context, parent uint64, name []byte) (wir
 	return jmWireAttr(entry.Inode, entry.Attr), 0
 }
 
+// Resolve walks path from parent in one metadata round trip (patch 0046): the
+// engine's own script does the walk on the server. ENOTSUP sends the caller to
+// its walk by single lookups: a symbolic link on the way, an engine without
+// the script, or a refusal by the mode bits, which only that walk may judge
+// (it knows access lists).
+func (e *jmDoorVFS) Resolve(ctx context.Context, parent uint64, path []byte) (wire.Attr, syscall.Errno) {
+	if parent == 0 || parent >= 1<<63 || vfs.IsSpecialNode(meta.Ino(parent)) {
+		return wire.Attr{}, syscall.EINVAL
+	}
+	mctx, stop := jmDoorContext(ctx)
+	defer stop()
+	var ino meta.Ino
+	attr := &meta.Attr{}
+	st := e.v.Meta.Resolve(mctx, meta.Ino(parent), string(path), &ino, attr)
+	switch {
+	case st == syscall.EACCES || st == syscall.ENOTSUP:
+		return wire.Attr{}, syscall.ENOTSUP
+	case st != 0:
+		return wire.Attr{}, jmDoorErrno(ctx, st)
+	case vfs.IsSpecialNode(ino) || uint64(ino) >= 1<<63:
+		return wire.Attr{}, syscall.ENOENT
+	}
+	return jmWireAttr(ino, attr), 0
+}
+
+// jmRenameGuesser is implemented by the Redis engine (pkg/meta/redis_jm_ahead.go).
+type jmRenameGuesser interface {
+	JMRenameGuess(parentSrc meta.Ino, nameSrc string, src meta.Ino, parentDst meta.Ino, nameDst string, dst meta.Ino, dstDir bool)
+}
+
+// RenameGuess hands the app's guess of a rename's two inodes to the engine.
+func (e *jmDoorVFS) RenameGuess(parent uint64, name []byte, src uint64, newParent uint64, newName []byte, dst uint64, dstDir bool) {
+	if g, ok := e.v.Meta.(jmRenameGuesser); ok {
+		g.JMRenameGuess(meta.Ino(parent), string(name), meta.Ino(src), meta.Ino(newParent), string(newName), meta.Ino(dst), dstDir)
+	}
+}
+
 // ReadDir lists directory entries using a bounded snapshot cache on cache hits
 // and single-call Opendir -> Readdir -> defer Releasedir on cache misses.
 func (e *jmDoorVFS) ReadDir(ctx context.Context, ino uint64, plus bool, offset uint64, maxEntries uint32, cookieVerf uint64, afterName []byte) (wire.ReadDirReply, syscall.Errno) {

@@ -715,8 +715,6 @@ public enum NFSBridge {
     /// Trigger a spool recovery action on the Go side (LB-5). Blocking —
     /// call from a background queue. Endpoint: `POST /spool-recover`.
     ///
-    ///   - `retry-failed`:  requeue failed rows whose spool file survives
-    ///                      (fresh attempt budget) and wake the drainer.
     ///   - `clear-stalled`: force-finalize leaked-handle writing entries
     ///                      so their bytes drain (never deletes data).
     ///
@@ -754,70 +752,63 @@ public enum NFSBridge {
         return result
     }
 
-    // MARK: - Clear failed files (roadmap 4.8)
+    // MARK: - Failed saves (FailedSaves.swift)
 
-    /// Result of `/spool-recover?action=clear-failed`. Two-phase: a PREVIEW
-    /// (confirm=false) reports `wouldClear` / `wouldFreeBytes` and mutates
-    /// nothing; a CONFIRM (confirm=true) reports `cleared` / `freedBytes`.
-    /// Mirrors the clear-failed branch in handleSpoolRecoverHTTP.
-    public struct ClearFailedResult: Codable, Equatable {
-        public var ok: Bool = false
-        public var preview: Bool = false
-        public var wouldClear: Int = 0
-        public var wouldFreeBytes: Int64 = 0
-        public var cleared: Int = 0
-        public var freedBytes: Int64 = 0
-        public var error: String?
-
-        enum CodingKeys: String, CodingKey {
-            case ok, preview, cleared, error
-            case wouldClear = "would_clear"
-            case wouldFreeBytes = "would_free_bytes"
-            case freedBytes = "freed_bytes"
-        }
-
-        /// Tolerant decode — same JSON-null discipline as SpoolStatus.
-        public init(from decoder: Decoder) throws {
-            let c = try decoder.container(keyedBy: CodingKeys.self)
-            self.ok = try c.decodeIfPresent(Bool.self, forKey: .ok) ?? false
-            self.preview = try c.decodeIfPresent(Bool.self, forKey: .preview) ?? false
-            self.wouldClear = try c.decodeIfPresent(Int.self, forKey: .wouldClear) ?? 0
-            self.wouldFreeBytes = try c.decodeIfPresent(Int64.self, forKey: .wouldFreeBytes) ?? 0
-            self.cleared = try c.decodeIfPresent(Int.self, forKey: .cleared) ?? 0
-            self.freedBytes = try c.decodeIfPresent(Int64.self, forKey: .freedBytes) ?? 0
-            self.error = try c.decodeIfPresent(String.self, forKey: .error)
-        }
+    /// The failed saves with their true sizes. Blocking; changes nothing. nil
+    /// when the service does not answer.
+    static func failedSaves(metricsAddr: String = "127.0.0.1:11050") -> FailedSaveList? {
+        spoolRecoverCall(FailedSaveList.self, "clear-failed", method: "GET", metricsAddr: metricsAddr)
     }
 
-    /// Clear (or preview clearing) permanently-failed spool entries. Blocking —
-    /// call from a background queue. `confirm=false` is a safe PREVIEW (no
-    /// mutation); `confirm=true` permanently discards the un-drained bytes. The
-    /// UI MUST preview first, show the count/bytes, and only confirm on the
-    /// user's explicit OK. Endpoint: `/spool-recover?action=clear-failed`.
-    public static func spoolClearFailed(confirm: Bool, metricsAddr: String = "127.0.0.1:11050") -> ClearFailedResult? {
+    /// Start the uploads that can start again.
+    static func retryFailed(metricsAddr: String = "127.0.0.1:11050") -> RetryFailedResult? {
+        spoolRecoverCall(RetryFailedResult.self, "retry-failed", metricsAddr: metricsAddr)
+    }
+
+    /// Move every save that cannot be uploaded to a folder in the home folder.
+    /// When that folder is on another disk the files are copied, so this waits
+    /// long. The service goes on when nobody waits any more.
+    static func saveKept(metricsAddr: String = "127.0.0.1:11050") -> SaveKeptResult? {
+        spoolRecoverCall(SaveKeptResult.self, "save-kept", timeout: 6 * 3600, metricsAddr: metricsAddr)
+    }
+
+    /// DELETE the saves of `list`, for ever. Only after a person agreed to
+    /// `FailedSaves.discardWindow` of this very list.
+    static func discardFailed(_ list: FailedSaveList, metricsAddr: String = "127.0.0.1:11050") -> DiscardFailedResult? {
+        spoolRecoverCall(DiscardFailedResult.self, "clear-failed",
+                         extra: [URLQueryItem(name: "confirm", value: "true"), URLQueryItem(name: "list_id", value: list.listID)],
+                         timeout: 60, metricsAddr: metricsAddr)
+    }
+
+    private static func spoolRecoverCall<T: Decodable>(_ type: T.Type, _ action: String, extra: [URLQueryItem] = [],
+                                                       method: String = "POST", timeout: TimeInterval = 15,
+                                                       metricsAddr: String) -> T? {
         var comps = URLComponents()
         comps.scheme = "http"
         let parts = metricsAddr.split(separator: ":", maxSplits: 1)
         comps.host = parts.first.map(String.init) ?? "127.0.0.1"
         comps.port = parts.count > 1 ? Int(parts[1]) : nil
         comps.path = "/spool-recover"
-        comps.queryItems = [URLQueryItem(name: "action", value: "clear-failed")]
-        if confirm { comps.queryItems?.append(URLQueryItem(name: "confirm", value: "true")) }
+        comps.queryItems = [URLQueryItem(name: "action", value: action)] + extra
         guard let url = comps.url else { return nil }
         var req = URLRequest(url: url)
-        req.httpMethod = confirm ? "POST" : "GET"
-        if confirm { req.setValue("1", forHTTPHeaderField: "X-JM-Control") }
-        req.timeoutInterval = 15
+        req.httpMethod = method
+        if method == "POST" { req.setValue("1", forHTTPHeaderField: "X-JM-Control") }
+        req.timeoutInterval = timeout
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.timeoutIntervalForRequest = timeout
+        cfg.timeoutIntervalForResource = timeout
+        cfg.waitsForConnectivity = false
+        let session = URLSession(configuration: cfg)
         let sem = DispatchSemaphore(value: 0)
-        var result: ClearFailedResult?
-        let session = loopbackSession()
+        var result: T?
         session.dataTask(with: req) { data, _, _ in
             defer { sem.signal() }
             guard let data else { return }
             do {
-                result = try JSONDecoder().decode(ClearFailedResult.self, from: data)
+                result = try JSONDecoder().decode(T.self, from: data)
             } catch {
-                appLog("spoolClearFailed(confirm:\(confirm)) decode failed: \(error)")
+                appLog("spool-recover \(action): the answer cannot be read: \(error)")
             }
         }.resume()
         sem.wait()

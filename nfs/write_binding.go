@@ -19,7 +19,13 @@ func (f *writeFile) ReadAt(p []byte, off int64) (int, error) {
 	if err != nil {
 		return 0, err
 	}
-	n, readErr := f.File.ReadAt(p, off)
+	var n int
+	var readErr error
+	if f.inPlace != nil {
+		n, readErr = f.inPlace.ReadAt(p, off)
+	} else {
+		n, readErr = f.File.ReadAt(p, off)
+	}
 	r.finishBytes(p, &n, &readErr)
 	return n, readErr
 }
@@ -29,7 +35,14 @@ func (f *writeFile) Read(p []byte) (int, error) {
 	if err != nil {
 		return 0, err
 	}
-	n, readErr := f.File.Read(p)
+	var n int
+	var readErr error
+	if f.inPlace != nil {
+		n, readErr = f.inPlace.ReadAt(p, f.inPlace.pos)
+		f.inPlace.pos += int64(n)
+	} else {
+		n, readErr = f.File.Read(p)
+	}
 	r.finishBytes(p, &n, &readErr)
 	return n, readErr
 }
@@ -38,7 +51,40 @@ func (f *writeFile) Stat() (os.FileInfo, error) {
 	if err := f.handler.namespace.servingError(f.name); err != nil {
 		return nil, err
 	}
+	return f.fileInfo()
+}
+
+func (f *writeFile) Seek(offset int64, whence int) (int64, error) {
+	if f.inPlace != nil {
+		return f.inPlace.Seek(offset, whence)
+	}
+	return f.File.Seek(offset, whence)
+}
+
+// fileInfo is the open file, and nameInfo the one that the name leads to now. With
+// the engine without a mount one look tells both (engine_inplace.go).
+func (f *writeFile) fileInfo() (os.FileInfo, error) {
+	if f.inPlace != nil {
+		return f.inPlace.Stat()
+	}
 	return f.File.Stat()
+}
+
+func (f *writeFile) nameInfo() (os.FileInfo, error) {
+	if f.inPlace != nil {
+		return f.inPlace.Stat()
+	}
+	return os.Stat(f.fusePath)
+}
+
+// oneFile is os.SameFile, also for what the engine says about a file.
+func oneFile(a, b os.FileInfo) bool {
+	x, ok := a.(engineFileInfo)
+	if !ok {
+		return os.SameFile(a, b)
+	}
+	y, ok := b.(engineFileInfo)
+	return ok && x.a.Ino != 0 && x.a.Ino == y.a.Ino
 }
 
 func (f *writeFile) BeginReadAdmission() (func() error, func(), error) {
@@ -55,6 +101,9 @@ func (f *writeFile) BeginReadAdmission() (func() error, func(), error) {
 // "device not configured" from then on. That is a conflict like a descriptor of
 // another file, and not the state of the name: the name has to be opened again.
 func (f *writeFile) descriptorInfo() (os.FileInfo, error) {
+	if f.inPlace != nil {
+		return f.inPlace.Stat()
+	}
 	stat := (*os.File).Stat
 	if f.handler.testWriteFDStat != nil {
 		stat = f.handler.testWriteFDStat
@@ -76,11 +125,11 @@ func (f *writeFile) bind(expected metadata.MirrorToken) error {
 	if err != nil {
 		return err
 	}
-	current, err := os.Stat(f.fusePath)
+	current, err := f.nameInfo()
 	if err != nil {
 		return err
 	}
-	if !os.SameFile(info, current) {
+	if !oneFile(info, current) {
 		return metadata.ErrMirrorConflict
 	}
 	got, err := f.handler.store.CaptureMirror(f.name)
@@ -112,11 +161,11 @@ func (f *writeFile) validateBinding() (metadata.MirrorToken, error) {
 	if err != nil {
 		return metadata.MirrorToken{}, err
 	}
-	current, err := os.Stat(f.fusePath)
+	current, err := f.nameInfo()
 	if err != nil {
 		return metadata.MirrorToken{}, err
 	}
-	if !os.SameFile(f.identity, info) || !os.SameFile(info, current) {
+	if !oneFile(f.identity, info) || !oneFile(info, current) {
 		return metadata.MirrorToken{}, metadata.ErrMirrorConflict
 	}
 	return expected, nil
@@ -128,7 +177,9 @@ func (f *writeFile) release() {
 	}
 	f.closed = true
 	f.handler.decActiveWriter(f.name)
-	if f.fdPool != nil {
+	if f.inPlace != nil {
+		f.inPlace.close()
+	} else if f.fdPool != nil {
 		f.fdPool.ReleaseWrite(f.fusePath)
 	} else {
 		_ = f.File.Close()
@@ -198,6 +249,16 @@ func verifyCreatedFileMount(f *os.File, root, expected string) error {
 }
 
 func (f *writeFile) mutationIdentity() (backing, mount string, size int64, err error) {
+	if f.inPlace != nil {
+		info, err := f.inPlace.Stat()
+		if err != nil {
+			return "", "", 0, err
+		}
+		if !oneFile(f.identity, info) {
+			return "", "", 0, metadata.ErrMirrorConflict
+		}
+		return fmt.Sprintf("0:%d", statInode(info)), "engine", info.Size(), nil
+	}
 	if err := pin.FUSEIdentityCheckFD(f.File.Fd()); err != nil {
 		return "", "", 0, err
 	}
@@ -239,15 +300,15 @@ func (f *writeFile) verifyMutation(m metadata.OnlineMutation) error {
 	if err != nil {
 		return err
 	}
-	current, err := os.Stat(f.fusePath)
+	current, err := f.nameInfo()
 	if err != nil {
 		return err
 	}
-	info, err := f.File.Stat()
+	info, err := f.fileInfo()
 	if err != nil {
 		return err
 	}
-	if backing != m.BackingIdentity || mount != m.MountGeneration || size != m.TargetEOF || !os.SameFile(info, current) {
+	if backing != m.BackingIdentity || mount != m.MountGeneration || size != m.TargetEOF || !oneFile(info, current) {
 		return metadata.ErrMirrorConflict
 	}
 	return nil
@@ -301,7 +362,7 @@ func (f *writeFile) operationDate(from, to time.Time) (time.Time, bool) {
 	if from.IsZero() || to.Before(from) {
 		return time.Time{}, false
 	}
-	info, err := f.File.Stat()
+	info, err := f.fileInfo()
 	if err != nil {
 		return time.Time{}, false
 	}
@@ -332,11 +393,13 @@ func (f *writeFile) settleMutations() (bool, error) {
 	if _, _, _, err := f.mutationIdentity(); err != nil {
 		return false, err
 	}
-	info, err := f.File.Stat()
+	info, err := f.fileInfo()
 	if err != nil {
 		return false, err
 	}
-	if current, err := os.Lstat(f.fusePath); err != nil {
+	if f.inPlace != nil {
+		// that look was at the name
+	} else if current, err := os.Lstat(f.fusePath); err != nil {
 		return false, err
 	} else if !os.SameFile(info, current) {
 		return false, metadata.ErrMirrorConflict
@@ -354,6 +417,9 @@ func (f *writeFile) settleFailedMutation(op *namespaceOperation) {
 	if !op.poison {
 		return
 	}
+	// JuiceFS keeps the error of a write for as long as the descriptor is open, and the
+	// pool would give the next write the same one.
+	f.handler.invalidateWriteFDs(f.name, false)
 	if _, err := f.settleMutations(); err != nil {
 		jmlog.Warn("a failed write is not settled yet; it is checked again when the server answers", "path", f.name, "error", err.Error())
 		op.setSettles()
@@ -396,14 +462,14 @@ func (f *writeFile) truncateOwned(size int64, op *namespaceOperation) error {
 		}
 	}
 	from := time.Now()
-	if err := f.File.Truncate(size); err != nil {
+	if err := f.setLength(size); err != nil {
 		return err
 	}
 	op.mutated, op.cut = true, true
 	if hook := f.handler.testAfterInPlaceMutation; hook != nil {
 		hook(f.name, "truncate")
 	}
-	if err := f.handler.syncOnlineMutation(f.File); err != nil { // no stat before it: operationDate
+	if err := f.sync(); err != nil { // no stat before it: operationDate
 		return err
 	}
 	to := time.Now()
@@ -421,6 +487,35 @@ func (f *writeFile) truncateOwned(size int64, op *namespaceOperation) error {
 	}
 	op.poison = false
 	return nil
+}
+
+// put writes p at off. Without a mount the server has it then.
+func (f *writeFile) put(p []byte, off int64, positioned bool) (n int, err error) {
+	switch {
+	case f.inPlace != nil:
+		if n, err = f.inPlace.WriteAt(p, off); !positioned {
+			f.inPlace.pos = off + int64(n)
+		}
+		return n, err
+	case positioned:
+		return f.File.WriteAt(p, off)
+	}
+	return f.File.Write(p)
+}
+
+func (f *writeFile) setLength(size int64) error {
+	if f.inPlace != nil {
+		return f.inPlace.Truncate(size)
+	}
+	return f.File.Truncate(size)
+}
+
+// sync waits until the server has what put or setLength changed.
+func (f *writeFile) sync() error {
+	if f.inPlace != nil && f.handler.testSyncOnlineMutation == nil {
+		return nil // they waited for it
+	}
+	return f.handler.syncOnlineMutation(f.File)
 }
 
 // request is the request that opened f, for refused_write.go.
@@ -443,11 +538,13 @@ func (f *writeFile) writeBound(p []byte, off int64, positioned bool) (n int, err
 	if err != nil {
 		return 0, req.sendAgain(f.name, err)
 	}
-	releaseData, ok := acquireFUSEData()
-	if !ok {
-		return 0, errFUSETimeout
+	if f.inPlace == nil { // the limit protects macFUSE
+		releaseData, ok := acquireFUSEData()
+		if !ok {
+			return 0, errFUSETimeout
+		}
+		defer releaseData()
 	}
-	defer releaseData()
 	if positioned && off < 0 {
 		return 0, syscall.EINVAL
 	}
@@ -455,7 +552,7 @@ func (f *writeFile) writeBound(p []byte, off int64, positioned bool) (n int, err
 		return 0, nil
 	}
 	if !positioned {
-		off, err = f.File.Seek(0, io.SeekCurrent)
+		off, err = f.Seek(0, io.SeekCurrent)
 		if err != nil {
 			return 0, err
 		}
@@ -485,11 +582,7 @@ func (f *writeFile) writeBound(p []byte, off int64, positioned bool) (n int, err
 		}
 	}
 	from := time.Now()
-	if positioned {
-		n, err = f.File.WriteAt(p, off)
-	} else {
-		n, err = f.File.Write(p)
-	}
+	n, err = f.put(p, off, positioned)
 	if n > 0 {
 		op.mutated = true
 		if hook := f.handler.testAfterInPlaceMutation; hook != nil {
@@ -504,7 +597,7 @@ func (f *writeFile) writeBound(p []byte, off int64, positioned bool) (n int, err
 	if n != len(p) {
 		return n, io.ErrShortWrite
 	}
-	if err = f.handler.syncOnlineMutation(f.File); err != nil { // no stat before it: operationDate
+	if err = f.sync(); err != nil { // no stat before it: operationDate
 		return n, f.handler.classifyBlipError(err)
 	}
 	to := time.Now()

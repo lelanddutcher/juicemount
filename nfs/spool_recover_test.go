@@ -1053,8 +1053,8 @@ func TestPruneStaleDerivativeRefusesUnsafeSpoolFiles(t *testing.T) {
 			t.Fatal(err)
 		}
 		var report RecoveryReport
-		if ok, err := s.pruneStaleDerivative(row, &report, true, false); ok || err != nil || report.StaleDerivativesPruned != 0 {
-			t.Fatalf("prune = (%v, %v, %+v), want refusal", ok, err, report)
+		if ok := s.pruneStaleDerivative(row, &report, true, false); ok || report.StaleDerivativesPruned != 0 {
+			t.Fatalf("prune = (%v, %+v), want refusal", ok, report)
 		}
 		if after, err := s.Meta().Get(id); err != nil || after == nil {
 			t.Fatalf("row removed: (%v, %v)", after, err)
@@ -1116,6 +1116,85 @@ func TestPruneStaleDerivativeRefusesUnsafeSpoolFiles(t *testing.T) {
 		prune(t, s, id)
 		if got, err := os.ReadFile(victim); err != nil || string(got) != "victim" {
 			t.Fatalf("file behind symlinked dir touched: (%q, %v)", got, err)
+		}
+	})
+}
+
+// One local copy or one row that the start cannot finish is set aside. It never
+// fails the start: the same file would be there at the next one, and the volume
+// would not come back.
+func TestOneBadFileDoesNotFailTheStart(t *testing.T) {
+	const poster = "/.juicemount/derivatives/p/poster.jpg"
+	boot := func(t *testing.T, s *SpoolStore, id int64) {
+		t.Helper()
+		for n := 1; n <= 2; n++ {
+			if _, err := s.RecoverOnBoot(context.Background()); err != nil {
+				t.Fatalf("start %d fails: %v", n, err)
+			}
+		}
+		if row, err := s.Meta().Get(id); err != nil || row == nil || row.DrainState != metadata.DrainFailed {
+			t.Fatalf("the row is %+v, %v", row, err)
+		}
+	}
+	refuseDelete := func(t *testing.T, s *SpoolStore) {
+		t.Helper()
+		if _, err := s.Meta().Owner().DB().Exec(`CREATE TRIGGER refuse BEFORE DELETE ON spool_entries BEGIN SELECT RAISE(ABORT,'refused'); END`); err != nil {
+			t.Fatal(err)
+		}
+	}
+	locked := func(t *testing.T, dir string, mode os.FileMode) {
+		t.Helper()
+		if os.Geteuid() == 0 {
+			t.Skip("root may do everything")
+		}
+		if err := os.Chmod(dir, mode); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(dir, 0o755) })
+	}
+	t.Run("the row of a derivative cannot be removed", func(t *testing.T) {
+		s, root := newOwnedSpoolForRecovery(t)
+		id, _ := readySpoolRow(t, s, root, poster, "deriv-1") // no line in the folder list
+		refuseDelete(t, s)
+		boot(t, s, id)
+	})
+	t.Run("the file of a derivative cannot be removed", func(t *testing.T) {
+		s, root := newOwnedSpoolForRecovery(t)
+		id, _ := readySpoolRow(t, s, root, poster, "deriv-1")
+		locked(t, filepath.Join(root, SpoolFilesSubdir), 0o555)
+		boot(t, s, id)
+	})
+	t.Run("a missing derivative whose row cannot be removed", func(t *testing.T) {
+		s, root := newOwnedSpoolForRecovery(t)
+		id, file := readySpoolRow(t, s, root, poster, "deriv-1")
+		if err := os.Remove(file); err != nil {
+			t.Fatal(err)
+		}
+		refuseDelete(t, s)
+		boot(t, s, id)
+	})
+	t.Run("a file that was cut inside its CREATE", func(t *testing.T) {
+		s, root := newOwnedSpoolForRecovery(t)
+		id, err := s.Meta().Insert("/new.mov", dropFile(t, root, "empty-1", nil))
+		if err != nil {
+			t.Fatal(err)
+		}
+		s.Meta().Owner().SetOpenCreates(func(name string) bool { return name == "/new.mov" })
+		refuseDelete(t, s)
+		boot(t, s, id)
+	})
+	t.Run("a folder of unfinished records that cannot be read", func(t *testing.T) {
+		s, root := newOwnedSpoolForRecovery(t)
+		dir := filepath.Join(root, privateBirthIntentDir)
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		locked(t, dir, 0)
+		if _, err := s.RecoverOnBoot(context.Background()); err != nil {
+			t.Fatalf("the start fails: %v", err)
+		}
+		if files, err := s.Meta().ListSetAsideFiles(10); err != nil || len(files) != 1 || files[0].File != dir {
+			t.Fatalf("listed: %+v, %v", files, err)
 		}
 	})
 }

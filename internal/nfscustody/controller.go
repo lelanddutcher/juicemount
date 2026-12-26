@@ -64,6 +64,7 @@ type Controller struct {
 	unmountdState       string
 	unmountdErr         string
 	unmountdProof       *mountbroker.HelperRetirement
+	leftCleanly         bool // see LeftCleanly
 	unmountdRetryCancel context.CancelFunc
 	unmountdRetryDone   chan struct{}
 	unmountdStopping    bool
@@ -718,7 +719,13 @@ func (c *Controller) Stop(ctx context.Context, timeout time.Duration) error {
 			if !ready || row.FSID != fsid {
 				return errors.New("NFS retained descriptor differs from mounted row")
 			}
-			return s.Detach(time.Until(deadline))
+			err := s.Detach(time.Until(deadline))
+			if err == nil {
+				c.mu.Lock()
+				c.leftCleanly = true // funmount without force
+				c.mu.Unlock()
+			}
+			return err
 		}()
 		if detachErr != nil {
 			// Descriptor tier unavailable (busy, lost or never admitted):
@@ -1153,10 +1160,19 @@ func (c *Controller) retireWithHelperAt(ctx context.Context, gen uint64, rr clie
 func (c *Controller) recordHelperProof(op string, out client.Outcome) {
 	c.mu.Lock()
 	c.unmountdProof = &mountbroker.HelperRetirement{OpID: op, State: out.State}
+	c.leftCleanly = out.LeftCleanly()
 	c.unmountdState = HelperStateRetired
 	c.unmountdErr = ""
 	c.mu.Unlock()
 	log.Printf("[nfs] unmount helper retired %s (forced=%v)", op, out.Forced)
+}
+
+// LeftCleanly reports that an unmount of ours without force took the volume away: no
+// program had a file open on it then.
+func (c *Controller) LeftCleanly() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.leftCleanly
 }
 
 func (c *Controller) helperProof() *mountbroker.HelperRetirement {

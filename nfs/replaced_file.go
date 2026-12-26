@@ -124,7 +124,7 @@ func (h *JuiceMountHandler) SettleHandle(handle []byte, name string, cause error
 	if elsewhere() {
 		return nil
 	}
-	if rc == nil || syntheticInode(file) || h.store.SavedOver(inode, name) {
+	if rc == nil || syntheticInode(file) || h.store.SavedOver(inode, name) || h.store.SavedOver(file, name) {
 		return cause
 	}
 	answer := error(nil)

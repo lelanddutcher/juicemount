@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"os"
 	"path/filepath"
-	"strings"
 	"testing"
 	"time"
 
@@ -77,7 +76,8 @@ func TestDrainForeignBytesUnderOtherInodeStillConflict(t *testing.T) {
 	if got, _ := os.ReadFile(dest); !bytes.Equal(got, foreign) {
 		t.Fatalf("the other writer's file was replaced (%d bytes)", len(got))
 	}
-	if !strings.Contains(row.LastError, conflictCopyMarker) {
-		t.Fatalf("no conflict copy for another writer's bytes: state %s err %q", row.DrainState, row.LastError)
+	wentBeside(t, spool, "/proj/w/f0062.bin")
+	if row.DrainState != metadata.DrainDone {
+		t.Fatalf("the conflict copy: state %s err %q", row.DrainState, row.LastError)
 	}
 }

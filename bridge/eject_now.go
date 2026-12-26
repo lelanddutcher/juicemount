@@ -394,6 +394,9 @@ func handleEjectNowHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	jmlog.Info("eject-now: helper retired the NFS mount", "op", op, "forced", out.Forced)
+	if !out.LeftCleanly() {
+		tellVolumeLeft(false)
+	}
 	writeEjectNow(w, http.StatusOK, ejectNowReply{OK: true, State: out.State, OpID: op})
 }
 

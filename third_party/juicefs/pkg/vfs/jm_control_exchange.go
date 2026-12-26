@@ -34,7 +34,8 @@
  * length, the id (8 bytes, chosen by the client), then the body as without
  * an id. The answer: JMControlTagMark (1 byte), the id (8), the length of the
  * answer (4), the answer. Only the messages of IsAllowedJMControlCmd can
- * carry an id, and message 0: it does nothing, has an empty answer, and tells
+ * carry an id, JMAskAhead (patch 0046, which only a mount takes: no engine
+ * socket), and message 0: it does nothing, has an empty answer, and tells
  * the client that this juicefs knows ids. An older juicefs answers it with
  * the one byte EINVAL, as every message it does not know.
  */
@@ -153,7 +154,7 @@ func (v *VFS) jmTaggedMsg(ctx meta.Context, cmd uint32, r *utils.Buffer, out *jm
 	var answer bytes.Buffer
 	switch {
 	case cmd == 0:
-	case IsAllowedJMControlCmd(cmd):
+	case IsAllowedJMControlCmd(cmd), jmIsMountControlCmd(cmd):
 		v.handleInternalMsg(ctx, cmd, utils.ReadBuffer(r.Buffer()), &answer)
 	default:
 		answer.WriteByte(uint8(syscall.EINVAL))

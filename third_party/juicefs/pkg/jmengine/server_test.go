@@ -264,8 +264,8 @@ func TestDeadlineAndBusy(t *testing.T) {
 	if r := call(t, c2, wire.OpPing, nil); r.Status != 0 {
 		t.Fatalf("ping during a blocked call: status %d, want 0 (exempt)", r.Status)
 	}
-	if r := callClass(t, c2, wire.ClassMeta, wire.OpGetAttr, wire.GetAttrRequest{Inode: 1}); r.Status != uint32(syscall.EBUSY) {
-		t.Fatalf("second getattr at cap: status %d, want EBUSY", r.Status)
+	if r := callClass(t, c2, wire.ClassMeta, wire.OpGetAttr, wire.GetAttrRequest{Inode: 1}); r.Status != uint32(syscall.EBUSY) || r.Flags != wire.ReplyFlagNoPlace {
+		t.Fatalf("second getattr at cap: status %d flags %d, want EBUSY for want of a place", r.Status, r.Flags)
 	}
 	r, err := wire.ReadReply(c)
 	if err != nil || r.Status != uint32(syscall.ETIMEDOUT) || time.Since(start) > 2*time.Second {

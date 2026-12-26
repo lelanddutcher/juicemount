@@ -49,6 +49,9 @@ type Server struct {
 	ID [8]byte
 	context.Context
 
+	// Resends knows the requests of the run before a crash; nil: none.
+	Resends *ResendLog
+
 	// [JM5] Cross-connection RPC semaphore. Limits total in-flight RPCs
 	// across all connections to prevent goroutine/fd explosion under heavy
 	// concurrent load (e.g., Finder + Premiere + DaVinci simultaneously).

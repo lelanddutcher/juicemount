@@ -15,7 +15,7 @@ must act on it.
 | `blob_not_visible` | **yes** | the write may still be draining (~6s); retry with THIS inode |
 | `blob_empty` | **yes** | same window — see below, this one is not obvious |
 | `source_unreadable` | conditional | retry transient mount/stat errors; permission and path-shape errors are permanent |
-| `synthetic_inode` | no | re-resolve the inode; if `real_inode` is set, move the blob under it |
+| `synthetic_inode` | no | if `real_inode` is set, move the blob under it and register with it; if it is 0, ask again after the upload |
 | `blob_not_regular` | no | something that is not a regular file holds the name; remove it |
 | `blob_truncated` | no | when `blob_size` was supplied and differs from the visible blob size, rewrite atomically and register again |
 | `source_stale` | no | RECOMPUTE against current bytes — do not retry |
@@ -61,17 +61,25 @@ Stat the source, compute against those exact bytes, send that exact (size, mtime
 this one** — that is the whole reason the codes exist. Under one undifferentiated 409 a uniform
 retry masked it, and a masked `source_stale` publishes a derivative that does not describe the file.
 
-## A freshly created file has a transient inode
+## A file made on this Mac has a local inode
 
 ```json
 409 {"code":"synthetic_inode","retryable":false,
-     "message":"inode is a transient pre-drain identifier, not a backend inode (high bit set). Registering under it would key the derivative to an identifier that ceases to exist. If real_inode is set, rewrite the blob under that inode's derivative directory and register with it. If it is absent the source has not reconciled yet: re-list the parent directory to force a fresh READDIR — a cached stat can hold a stale identifier indefinitely — then take the inode again.",
-     "inode":9223372036854775817,"real_inode":0,"path":"A/d.mov"}
+     "message":"inode is a local number of this Mac, not a backend inode (high bit set). A file that was made here keeps it on the mount, also after its upload, until the volume is mounted again. ...",
+     "inode":9223372036854775817,"real_inode":2000009,"path":"A/d.mov"}
 ```
 
-`real_inode` is **always present**; `0` means unresolved, not missing. Not retryable because the
-branch is decided purely by the inode you sent — an unchanged retry can never take a different path,
-and an offline-created file keeps a synthetic inode indefinitely.
+A file that was made on this Mac keeps its first number on the mount, also after its upload: programs
+that have it open would take it for another file otherwise. So `stat` and a new listing go on giving
+the local number until the volume is mounted again. Take the backend inode from `real_inode` here, or
+from `GET /lookup`.
+
+`real_inode` is **always present**; `0` means that the file is not uploaded yet, not missing. Not
+retryable because the branch is decided purely by the inode you sent: an unchanged retry can never
+register. After the upload the same request answers with the `real_inode` to use.
+
+The read routes (`GET /derivatives`, `POST /derivatives/batch`, `GET /metadata`, `GET /blob`,
+`GET /assertions`) take the local number too, and answer for the file it means.
 
 ## The farm's row wins
 

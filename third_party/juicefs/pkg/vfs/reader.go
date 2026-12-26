@@ -105,6 +105,7 @@ type sliceReader struct {
 	// jmSlices is the slice list this buffer was read from, nil until the
 	// current run has it (JuiceMount patch 0032, jm_refresh.go).
 	jmSlices []meta.Slice
+	jmDisk   atomic.Bool // JuiceMount patch 0051: this Mac's own disk gives the block
 }
 
 func (s *sliceReader) delay(delay time.Duration) {
@@ -209,8 +210,9 @@ func (s *sliceReader) run() {
 	p := s.page.Slice(0, int(need))
 	defer p.Release()
 	var n int
-	ctx := context.WithValue(context.TODO(), meta.CtxKey("inode"), inode) // Output inode in log for debugging
-	n = f.r.Read(ctx, p, slices, (uint32(s.block.off))%meta.ChunkSize)
+	ctx := context.WithValue(context.TODO(), meta.CtxKey("inode"), inode)                     // Output inode in log for debugging
+	n = f.r.Read(jmFromDisk(ctx, &s.jmDisk), p, slices, (uint32(s.block.off))%meta.ChunkSize) // JuiceMount patch 0051
+	s.jmDisk.Store(false)
 
 	f.Lock()
 	if s.state != BUSY || f.shouldStop() {
@@ -598,7 +600,10 @@ func (f *fileReader) waitForIO(ctx meta.Context, reqs []*req, buf []byte) (int, 
 	for _, req := range reqs {
 		s := req.s
 		for s.state != READY && uint64(s.currentPos) < s.block.len {
-			if s.cond.WaitWithTimeout(time.Second) {
+			if s.cond.WaitWithTimeout(jmLinkLook) {
+				if s.jmReadEnds() { // JuiceMount patch 0051
+					return 0, syscall.EIO
+				}
 				if ctx.Canceled() {
 					logger.Warnf("read %d interrupted after %s", f.inode, time.Since(start))
 					return 0, syscall.EINTR

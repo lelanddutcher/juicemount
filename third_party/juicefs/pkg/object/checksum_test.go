@@ -69,8 +69,8 @@ func TestChecksumRead(t *testing.T) {
 	}
 
 	// verify failed case
+	content[0] ^= 1 // never the byte that was there
 	for _, contentLength := range lens {
-		content[0] = 'a'
 		reader := verifyChecksum(io.NopCloser(bytes.NewReader(content)), actual, contentLength)
 		n, err := reader.Read(make([]byte, length))
 		if contentLength == -1 && (err != nil && err != io.EOF || n != length) {

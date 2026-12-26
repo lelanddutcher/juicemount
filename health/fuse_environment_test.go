@@ -52,7 +52,7 @@ func TestDesktopJuiceFSMountArgsNeverStartUpstreamDaemonSupervisor(t *testing.T)
 	want := []string{
 		"mount", "redis://127.0.0.1:6379/1", "/tmp/jm",
 		"--no-usage-report", "--no-bgjob", "--max-deletes", "0",
-		"--buffer-size", "32", "--prefetch", "1",
+		"--one-owner", "--buffer-size", "32", "--prefetch", "1",
 	}
 	if !slices.Equal(got, want) {
 		t.Fatalf("desktop mount args = %v, want %v", got, want)

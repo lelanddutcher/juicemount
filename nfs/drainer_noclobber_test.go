@@ -139,41 +139,6 @@ func growSpoolFile(t *testing.T, p string) {
 	}
 }
 
-// retryCreateAfterPermission removed a read-only destination and recreated it.
-// It is deleted: a read-only file owned by ANOTHER uid fails the attempt and
-// survives untouched.
-func TestDrainPermissionCaseNeverRemovesReadOnlyDestination(t *testing.T) {
-	spool, d := newTestDrainer(t, DrainerConfig{})
-	drainGeteuid = func() int { return os.Geteuid() + 1 } // the file is not ours
-	defer func() { drainGeteuid = os.Geteuid }()
-	const name = "/proj/._locked"
-	dest := filepath.Join(d.fuseRoot, name)
-	if err := os.MkdirAll(filepath.Dir(dest), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	other := []byte("read-only file another writer owns")
-	if err := os.WriteFile(dest, other, 0o444); err != nil {
-		t.Fatal(err)
-	}
-	before := reviewIno(t, dest)
-	mirrorSeesBackend(t, spool, name, dest)
-	e := writeSpoolEntry(t, spool, name, []byte("our sidecar"))
-
-	drainOnce(t, d)
-
-	got, err := os.ReadFile(dest)
-	if err != nil {
-		t.Fatalf("H8: permission path removed the read-only destination: %v", err)
-	}
-	if !bytes.Equal(got, other) || reviewIno(t, dest) != before {
-		t.Fatalf("H8: permission path replaced the read-only destination: %q", got)
-	}
-	if row, _ := spool.Meta().Get(e.ID()); row == nil || row.DrainState == metadata.DrainDone {
-		t.Fatalf("drain must not complete over a read-only destination: %+v", row)
-	}
-	assertNoDrainStages(t, filepath.Dir(dest))
-}
-
 // A successful new-file drain leaves exactly the destination: no stage litter.
 func TestDrainSuccessLeavesNoStage(t *testing.T) {
 	spool, d := newTestDrainer(t, DrainerConfig{})
@@ -239,7 +204,7 @@ func fixConflictClock(t *testing.T) {
 }
 
 // A new name that another writer creates while this drain copies is never
-// overwritten: the drain publishes a conflict copy and keeps its spool source.
+// overwritten: the save goes to a conflict copy.
 func TestDrainNewNameTakenPublishesConflictCopy(t *testing.T) {
 	fixConflictClock(t)
 	spool, d := newTestDrainer(t, DrainerConfig{})
@@ -264,12 +229,11 @@ func TestDrainNewNameTakenPublishesConflictCopy(t *testing.T) {
 	if got, err := os.ReadFile(conflict); err != nil || !bytes.Equal(got, ours) {
 		t.Fatalf("conflict copy: %d bytes err=%v", len(got), err)
 	}
-	row, _ := spool.Meta().Get(e.ID())
-	if row == nil || row.DrainState == metadata.DrainDone {
-		t.Fatalf("conflict-published row must not complete at the original name: %+v", row)
+	if row, _ := spool.Meta().Get(e.ID()); row != nil && row.NFSPath == name {
+		t.Fatalf("the save must not complete at the name of the other file: %+v", row)
 	}
-	if _, err := os.Stat(e.SpoolFilePath()); err != nil {
-		t.Fatalf("spool source must be retained: %v", err)
+	if c := wentBeside(t, spool, name); c.Copy != conflictCopyPath(name, "mac2", drainConflictNow(), 1) {
+		t.Fatalf("the record names %q", c.Copy)
 	}
 	assertNoDrainStages(t, filepath.Dir(dest))
 }

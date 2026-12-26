@@ -24,6 +24,7 @@ import (
 	"github.com/lelanddutcher/juicemount/internal/jmlog"
 	"github.com/lelanddutcher/juicemount/internal/liveness"
 	"github.com/lelanddutcher/juicemount/internal/metrics"
+	"github.com/lelanddutcher/juicemount/internal/mounttable"
 	"github.com/lelanddutcher/juicemount/internal/netprofile"
 	jmlibnfs "github.com/lelanddutcher/juicemount/internal/nfs"
 	"github.com/lelanddutcher/juicemount/internal/redisurl"
@@ -229,6 +230,7 @@ func buildFUSEConfig(cfg Config, juiceFSBin, routeAddr string) health.FUSEConfig
 		FreeSpaceRatio:  cfg.FreeSpaceRatio,
 		FUSEMetricsAddr: cfg.FUSEMetricsAddr,
 		RouteTarget:     routeAddr,
+		ServerGone:      health.ServerGonePath(cfg.DBPath),
 		ObjectKey:       health.ObjectKey{AccessKey: cfg.ObjectAccessKey, SecretKey: cfg.ObjectSecretKey},
 	}
 }
@@ -404,7 +406,13 @@ func (r *Runtime) assemble(ctx context.Context) error {
 		pin.SetFUSEIdentityPath(cfg.FUSEPath)
 		r.cleanup.Add(func() { pin.SetFUSEIdentityPath("") })
 	}
-	srvCfg := jmnfs.Config{ListenAddr: cfg.NFSListenAddr, FUSEPath: cfg.FUSEPath, VolumeName: cfg.VolumeName}
+	srvCfg := jmnfs.Config{ListenAddr: cfg.NFSListenAddr, FUSEPath: cfg.FUSEPath, VolumeName: cfg.VolumeName,
+		ExportStateDir: jmnfs.ExportStateDirFor(cfg.DBPath), ExportVolume: jmnfs.ExportVolume(cfg.RedisURL)}
+	if cfg.SkipNFSMount {
+		// Somebody else mounts the volume, and nobody takes that mount away when
+		// this process dies: its programs go on after a crash.
+		srvCfg.ExportMounted = mounttable.ShowsExport
+	}
 	if direct {
 		r.srv = jmnfs.NewServerWithOptions(srvCfg, r.store, jmnfs.WithEngine(r.directEng))
 	} else if r.engineLevel >= enginehost.LevelReads {
@@ -497,7 +505,7 @@ func DirectHelperConfig(volume func() health.FUSEConfig, socketBase, logPath str
 	v := volume()
 	metaURL, metaPassword := health.SplitMetaPassword(v.RedisURL)
 	return enginehost.Config{
-		Bin: v.JuiceFSBin, Args: []string{"jm-engine", metaURL}, Env: health.EngineHelperEnvironment(),
+		Bin: v.JuiceFSBin, Args: []string{"jm-engine", metaURL}, Env: health.DirectHelperEnvironment(v.ServerGone),
 		MetaPassword: metaPassword,
 		ObjectKey:    enginehost.ObjectKey{AccessKey: v.ObjectKey.AccessKey, SecretKey: v.ObjectKey.SecretKey},
 		SocketBase:   socketBase, LogPath: logPath, Allow: allow,
@@ -684,6 +692,7 @@ func (r *Runtime) buildNetworkMonitors(routeAddr string) {
 			}),
 			health.WithLivenessHook(liveness.ReachabilityHook()),
 		)
+		r.reach.EndCallsWhenGone(health.ServerGonePath(r.cfg.DBPath)) // before the first OnChange
 		r.cacheNet.reach = r.reach
 		if sup := r.directSup; sup != nil {
 			r.directReach.Store(r.reach)

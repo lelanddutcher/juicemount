@@ -31,6 +31,9 @@ func (jfs *juiceFS) acceptOfflineReplacement(source, destination *metadata.Entry
 	if d := h.drainer.Load(); d != nil && (d.replacementDispatch == nil || !d.replacementDispatch.enabled) {
 		return false, nil
 	}
+	if s.conflicts.unseen(destination.Path, h) != nil {
+		return false, nil // the save goes beside that version (file_conflicts.go)
+	}
 	refuse := func(err error) (bool, error) { return true, fmt.Errorf("offline replacement: %w", err) }
 	b := h.cacheBinding.Load()
 	if b == nil || b.session == nil || b.paths == nil || b.identityRefused.Load() {
@@ -182,7 +185,8 @@ func (jfs *juiceFS) acceptOfflineReplacement(source, destination *metadata.Entry
 	e.closed = true
 	e.writing.Store(false)
 	e.sha256 = append([]byte(nil), w.Image.SHA256...)
-	e.writtenEnd, e.contiguousEnd = w.Image.Size, w.Image.Size
+	e.setEndLocked(w.Image.Size)
+	e.contiguousEnd = w.Image.Size
 	e.replacement = &w
 	e.nfsPath = destination.Path
 	if predecessor != nil {

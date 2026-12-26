@@ -73,7 +73,19 @@ PATCH_FILES = {
     "patches/0043-sync-login-from-environment.patch": ["cmd/sync.go", "pkg/object/webdav.go", "pkg/sync/sync.go"],
     "patches/0044-control-exchange-answers.patch": ["pkg/vfs/handle.go", "pkg/vfs/vfs.go", "pkg/vfs/vfs_test.go"],
     "patches/0045-idle-writer-length.patch": ["pkg/vfs/writer.go"],
+    "patches/0046-rename-on-a-far-link.patch": [
+        "pkg/meta/interface.go", "pkg/meta/quota.go", "pkg/meta/redis.go", "pkg/vfs/internal.go"],
+    "patches/0047-former-name-of-a-hidden-file.patch": ["pkg/meta/redis.go"],
+    "patches/0048-compare-in-the-rename.patch": ["pkg/meta/interface.go", "pkg/meta/redis.go", "pkg/vfs/internal.go"],
+    "patches/0049-one-owner.patch": ["cmd/flags.go", "cmd/mount.go", "pkg/fuse/fuse.go", "pkg/meta/base.go", "pkg/meta/config.go", "pkg/meta/redis.go"],
+    "patches/0050-trash-folder-before-the-rename.patch": ["pkg/meta/redis.go"],
+    "patches/0051-calls-end-when-the-server-is-gone.patch": [
+        "cmd/mount.go", "pkg/chunk/cached_store.go", "pkg/meta/redis.go", "pkg/meta/utils.go",
+        "pkg/vfs/reader.go", "pkg/vfs/writer.go"],
     "patches/0052-free-ratio-atomic.patch": ["pkg/chunk/disk_cache.go"],
+    "patches/0053-slow-link-is-no-error.patch": [
+        "pkg/chunk/cached_store.go", "pkg/object/encrypt.go", "pkg/vfs/writer.go"],
+    "patches/0054-checksum-test-by-chance.patch": ["pkg/object/checksum_test.go"],
 }
 VERSION_PACKAGE = "github.com/juicedata/juicefs/pkg/version"
 

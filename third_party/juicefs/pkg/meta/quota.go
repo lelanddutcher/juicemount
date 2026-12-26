@@ -310,6 +310,18 @@ func (m *baseMeta) loadQuotas() {
 	}
 }
 
+// jmNoDirQuotas reports that this client knows of no folder quota. The three
+// walks below then find nothing, whatever the folder: they only read this
+// map on the way up. Without it they still asked the server for the parent
+// of every folder on the way that no lookup had passed, one round trip each:
+// the first rename in a folder eight levels deep cost ten of them through the
+// engine socket, which resolves a path in one question (JuiceMount patch 0046).
+func (m *baseMeta) jmNoDirQuotas() bool {
+	m.quotaMu.RLock()
+	defer m.quotaMu.RUnlock()
+	return len(m.dirQuotas) == 0
+}
+
 func (m *baseMeta) getDirParent(ctx Context, inode Ino) (Ino, syscall.Errno) {
 	m.parentMu.Lock()
 	parent, ok := m.dirParents[inode]
@@ -327,6 +339,9 @@ func (m *baseMeta) getDirParent(ctx Context, inode Ino) (Ino, syscall.Errno) {
 func (m *baseMeta) getQuotaParent(ctx Context, inode Ino) (Ino, *Quota) {
 	if !m.getFormat().DirStats {
 		return 0, nil
+	}
+	if m.jmNoDirQuotas() {
+		return 0, nil // JuiceMount: see jmNoDirQuotas
 	}
 	var q *Quota
 	var st syscall.Errno
@@ -353,6 +368,9 @@ func (m *baseMeta) checkDirQuota(ctx Context, inode Ino, space, inodes int64) bo
 	if !m.getFormat().DirStats {
 		return false
 	}
+	if m.jmNoDirQuotas() {
+		return false // JuiceMount: see jmNoDirQuotas
+	}
 	var q *Quota
 	var st syscall.Errno
 	for {
@@ -377,6 +395,9 @@ func (m *baseMeta) checkDirQuota(ctx Context, inode Ino, space, inodes int64) bo
 func (m *baseMeta) updateDirQuota(ctx Context, inode Ino, space, inodes int64) {
 	if !m.getFormat().DirStats {
 		return
+	}
+	if m.jmNoDirQuotas() {
+		return // JuiceMount: see jmNoDirQuotas
 	}
 	var q *Quota
 	var st syscall.Errno

@@ -77,3 +77,9 @@ func watchEngineDoorExit(launch *enginehost.DoorLaunch, waitDone <-chan struct{}
 		launch.MountExited()
 	}()
 }
+
+// DirectHelperEnvironment is EngineHelperEnvironment of the helper that serves the
+// volume: it ends its calls when the server is gone (server_gone.go).
+func DirectHelperEnvironment(serverGone string) []string {
+	return append(EngineHelperEnvironment(), serverGoneEnv(serverGone)...)
+}

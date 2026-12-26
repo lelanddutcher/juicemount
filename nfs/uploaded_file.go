@@ -71,7 +71,12 @@ type uploadedAtName struct {
 // uploadedAt returns the file on the volume that the save waiting at name
 // uploaded, or nil. The row says that it can be there; only the volume says that
 // it is. An error means that the volume did not answer.
-func (h *JuiceMountHandler) uploadedAt(name string) (*uploadedAtName, error) {
+//
+// before runs directly before the volume is asked, and only then. A rename
+// gives the wait for its questions ahead (ask_ahead.go): without it this look
+// walked the path through the kernel with one round trip for each folder,
+// 2.6 s for a save in a folder eight levels deep on a far link.
+func (h *JuiceMountHandler) uploadedAt(name string, before func()) (*uploadedAtName, error) {
 	spool, d := h.spool.Load(), h.drainer.Load()
 	if spool == nil || d == nil || pin.IsOffline() {
 		return nil, nil
@@ -85,6 +90,12 @@ func (h *JuiceMountHandler) uploadedAt(name string) (*uploadedAtName, error) {
 		return nil, nil
 	}
 	u := &uploadedAtName{d: d, rt: d.nsRoute(), ino: base.Ino, base: base}
+	if before != nil {
+		before()
+	}
+	if hook := h.testUploadedLook; hook != nil {
+		hook()
+	}
 	u.st, err = u.look(name)
 	if errors.Is(err, errServerRefuses) || errors.Is(err, metadata.ErrMirrorConflict) {
 		err = nil // trying again does not help; u.st is the kernel's answer, and the record stays behind (beforeMove)
