@@ -1,6 +1,7 @@
 package nfs
 
 import (
+	"cmp"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
@@ -8,6 +9,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"slices"
 	"syscall"
 	"time"
 
@@ -48,6 +50,7 @@ type FailedSave struct {
 	// it. Less than the length means that a part was never written here.
 	Size            int64  `json:"size"`
 	Allocated       int64  `json:"allocated"`
+	OnServer        int64  `json:"on_server"` // bytes that are only in a hidden file there (front.go)
 	MaybeIncomplete bool   `json:"may_be_incomplete"`
 	Attempts        int    `json:"attempts"`
 	LastError       string `json:"last_error"`
@@ -78,12 +81,13 @@ func (s *SpoolStore) localCopy(r *metadata.SpoolRow) (string, os.FileInfo) {
 	return "", nil
 }
 
-func (f *FailedSave) measure(file string, fi os.FileInfo) {
+func (s *SpoolStore) measure(f *FailedSave, file string, fi os.FileInfo) {
 	f.file, f.Size, f.Allocated, f.mtime = file, fi.Size(), fi.Size(), fi.ModTime().UnixNano()
 	if st, ok := fi.Sys().(*syscall.Stat_t); ok {
 		f.Allocated = min(int64(st.Blocks)*512, f.Size) //nolint:unconvert // int64 on Darwin and Linux
 	}
-	f.MaybeIncomplete = f.Allocated < f.Size
+	f.OnServer = s.onServer(file, f.Path)
+	f.MaybeIncomplete = f.Allocated+f.OnServer < f.Size
 }
 
 // FailedSaves lists every failed save, the newest first.
@@ -104,7 +108,7 @@ func (s *SpoolStore) FailedSaves() ([]FailedSave, error) {
 		f := FailedSave{Path: r.NFSPath, Size: r.Size, Attempts: r.DrainAttempts, LastError: r.LastError, row: r}
 		file, fi := s.localCopy(r)
 		if fi != nil {
-			f.measure(file, fi)
+			s.measure(&f, file, fi)
 		}
 		can, _ := s.canUploadAgain(r, false)
 		switch {
@@ -132,7 +136,7 @@ func (s *SpoolStore) FailedSaves() ([]FailedSave, error) {
 		}
 		f := FailedSave{Path: a.Path, Kind: FailedKept, Size: a.Size, LastError: a.Reason, file: a.File}
 		if fi.Mode().IsRegular() {
-			f.measure(a.File, fi)
+			s.measure(&f, a.File, fi)
 		}
 		if a.Path == "" || !fi.Mode().IsRegular() {
 			f.Path, f.Kind = filepath.Base(a.File), FailedNoName
@@ -221,6 +225,7 @@ func (s *SpoolStore) discard(f FailedSave) (took bool, err error) {
 			err = nil
 		}
 	}
+	s.frontEnded(f.file)
 	if f.row != nil {
 		s.failedRowGone(f.row.NFSPath, f.row.ID)
 	}
@@ -289,6 +294,8 @@ func (s *SpoolStore) TakeOutKept(home, volume string, now time.Time) (KeptResult
 	if len(kept) == 0 {
 		return res, nil
 	}
+	// What has to come over the link first does not hold up the others.
+	slices.SortStableFunc(kept, func(a, b FailedSave) int { return cmp.Compare(a.OnServer, b.OnServer) })
 	defer s.endHalfWritten()
 	folder, err := keptfiles.Open(home, volume, now)
 	if err != nil {
@@ -324,6 +331,9 @@ func (s *SpoolStore) TakeOutKept(home, volume string, now time.Time) (KeptResult
 var takeoutFault = func(step string) error { return nil }
 
 func (s *SpoolStore) takeOut(folder *keptfiles.Folder, f FailedSave) (string, error) {
+	if err := s.bringBack(f.file, f.Path); err != nil { // no lock
+		return "", err
+	}
 	place, err := folder.Place(f.Path)
 	if err != nil {
 		return "", err
@@ -355,6 +365,7 @@ func (s *SpoolStore) takeOut(folder *keptfiles.Folder, f FailedSave) (string, er
 	if err != nil {
 		return "", err
 	}
+	s.frontEnded(f.file)
 	if f.row != nil {
 		s.failedRowGone(f.row.NFSPath, f.row.ID)
 	}

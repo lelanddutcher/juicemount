@@ -33,17 +33,12 @@ type spoolReadFile struct {
 	// JUKEBOX-holds an in-flight hole (see ReadAt / IncompleteAt, #100).
 	isAppleDouble bool
 
-	mu sync.Mutex
-	fd spoolReadDescriptor // lazily opened on first Read/ReadAt
-	// destFD is the in-flight backend copy, opened lazily the first time a read
-	// lands below punchedEnd (see readFromStreamDestLocked). Nil for the
-	// overwhelming majority of handles, which never touch a punched range.
-	destFD spoolReadDescriptor
-	pos    int64
+	mu  sync.Mutex
+	fd  spoolReadDescriptor // lazily opened on first Read/ReadAt
+	pos int64
 }
 
-// Production descriptors are local spool or destination *os.File handles.
-// Keeping the read/close contract narrow also permits deterministic I/O barriers.
+// Production descriptors are *os.File handles of the local copy. Keeping the read/close contract narrow also permits deterministic I/O barriers.
 type spoolReadDescriptor interface {
 	io.ReaderAt
 	io.Closer
@@ -86,7 +81,7 @@ func (f *spoolReadFile) Read(p []byte) (int, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if len(p) == 0 {
-		// A zero-byte read does not enter an incomplete or punched range.
+		// A zero-byte read does not enter an incomplete range.
 		return 0, f.ensureFDLocked()
 	}
 	n, err := f.readAtLocked(p, f.pos)
@@ -131,102 +126,54 @@ func (f *spoolReadFile) readAtLocked(p []byte, off int64) (int, error) {
 		}
 		return 0, err
 	}
-	// A routing snapshot alone is insufficient: publishPunchedEnd could move
-	// and the spool could be punched before pread uses it. Hold the entry's
-	// read lock continuously through LOCAL spool I/O. OpenForRead above must
-	// precede this lock because it takes its own RLock.
+	// The entry's lock is held through the read of the LOCAL copy: the mover frees blocks
+	// under it, and they then read as zeros. OpenForRead above comes before, because it
+	// takes the lock itself.
 	total := 0
 	for {
 		f.entry.mu.RLock()
 		cend, wend := f.entry.contiguousEnd, f.entry.writtenEnd
-		punched, streamDest := f.entry.punchedEnd, f.entry.streamDest
 		switch planReadAt(off, readPlanInputs{
-			punchedEnd:    punched,
 			contiguousEnd: cend,
 			writtenEnd:    wend,
 			writerActive:  time.Since(f.entry.LastWrite()) < pin.SpoolIncompleteStallWindow,
 			isAppleDouble: f.isAppleDouble,
 		}) {
-		case planDest:
-			// Only the published prefix belongs to this destination snapshot.
-			// Never hold entry.mu across a destination open/read: it may be
-			// remote FUSE I/O. A remaining tail gets a fresh routing decision.
-			f.entry.mu.RUnlock()
-			if streamDest == "" {
-				return total, fmt.Errorf("spool: read at %d is below punchedEnd %d but the "+
-					"entry has no stream destination: refusing to serve a punched range",
-					off, punched)
-			}
-			count := len(p)
-			if int64(count) > punched-off {
-				count = int(punched - off)
-			}
-			n, err := f.readFromStreamDestLocked(p[:count], off, streamDest)
-			total += n
-			// EOF inside a promised destination range is a failed read, not
-			// logical file EOF. NFS otherwise accepts it as a truncated file.
-			if errors.Is(err, io.EOF) || (err == nil && n != count) {
-				err = fmt.Errorf("spool: short acknowledged destination read at %d: %w", off, io.ErrUnexpectedEOF)
-			}
-			if err != nil || n == len(p) {
-				return total, err
-			}
-			p, off = p[n:], off+int64(n)
 		case planHold:
 			f.entry.mu.RUnlock()
+			if total > 0 {
+				return total, nil
+			}
 			f.entry.logInflightJukebox(f.name, off, cend, wend)
-			return total, pin.ErrSpoolIncomplete
+			return 0, pin.ErrSpoolIncomplete
 		case planEOF:
 			f.entry.mu.RUnlock()
 			return total, io.EOF
-		default:
-			// Match planReadAt's readable bound, including the ._ exemption.
-			// Preserve short non-EOF reads at a growing contiguous prefix;
-			// the next request performs the hole/EOF classification.
-			readEnd := cend
-			if f.isAppleDouble {
-				readEnd = wend
-			}
-			if int64(len(p)) > readEnd-off {
-				p = p[:readEnd-off]
-			}
-			n, err := f.fd.ReadAt(p, off)
+		}
+		// The same end as planReadAt has. A short answer that is not the end is right at a
+		// prefix that grows; the next read decides about the rest.
+		readEnd := cend
+		if f.isAppleDouble {
+			readEnd = wend
+		}
+		moved, until := runAt(f.entry.movedLocked(), off)
+		part := p[:min(int64(len(p)), readEnd-off, until-off)]
+		var n int
+		var err error
+		if moved {
+			// These bytes are only on the server (front.go). Never hold the entry for that.
 			f.entry.mu.RUnlock()
-			return total + n, err
+			n, err = f.entry.readFront(part, off)
+		} else {
+			n, err = f.fd.ReadAt(part, off)
+			f.entry.mu.RUnlock()
 		}
-	}
-}
-
-// readFromStreamDestLocked serves a punched range from the in-flight backend
-// copy. Caller holds f.mu.
-//
-// The fd is opened lazily and kept for the handle's lifetime, mirroring the
-// spool fd: a punched read is most often a Finder thumbnail probe walking the
-// head of a file, so reopening per RPC would pay a FUSE open (~60ms) for every
-// one of them.
-func (f *spoolReadFile) readFromStreamDestLocked(p []byte, off int64, destPath string) (int, error) {
-	if f.destFD == nil {
-		fd, err := os.Open(destPath)
-		if err != nil {
-			// The rename window: finishStream has published the file at its real
-			// path and the temp name is gone, but we read streamDest a moment
-			// before it was re-pointed. Deliberately not closed by holding e.mu
-			// across the rename — that would put an unbounded FUSE syscall under a
-			// hot lock (the cachedCeiling mistake, 2026-08-04 HIGH).
-			//
-			// ErrSpoolDrained makes the READ REOPEN onto the real file, which is
-			// exactly the recovery the drain-evict race (GAP A) already uses. The
-			// bytes are whole and present; only this handle is stale.
-			if os.IsNotExist(err) {
-				return 0, pin.ErrSpoolDrained
-			}
-			// Anything else is a real failure. No fallback to the spool — those
-			// bytes are holes, and serving them would be silent corruption.
-			return 0, fmt.Errorf("spool: open stream destination %q: %w", destPath, err)
+		total += n
+		if err != nil || n == len(p) || until >= readEnd {
+			return total, err
 		}
-		f.destFD = fd
+		p, off = p[n:], off+int64(n)
 	}
-	return f.destFD.ReadAt(p, off)
 }
 
 // IncompleteAt implements the internal/nfs incompleteReader gate. It reports
@@ -274,27 +221,12 @@ func (f *spoolReadFile) Seek(offset int64, whence int) (int64, error) {
 func (f *spoolReadFile) Close() error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	// Release BOTH descriptors unconditionally. The previous early return on
-	// `f.fd == nil` would have leaked destFD; that is unreachable today only
-	// because ReadAt opens fd before it can ever open destFD, which is an
-	// ordering coincidence rather than a guarantee. An fd leak here is
-	// particularly bad: destFD is a FUSE handle, the repo has no Setrlimit
-	// anywhere, and the audit already measured orphaned fds accumulating under
-	// rename storms.
-	var firstErr error
-	if f.fd != nil {
-		if err := f.fd.Close(); err != nil {
-			firstErr = err
-		}
-		f.fd = nil
+	if f.fd == nil {
+		return nil
 	}
-	if f.destFD != nil {
-		if err := f.destFD.Close(); err != nil && firstErr == nil {
-			firstErr = err
-		}
-		f.destFD = nil
-	}
-	return firstErr
+	err := f.fd.Close()
+	f.fd = nil
+	return err
 }
 
 // spoolFileInfo is the os.FileInfo returned by Stat/Lstat for a path

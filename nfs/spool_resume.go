@@ -106,28 +106,62 @@ func (s *SpoolStore) setAsideCut(e *SpoolEntry) {
 	reason := savedMaybeHalf
 	switch {
 	case e.lost.some.Load():
-		reason = savedNoRoom
+		reason = e.noRoomReasonLocked()
 	case e.parked > 0 || e.rec.open || len(e.rec.fresh) != 0:
 		reason = savedNotFinished
 	}
+	e.mu.Unlock()
+	s.setAsideOwned(e, reason, "the volume was ejected by force in the middle of a save")
+}
+
+// setAsideNow sets the open save e aside while the service runs. It returns false when
+// something else has the name at this moment.
+func (s *SpoolStore) setAsideNow(e *SpoolEntry, reason, why string) bool {
+	name := e.NFSPath()
+	op := (*namespaceOperation)(nil)
+	if h := s.handler.Load(); h != nil {
+		if op = h.namespace.begin([]string{name}); op == nil {
+			return false
+		}
+		op.what = "set a save aside"
+		defer op.finish(nil)
+	}
+	shard := s.pathShard(name)
+	shard.Lock()
+	defer shard.Unlock()
+	if now, ok := s.index.Lookup(name); !ok || now != e || s.hasPendingBoundContinuation(e.id) {
+		return true
+	}
+	return s.setAsideOwned(e, reason, why)
+}
+
+// setAsideOwned: the caller has the shard of the name, and the index has e there.
+func (s *SpoolStore) setAsideOwned(e *SpoolEntry, reason, why string) bool {
+	name := e.NFSPath()
+	e.mu.Lock()
+	if e.closed || e.file == nil {
+		e.mu.Unlock()
+		return true
+	}
 	size := e.writtenEnd
-	err := e.file.Sync()
+	err := e.commitLocked(false) // what is in its front, for the way out (takeOut)
 	e.mu.Unlock()
 	if err == nil {
 		err = s.meta.SetAside(e.id, reason)
 	}
 	if err != nil {
-		jmlog.Error("a save that a forced eject cut is not set aside yet; the next start does it", "path", name, "error", err.Error())
-		return
+		jmlog.Error("a save is not set aside yet; the next start does it", "path", name, "why", why, "error", err.Error())
+		return false
 	}
 	s.blockHeld(name, e.id)
 	e.retired.Store(true)
 	s.index.DeleteIfMatches(name, e)
 	e.cancelClose()
-	s.releaseCapacity(size)
+	s.releaseLocal(e.spoolFile, size)
 	s.namesToShow.add(name, e.id)
 	s.signalReady()
-	jmlog.Warn("the volume was ejected by force in the middle of a save; it is set aside", "path", name, "bytes", size)
+	jmlog.Warn("spool: a save is set aside", "path", name, "bytes", size, "why", why)
+	return true
 }
 
 // endedForQuit reports that a save that is still open while the app quits may be uploaded
@@ -193,9 +227,6 @@ func (s *SpoolStore) createWasCut(r *metadata.SpoolRow) bool {
 // to set the row aside. The entry is not in the index yet.
 func (s *SpoolStore) reopenSave(r *metadata.SpoolRow) (_ *SpoolEntry, reason string, cause error) {
 	owner := s.meta.Owner()
-	if r.PunchedEnd != 0 {
-		return nil, savedButUnproved, errors.New("part of the save is on the server already")
-	}
 	if _, err := s.meta.InspectSpoolContinuation(r.ID, r.NFSPath, r.SpoolFile); err != nil {
 		return nil, savedButUnproved, err
 	}
@@ -217,8 +248,8 @@ func (s *SpoolStore) reopenSave(r *metadata.SpoolRow) (_ *SpoolEntry, reason str
 			_ = f.Close()
 		}
 	}()
-	if hasLostSign(f) {
-		return nil, savedNoRoom, errors.New("some of its bytes found no room")
+	if reason := lostReason(f); reason != "" {
+		return nil, reason, errors.New("some of its bytes found no room")
 	}
 	kept := owner.ClientsKept() // the mount of before the stop is still there
 	base, _, err := s.meta.DrainBase(r.ID)
@@ -240,6 +271,10 @@ func (s *SpoolStore) reopenSave(r *metadata.SpoolRow) (_ *SpoolEntry, reason str
 		if !kept {
 			return nil, savedMaybeHalf, errors.New("created, and no byte came")
 		}
+		// It can have been long before, and then cut to nothing.
+		if err := e.loadFront(f, &spoolRecord{}); err != nil {
+			return nil, savedFrontGone, err
+		}
 	case recErr != nil:
 		// A build before the record, or a disk without attributes.
 		return nil, savedButUnproved, fmt.Errorf("still writing at exit, no record: %w", recErr)
@@ -251,6 +286,13 @@ func (s *SpoolStore) reopenSave(r *metadata.SpoolRow) (_ *SpoolEntry, reason str
 			return nil, savedNotFinished, errors.New("bytes after the last record")
 		}
 		covered = rec.covered()
+		if len(rec.Moved) != 0 {
+			defer func() {
+				if reason == savedNotFinished || reason == savedMaybeHalf {
+					reason = savedHalfUp // more useful, and as true
+				}
+			}()
+		}
 		if n := len(covered); n > 0 && covered[n-1].end > fi.Size() {
 			return nil, savedButUnproved, fmt.Errorf("the record names %d bytes, the copy has %d", covered[n-1].end, fi.Size())
 		}
@@ -281,6 +323,13 @@ func (s *SpoolStore) reopenSave(r *metadata.SpoolRow) (_ *SpoolEntry, reason str
 			}
 			// Each range is on disk now, whatever the next record says.
 			e.rec.durable, e.rec.fresh, e.rec.size = covered, nil, rec.Size
+		}
+		if err := e.loadFront(f, rec); err != nil {
+			return nil, savedFrontGone, err
+		}
+		if e.front == nil && rec.Flags&recordReserved != 0 && rec.Size > largeSaveBytes {
+			e.freed = holesOf(f, rec.Size) // its size was set before its bytes came (stretchLocked)
+			s.openLocal(r.SpoolFile, extentBytes(e.freed))
 		}
 		e.setEndLocked(rec.Size)
 		if len(covered) == 1 && covered[0].start == 0 && covered[0].end == rec.Size {

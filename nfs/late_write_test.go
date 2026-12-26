@@ -82,6 +82,12 @@ func startLateApp(t *testing.T, dir string) *lateApp {
 
 func startLateAppWith(t *testing.T, dir string, cfg Config, opts ...HandlerOption) *lateApp {
 	t.Helper()
+	return startLateAppAs(t, dir, cfg, func(*Drainer) {}, opts...)
+}
+
+// startLateAppAs calls prepare before the uploads begin: they read what it sets.
+func startLateAppAs(t *testing.T, dir string, cfg Config, prepare func(*Drainer), opts ...HandlerOption) *lateApp {
+	t.Helper()
 	a := &lateApp{nas: filepath.Join(dir, "nas")}
 	err := os.MkdirAll(a.nas, 0o755)
 	if err == nil {
@@ -105,6 +111,7 @@ func startLateAppWith(t *testing.T, dir string, cfg Config, opts ...HandlerOptio
 		t.Fatal(err)
 	}
 	a.srv.Handler().SetSpool(a.spool, a.drainer)
+	prepare(a.drainer)
 	a.drainer.Start()
 	if err := a.srv.Start(); err != nil {
 		t.Fatal(err)

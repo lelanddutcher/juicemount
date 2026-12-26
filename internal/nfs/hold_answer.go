@@ -61,7 +61,7 @@ func whenKnown(ctx context.Context, r *request, run, again func() error) error {
 			slots.n.Add(-1)
 		}
 	}()
-	for tryLater(err) && !offline {
+	for tryLater(err) && !offline && !errors.Is(err, pin.ErrSpoolNoRoom) {
 		for !pin.IsOffline() && liveness.InDoubt() {
 			if !held {
 				if held = slots.n.Add(1) <= slots.limit; !held {

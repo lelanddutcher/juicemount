@@ -58,65 +58,11 @@ func TestPunchedEndMigratesLegacyRowsToZero(t *testing.T) {
 	}
 
 	s := NewSpoolStore(db)
-	got, err := s.PunchedEnd(1)
+	row, err := s.Get(1)
 	if err != nil {
-		t.Fatalf("PunchedEnd on a migrated legacy row: %v", err)
+		t.Fatalf("a migrated legacy row: %v", err)
 	}
-	if got != 0 {
-		t.Errorf("legacy row migrated to punched_end = %d, want 0 — a non-zero "+
-			"default would make recovery refuse to resume every pre-existing "+
-			"interrupted copy", got)
-	}
-}
-
-// The boundary must be MONOTONIC.
-//
-// Punching cannot be undone, so a lower value must never overwrite a higher one.
-// A retry that recomputed a smaller boundary would tell recovery the file is
-// MORE intact than it is — and recovery would then resume a spool file whose
-// prefix is holes, uploading zeros over good backend bytes.
-func TestSetPunchedEndIsMonotonic(t *testing.T) {
-	db := legacySpoolDB(t)
-	if err := InitSpoolSchema(db); err != nil {
-		t.Fatal(err)
-	}
-	s := NewSpoolStore(db)
-
-	if err := s.SetPunchedEnd(1, 64<<20); err != nil {
-		t.Fatal(err)
-	}
-	if got, _ := s.PunchedEnd(1); got != 64<<20 {
-		t.Fatalf("after first set: %d, want %d", got, 64<<20)
-	}
-
-	if err := s.SetPunchedEnd(1, 1<<20); err != nil {
-		t.Fatal(err)
-	}
-	if got, _ := s.PunchedEnd(1); got != 64<<20 {
-		t.Errorf("punched_end RETREATED to %d — those bytes are already holes, so "+
-			"lowering the boundary tells recovery the file is more intact than it is",
-			got)
-	}
-
-	if err := s.SetPunchedEnd(1, 128<<20); err != nil {
-		t.Fatal(err)
-	}
-	if got, _ := s.PunchedEnd(1); got != 128<<20 {
-		t.Errorf("punched_end = %d after a legitimate advance, want %d", got, 128<<20)
-	}
-}
-
-// A negative boundary is a programming error, not a value to store.
-func TestSetPunchedEndRejectsNegative(t *testing.T) {
-	db := legacySpoolDB(t)
-	if err := InitSpoolSchema(db); err != nil {
-		t.Fatal(err)
-	}
-	s := NewSpoolStore(db)
-	if err := s.SetPunchedEnd(1, -1); err == nil {
-		t.Error("SetPunchedEnd accepted a negative boundary")
-	}
-	if got, _ := s.PunchedEnd(1); got != 0 {
-		t.Errorf("punched_end = %d after a rejected negative set", got)
+	if row.PunchedEnd != 0 {
+		t.Errorf("legacy row migrated to punched_end = %d, want 0: a start would set every save of the older version aside", row.PunchedEnd)
 	}
 }

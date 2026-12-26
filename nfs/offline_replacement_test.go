@@ -419,12 +419,12 @@ func TestOfflineSaveOfAnUploadThatBegan(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := spool.Meta().SetPunchedEnd(before.ID, 1); err != nil {
+	if err := spool.Meta().AnnounceFront(before.ID, before.SpoolFile, "media/front"); err != nil {
 		t.Fatal(err)
 	}
 	e, _ := spool.LookupActive(temp)
 	e.mu.Lock()
-	e.punchedEnd = 1
+	e.front = &front{ino: 1}
 	e.mu.Unlock()
 	original := x.store.LookupByPath("media/clip.mov")
 	x.session.SetOnline(false)
@@ -449,7 +449,7 @@ func TestOfflineReplacementRefusesStaleParentAndPunchedSource(t *testing.T) {
 			}
 		}},
 		{"punched-source", func(t *testing.T, _ *boundCacheFixture, spool *SpoolStore, row *metadata.SpoolRow) {
-			if err := spool.Meta().SetPunchedEnd(row.ID, 1); err != nil {
+			if err := spool.Meta().AnnounceFront(row.ID, row.SpoolFile, "media/front"); err != nil {
 				t.Fatal(err)
 			}
 		}},
@@ -515,51 +515,6 @@ func TestOfflineReplacementRefusesCancelledTemp(t *testing.T) {
 	if got := x.store.LookupByPath("media/clip.mov"); got == nil || got.Version != before.Version || got.Size != before.Size {
 		t.Fatalf("cancelled temp changed destination mirror: %+v", got)
 	}
-	assertOfflineOriginalBacking(t, filepath.Join(x.fuseRoot, "media/clip.mov"))
-}
-
-func TestOfflineReplacementNeverStartsStreamer(t *testing.T) {
-	x, spool, _ := newOfflineReplacementFixture(t, true)
-	oldMin, oldMargin, oldHead := spoolStreamMinSize, spoolSealMargin, spoolSealHeadReserve
-	spoolStreamMinSize, spoolSealMargin, spoolSealHeadReserve = 8, 1, 1
-	t.Cleanup(func() { spoolStreamMinSize, spoolSealMargin, spoolSealHeadReserve = oldMin, oldMargin, oldHead })
-	t.Setenv("JM_SPOOL_STREAM_DRAIN", "1")
-	body := []byte("stream eligible sequential offline save")
-	const temp = "media/.stream-save.tmp"
-	simulateNFSCreateThenWrite(t, x.jfs, temp, body, len(body))
-	e, _ := spool.LookupActive(temp)
-	if why := streamIneligible(e); why != "" {
-		t.Fatalf("fixture was not streaming eligible: %s", why)
-	}
-	x.session.SetOnline(false)
-	pin.SetOffline(true)
-	// A currently admitted streamer must cause a bounded refusal, without
-	// waiting for its potentially slow remote I/O or accepting a moving image.
-	e.streamAdmission.Lock()
-	err := x.jfs.Rename(temp, "media/clip.mov")
-	e.streamAdmission.Unlock()
-	if err == nil {
-		t.Fatal("accepted save while streamer held source admission")
-	}
-	if err := x.jfs.Rename(temp, "media/clip.mov"); err != nil {
-		t.Fatal(err)
-	}
-	root := filepath.Join(t.TempDir(), "must-remain-absent")
-	d := &Drainer{spool: spool, fuseRoot: root, streamer: &streamer{sessions: map[int64]*streamSession{}}}
-	d.streamOnce()
-	if len(d.streamer.sessions) != 0 {
-		t.Fatal("accepted carrier created a stream session")
-	}
-	// Even a stale session entry cannot enter the closed-file finish branch.
-	d.streamer.sessions[e.ID()] = &streamSession{}
-	d.streamOnce()
-	if _, err := os.Lstat(root); !os.IsNotExist(err) {
-		t.Fatalf("streamer touched backing: %v", err)
-	}
-	if e.PunchedEnd() != 0 || e.StreamDestPath() != "" {
-		t.Fatal("streamer mutated accepted image")
-	}
-	assertOfflineReplacementRead(t, x.jfs, body)
 	assertOfflineOriginalBacking(t, filepath.Join(x.fuseRoot, "media/clip.mov"))
 }
 
