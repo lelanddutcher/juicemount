@@ -1068,8 +1068,11 @@ func (d *Drainer) materializeDirOwned(rt drainRoute, p metadata.PendingDir, op *
 		if st, ok := fi.Sys().(*syscall.Stat_t); ok && st.Ino != 0 {
 			realIno = uint64(st.Ino)
 		}
-		// After a lost answer nobody can say whose it is: most likely the one of this Mac.
-		if ours = realIno == p.Inode || realIno == row || cur.Tried; cur.Tried && fi.Mode().Perm() != mode.Perm() {
+		// After a lost answer, or a start in which the list says only that the server was
+		// going to be asked, nobody can say whose it is. With the rights that our own
+		// request leaves it is most likely the one of this Mac; with others a teammate made it.
+		maybe := cur.Tried && madeWith(fi.Mode().Perm(), mode.Perm())
+		if ours = realIno == p.Inode || realIno == row || maybe; maybe && fi.Mode().Perm() != mode.Perm() {
 			if err := d.nsChmodNoFollow(rt, p.Path, uint16(mode)); err != nil {
 				return err
 			}
@@ -1079,8 +1082,17 @@ func (d *Drainer) materializeDirOwned(rt drainRoute, p metadata.PendingDir, op *
 		err = nil
 	}
 	if err != nil {
-		if notSent := (*errControlNotSent)(nil); !cur.Tried && (definiteMkdirRefusal(err) || isLeaseRefusal(err) || errors.As(err, &notSent)) {
-			err = errors.Join(err, d.spool.noteTried(p, false)) // it is not there
+		if notSent := (*errControlNotSent)(nil); definiteMkdirRefusal(err) || isLeaseRefusal(err) || errors.As(err, &notSent) {
+			refused := !cur.Tried
+			if !refused {
+				// An earlier try can have made it. One look tells, and without it the
+				// person could never rename or remove a folder that the server refuses.
+				_, lerr := d.nsLstat(rt, p.Path)
+				refused = errors.Is(lerr, os.ErrNotExist)
+			}
+			if refused {
+				err = errors.Join(err, d.spool.noteTried(p, false)) // it is not there
+			}
 		}
 		if isLeaseRefusal(err) {
 			if leases := d.ProjectLeases(); leases != nil {
@@ -1116,6 +1128,14 @@ func (d *Drainer) materializeDirOwned(rt drainRoute, p metadata.PendingDir, op *
 		d.onDirMaterialized(p.Path, realIno)
 	}
 	return nil
+}
+
+// madeWith says whether a folder that has the rights perm can come from a request of this
+// Mac for mode that never got its answer. A process's umask can take the right to write from
+// the group and from others, and the call that gives it back did not run any more.
+func madeWith(perm, mode os.FileMode) bool {
+	const umask = 0o022
+	return perm&^mode == 0 && perm&^umask == mode&^umask
 }
 
 // localFolder marks a number that is not one of the volume (syntheticInode).
@@ -1334,6 +1354,11 @@ func (h *JuiceMountHandler) takeEmptyFolderAway(source *metadata.Entry, name str
 	if err := spool.removePendingDir(row); err != nil {
 		return err
 	}
+	gone := h.store.LookupByPath(name)
 	h.store.DeleteFromCacheForUnlink(name)
-	return h.store.Delete(name)
+	if err := h.store.Delete(name); err != nil {
+		return err
+	}
+	h.dropAttrs(gone)
+	return nil
 }

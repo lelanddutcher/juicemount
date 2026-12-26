@@ -433,6 +433,7 @@ func (d *Drainer) settleStep(rt drainRoute, ino uint64, leave bool) (again bool,
 	case f.other != "":
 		return true, d.returnOther(rt, m, f.other)
 	case f.at != "" && m.To != "":
+		d.lookBeforeOwnChange(m.File.Ino, &f.st)
 		return d.settleRenamed(rt, f, leave)
 	case f.at != "":
 		return d.settleDelete(rt, f, leave)

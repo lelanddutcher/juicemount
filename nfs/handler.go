@@ -5674,6 +5674,7 @@ func (jfs *juiceFS) rename(oldpath, newpath string, op *namespaceOperation) erro
 		if handled, err := jfs.acceptOfflineReplacement(oldEntry, destEntry, op); handled {
 			if err == nil {
 				jfs.handler.noteEnded(destEntry)
+				jfs.handler.dropAttrs(destEntry)
 			}
 			return err
 		}
@@ -6005,6 +6006,7 @@ func (jfs *juiceFS) rename(oldpath, newpath string, op *namespaceOperation) erro
 	op.mutated = true
 	if oldEntry == nil || (destEntry != nil && !jfs.handler.store.SameFile(oldEntry.Inode, destEntry.Inode)) {
 		jfs.handler.noteEnded(destEntry)
+		jfs.handler.dropAttrs(destEntry) // the file that is there now came with its own
 	}
 	jfs.handler.conflictRenamed(oldpath, newpath, !skipFUSERename)
 	// Pending folder rows moved with the spool rows (MigrateForRename, one
@@ -6324,6 +6326,7 @@ func (jfs *juiceFS) remove(filename string, rmdir bool, op *namespaceOperation) 
 	if err := jfs.handler.store.Delete(filename); err != nil {
 		return err
 	}
+	jfs.handler.dropAttrs(e) // they were for this one, not for the next one with its name
 
 	// The backing name is gone: a folder later created here starts with no
 	// listing record. A file has none.

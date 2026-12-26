@@ -214,6 +214,48 @@ func (h *JuiceMountHandler) dropDate(rel string) {
 	}
 }
 
+// dropAttrs ends the wait of everything for the file or folder of row: it is removed
+// here. What waited for it must not reach another one that gets its name later.
+func (h *JuiceMountHandler) dropAttrs(row *metadata.Entry) {
+	if row == nil || h.store.CountWaitingAttrs() == 0 {
+		return
+	}
+	err := h.store.ChangeWaitingAttrs(row.Inode, func(w *metadata.WaitingAttrs) { w.SetsMode, w.SetsDate = false, false })
+	if err != nil {
+		jmlog.Warn("rights and a date that waited for a removed file or folder were not taken back", "path", row.Path, "error", err.Error())
+	}
+}
+
+// lookBeforeOwnChange judges what waits for the server's file with the number file by
+// st, which is what the server has just before this Mac renames it. The rename moves
+// the server's time of change, and a look after it would take a teammate's older change
+// for a later one. What is older than ours counts from here on as what this Mac knew.
+func (d *Drainer) lookBeforeOwnChange(file uint64, st *unix.Stat_t) {
+	if d.ns == nil || d.ns.store.CountWaitingAttrs() == 0 {
+		return
+	}
+	perm, mtime, ctime := os.FileMode(st.Mode).Perm(), st.Mtim.Nano(), st.Ctim.Nano()
+	for _, w := range d.ns.store.ListWaitingAttrs() {
+		if w.Dir || !unasked(w) || w.OnServer != file && d.ns.fileOf(w.Inode) != file {
+			continue
+		}
+		err := d.ns.store.ChangeWaitingAttrs(w.Inode, func(now *metadata.WaitingAttrs) {
+			if *now != w {
+				return
+			}
+			if now.SetsMode && now.ModeAt != 0 && ctime < now.ModeAt {
+				now.Open = perm
+			}
+			if now.SetsDate && ctime < now.DateAt {
+				now.Was = mtime
+			}
+		})
+		if err != nil {
+			jmlog.Info("what the server had before a rename was not noted", "path", w.Path, "error", err.Error())
+		}
+	}
+}
+
 // giveUpAttrs is the number of definite refusals (dirRetryBackoff: about two minutes)
 // after which a file or folder keeps what it has.
 const giveUpAttrs = 8
@@ -405,8 +447,7 @@ func (d *Drainer) settleAttr(rt drainRoute, name string, w metadata.WaitingAttrs
 		jmlog.Info("rights or a date that were set here have no file or folder on the server any more", "path", name, "why", gone.what)
 		left = metadata.WaitingAttrs{Inode: w.Inode}
 		d.attrsRetry.clear(int64(w.Inode))
-	case pin.IsOffline():
-		return // the next look tells what is done
+	case pin.IsOffline(): // what is done is done, and the next look tells the rest
 	default:
 		definite := errors.Is(err, os.ErrNotExist) || errors.Is(err, os.ErrPermission) || errors.Is(err, syscall.ENOTSUP)
 		if failures := d.attrsRetry.failed(int64(w.Inode)); !definite || failures < giveUpAttrs {
@@ -462,7 +503,11 @@ func (d *Drainer) compareAttrs(rt drainRoute, name string, w metadata.WaitingAtt
 		jmlog.Info("this was changed on the server after its date was set here; the later date stays", "path", name)
 		w.SetsDate = false
 	}
-	w.Ours = w.SetsDate && w.Dir // for a file, each look tells
+	if w.Ours = w.SetsDate && w.Dir; w.SetsDate { // for a file, each look tells
+		// Our own change of the rights moves the server's time of change. When the link goes
+		// before the date is set, the next look must not take that for a teammate's.
+		w.Was = now.mtime
+	}
 	if !w.SetsMode {
 		return w, nil
 	}
