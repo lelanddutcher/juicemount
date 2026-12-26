@@ -238,7 +238,7 @@ func (s *SpoolStore) setAsideCut(e *SpoolEntry, by time.Time) {
 	// Known to be by force: a small new file with bytes after its last COMMIT was still open.
 	// A "._" file is whole after each step of the system.
 	follow := e.bytesFollow() && !e.rec.adopt && !isAppleDoubleNFSPath(e.nfsPath)
-	if !follow && e.endedForQuit() {
+	if !e.cut && !follow && e.endedForQuit() { // cut: judged before, and only the move into the list failed
 		e.programDone = true
 		e.mu.Unlock()
 		return
