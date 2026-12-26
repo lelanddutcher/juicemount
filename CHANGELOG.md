@@ -34,6 +34,11 @@
   of the app the program goes on; after a power cut the part that came is in the list
   of failed saves, and "Save to this Mac" puts it together. A file that fits is saved
   as before.
+- `ls` and Finder answer at once beside a program that writes a large file. macOS took
+  each new date of that file for a change by another computer: it wrote out all that it
+  held of the file before it answered, up to 18 s on a slow link. JuiceMount now tells it
+  which changes are its own. macOS also keeps what it wrote in memory: a file that was
+  just saved is read again without a question to JuiceMount.
 - A copy that waits for space on the Mac no longer blocks everything else. Small saves
   keep a part of the space, and a request waits for 8 s at most before the Mac is told
   to try again. A Mac sends only 128 writes of a volume at once, and a large file that

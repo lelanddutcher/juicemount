@@ -20,7 +20,7 @@ func TestTheServerCanBeMounted(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer l.Close()
-	go func() { _ = nfs.Serve(l, newHandler("none", 0)) }()
+	go func() { _ = nfs.Serve(l, newHandler("none", 0, "second")) }()
 	c, err := rpc.DialTCP("tcp", l.Addr().String(), false)
 	if err != nil {
 		t.Fatal(err)

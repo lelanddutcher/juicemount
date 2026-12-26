@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/lelanddutcher/juicemount/internal/metrics"
+	nfslib "github.com/lelanddutcher/juicemount/internal/nfs"
 )
 
 // spoolWriteFile is the billy.File returned by juiceFS.OpenFile for
@@ -86,7 +87,13 @@ func (f *spoolWriteFile) Write(p []byte) (int, error) {
 // the handler's writeSizes tracking so Stat/Lstat report the in-flight
 // high-water mark before the drainer finishes.
 func (f *spoolWriteFile) WriteAt(p []byte, off int64) (int, error) {
-	n, err := f.entry.writeAt(p, off, f.place)
+	n, _, err := f.WriteAtDated(p, off, func() bool { return true })
+	return n, err
+}
+
+// WriteAtDated implements internal/nfs.DatedWriter.
+func (f *spoolWriteFile) WriteAtDated(p []byte, off int64, newest func() bool) (int, nfslib.Heard, error) {
+	n, before, err := f.entry.writeAt(p, off, f.place, newest)
 	if errors.Is(err, errRoomLater) {
 		// The client waits before it sends the WRITE again, longer than the save's idle
 		// time. Closed before that, the save would go up with a gap.
@@ -100,7 +107,7 @@ func (f *spoolWriteFile) WriteAt(p []byte, off int64) (int, error) {
 		f.handler.trackWriteSize(f.name, end)
 		metrics.Default().AddBytesWritten(int64(n))
 	}
-	return n, err
+	return n, before, err
 }
 
 // Read reads at the current seek position and advances pos.
