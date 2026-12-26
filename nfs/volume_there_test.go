@@ -1,6 +1,7 @@
 package nfs
 
 import (
+	"bytes"
 	"fmt"
 	"sync/atomic"
 	"testing"
@@ -273,4 +274,35 @@ func TestAnEndedSaveOfAnEarlierStartNeedsNoAnswer(t *testing.T) {
 	a.stopAndStart(theStop{})
 	a.answers()
 	a.serverHas(map[string][]byte{"x": a.part})
+}
+
+// A program writes a file of the server again, in parts with pauses. Nobody sees a part,
+// and a kill in a pause leaves the old file.
+func TestAPauseInASaveOverAFileShowsNoPart(t *testing.T) {
+	a := startVolumeApp(t)
+	a.mac(VolumeThere)
+	for _, name := range []string{"/x", "/killed"} {
+		a.onServer(name, a.old)
+	}
+	t.Setenv("JM_SPOOL_SWEEP_IDLE_SEC", "30") // the product's own time
+	a.restart()
+	a.answers()
+	fh, killed := a.emptied("x"), a.emptied("killed")
+	a.write(fh, 0, a.part, stOK)
+	a.write(killed, 0, a.part, stOK)
+	for end := time.Now().Add(smallSpoolFinalizeIdle + 2*time.Second); time.Now().Before(end); time.Sleep(50 * time.Millisecond) {
+		if got := a.volume("x"); !bytes.Equal(got, a.old) {
+			t.Fatalf("in the pause the server has %d bytes", len(got))
+		}
+	}
+	whole := append(append(bytes.Clone(a.part), a.part...), a.part...)
+	a.write(fh, len(a.part), a.part, stOK)
+	a.write(fh, 2*len(a.part), a.part, stOK)
+	began := time.Now()
+	untilTrue(t, "the whole save goes up", func() bool { return bytes.Equal(a.volume("x"), whole) })
+	if took := time.Since(began); took > smallSpoolFinalizeIdle+4*time.Second {
+		t.Errorf("the whole save went up after %v", took)
+	}
+	a.stopAndStart(theStop{})
+	a.kept("killed", savedNotFinished, len(a.part), a.old)
 }
