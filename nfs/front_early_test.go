@@ -9,6 +9,7 @@ import (
 	"slices"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -504,4 +505,82 @@ func TestLinkDiesWhileASaveGoesUpAhead(t *testing.T) {
 		a.allSent(map[string][]byte{"x.mov": body})
 		stop()
 	})
+}
+
+// A sign of an end counts until the next byte. A program that goes on after it has not
+// ended, so the save waits for its name again.
+func TestSignOfAnEndCountsUntilTheNextByte(t *testing.T) {
+	body := patternedPayload(testLarge, 1)
+	for sign, give := range map[string]func(a *offlineApp, fh []byte){
+		"a date": func(a *offlineApp, fh []byte) {
+			if _, err := a.c.v.SetAttr(fh, dateAttr(1e18+5)); err != nil {
+				a.t.Fatal(err)
+			}
+		},
+		"a new name": func(a *offlineApp, _ []byte) {
+			if !a.c.rename("/x.mov.tmp", "/x.mov") {
+				a.t.Fatal(a.c.log)
+			}
+		},
+		"an ordinary unmount": func(a *offlineApp, _ []byte) { a.srv.Handler().VolumeLeft(true) },
+	} {
+		t.Run(sign, func(t *testing.T) {
+			a := pauseApp(t, false)
+			name := "x.mov"
+			if sign == "a new name" {
+				name = "x.mov.tmp"
+			}
+			stop := a.teammateSees("x.mov", body)
+			fh := a.created(name)
+			a.committed(fh, 0, body[:testHalf])
+			give(a, fh)
+			e := a.save("x.mov")
+			signed := func() bool {
+				e.mu.RLock()
+				defer e.mu.RUnlock()
+				return e.endSignLocked()
+			}
+			if !signed() {
+				t.Fatal("the save has no sign of its end")
+			}
+			if left := a.spool.fronts.left.Load(); left != nil {
+				// silentFor moves the last WRITE into the past. The unmount was before it.
+				at := left.Add(-time.Hour)
+				a.spool.fronts.left.Store(&at)
+			}
+			a.committed(fh, testHalf, body[testHalf:])
+			if signed() {
+				t.Error("the sign of its end still counts after more bytes")
+			}
+			silentFor(e, early)
+			a.allUp(e)
+			silentFor(e, notYet)
+			a.spool.sweepOnce(usualIdle)
+			if e.IsClosed() {
+				t.Fatal("the save ended after 44 s of silence")
+			}
+			silentFor(e, nameTime)
+			untilTrue(t, "the save ends after 45 s of silence", e.IsClosed)
+			a.allSent(map[string][]byte{"x.mov": body})
+			stop()
+		})
+	}
+}
+
+// A save that got "no space left" for a part of it is not finished by anybody. Nothing of
+// it goes up ahead.
+func TestSaveThatLostBytesDoesNotGoUpAhead(t *testing.T) {
+	a := pauseApp(t, false)
+	fh := a.created("x.mov")
+	a.committed(fh, 0, patternedPayload(testHalf, 1))
+	e := a.save("x.mov")
+	e.lost.add(testHalf, testHalf+4096, syscall.ENOSPC)
+	silentFor(e, early)
+	time.Sleep(4 * frontPoll)
+	if n := e.MovedBytes(); n != 0 || len(a.fronts()) != 0 {
+		t.Errorf("%d bytes of a save with a hole went up", n)
+	}
+	e.lost.came(0, 1<<62)
+	silentFor(e, early)
+	a.allUp(e)
 }
