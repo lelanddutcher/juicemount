@@ -12,6 +12,15 @@
   and FUSE volume, `nfsstat.txt` is no longer empty, and the export ends within
   60 s. It no longer asks macOS about the file providers, so it should no
   longer bring up the question about iCloud Drive.
+- A program that opens a project gets hundreds of cached files at once. Before the
+  first read of a cached file the app asks the server whether the path still leads to
+  it. Four such questions ran at the same moment, the others were refused, and each
+  refused read came back after 4 to 5 seconds. After somebody saved into the project
+  folder, 500 small files took more than two minutes, and without macFUSE some of
+  them ended in "input/output error". Now many files ask in one round trip, and a
+  read waits for its turn. The same holds for the lists of blocks of these files,
+  for more than 128 reads at the same moment, and for files that are not in the
+  cache yet.
 - A program that empties a file and writes it again (`cat > x`, `cp` over a file,
   many editors and exporters) no longer waits for the server. Such a save changed
   the server's file directly: on a slow link it took minutes or failed, and it
