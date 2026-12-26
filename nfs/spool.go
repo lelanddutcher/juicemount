@@ -3328,6 +3328,8 @@ type SpoolEntry struct {
 	// few seconds after its close-COMMIT instead of waiting the full window.
 	// Each WRITE takes it back: a client also sends a COMMIT in the middle of a copy.
 	committed bool
+	dated     bool      // a program has set the date since the last byte
+	shortFrom time.Time // since when the save falls short (fallsShortLocked)
 	// ending is the end that runs: closed, and the row does not say so yet. wrongEnds
 	// counts the ends that a later WRITE proved wrong (take_back.go).
 	ending    *endRun
@@ -4042,7 +4044,7 @@ func (e *SpoolEntry) WriteAt(p []byte, off int64) (n int, err error) {
 		e.mu.Unlock()
 		return 0, err
 	}
-	e.committed, e.programDone = false, false // that COMMIT was not the end
+	e.committed, e.dated, e.programDone = false, false, false // that was not the end
 	e.rec.resent, e.rec.reserved = true, e.rec.grown
 	e.noteReopenedBusy()
 	n, err = e.file.WriteAt(p, off)
@@ -4338,11 +4340,38 @@ func (e *SpoolEntry) quietLocked(idle time.Duration) time.Duration {
 	// WRITE that comes later stops the upload, and the save goes on
 	// (take_back.go). Large UNcommitted files keep the full window.
 	small := e.writtenEnd > 0 && e.writtenEnd <= smallSpoolFinalizeBytes
-	if e.committed || small {
+	if (e.committed || small) && !e.fallsShortLocked() {
 		return quietTime(smallSpoolFinalizeIdle, idle, e.wrongEnds)
 	}
 	return idle
 }
+
+// fallsShortLocked reports that a save over a file of the server is still much shorter
+// than that file, and nothing says that its program is done: a date, which programs set
+// last, or an ordinary unmount. It probably pauses. Taken for finished, the part would
+// replace the whole file for everybody. The caller holds e.mu.
+//
+// Not for ever: each WRITE starts the silence anew, so a file that was emptied and is
+// written every few seconds (a log under a running job) never had 30 s of it, and the
+// server kept the old file for as long as the job ran. After fallsShortLimit the short
+// time counts again.
+func (e *SpoolEntry) fallsShortLocked() bool {
+	if !e.inPlace() || e.dated || e.programDone || e.base.Len-e.writtenEnd <= max(fallsShortBytes, e.base.Len/10) {
+		e.shortFrom = time.Time{}
+		return false
+	}
+	if e.shortFrom.IsZero() {
+		e.shortFrom = time.Now()
+	}
+	return time.Since(e.shortFrom) < fallsShortLimit
+}
+
+// fallsShortLimit is the longest time for which teammates see the old file while a
+// program writes a much shorter one with pauses, and the longest such save that shows no part.
+var fallsShortLimit = 5 * time.Minute
+
+// fallsShortBytes: a text file or a project that got a little shorter does not wait.
+const fallsShortBytes = 1 << 20
 
 // escalateIfStuck force-finalizes an entry whose write handles leaked: it
 // holds refcount>0 but has been quiescent for at least `window`. Returns

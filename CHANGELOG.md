@@ -30,6 +30,14 @@
   in the menu's list. Before, that part replaced the file some seconds later. This
   needs room on this Mac for a copy of the file, and a program that writes the file
   again from its beginning.
+- A program that saves over a file and pauses in the middle shows others no cut file
+  while the new one is still much shorter than the old one (by more than a tenth and
+  by more than 1 MB). The app then waits 30 seconds, not five, before it takes the
+  save for finished. An export that really is that much shorter shows after 30
+  seconds, or after five when the program sets its date at the end, as the Finder does.
+  A file that was emptied and is written again and again, such as a log under a running
+  job, shows after at most five minutes. If the app is killed in these 30 seconds, a
+  finished save of that kind is in the menu's list, and the server keeps the old file.
 - A program that keeps a file open can go on with it after the upload, also when
   another program on this Mac saved over that file, as in `: > output.txt` under a
   running job. The file got a new number after the upload, and Linux clients

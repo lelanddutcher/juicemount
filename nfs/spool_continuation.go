@@ -121,7 +121,7 @@ func (e *SpoolEntry) resumeReadyLocked(f *os.File) {
 	e.closed = false
 	e.writing.Store(true)
 	e.refcount = 1
-	e.committed = false
+	e.committed, e.dated = false, false
 	e.hasher = nil
 	e.hashValid = false
 	e.sha256 = nil
