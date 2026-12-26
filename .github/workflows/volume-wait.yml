@@ -66,6 +66,7 @@ jobs:
           status=0
           JM_STAND_KEEP="$RUNNER_TEMP/stacks/standstill" stand "$O" 3 plain-700,plain-700-listed,small-writes-300,parts-210,over-200 || status=1
           if stand "$(echo "$O" | sed -E 's/wsize=[0-9]+/wsize=262144/')" 1 plain-700,plain-700-listed; then echo "nothing noticed"; status=1; fi
+          exit $status
       # macOS writes out all that it holds of a file when its date moves in a way that it did
       # not expect. "second" is the app's way, and "moves" shows what it would be without it.
       - name: How long does `ls` take beside a program that writes
