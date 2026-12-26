@@ -62,6 +62,7 @@ The Go stack also runs the **write spool + drainer** (Option 2) when enabled via
 Click the menu bar icon to see:
 
 - **At-a-glance header**: a one-word health state, a cache-vs-free-space bar, and an uploads row (pending count while the spool drains)
+- **Two versions of a file**: when somebody else saved a file while you worked on it, your version is beside it. The menu names the file, **Show Both** selects both versions in Finder, and the icon has an orange mark until you open the other version
 - **Volume info**: mount point, total entries indexed, last sync time
 - **Health indicators** for Redis, MinIO, FUSE, and the NFS mount — with a **Mount Now** remedy row (spinner + honest "Volume not mounted" subtitle) when the NFS volume needs a privileged re-mount
 - **Pending uploads** (spool enabled): counts, stalled/failed badges with age + last error, Retry failed / Recover stalled actions

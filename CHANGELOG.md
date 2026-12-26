@@ -4,6 +4,10 @@
 
 ### App
 
+- The menu says when a file has two versions. When somebody else saved a file while you
+  worked on it, your save goes to a file of its own beside it, and the open window still
+  showed the old name. Now the menu-bar icon gets an orange mark, and the menu names the
+  file and shows both versions in Finder. This goes away when you open the other version.
 - A program that empties a file and writes it again (`cat > x`, `cp` over a file,
   many editors and exporters) no longer waits for the server. Such a save changed
   the server's file directly: on a slow link it took minutes or failed, and it
