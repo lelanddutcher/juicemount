@@ -93,14 +93,20 @@ func (v *volume) Chtimes(string, time.Time, time.Time) error { return nil }
 func (v *volume) held(name string) bool { return strings.Contains(name, "held") }
 
 // Create gives the file its date at once: another one at the first WRITE would be a change.
+// It never waits, whatever how says: only the WRITEs of a file do. macOS holds the whole
+// folder until a CREATE has its answer.
 func (v *volume) Create(name string) (billy.File, error) {
-	return v.OpenFile(name, os.O_RDWR|os.O_CREATE|os.O_TRUNC, 0o666)
+	return v.open(name, os.O_RDWR|os.O_CREATE|os.O_TRUNC, 0o666)
 }
 
 func (v *volume) OpenFile(name string, flag int, perm os.FileMode) (billy.File, error) {
 	if v.held(name) && flag&(os.O_RDWR|os.O_WRONLY) != 0 && v.how == "later" {
 		return nil, pin.ErrSpoolBusy
 	}
+	return v.open(name, flag, perm)
+}
+
+func (v *volume) open(name string, flag int, perm os.FileMode) (billy.File, error) {
 	f, err := v.Filesystem.OpenFile(name, flag, perm)
 	if err != nil {
 		return nil, err
