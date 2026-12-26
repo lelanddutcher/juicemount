@@ -111,6 +111,7 @@ func TestAFileInTheFolderDoesNotWait(t *testing.T) {
 	f := newFreshFixture(t)
 	hold := make(chan struct{})
 	f.hold = hold
+	defer close(hold)
 	f.change(50)
 	done := make(chan error, 1)
 	go func() { _, err := f.jfs.Lstat("proj/old.mov"); done <- err }()
@@ -127,7 +128,6 @@ func TestAFileInTheFolderDoesNotWait(t *testing.T) {
 	case <-time.After(3 * time.Second):
 		t.Fatal("the request did not have the folder read")
 	}
-	close(hold)
 }
 
 // A found name has the folder read too: the name can have another file now.
@@ -250,21 +250,29 @@ func TestTheLookupWaitEnds(t *testing.T) {
 	}
 }
 
-// An upload is this Mac's own change of a folder. It counts from its start, and
-// its end is noted, because the news of it comes a moment later.
+// An upload is this Mac's own change of a folder. It counts from its start to
+// its end, and the end is noted, because the news of it comes a moment later.
 func TestTheDrainerCountsItsUploads(t *testing.T) {
 	jfs, spool, d, _ := newSpoolWiredHandlerNoDrain(t)
 	jfs.handler.drainer.Store(d)
+	d.ns = jfs.handler // as SetDrainer does
 	writeSpoolEntry(t, spool, "mine.mov", []byte("a save"))
 	own := &jfs.handler.own
 	if own.ended.Load() != 0 || own.running.Load() != 0 {
 		t.Fatal("own work is counted before the upload")
 	}
-	drainAllForTest(t, d)
-	if own.ended.Load() == 0 {
-		t.Fatal("the upload did not count as this Mac's own work")
+	atBegin := int64(-1)
+	testUploadStep = func(step string, _ *metadata.SpoolRow) {
+		if step == "begin" {
+			atBegin = own.running.Load()
+		}
 	}
-	if own.running.Load() != 0 {
-		t.Fatalf("%d uploads count as under way after the end", own.running.Load())
+	t.Cleanup(func() { testUploadStep = nil })
+	drainAllForTest(t, d)
+	if atBegin != 1 {
+		t.Fatalf("at the start of the upload %d uploads count as under way, want 1", atBegin)
+	}
+	if own.ended.Load() == 0 || own.running.Load() != 0 {
+		t.Fatalf("after the upload: %d under way, end noted: %v", own.running.Load(), own.ended.Load() != 0)
 	}
 }
