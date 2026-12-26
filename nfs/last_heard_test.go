@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/lelanddutcher/juicemount/internal/cache/pin"
 	"github.com/lelanddutcher/juicemount/metadata"
 )
 
@@ -37,6 +38,8 @@ func (a *offlineApp) startsWithoutALink(killed bool) {
 	} else {
 		a.restart()
 	}
+	pin.SetOffline(false) // a new process knows nothing of the time before it
+	pin.SetOffline(true)
 	rc, err := metadata.NewRedisClientDeferred("redis://127.0.0.1:1/1", a.store)
 	if err != nil {
 		a.t.Fatal(err)

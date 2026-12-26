@@ -3,6 +3,7 @@ package metadata
 import (
 	"path/filepath"
 	"strconv"
+	"sync"
 	"testing"
 	"time"
 
@@ -91,8 +92,18 @@ func (l *feedLab) lastHeardOnDisk() time.Time {
 func TestLastHeardFollowsTheFeed(t *testing.T) {
 	l := newFeedLab(t)
 	l.start()
+	soon := func(what string, ok func() bool) {
+		t.Helper()
+		for end := time.Now().Add(15 * time.Second); !ok(); time.Sleep(2 * time.Millisecond) {
+			if time.Now().After(end) {
+				t.Fatalf("not within 15 s: %s", what)
+			}
+		}
+	}
 	began := time.Now()
 	stop, done := make(chan struct{}), make(chan struct{})
+	quiet := sync.OnceFunc(func() { close(stop); <-done })
+	defer quiet()
 	go func() { // a teammate is at work all the time
 		defer close(done)
 		for {
@@ -104,41 +115,42 @@ func TestLastHeardFollowsTheFeed(t *testing.T) {
 			}
 		}
 	}()
-	l.wait("a busy feed says up to when it was heard", func() bool { return l.lastHeard().After(began) })
-	close(stop)
-	<-done
+	soon("a busy feed says up to when it was heard", func() bool { return l.lastHeard().After(began) })
+	quiet()
 
 	was := pin.IsUserOffline()
 	defer pin.SetOffline(was)
 	pin.SetOffline(true)
 	at := time.Now()
-	l.wait("offline mode writes it down", func() bool { h := l.lastHeard(); return h.Equal(l.lastHeardOnDisk()) })
+	soon("offline mode writes it down", func() bool { h := l.lastHeard(); return h.Equal(l.lastHeardOnDisk()) })
 	time.Sleep(5 * testFeedPing)
 	if h := l.lastHeard(); h.After(at) {
 		t.Errorf("it went on in offline mode: %v after its beginning", h.Sub(at))
 	}
 	pin.SetOffline(false)
-	l.wait("it goes on after offline mode", func() bool { return l.lastHeard().After(at) })
+	soon("it goes on after offline mode", func() bool { return l.lastHeard().After(at) })
 
 	hold := make(chan struct{})
+	release := sync.OnceFunc(func() { close(hold) })
+	defer release()
 	l.onScan(func(int32) { <-hold }) // the next session is not trusted until then
 	l.srv.set(func(s *feedServer) { s.mute = true })
 	mute := time.Now()
-	l.wait("the app notices", func() bool { return l.state() == keyspaceDegraded })
-	l.wait("the time is on the disk", func() bool { return l.lastHeardOnDisk().Equal(l.lastHeard()) })
+	soon("the app notices", func() bool { return l.state() == keyspaceDegraded })
+	soon("the time is on the disk", func() bool { return l.lastHeardOnDisk().Equal(l.lastHeard()) })
 	if h := l.lastHeard(); h.After(mute) {
 		t.Errorf("heard %v after the server's last answer", h.Sub(mute))
 	}
 	sessions := l.srv.sessions()
 	l.srv.set(func(s *feedServer) { s.mute = false })
-	l.wait("a new session", func() bool { return l.srv.sessions() > sessions })
+	soon("a new session", func() bool { return l.srv.sessions() > sessions })
 	time.Sleep(5 * testFeedPing)
 	if h := l.lastHeard(); h.After(mute) {
 		t.Errorf("a feed that is not trusted yet moved it by %v", h.Sub(mute))
 	}
-	close(hold)
+	release()
 	l.onScan(nil)
-	l.wait("it goes on when the list is whole", func() bool { return l.lastHeard().After(mute) })
+	soon("it goes on when the list is whole", func() bool { return l.lastHeard().After(mute) })
 	l.rc.Stop()
 	if disk, h := l.lastHeardOnDisk(), l.lastHeard(); !disk.Equal(h) {
 		t.Errorf("the app stopped, and the disk has %v instead of %v", disk, h)
