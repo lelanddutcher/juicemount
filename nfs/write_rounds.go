@@ -40,6 +40,11 @@ import (
 //     which they were written. When a round fails, no later round is answered,
 //     whatever the server did with it: its WRITEs wait on in the line, in their
 //     order, and are written again after those of the round that failed.
+//   - The first round is half a round. Between the last answer of one turn and
+//     the first answer of the next lie the end of the first one, the open of the
+//     file and one whole round; a program that has 128 WRITEs on the way stands
+//     still for that long. Half a round there keeps that under the 5 s that a
+//     round and its commit take at most.
 //   - The first round is the operation that it was. When the helper dies in it,
 //     its bytes go to the next helper. A later round is not tried again by this
 //     turn; its WRITEs are in the line.
