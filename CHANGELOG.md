@@ -229,8 +229,12 @@
   connections, and has room for 32 to 85 MB of them on a Mac with less than 32 GB.
   The app let macOS keep up to 128 MB there. On a test Mac with 7 GB a copy of 500
   MB then ran at 5 MB/s or stopped, although nothing was slow. Now it runs at 200
-  to 500 MB/s: on such a Mac macOS sends smaller writes, which take at most three
-  quarters of that room.
+  to 500 MB/s: on such a Mac macOS sends smaller writes.
+- A program that writes a large file no longer stands still for 20 to 30 seconds. When
+  that same room is used up, macOS puts the program to sleep and can forget to wake it.
+  A test Mac with 8 GB stood still in 3 of 24 files. All writes together now take at most
+  half of the room: macOS sends 128 KB at a time on a Mac with 8 GB, 256 KB with 16 GB
+  and 512 KB with 32 GB or more.
 - The upload of a large file over a slow link no longer begins again from its first
   byte. JuiceFS ended an upload with an error when 16 MB took longer than five
   minutes, also while the bytes were still moving. Bundled JuiceFS patch 0053,

@@ -17,17 +17,17 @@ func TestTheWritesOfAMountLeaveNetworkBuffersForTheMac(t *testing.T) {
 	}{
 		{"not known", 0, 128 << 10},
 		{"7 GB", 96 * mb, 128 << 10},
-		{"8 GB", 128 * mb, 256 << 10},
-		{"16 GB", 256 * mb, 512 << 10},
-		{"32 GB and more", 512 * mb, 1 << 20},
+		{"8 GB", 128 * mb, 128 << 10},
+		{"16 GB", 256 * mb, 256 << 10},
+		{"32 GB and more", 512 * mb, 512 << 10},
 		{"set by hand", 2048 * mb, 1 << 20},
 	} {
 		got := writeSizeFor(tc.pool)
 		if got != tc.want {
 			t.Errorf("%s: %d KB, want %d KB", tc.memory, got>>10, tc.want>>10)
 		}
-		if all := uint64(got) * macWritesAtOnce; tc.pool != 0 && all > tc.pool/4 {
-			t.Errorf("%s: the WRITEs can take %d MB of %d MB", tc.memory, all/mb, tc.pool/mb)
+		if all, clusters := uint64(got)*macWritesAtOnce, tc.pool/3; tc.pool != 0 && all > clusters/2 {
+			t.Errorf("%s: the WRITEs can take %d MB of the %d MB in large clusters", tc.memory, all/mb, clusters/mb)
 		}
 	}
 	if opts, want := NFSMountOpts("11049"), fmt.Sprintf("rsize=1048576,wsize=%d,dsize=1048576", writeSizeFor(networkBuffers())); !strings.Contains(opts, want) {
