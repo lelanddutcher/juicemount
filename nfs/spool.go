@@ -3099,6 +3099,7 @@ type SpoolEntry struct {
 	coverageLost   bool        // legacy finalization once advanced across unwritten gaps
 	over           bool        // it replaces a file of the server (save_in_place.go); never changes
 	programDone    bool        // the volume left, and the save had ended (volume_there.go); a WRITE takes it back
+	openAtEject    bool        // somebody ejected the volume while it was open (EjectAsked)
 	cut            bool        // the volume left in its middle: never uploaded (volume_there.go)
 	cutWhy         string      // what the menu's list says then
 	lost           lostWrites  // what found no room (save_in_place.go)

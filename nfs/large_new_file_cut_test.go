@@ -23,6 +23,7 @@ func TestHalfOfALargeNewFileNeedsASignOfItsEnd(t *testing.T) {
 	for what, tc := range map[string]struct {
 		size   int
 		commit bool
+		eject  string // when somebody announced an eject: with the file "open", or "closed"
 		then   func(a *volumeApp, fh []byte)
 		state  VolumeState
 		reason string // why it is set aside; "": it goes up
@@ -39,6 +40,14 @@ func TestHalfOfALargeNewFileNeedsASignOfItsEnd(t *testing.T) {
 		"the volume is there":             {size: large, state: VolumeThere},
 		"force, another name at its end":  {size: large, commit: true, state: VolumeCut, then: func(a *volumeApp, _ []byte) { a.steps(stepMove("x", "y")) }},
 		"force, more came after its date": {size: large, commit: true, state: VolumeCut, reason: cutNotFinished, then: func(a *volumeApp, fh []byte) { dated(a, fh); a.write(fh, large, make([]byte, block), stOK) }},
+
+		// macOS writes all out before it refuses an eject, and ends that with a COMMIT.
+		"an eject, force, small":                 {size: small, eject: "open", commit: true, state: VolumeCut, reason: cutMaybeHalf},
+		"an eject, force":                        {size: large + 100, eject: "open", commit: true, state: VolumeCut, reason: cutMaybeHalf},
+		"an eject, refused, small":               {size: small, eject: "open", commit: true, state: VolumeThere},
+		"an eject, an ordinary unmount":          {size: small, eject: "open", commit: true, state: VolumeLeftCleanly},
+		"an eject, its date, force, small":       {size: small, eject: "open", commit: true, then: dated, state: VolumeCut},
+		"an eject after the close, force, small": {size: small, eject: "closed", commit: true, state: VolumeCut},
 	} {
 		t.Run(what, func(t *testing.T) {
 			a := startVolumeApp(t)
@@ -48,8 +57,14 @@ func TestHalfOfALargeNewFileNeedsASignOfItsEnd(t *testing.T) {
 			for off := 0; off < len(body); off += block {
 				a.write(fh, off, body[off:min(off+block, len(body))], stOK)
 			}
+			if tc.eject == "open" {
+				a.spool.EjectAsked()
+			}
 			if tc.commit && a.c.commit(fh) != stOK {
 				t.Fatal(a.c.log)
+			}
+			if tc.eject == "closed" {
+				a.spool.EjectAsked()
 			}
 			name := "x"
 			if tc.then != nil {
@@ -58,7 +73,7 @@ func TestHalfOfALargeNewFileNeedsASignOfItsEnd(t *testing.T) {
 			if what == "force, another name at its end" {
 				name = "y"
 			}
-			closed := tc.size <= smallSpoolFinalizeBytes && tc.commit
+			closed := tc.size <= smallSpoolFinalizeBytes && tc.commit && (tc.eject != "open" || tc.then != nil)
 			if !closed {
 				a.spool.sweepOnce(0) // the silence comes before the news of the eject
 			}
