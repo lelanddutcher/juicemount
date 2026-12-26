@@ -99,7 +99,10 @@ func (l *storeFileLock) Close() error {
 	}
 	l.once.Do(func() {
 		if l.file != nil {
-			l.err = l.file.Close()
+			// Not the close alone: a child process that starts now has the file open too,
+			// and would keep the lock until it runs its own program.
+			unlock := unix.Flock(int(l.file.Fd()), unix.LOCK_UN)
+			l.err = errors.Join(unlock, l.file.Close())
 		}
 	})
 	return l.err

@@ -23,6 +23,29 @@ func dateNow(t *testing.T, jfs *juiceFS, name string, at time.Time) {
 	}
 }
 
+// settlesAlone does what the dispatcher does in a test that has none.
+func settlesAlone(t *testing.T, d *Drainer) {
+	stop, ended := make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(ended)
+		for {
+			// Not settleAttrs: it adds to inFlight, and the test waits for that to be zero.
+			for _, w := range d.ns.store.ListWaitingAttrs() {
+				d.settleAttr(d.nsRoute(), d.attrName(w), w, false)
+			}
+			select {
+			case <-stop:
+				return
+			case <-time.After(20 * time.Millisecond):
+			}
+		}
+	}()
+	t.Cleanup(func() {
+		close(stop)
+		<-ended
+	})
+}
+
 func hasDate(t *testing.T, name string, at time.Time) bool {
 	t.Helper()
 	return pollUntil(t, 20*time.Second, func() bool {
@@ -53,9 +76,7 @@ func reservedNumbers(t *testing.T, jfs *juiceFS, root string, fake *fakeJuiceFSC
 func untilNoDateWaits(t *testing.T, h *JuiceMountHandler) {
 	t.Helper()
 	if !pollUntil(t, 20*time.Second, func() bool {
-		h.laterDates.mu.Lock()
-		defer h.laterDates.mu.Unlock()
-		return len(h.laterDates.m) == 0
+		return h.store.CountWaitingAttrs() == 0
 	}) {
 		t.Fatal("a date still waits")
 	}
@@ -121,6 +142,7 @@ func TestDateOfAFolderFollowsIt(t *testing.T) {
 	}
 	was := dateOnDisk(t, theirs)
 	d.materializePendingDirs()
+	settlesAlone(t, d)
 	if !hasDate(t, filepath.Join(root, "w/b"), chosenDate) {
 		t.Error("the renamed folder does not have its date")
 	}
@@ -141,6 +163,8 @@ func TestDateWhileTheUploadHoldsTheName(t *testing.T) {
 		t.Run(when, func(t *testing.T) {
 			jfs, spool, d, root := newSpoolWiredHandlerNoDrain(t)
 			d.ns = jfs.handler
+			jfs.handler.drainer.Store(d)
+			settlesAlone(t, d)
 			const name = "f.mov"
 			simulateNFSCreateThenWrite(t, jfs, name, patternedPayload(3000, 1), 3000)
 			spool.sweepOnce(0)
@@ -168,7 +192,6 @@ func TestDateWhileTheUploadHoldsTheName(t *testing.T) {
 					}
 				}
 				op.finish(nil)
-				untilNoDateWaits(t, jfs.handler)
 			}
 			drainAllForTest(t, d)
 			if !hasDate(t, filepath.Join(root, name), want) {
@@ -182,7 +205,7 @@ func TestDateWhileTheUploadHoldsTheName(t *testing.T) {
 	}
 }
 
-// A date that waits does not hold up the end of the app.
+// A date that waits does not hold up the end of the app, and is still there after it.
 func TestStopWithADateThatWaits(t *testing.T) {
 	jfs, _, _, _, _ := newSpooledMkdirFixture(t)
 	if err := jfs.MkdirAll("w/a", 0o755); err != nil {
@@ -193,9 +216,7 @@ func TestStopWithADateThatWaits(t *testing.T) {
 	if !jfs.handler.StopHandler() || time.Since(start) > 10*time.Second {
 		t.Errorf("the handler did not stop, %v", time.Since(start))
 	}
-	select {
-	case <-jfs.handler.laterDates.ended():
-	default:
-		t.Error("the worker still runs")
+	if n := jfs.handler.store.CountWaitingAttrs(); n != 1 {
+		t.Errorf("%d dates wait", n)
 	}
 }

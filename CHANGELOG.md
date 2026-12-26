@@ -154,6 +154,28 @@
   moment, and the app looks at what it has there. When a file was replaced by a moved
   one, it goes only after that one has its name. A change that the server refuses for
   a minute, or cannot do for ten, is given up, and every file has its name again.
+- Folders that you make while the Mac is offline reach the server. They stayed on the
+  Mac without a word, and only the ones that got a file came later. Now an empty tree
+  is there within a minute after the link is back, also when the app stopped or
+  crashed meanwhile, and a folder that you removed or renamed before that never shows
+  up under its old name. If a teammate made a folder with the same name, there is one
+  folder with the files of both. If a teammate made a file with that name, the file
+  stays, and your folder is beside it with "conflict" in its name. A folder that was
+  just on its way when the link went cannot be renamed or removed until the link is
+  back, as any folder that is on the server.
+- Rights and dates that you set while the Mac is offline reach the server too, for
+  files and folders. Before, they were on the Mac only and went away later. If a
+  teammate changed the same file after you did, the teammate's change stays. The
+  server has one time for all changes of a file, and it comes from the clock of the
+  Mac that made the change. A folder gets its date after the files that go into it.
+- A program that sets the rights of a file is no longer stuck until the link is back.
+  It happened when the link went at the very end of an upload of that file. Now it
+  gets the answer "not available offline" at once.
+- A volume that is stopped and started again at once no longer fails now and then with
+  "metadata store already open". A helper program that began at that moment kept the
+  lock for some milliseconds.
+- A save after a trip does not wait for thousands of new folders: they go to the server
+  beside the uploads, and the folders that a save needs go first.
 - Offline, a delete or a rename no longer takes six seconds when the disk of the Mac
   is slow for one.
 - Offline, deleting a file that is on the server, and renaming or deleting a
@@ -253,8 +275,7 @@
   second once.
 - A date that an app sets is kept. `cp -p`, `ditto`, Finder copies and `touch`
   set the date of a file, and the app ignored that: every copy got the time of
-  the copy. While this Mac is offline, the date of a file that is already
-  uploaded still cannot be changed.
+  the copy.
 - A date that an app sets reaches only the file that the app means. When a
   teammate has put another file at the name, that file keeps its date, and the
   app gets the same answer as for a write. The date of an offline save that

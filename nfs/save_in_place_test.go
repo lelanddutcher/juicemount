@@ -927,12 +927,13 @@ func TestSaveInPlaceWhileTheServerIsSilent(t *testing.T) {
 func TestSaveInPlaceDropsAWaitingDate(t *testing.T) {
 	a := startOfflineApp(t)
 	a.onServer("/x", patternedPayload(7000, 2))
-	d, l := &laterDate{}, &a.srv.Handler().laterDates
-	l.mu.Lock()
-	l.m = map[string]*laterDate{"x": d}
-	l.mu.Unlock()
+	h := a.srv.Handler()
+	row := h.store.LookupByPath("x")
+	if err := h.dateLater(row, chosenDate, rowMtimeNs(row)); err != nil {
+		t.Fatal(err)
+	}
 	a.saveOver("x", patternedPayload(5000, 3))
-	if l.waits("x", d) {
+	if h.store.CountWaitingAttrs() != 0 {
 		t.Error("the old date still waits for the file")
 	}
 }

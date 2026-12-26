@@ -80,6 +80,9 @@ func (d *Drainer) removeLostStages(rt drainRoute) {
 			return
 		default:
 		}
+		if !d.folderReady(rt, stage) {
+			continue
+		}
 		err := d.nsUnlink(rt, stage)
 		if stageUnsure(err) && !refusedForGood(err) {
 			return // the server does not answer now

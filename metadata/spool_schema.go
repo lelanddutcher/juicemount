@@ -226,7 +226,8 @@ CREATE TABLE IF NOT EXISTS pending_dirs (
     id          INTEGER PRIMARY KEY AUTOINCREMENT,
     dir_path    TEXT NOT NULL UNIQUE,
     inode       INTEGER NOT NULL,
-    created_at  INTEGER NOT NULL
+    created_at  INTEGER NOT NULL,
+    tried       INTEGER NOT NULL DEFAULT 0
 );
 -- waiting_folder is the pending_dirs id of the innermost folder, not on the
 -- volume yet, that a ready row was seen waiting for (ListReadySkipping); 0 =
@@ -440,6 +441,9 @@ END;
 	}
 	if _, err := db.Exec(pendingDirSchema); err != nil {
 		return fmt.Errorf("init pending-folder schema: %w", err)
+	}
+	if _, err := db.Exec(`ALTER TABLE pending_dirs ADD COLUMN tried INTEGER NOT NULL DEFAULT 0`); err != nil && !strings.Contains(err.Error(), "duplicate column") {
+		return fmt.Errorf("init spool schema (pending folders migration): %w", err)
 	}
 	return nil
 }
