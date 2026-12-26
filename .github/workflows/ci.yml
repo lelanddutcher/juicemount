@@ -54,6 +54,10 @@ jobs:
         run: |
           python3 scripts/check-fork-tests-wired.py
           python3 scripts/test_check_fork_tests_wired.py
+      - name: No test waits behind a build tag that no job sets
+        run: |
+          python3 scripts/tagged-tests.py check
+          python3 scripts/test_tagged_tests.py
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
@@ -177,10 +181,6 @@ jobs:
           JM_FARM_TEST_REDIS_URL: redis://127.0.0.1:6379/15
           JM_FARM_TEST_REDIS_FLUSH: '1'
         run: go test -count=1 ./internal/farmqueue
-      - name: Boot offline acceptance (real NFSServerStart, scripted boot probe)
-        # Only the boot-offline tests: the rest of this tag is not maintained
-        # in CI yet.
-        run: go test -count=1 -tags h4startupacceptance -run '^TestBootOffline' ./bridge
       - name: Static analysis
         run: go vet ./...
       - name: Scan both shipped Go module graphs
@@ -222,6 +222,81 @@ jobs:
         run: |
           bash server/scripts/rollout-compose.test.sh
           bash server/scripts/rollout-compose-proxy.test.sh
+
+  # The tests behind a build tag: they start their own Redis, proxy, Manager or
+  # juicefs mounts, or measure how long an answer takes. scripts/tagged-tests.py
+  # finds them, and fails when one is run by no job.
+  linux-tagged:
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    services:
+      redis:
+        image: redis:7.4-alpine@sha256:ff02b58f971e7d7d156a1267e283fcbbeee91773b6aa36c49dac28ecfe28eadf  # same digest as server/docker-compose.yml
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Programs that the tests start
+        run: |
+          # The tests want a private folder that is not below /tmp.
+          mkdir -m 700 -p "$RUNNER_TEMP/bin" "$RUNNER_TEMP/t"
+          bin="$RUNNER_TEMP/bin"
+          # A redis-server for glibc; the services run the Alpine one.
+          id="$(docker create redis:7.4.11-bookworm@sha256:44960b3100c48159a66d28c18b0588c193492e25f7551d60e51dd464fc3eca5b)"
+          docker cp "$id:/usr/local/bin/redis-server" "$bin/redis-server"
+          docker rm "$id" >/dev/null
+          "$bin/redis-server" --version
+          (cd third_party/juicefs && go build -trimpath -tags nocos,nobos,nohdfs,noibmcos,noobs,nooss,noqingstor,noswift,noazure,nogs,noufile,nodragonfly,nosqlite,nomysql,nopg,notikv,nobadger,noetcd \
+            -ldflags="$(sed -n 's/^ *"ldflags": "\(.*\)",*$/\1/p' SOURCE.json)" -o "$bin/juicefs" .)
+          CGO_ENABLED=0 go build -o "$bin/jm-respproxy" ./cmd/jm-respproxy
+          CGO_ENABLED=0 go build -o "$bin/juicemount-mount-probe" ./test/engine-direct-lab/mountprobe
+          command -v fusermount3 || { sudo apt-get update && sudo apt-get install -y fuse3; }
+          sum() { sha256sum "$1" | cut -d' ' -f1; }
+          {
+            echo "TMPDIR=$RUNNER_TEMP/t"
+            echo "JM_REDIS_OPTIONS_SERVER=$bin/redis-server"
+            echo "JM_REDIS_OPTIONS_SERVER_SHA256=$(sum "$bin/redis-server")"
+            echo "JM_RESPPROXY_CLI_BINARY=$bin/jm-respproxy"
+            echo "JM_RESPPROXY_CLI_BINARY_SHA256=$(sum "$bin/jm-respproxy")"
+            echo "JM_RESPPROXY_ENTRYPOINT=$PWD/server/respproxy/entrypoint.sh"
+            echo "JM_RESPPROXY_ENTRYPOINT_SHA256=$(sum server/respproxy/entrypoint.sh)"
+            echo "JM_TEST_JUICEFS_BIN=$bin/juicefs"
+            echo "JM_H8B_JUICEFS=$bin/juicefs"
+            echo "JM_OWNER_ACCEPTANCE_JUICEFS_BIN=$bin/juicefs"
+            echo "JM_OWNER_ACCEPTANCE_PROBE=$bin/juicemount-mount-probe"
+            # The runner is shared: limits that hold on a quiet machine, times this.
+            echo "JM_LATENCY_LIMIT_FACTOR=5"
+          } >> "$GITHUB_ENV"
+      - name: Startup, serving process and app client
+        run: |
+          python3 scripts/tagged-tests.py run --tags h4startupacceptance ./bridge
+          python3 scripts/tagged-tests.py run --tags ownerservingacceptance ./bridge
+          python3 scripts/tagged-tests.py run --tags serviceclient ./bridge
+      - name: Proxy rules and refusals with real juicefs mounts
+        env:
+          JM_RESPPROXY_TEST_REDIS: 127.0.0.1:6379
+          JM_FARM_TEST_REDIS_URL: redis://127.0.0.1:6379/14
+          JM_FARM_TEST_REDIS_FLUSH: '1'
+        run: python3 scripts/tagged-tests.py run --tags h8b_acceptance ./internal/bundledjuicefs ./internal/respproxy
+      - name: A Mac enrols and writes through the proxy
+        run: bash test/enrollment-e2e/run.sh "$RUNNER_TEMP/enrollment"
+      - name: Saves over a file while offline, block cache and navigation, with a real Redis
+        run: >-
+          python3 scripts/tagged-tests.py run --tags redisoptionsacceptance,latency_acceptance --skip '^TestMetadataPressure'
+          ./nfs ./cache ./metadata ./health ./bridge ./internal/nfs ./internal/manager ./internal/respproxy ./cmd/jm5 ./cmd/jm-respproxy
+      - name: Navigation in a folder of 131,000 files while an open hangs
+        run: |
+          bash scripts/test-navigation-latency.sh "$RUNNER_TEMP/navigation" all ||
+            { grep -hE '_test\.go|^---' "$RUNNER_TEMP"/navigation/*.log | grep -v 'catalog page=' | tail -n 60; exit 1; }
 
   # ./nfs is split: with -race the whole package needs more than 25 minutes.
   linux-race:
@@ -348,6 +423,12 @@ jobs:
                       child.kill()
                       child.wait()
           PYTHON
+      - name: Tests of the macOS NFS fixture
+        run: |
+          python3 scripts/tagged-tests.py run --tags latency_acceptance --only-here --skip '^TestOwned' ./nfs
+          # TestOwnedKernelLatencyFixture is the server of this program. Its
+          # mounted mode measures one Mac and needs a sudo rule: by hand only.
+          python3 scripts/test-kernel-navigation-latency.py "$RUNNER_TEMP/kernel-control" --control-only
       - name: Vendored juicefs Darwin FUSE tests
         working-directory: third_party/juicefs
         run: go test -count=1 -race ./pkg/fuse
@@ -387,6 +468,8 @@ jobs:
           swiftc -parse-as-library -o "$scratch/failed-saves-probe" \
             app/JuiceMount/Tests/FailedSavesProbe.swift app/JuiceMount/Sources/JuiceMount/Core/FailedSaves.swift
           "$scratch/failed-saves-probe"
+          JM_REDIS_OPTIONS_SERVER="$(brew --prefix redis)/bin/redis-server" \
+            scripts/run-swift-probes.sh "$RUNNER_TEMP/probes"
           export P96_PRIVATE_TMPDIR="$scratch"
           python3 scripts/test_verify_codesign_runtime.py
           python3 scripts/test_verify_macos26_artifact.py
