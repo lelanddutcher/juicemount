@@ -4,6 +4,19 @@
 
 ### App
 
+- A file that a teammate has just saved opens at once on another Mac. Before, a
+  new file was "no such file" there for about two seconds after it had reached
+  the server, and a file that was saved the way TextEdit does it for about one
+  second. With a slow connection it took three to seven seconds. The cause: the
+  server says only that a folder changed, and the app read that folder a moment
+  later (after 0.2 to 1.5 seconds, so that many changes cost one read). A program
+  that asked in between got the old list, and macOS keeps the answer "no such
+  file" for one to two seconds more. Now a question about a folder that is known
+  to have changed has that folder read at once. A question for a name that the
+  list lacks, for the folder itself and for its list waits for that read, for at
+  most 2.5 seconds. Nothing more is asked of the server for a folder that nobody
+  changed. Nothing waits while this Mac saves or uploads itself, and nothing
+  changes offline.
 - A program that empties a file and writes it again (`cat > x`, `cp` over a file,
   many editors and exporters) no longer waits for the server. Such a save changed
   the server's file directly: on a slow link it took minutes or failed, and it

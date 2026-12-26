@@ -23,16 +23,24 @@ import (
 // Redis about a folder that the feed has no change of, so a user who works
 // alone, or offline, sends nothing more.
 //
-// One folder is read for a request once in urgentRepeat, and for at most one
-// part in freshFolderShare of the time: a teammate who copies a thousand files
-// into a folder changes it the whole time, and each read costs the whole list.
+// A folder that a request waits for is read first: before the other folders of
+// its flush, and next when a flush already runs (on a far link the folders are
+// read one after the other, two round trips each).
+//
+// One folder is read for requests twice in two seconds (urgentRepeat), and for
+// at most one part in freshFolderShare of the time: a teammate who copies a
+// thousand files into a folder changes it the whole time, and each read costs
+// the whole list.
 
 const (
-	// freshFolderShare: after a read that took t, the next read for a
-	// request comes no sooner than freshFolderShare*t later.
+	// freshFolderShare: a folder whose read takes t is read for requests
+	// freshFolderBurst times in freshFolderBurst*freshFolderShare*t, so that
+	// these reads take at most one part in freshFolderShare of the time. The
+	// same holds for urgentRepeat: twice in two seconds.
 	freshFolderShare = 4
+	freshFolderBurst = 2
 	// freshFolderQuiet: after a request waited for a folder in vain, none
-	// waits for it for this long.
+	// waits for it until it is read, or for this long.
 	freshFolderQuiet = 10 * time.Second
 	freshFolderKept  = 4096 // folders that the limits above remember
 )
@@ -66,10 +74,37 @@ func (c *inodeCoalescer) wantedFirstLocked(batch map[uint64]struct{}) []uint64 {
 	return order
 }
 
+// jumpTheQueue puts the changed folders that a request asked for a moment ago
+// before the folders that the running flush has left to read.
+func (c *inodeCoalescer) jumpTheQueue(queue []uint64) []uint64 {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.due.IsZero() || c.stopped || c.running == nil {
+		return queue // no request waits
+	}
+	now := time.Now()
+	var first []uint64
+	for inode := range c.dirty {
+		if at, ok := c.asked[inode]; ok && now.Sub(at) < urgentRepeat {
+			first = append(first, inode)
+		}
+	}
+	for _, inode := range first {
+		delete(c.dirty, inode)
+		c.running[inode] = struct{}{}
+	}
+	if len(c.dirty) == 0 {
+		c.batchStart = time.Time{}
+	}
+	c.due = time.Time{} // the flush that it stood for is this one
+	return append(first, queue...)
+}
+
 func (c *inodeCoalescer) oneRead(inode uint64, took time.Duration) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	delete(c.running, inode)
+	delete(c.late, inode)
 	if c.took == nil || len(c.took) >= freshFolderKept {
 		c.took = make(map[uint64]time.Duration)
 	}
@@ -81,6 +116,9 @@ func (c *inodeCoalescer) oneRead(inode uint64, took time.Duration) {
 func (c *inodeCoalescer) allRead() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	for inode := range c.running {
+		delete(c.late, inode)
+	}
 	c.running = nil
 	c.countLocked()
 	c.wakeLocked()
@@ -106,21 +144,29 @@ func (c *inodeCoalescer) hurry(inode uint64) <-chan struct{} {
 	if at, ok := c.late[inode]; ok && now.Sub(at) < freshFolderQuiet {
 		return nil
 	}
-	if dirty && c.due.IsZero() {
-		if at, ok := c.hurried[inode]; ok && now.Sub(at) < max(urgentRepeat, freshFolderShare*c.took[inode]) {
-			if !running {
+	if dirty {
+		// Two reads for requests in each span, not one: a save is several
+		// changes of its folder (a temporary name, the rename, the old file
+		// gone), and the first read can come between them.
+		span := freshFolderBurst * max(urgentRepeat, freshFolderShare*c.took[inode])
+		if at := c.hurried[inode]; !at[0].IsZero() && now.Sub(at[0]) < span {
+			// Read for requests a moment ago. A flush that is due for
+			// another request, or that runs, reads it all the same.
+			if !running && c.due.IsZero() {
 				return nil
 			}
 		} else {
 			if c.hurried == nil || len(c.hurried) >= freshFolderKept {
-				c.hurried = make(map[uint64]time.Time)
+				c.hurried = make(map[uint64][freshFolderBurst]time.Time)
 			}
 			if c.asked == nil || len(c.asked) >= freshFolderKept {
 				c.asked = make(map[uint64]time.Time)
 			}
-			c.hurried[inode], c.asked[inode] = now, now
-			c.due = now.Add(urgentDelay)
-			c.armLocked(urgentDelay)
+			c.hurried[inode], c.asked[inode] = [freshFolderBurst]time.Time{at[1], now}, now
+			if c.due.IsZero() {
+				c.due = now.Add(urgentDelay)
+				c.armLocked(urgentDelay)
+			}
 		}
 	}
 	if c.read == nil {

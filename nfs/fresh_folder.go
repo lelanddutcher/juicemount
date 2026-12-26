@@ -31,10 +31,11 @@ import (
 // the change that the feed knows of is nearly always its own, which the
 // mirror has already. It does not happen offline either: there is no feed.
 
-// freshFolderWait bounds the wait of one request. The read takes two round
-// trips for a folder of up to a thousand files; after the limit the request
-// is answered from the list as it is, which is what every request got before.
-var freshFolderWait = 1500 * time.Millisecond
+// freshFolderWait bounds the wait of one request. The read takes two to four
+// round trips for a folder of up to a thousand files, and on a far link another
+// folder's read can be under way before it. After the limit the request is
+// answered from the list as it is, which is what every request got before.
+var freshFolderWait = 2500 * time.Millisecond
 
 // ownEcho is how long after this Mac's own change of a name the feed's news
 // of a folder still counts as its own.

@@ -1030,10 +1030,10 @@ type inodeCoalescer struct {
 	// (fresh_folder.go). read is closed and made anew when one of them is.
 	running map[uint64]struct{}
 	read    chan struct{}
-	took    map[uint64]time.Duration // how long the last read of a folder took
-	hurried map[uint64]time.Time     // when a request last had a folder read
-	late    map[uint64]time.Time     // when a request waited for a folder in vain
-	unread  atomic.Int64             // len(dirty) + len(running), for a look without the lock
+	took    map[uint64]time.Duration               // how long the last read of a folder took
+	hurried map[uint64][freshFolderBurst]time.Time // the last times a request had a folder read
+	late    map[uint64]time.Time                   // when a request waited for a folder in vain
+	unread  atomic.Int64                           // len(dirty) + len(running), for a look without the lock
 
 	// tuningFn and apply turn this into another feed's coalescer (the file
 	// attribute push, keyspace_attr.go). Nil means the directory feed:
@@ -1178,7 +1178,12 @@ func (c *inodeCoalescer) flush() {
 		return
 	}
 
-	for _, inode := range wanted {
+	for len(wanted) > 0 {
+		// A folder that a request asked for since this flush began is next,
+		// not last: on a far link each read takes two round trips.
+		wanted = c.jumpTheQueue(wanted)
+		inode := wanted[0]
+		wanted = wanted[1:]
 		began := time.Now()
 		if err := c.rc.keyspaceReconcileDirWithBackend(inode, c.backendGeneration); err != nil {
 			jmlog.Warn("metadata keyspace push: reconcileDir failed",
