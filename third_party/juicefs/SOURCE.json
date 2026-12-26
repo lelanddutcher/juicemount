@@ -647,7 +647,7 @@
       "upstream_sha256": "4dba591e026572f93d87c0545be766c3be26ad0bc0dba1cdd425a91dd73ddb4e"
     },
     "pkg/object/checksum_test.go": {
-      "sha256": "80b2a86cb381d0583f0495d438f74ce98276a0eb295db329d90a32eab1afeb00",
+      "sha256": "a3db892c17ca27a5b8ede01a8c01de18fa1137ba96c48b15763f6d58a0a41a7f",
       "upstream_sha256": "80b2a86cb381d0583f0495d438f74ce98276a0eb295db329d90a32eab1afeb00"
     },
     "pkg/object/cos.go": {
@@ -1296,7 +1296,8 @@
     "patches/0050-trash-folder-before-the-rename.patch": "0997f2754192627812af0ecbd680c0b2580dd5381cb44bf3cbb47b20b1f5bf9b",
     "patches/0051-calls-end-when-the-server-is-gone.patch": "01f6c4af8bf327253f786d8fd89d15db836c02740760447d271e4b4cdeabbf7f",
     "patches/0052-free-ratio-atomic.patch": "dd79c78ee0c4aa7e3d116c593057be6e2c704c938d588eeebf4d8e38bc4c0b51",
-    "patches/0053-slow-link-is-no-error.patch": "bf935ce3483c70e13526a592748c8b0b158f94a7c2b74f988268e02be4e55cbd"
+    "patches/0053-slow-link-is-no-error.patch": "bf935ce3483c70e13526a592748c8b0b158f94a7c2b74f988268e02be4e55cbd",
+    "patches/0054-checksum-test-by-chance.patch": "8cfcabfb3d8b160e498dac9f6640095cec79e18707dd765eb3611bcec4c1a7e6"
   },
   "scope": "All pkg/ and cmd/ files plus main.go, LICENSE, go.mod and go.sum from the verified module ZIP. Documentation, integration tests and SDK examples are not included. local_files are JuiceMount-owned source with no upstream counterpart.",
   "upstream_url": "https://github.com/juicedata/juicefs/tree/v1.3.1",
