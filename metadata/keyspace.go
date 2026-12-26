@@ -809,7 +809,7 @@ func (rc *RedisClient) runKeyspaceSubscribe() (established bool) {
 				attrCo.add(inode)
 			} else {
 				noteKeyspacePushDelivered()
-				co.add(inode)
+				co.event(inode)
 			}
 			return true
 		})
@@ -1033,7 +1033,12 @@ type inodeCoalescer struct {
 	took    map[uint64]time.Duration               // how long the last read of a folder took
 	hurried map[uint64][freshFolderBurst]time.Time // the last times a request had a folder read
 	late    map[uint64]time.Time                   // when a request waited for a folder in vain
-	unread  atomic.Int64                           // len(dirty) + len(running), for a look without the lock
+	// told: the folders of dirty that an event of Redis named, and so can hold
+	// a teammate's change. toldRunning: the same of running. A folder that the
+	// app has read for itself (a ghost file, a folder found below a new one)
+	// is in neither, and no request waits for it.
+	told, toldRunning map[uint64]struct{}
+	unread            atomic.Int64 // len(told) + len(toldRunning), for a look without the lock
 
 	// tuningFn and apply turn this into another feed's coalescer (the file
 	// attribute push, keyspace_attr.go). Nil means the directory feed:
@@ -1062,7 +1067,13 @@ func newInodeCoalescer(rc *RedisClient) *inodeCoalescer {
 // Leading-edge: the first add of an empty batch records batchStart and arms
 // the timer; subsequent adds extend the quiet window but never push past
 // maxWait (enforced at fire time).
-func (c *inodeCoalescer) add(inode uint64) {
+func (c *inodeCoalescer) add(inode uint64) { c.addFor(inode, false) }
+
+// event is add for a change that Redis reported: a teammate can have made it,
+// and a request waits for its read (fresh_folder.go).
+func (c *inodeCoalescer) event(inode uint64) { c.addFor(inode, true) }
+
+func (c *inodeCoalescer) addFor(inode uint64, event bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.stopped {
@@ -1070,6 +1081,12 @@ func (c *inodeCoalescer) add(inode uint64) {
 	}
 	wasEmpty := len(c.dirty) == 0
 	c.dirty[inode] = struct{}{}
+	if event {
+		if c.told == nil {
+			c.told = make(map[uint64]struct{})
+		}
+		c.told[inode] = struct{}{}
+	}
 	c.countLocked()
 	if wasEmpty {
 		c.batchStart = time.Now()
@@ -1158,6 +1175,7 @@ func (c *inodeCoalescer) flush() {
 	for inode := range batch {
 		c.running[inode] = struct{}{}
 	}
+	c.toldRunning, c.told = c.told, nil
 	wanted := c.wantedFirstLocked(batch)
 	c.mu.Unlock()
 	defer c.allRead()
@@ -1212,6 +1230,7 @@ func (c *inodeCoalescer) stop() {
 		c.timer.Stop()
 	}
 	c.dirty = make(map[uint64]struct{})
+	c.told, c.toldRunning = nil, nil
 	c.countLocked()
 	c.wakeLocked() // nobody reads what a request waits for
 	c.mu.Unlock()

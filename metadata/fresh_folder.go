@@ -23,6 +23,11 @@ import (
 // Redis about a folder that the feed has no change of, so a user who works
 // alone, or offline, sends nothing more.
 //
+// Only an event of Redis counts as such a change. The app also reads folders
+// again for itself (a "._" file that the server lost, a folder found below a
+// new one). No request waits for those: they are no news from a teammate, and
+// a LOOKUP must not stand still while such a read hangs.
+//
 // A folder that a request waits for is read first: before the other folders of
 // its flush, and next when a flush already runs (on a far link the folders are
 // read one after the other, two round trips each).
@@ -46,7 +51,7 @@ const (
 )
 
 func (c *inodeCoalescer) countLocked() {
-	c.unread.Store(int64(len(c.dirty) + len(c.running)))
+	c.unread.Store(int64(len(c.told) + len(c.toldRunning)))
 }
 
 // wakeLocked tells the requests that wait that a folder was read.
@@ -92,6 +97,13 @@ func (c *inodeCoalescer) jumpTheQueue(queue []uint64) []uint64 {
 	for _, inode := range first {
 		delete(c.dirty, inode)
 		c.running[inode] = struct{}{}
+		if _, ok := c.told[inode]; ok {
+			delete(c.told, inode)
+			if c.toldRunning == nil {
+				c.toldRunning = make(map[uint64]struct{})
+			}
+			c.toldRunning[inode] = struct{}{}
+		}
 	}
 	if len(c.dirty) == 0 {
 		c.batchStart = time.Time{}
@@ -104,6 +116,7 @@ func (c *inodeCoalescer) oneRead(inode uint64, took time.Duration) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	delete(c.running, inode)
+	delete(c.toldRunning, inode)
 	delete(c.late, inode)
 	if c.took == nil || len(c.took) >= freshFolderKept {
 		c.took = make(map[uint64]time.Duration)
@@ -119,12 +132,12 @@ func (c *inodeCoalescer) allRead() {
 	for inode := range c.running {
 		delete(c.late, inode)
 	}
-	c.running = nil
+	c.running, c.toldRunning = nil, nil
 	c.countLocked()
 	c.wakeLocked()
 }
 
-// hurry has folder inode read without the debounce when the feed knows of a
+// hurry has folder inode read without the debounce when Redis reported a
 // change of it that the mirror does not have. It returns nil when there is no
 // such change, or when the folder was read for a request a moment ago and the
 // debounce decides again. Else the channel is closed when a folder has been
@@ -135,8 +148,10 @@ func (c *inodeCoalescer) hurry(inode uint64) <-chan struct{} {
 	if c.stopped {
 		return nil
 	}
-	_, dirty := c.dirty[inode]
-	_, running := c.running[inode]
+	// Only a change that Redis reported: a folder that the app reads again
+	// for itself is no news from a teammate, and its read can hang.
+	_, dirty := c.told[inode]
+	_, running := c.toldRunning[inode]
 	if !dirty && !running {
 		return nil
 	}
@@ -237,7 +252,7 @@ func (rc *RedisClient) FolderFeedForTest(read func(inodes []uint64)) (change fun
 	}
 	co.apply = read
 	rc.dirFeed.Store(co)
-	return co.add, func() {
+	return co.event, func() {
 		rc.dirFeed.Store(nil)
 		co.stop()
 	}

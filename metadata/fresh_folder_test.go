@@ -50,7 +50,7 @@ func (r *freshRig) noRead(t *testing.T, why string) {
 // folder is read, and that read comes at once, not after the debounce.
 func TestARequestWaitsForAChangedFolder(t *testing.T) {
 	r := newFreshRig(t)
-	r.co.add(7)
+	r.co.event(7)
 	if !r.rc.AnyFolderUnread() {
 		t.Fatal("the feed has a change, and AnyFolderUnread says no")
 	}
@@ -77,7 +77,7 @@ func TestNoChangeNoRead(t *testing.T) {
 	if r.rc.HurryFolder(7, 5*time.Second) {
 		t.Fatal("a folder without a change was read")
 	}
-	r.co.add(8) // another folder's change is not this one's
+	r.co.event(8) // another folder's change is not this one's
 	if r.rc.HurryFolder(7, 5*time.Second) {
 		t.Fatal("a folder without a change was read")
 	}
@@ -87,10 +87,45 @@ func TestNoChangeNoRead(t *testing.T) {
 	r.noRead(t, "no request asked for folder 8")
 }
 
+// The app reads a folder again for itself (a ghost file, a folder below a new
+// one). That is no news from a teammate: no request waits for it or hurries
+// it, also when the read hangs, and the cheap look says that nothing is unread.
+func TestNoRequestWaitsForAFolderTheAppReadsForItself(t *testing.T) {
+	r := newFreshRig(t)
+	r.co.add(7)
+	if r.rc.AnyFolderUnread() {
+		t.Fatal("a folder that the app reads for itself counts as a teammate's change")
+	}
+	began := time.Now()
+	if r.rc.HurryFolder(7, 5*time.Second) {
+		t.Fatal("a request got a read that it must not wait for")
+	}
+	r.noRead(t, "the app's own read waits for the debounce")
+
+	// The same while that read runs and hangs, beside a teammate's change of
+	// another folder.
+	hold := make(chan struct{})
+	r.hold = hold
+	defer close(hold)
+	r.co.addNow(7)
+	select {
+	case <-r.reads:
+	case <-time.After(5 * time.Second):
+		t.Fatal("setup: the app's own read did not start")
+	}
+	r.co.event(8)
+	if r.rc.HurryFolder(7, 5*time.Second) {
+		t.Fatal("a request got a read that it must not wait for")
+	}
+	if took := time.Since(began); took > 2*time.Second {
+		t.Fatalf("the request stood still for %v behind the app's own read", took)
+	}
+}
+
 // A request that does not wait still has the folder read at once.
 func TestARequestThatDoesNotWaitHurriesTheRead(t *testing.T) {
 	r := newFreshRig(t)
-	r.co.add(7)
+	r.co.event(7)
 	if r.rc.HurryFolder(7, 0) {
 		t.Fatal("a request that does not wait cannot have seen the read")
 	}
@@ -107,13 +142,13 @@ func TestARequestThatDoesNotWaitHurriesTheRead(t *testing.T) {
 func TestAFolderIsNotReadForEachRequest(t *testing.T) {
 	r := newFreshRig(t)
 	for range freshFolderBurst {
-		r.co.add(7)
+		r.co.event(7)
 		if !r.rc.HurryFolder(7, 5*time.Second) {
 			t.Fatal("no read")
 		}
 		<-r.reads
 	}
-	r.co.add(7) // the teammate's next file
+	r.co.event(7) // the teammate's next file
 	began := time.Now()
 	if r.rc.HurryFolder(7, 5*time.Second) {
 		t.Fatal("the folder was read again for the next request")
@@ -128,7 +163,7 @@ func TestAFolderIsNotReadForEachRequest(t *testing.T) {
 // the time goes to reads for requests.
 func TestASlowFolderIsReadLessOften(t *testing.T) {
 	r := newFreshRig(t)
-	r.co.add(7)
+	r.co.event(7)
 	r.rc.HurryFolder(7, 5*time.Second)
 	<-r.reads
 	r.co.mu.Lock()
@@ -136,7 +171,7 @@ func TestASlowFolderIsReadLessOften(t *testing.T) {
 	long := time.Now().Add(-2 * freshFolderBurst * urgentRepeat) // urgentRepeat alone would allow it
 	r.co.hurried[7] = [freshFolderBurst]time.Time{long, long}
 	r.co.mu.Unlock()
-	r.co.add(7)
+	r.co.event(7)
 	if r.rc.HurryFolder(7, time.Second) {
 		t.Fatal("a folder whose read takes an hour was read again at once")
 	}
@@ -148,7 +183,7 @@ func TestARequestWaitsForTheReadThatRuns(t *testing.T) {
 	r := newFreshRig(t)
 	hold := make(chan struct{})
 	r.hold = hold
-	r.co.add(7)
+	r.co.event(7)
 	r.rc.HurryFolder(7, 0)
 	<-r.reads // the read runs now
 	done := make(chan bool, 1)
@@ -176,7 +211,7 @@ func TestTheWaitHasALimit(t *testing.T) {
 	hold := make(chan struct{})
 	r.hold = hold
 	defer close(hold)
-	r.co.add(7)
+	r.co.event(7)
 	began := time.Now()
 	if r.rc.HurryFolder(7, 100*time.Millisecond) {
 		t.Fatal("a read that never ends counts as read")
@@ -199,7 +234,7 @@ func TestAfterTheLateReadRequestsWaitAgain(t *testing.T) {
 	r := newFreshRig(t)
 	hold := make(chan struct{})
 	r.hold = hold
-	r.co.add(7)
+	r.co.event(7)
 	if r.rc.HurryFolder(7, 50*time.Millisecond) {
 		t.Fatal("read")
 	}
@@ -217,7 +252,7 @@ func TestAfterTheLateReadRequestsWaitAgain(t *testing.T) {
 	if late {
 		t.Fatal("the folder was read, and still nobody may wait for it")
 	}
-	r.co.add(7)
+	r.co.event(7)
 	if !r.rc.HurryFolder(7, 5*time.Second) {
 		t.Fatal("after the late read a request did not wait for the next change")
 	}
@@ -237,7 +272,7 @@ func TestTheAskedFolderIsReadFirst(t *testing.T) {
 	r := newFreshRig(t)
 	r.co.apply = nil // the order is that of the folder feed
 	for inode := uint64(100); inode < 140; inode++ {
-		r.co.add(inode)
+		r.co.event(inode)
 	}
 	r.co.mu.Lock()
 	r.co.asked = map[uint64]time.Time{117: time.Now()}
@@ -262,8 +297,8 @@ func TestTheAskedFolderJumpsTheQueue(t *testing.T) {
 	if got := r.co.jumpTheQueue(queue); len(got) != 2 {
 		t.Fatalf("nobody asked, and the queue is %v", got)
 	}
-	r.co.add(8) // changed, and nobody asks
-	r.co.add(9)
+	r.co.event(8) // changed, and nobody asks
+	r.co.event(9)
 	if r.co.hurry(9) == nil {
 		t.Fatal("the request cannot wait for folder 9")
 	}
