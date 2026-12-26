@@ -60,20 +60,29 @@ func writeSizeFor(pool, inUse uint64) int {
 }
 
 // clustersInUse reads the bytes of the 16 KB clusters in use from kern.ipc.mb_stat
-// (mb_stat_t in Apple's bsd/sys/mbuf.h), as netstat -m counts them. 0: not known.
+// (mb_stat_t in Apple's bsd/sys/mbuf.h), as netstat -m counts them: those that were handed
+// out, without those that lie in the store of small buffers joined with a cluster. 0: not
+// known.
 func clustersInUse(stat []byte) uint64 {
 	const head, class = 8, 136 // of a 64-bit program
 	if len(stat) < head {
 		return 0
 	}
+	var out, all, joinedFree uint32
 	for n := binary.LittleEndian.Uint32(stat); n > 0 && len(stat) >= head+class; n-- {
 		c := stat[head : head+class]
-		size, total, active, all := binary.LittleEndian.Uint32(c[16:]), binary.LittleEndian.Uint32(c[20:]), binary.LittleEndian.Uint32(c[24:]), binary.LittleEndian.Uint32(c[80:])
-		// all counts those too that are joined with a small buffer: they are in use.
-		if size == clusterSize && all >= total && active <= total {
-			return uint64(all-total+active) * clusterSize
+		size, total, active := binary.LittleEndian.Uint32(c[16:]), binary.LittleEndian.Uint32(c[20:]), binary.LittleEndian.Uint32(c[24:])
+		switch {
+		case active > total: // the kernel does not write all numbers at once
+		case size == clusterSize:
+			out, all = active, total
+		case size > clusterSize && size < clusterSize+2048:
+			joinedFree = total - active
 		}
 		stat = stat[class:]
 	}
-	return 0
+	if out > all || out < joinedFree {
+		return 0
+	}
+	return uint64(out-joinedFree) * clusterSize
 }
