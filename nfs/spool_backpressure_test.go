@@ -107,6 +107,42 @@ func TestWriteWaitsForRoomOffline(t *testing.T) {
 	}
 }
 
+// A WRITE that was told to come later is still out there until it comes again. What another
+// one hears says nothing about it.
+func TestWritesThatWereToldToComeLaterCountOneByOne(t *testing.T) {
+	pin.SetOffline(true)
+	was := roomPatience
+	roomPatience = 0
+	t.Cleanup(func() { pin.SetOffline(false); roomPatience = was })
+	s := newTestSpoolStore(t, 64)
+	e, err := s.OpenWrite("/big.mov")
+	if err != nil {
+		t.Fatal(err)
+	}
+	write := func(off int64, n int) error { _, err := e.WriteAt(make([]byte, n), off); return err }
+	wait := func(when string, want int64) {
+		t.Helper()
+		if n := s.StallWaiters(); n != want {
+			t.Errorf("%s: %d wait, want %d", when, n, want)
+		}
+	}
+	if err := write(0, 60); err != nil {
+		t.Fatal(err)
+	}
+	for i, off := range []int64{60, 70, 60} {
+		if err := write(off, 10); !errors.Is(err, errRoomLater) {
+			t.Fatalf("a WRITE without room: %v", err)
+		}
+		wait("told to come later", min(int64(i)+1, 2))
+	}
+	if err := write(60, 2); err != nil { // it fits
+		t.Fatal(err)
+	}
+	wait("one came again and was written", 1)
+	s.releaseCapacity(10)
+	wait("room got free", 0)
+}
+
 // TestCapacityStallParkedWriterNotEscalated is the data-loss guard for the
 // graceful stall (2026-06-15 adversarial review, critical finding #4): a WRITE
 // parked in the offline capacity stall must NOT be mistaken by the sweeper's
