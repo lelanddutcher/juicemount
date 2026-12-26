@@ -249,3 +249,22 @@ func TestTheLookupWaitEnds(t *testing.T) {
 		t.Fatalf("the LOOKUP waited %v, the limit is 100 ms", took)
 	}
 }
+
+// An upload is this Mac's own change of a folder. It counts from its start, and
+// its end is noted, because the news of it comes a moment later.
+func TestTheDrainerCountsItsUploads(t *testing.T) {
+	jfs, spool, d, _ := newSpoolWiredHandlerNoDrain(t)
+	jfs.handler.drainer.Store(d)
+	writeSpoolEntry(t, spool, "mine.mov", []byte("a save"))
+	own := &jfs.handler.own
+	if own.ended.Load() != 0 || own.running.Load() != 0 {
+		t.Fatal("own work is counted before the upload")
+	}
+	drainAllForTest(t, d)
+	if own.ended.Load() == 0 {
+		t.Fatal("the upload did not count as this Mac's own work")
+	}
+	if own.running.Load() != 0 {
+		t.Fatalf("%d uploads count as under way after the end", own.running.Load())
+	}
+}
