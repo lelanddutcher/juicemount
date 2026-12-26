@@ -14,17 +14,20 @@
   longer bring up the question about iCloud Drive.
 - A program that empties a file and writes it again (`cat > x`, `cp` over a file,
   many editors and exporters) no longer waits for the server. Such a save changed
-  the server's file directly: on a slow link it took minutes or failed, and it left
-  an empty or half file for everybody else. With the engine without a mount it
-  failed always. Now the save goes to the local copy and is uploaded like a new
+  the server's file directly: on a slow link it took minutes or failed, and it
+  left an empty or half file for everybody else. With the engine without a mount
+  it failed always. Now the save goes to the local copy and is uploaded like a new
   file. The server and other Macs go from the whole old file to the whole new one.
-  If a teammate changed the file meanwhile, that change stays and the save becomes
-  a conflict copy beside it. The file keeps its mode, group, Finder tags and other
-  attributes. The server is changed directly, as before, for a file with several
-  hard links, a file of another user, a file larger than the space for local
-  copies, and for logs, lock files and database journals (`.log`, `.lock`, `.pid`,
-  `-journal`, `-wal` and the like). If this Mac's disk gets full during the save,
-  the program gets "no space left" and the server keeps the old file.
+  There is one gap: a program that stops writing for longer than about five
+  seconds in the middle of its save looks finished. Others then see the part that
+  came, until the program has written the rest. If a teammate changed the file
+  meanwhile, that change stays and the save becomes a conflict copy beside it. The
+  file keeps its mode, group, Finder tags and other attributes. The server is
+  changed directly, as before, for a file with several hard links, a file of
+  another user, a file larger than the space for local copies, and for logs, lock
+  files and database journals (`.log`, `.lock`, `.pid`, `-journal`, `-wal` and the
+  like). If this Mac's disk gets full during the save, the program gets "no space
+  left" and the server keeps the old file.
 - A program that keeps a file open can go on with it after the upload, also when
   another program on this Mac saved over that file, as in `: > output.txt` under a
   running job. The file got a new number after the upload, and Linux clients
@@ -621,11 +624,12 @@
   did not notice, and what a teammate changed meanwhile could stay unseen for up to 24
   hours. Now it notices within 8 seconds (30 on a slow link) and reads the list again.
   Folders that you looked at in the last half hour come first, within seconds. The full
-  read starts at a random moment in the next 10 seconds (60 on a slow link), so that the
-  Macs of a team do not all ask the server at once.
+  read starts at a random moment in the next 10 seconds, so that the Macs of a team do
+  not all ask the server at once.
 - A link that breaks all the time does not cause one full read after the other. On a slow
-  or metered link the app starts at most one in 10 minutes, so there a change made during
-  a second short break can take that long to show.
+  or metered link the app waits between two of them, longer on a large volume and at most
+  10 minutes, so there a change made during a second short break can take that long to
+  show.
 - Two more cases are fixed that could stay wrong for a day: more than 200 folders that
   change at once, and a file that a teammate deletes in the first minute after an outage.
   While people work on the volume, the app brings 200 changed folders up to date in one go
@@ -720,6 +724,11 @@
   ```sh
   sh -c 'd="/Volumes/$1" m=.juicemount-mount-point; if mount | grep -qiF " on $d ("; then echo "Nothing changed: a volume is mounted at $d."; exit 1; elif [ -L "$d" ] || [ ! -O "$d" ] || [ "$(ls -A "$d")" != "$m" ] || [ -s "$d/$m" ]; then echo "Nothing changed: $d is not there, is not yours, or holds other files."; exit 1; fi; chmod 700 "$d" && rm -f "${d:?}/${m:?}" && echo "Open: $d"' sh '<name>'
   ```
+- A file or folder that a teammate deletes during a short cut of the connection leaves
+  the list again. After a few cuts in a row, its name stayed for many minutes, or until
+  something else changed in that folder. It is gone within 90 seconds after the link
+  is back. On a far link, with deletions in more than about 15 folders, it can take
+  longer.
 - **Search window:** the arrow keys move through the results while you type.
   Command-Y opens and closes a preview that follows the selection (Space only
   does it when the list has the focus). The folder menu lists the real folders

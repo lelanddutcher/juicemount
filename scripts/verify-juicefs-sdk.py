@@ -85,6 +85,7 @@ PATCH_FILES = {
     "patches/0052-free-ratio-atomic.patch": ["pkg/chunk/disk_cache.go"],
     "patches/0053-slow-link-is-no-error.patch": [
         "pkg/chunk/cached_store.go", "pkg/object/encrypt.go", "pkg/vfs/writer.go"],
+    "patches/0054-checksum-test-by-chance.patch": ["pkg/object/checksum_test.go"],
 }
 VERSION_PACKAGE = "github.com/juicedata/juicefs/pkg/version"
 
