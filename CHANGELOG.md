@@ -235,6 +235,9 @@
   A test Mac with 8 GB stood still in 3 of 24 files. All writes together now take at most
   half of the room: macOS sends 128 KB at a time on a Mac with 8 GB, 256 KB with 16 GB
   and 512 KB with 32 GB or more.
+  A change inside a file on the server sends these one after the other and gets slower
+  for now: in a test without a network by 42 %, 30 % and 11 %. A save of a whole file does
+  not.
 - The upload of a large file over a slow link no longer begins again from its first
   byte. JuiceFS ended an upload with an error when 16 MB took longer than five
   minutes, also while the bytes were still moving. Bundled JuiceFS patch 0053,
