@@ -79,6 +79,9 @@ func TestReadRetryStatusOnWire(t *testing.T) {
 			return &eofTestFS{file: &retryReadFile{eofTestFile: &eofTestFile{body: []byte("body"), cached: 4}, n: 2, err: fmt.Errorf("mapping: %w", syscall.EAGAIN)}, size: 4}
 		}, NFSStatusJukebox, 1},
 		{"open EAGAIN", func() billy.Filesystem { return &retryOpenFS{eofTestFS: &eofTestFS{}, err: syscall.EAGAIN} }, NFSStatusJukebox, 1},
+		{"data out of time", func() billy.Filesystem {
+			return &eofTestFS{file: &retryReadFile{eofTestFile: &eofTestFile{body: []byte("body"), cached: 4}, n: 0, err: fmt.Errorf("engine read: %w", context.DeadlineExceeded)}, size: 4}
+		}, NFSStatusJukebox, 1},
 		{"open spool incomplete remains IO", func() billy.Filesystem { return &retryOpenFS{eofTestFS: &eofTestFS{}, err: pin.ErrSpoolIncomplete} }, NFSStatusIO, 0},
 		{"admission EAGAIN", func() billy.Filesystem {
 			return &eofTestFS{file: &retryAdmissionFile{eofTestFile: &eofTestFile{body: []byte("body"), cached: 4}, beginErr: fmt.Errorf("admission: %w", syscall.EAGAIN)}, size: 4}

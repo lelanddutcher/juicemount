@@ -29,10 +29,11 @@ type SpoolContinuationSnapshot struct {
 
 func (s *SpoolStore) inspectContinuation(id int64, path, file string) (SpoolContinuationSnapshot, error) {
 	var c SpoolContinuationSnapshot
+	db := s.kept.on(s.db)
 	var rowPath, rowFile, state string
 	var size, punched int64
 	var incarnation, birthID, birthPath, birthFile, birthIdentity, phase sql.NullString
-	err := s.db.QueryRow(`SELECT r.nfs_path,r.spool_file,r.drain_state,r.size,r.punched_end,
+	err := db.QueryRow(`SELECT r.nfs_path,r.spool_file,r.drain_state,r.size,r.punched_end,
  b.incarnation,b.birth_id,b.birth_path,b.birth_file,b.birth_identity,b.phase
  FROM spool_entries r LEFT JOIN spool_bindings b ON b.spool_id=r.id WHERE r.id=?`, id).
 		Scan(&rowPath, &rowFile, &state, &size, &punched, &incarnation, &birthID, &birthPath, &birthFile, &birthIdentity, &phase)
@@ -48,7 +49,7 @@ func (s *SpoolStore) inspectContinuation(id int64, path, file string) (SpoolCont
 	c = SpoolContinuationSnapshot{SpoolID: id, Path: path, File: file, State: state, Size: size, PunchedEnd: punched}
 	if !incarnation.Valid {
 		var tombstones int
-		if err := s.db.QueryRow(`SELECT count(*) FROM spool_bindings WHERE spool_id<>? AND birth_id<>'' AND (birth_path=? OR birth_file=?)`, id, path, file).Scan(&tombstones); err != nil {
+		if err := db.QueryRow(`SELECT count(*) FROM spool_bindings WHERE spool_id<>? AND birth_id<>'' AND (birth_path=? OR birth_file=?)`, id, path, file).Scan(&tombstones); err != nil {
 			return c, err
 		}
 		if tombstones != 0 {
@@ -62,7 +63,7 @@ func (s *SpoolStore) inspectContinuation(id int64, path, file string) (SpoolCont
 	}
 	var mirrorInc sql.NullString
 	var mirrorRev sql.NullInt64
-	if err := s.db.QueryRow(`SELECT incarnation,revision FROM entries WHERE path=?`, path).Scan(&mirrorInc, &mirrorRev); err != nil {
+	if err := db.QueryRow(`SELECT incarnation,revision FROM entries WHERE path=?`, path).Scan(&mirrorInc, &mirrorRev); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return c, ErrSpoolContinuationConflict
 		}
@@ -75,7 +76,7 @@ func (s *SpoolStore) inspectContinuation(id int64, path, file string) (SpoolCont
 		return c, ErrSpoolContinuationConflict
 	}
 	var holds int
-	if err := s.db.QueryRow(`SELECT count(*) FROM spool_completion_holds WHERE spool_id=?`, id).Scan(&holds); err != nil {
+	if err := db.QueryRow(`SELECT count(*) FROM spool_completion_holds WHERE spool_id=?`, id).Scan(&holds); err != nil {
 		return c, err
 	}
 	if holds != 0 {

@@ -1,0 +1,53 @@
+--- a/pkg/vfs/writer.go
++++ b/pkg/vfs/writer.go
+@@ -65,6 +65,7 @@ type sliceWriter struct {
+ 	notify  *utils.Cond
+ 	started time.Time
+ 	lastMod time.Time
++	jmSeq   uint64 // JuiceMount patch 0055 (jm_so_far.go)
+ }
+ 
+ func (s *sliceWriter) prepareID(ctx meta.Context, retry bool) {
+@@ -110,6 +111,7 @@ func (s *sliceWriter) markDone() {
+ 	f.Lock()
+ 	s.done = true
+ 	s.notify.Signal()
++	f.jmMoved() // JuiceMount patch 0055
+ 	f.Unlock()
+ }
+ 
+@@ -238,6 +240,7 @@ func (c *chunkWriter) commitThread() {
+ 			f.jmCommitted += uint64(s.slen) // JuiceMount patch 0051
+ 		}
+ 		c.slices = c.slices[1:]
++		f.jmMoved() // JuiceMount patch 0055
+ 	}
+ 	f.freeChunk(c)
+ }
+@@ -256,6 +259,9 @@ type fileWriter struct {
+ 	jmCommitted  uint64      // JuiceMount patch 0051 (jm_link.go)
+ 	jmGaveUp     atomic.Bool // the same
+ 	jmDone       atomic.Bool // the same
++	jmSlices     uint64      // JuiceMount patch 0055 (jm_so_far.go): slices so far
++	jmKept       *utils.Cond // the same: a slice is uploaded, or left
++	jmWaits      int         // the same: calls that wait for a mark
+ 	chunks       map[uint32]*chunkWriter
+ 
+ 	flushcond *utils.Cond // wait for chunks==nil (flush)
+@@ -294,6 +300,7 @@ func (f *fileWriter) writeChunk(ctx meta.Context, indx uint32, off uint32, data
+ 			writer:  f.w.store.NewWriter(0),
+ 			notify:  utils.NewCond(&f.Mutex),
+ 			started: time.Now(),
++			jmSeq:   f.jmNextSlice(), // JuiceMount patch 0055
+ 		}
+ 		go s.prepareID(meta.Background(), false)
+ 		c.slices = append(c.slices, s)
+@@ -505,7 +512,7 @@ func (w *dataWriter) flushAll() {
+ 			for i, c := range f.chunks {
+ 				hs := len(c.slices) / 2
+ 				for j, s := range c.slices {
+-					if !s.freezed && (now.Sub(s.started) > flushDuration || now.Sub(s.lastMod) > time.Second && now.Sub(s.started) > time.Second ||
++					if !s.freezed && (now.Sub(s.started) > flushDuration || now.Sub(s.lastMod) > time.Second && now.Sub(s.started) > time.Second && !f.jmTakesTurns() || // JuiceMount patch 0055
+ 						tooMany && i%2 == lastBit && j <= hs) {
+ 						s.freezed = true
+ 						go s.flushData()

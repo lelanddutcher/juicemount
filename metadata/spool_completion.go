@@ -47,7 +47,7 @@ func (s *Store) prepareDrainCompletionsLocked(items []DrainCommitItem) ([]string
 		}
 		res, err := tx.Exec(`INSERT INTO spool_completion_holds(completion_id,spool_id,nfs_path,spool_file,size)
  SELECT ?,id,nfs_path,spool_file,size FROM spool_entries
- WHERE id=? AND nfs_path=? AND spool_file=? AND size=? AND drain_state='draining' AND punched_end=0 AND retired_by=0`, id, it.SpoolID, it.NFSPath, it.SpoolFile, it.Size)
+ WHERE id=? AND nfs_path=? AND spool_file=? AND size=? AND drain_state='draining' AND `+atItsName+` AND retired_by=0`, id, it.SpoolID, it.NFSPath, it.SpoolFile, it.Size)
 		if err != nil {
 			return nil, err
 		}
@@ -190,7 +190,8 @@ func (s *SpoolStore) validateDrainCompletionLocked(item DrainCommitItem, result 
 	err := s.db.QueryRow(`SELECT count(*) FROM spool_completion_holds h JOIN spool_entries r ON r.id=h.spool_id
  WHERE h.completion_id=? AND h.spool_id=? AND h.nfs_path=? AND h.spool_file=? AND h.size=?
  AND h.kind='legacy' AND h.birth_id='' AND NOT EXISTS (SELECT 1 FROM spool_bindings b WHERE b.spool_id=h.spool_id)
- AND r.nfs_path=h.nfs_path AND r.spool_file=h.spool_file AND r.size=h.size AND r.drain_state='done' AND r.punched_end=0`, result.CompletionID, item.SpoolID, item.NFSPath, item.SpoolFile, item.Size).Scan(&count)
+ AND r.nfs_path=h.nfs_path AND r.spool_file=h.spool_file AND r.size=h.size AND r.drain_state='done'
+ AND (r.punched_end=0 OR r.spool_file IN (SELECT spool_file FROM spool_fronts WHERE placed=1))`, result.CompletionID, item.SpoolID, item.NFSPath, item.SpoolFile, item.Size).Scan(&count)
 	if err != nil {
 		return err
 	}

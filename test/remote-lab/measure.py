@@ -159,7 +159,16 @@ def one_profile(name, prof, a, outdir):
     print(f"== {name}", file=sys.stderr, flush=True)
     lab("shape", name)
     rec = {"profile": name, "spec": prof, "started": now()}
-    rec["link"] = check_link(name, prof)
+    # A busy host can slow the emulated link for some seconds. A wrong shape is wrong each time.
+    refused = []
+    for _ in range(3):
+        rec["link"] = check_link(name, prof)
+        if rec["link"]["ok"]:
+            break
+        refused.append(rec["link"]["problems"])
+        print(f"   link check: {'; '.join(refused[-1])}", file=sys.stderr, flush=True)
+        time.sleep(10)
+    rec["link"]["refused_before"] = refused
     if not rec["link"]["ok"]:
         raise LabError(f"{name}: link check failed: {'; '.join(rec['link']['problems'])}")
     rec["passes"] = {}

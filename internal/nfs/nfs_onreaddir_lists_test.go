@@ -269,6 +269,36 @@ func TestAnOlderReadGoesOnAfterANameThatWent(t *testing.T) {
 	wantNames(t, rest, files(60)[last+1:])
 }
 
+// The name after which a program goes on went away, and came back while the folder was read
+// for it. Another program's list, begun later, has the name; its own does not.
+func TestAReadGoesOnAfterANameThatCameBack(t *testing.T) {
+	for _, swept := range []bool{false, true} { // what the other list keeps: its entries, or the names alone
+		fs, h := newFolder(files(60)...)
+		page, cookie, _, err := readPage(t, h, 0, 1024)
+		if err != nil {
+			t.Fatal(err)
+		}
+		last := len(page) - 3 // place of the last name in fs.names
+		h.lists.Sweep(-1)     // nobody listed the folder for a while, so it is read again
+		fs.names = slices.Delete(files(60), last, last+1)
+		fs.onRead = func([]string) {
+			fs.onRead = nil
+			fs.names = files(60)
+			if _, _, _, err := readPage(t, h, 0, 1024); err != nil {
+				t.Error(err)
+			}
+			if swept {
+				h.lists.Sweep(-1)
+			}
+		}
+		rest, err := readRest(t, h, cookie)
+		if err != nil {
+			t.Fatal(err)
+		}
+		wantNames(t, rest, files(60)[last+1:])
+	}
+}
+
 // A list that starts shows the folder of now, whatever verifier it brings.
 func TestANewListReadsTheFolder(t *testing.T) {
 	fs, h := newFolder(files(60)...)

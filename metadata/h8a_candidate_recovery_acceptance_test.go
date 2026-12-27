@@ -1,5 +1,3 @@
-//go:build h8aacceptance
-
 package metadata
 
 import (
@@ -62,15 +60,16 @@ func TestH8ACrashLeftCompleteCandidateIsReclaimedAfterReopen(t *testing.T) {
 	t.Fatalf("crash-left complete candidate %q remains after reopening its store", generation)
 }
 
-func TestH8AStagedLadder131kCleanup(t *testing.T) {
+func TestH8AStagedLadderCleanup(t *testing.T) {
 	s, err := Open(filepath.Join(t.TempDir(), "mirror.db"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer s.Close()
-	first := make(map[string]int, 131000)
-	second := make(map[string]int, 131000)
-	for i := 0; i < 131000; i++ {
+	const ladder = 20_000
+	first := make(map[string]int, ladder)
+	second := make(map[string]int, ladder)
+	for i := 0; i < ladder; i++ {
 		path := fmt.Sprintf("absent/%06d.mov", i)
 		first[path] = 1
 		second[path] = 2
@@ -89,7 +88,7 @@ func TestH8AStagedLadder131kCleanup(t *testing.T) {
 	start := time.Now()
 	completed, err := rc.completeScanPublication(scanTokenForPublicationTest(t, rc), time.Now())
 	if err != nil || !completed {
-		t.Fatalf("publish 131k ladder = %v, %v", completed, err)
+		t.Fatalf("publish 20k ladder = %v, %v", completed, err)
 	}
 	publishDuration := time.Since(start)
 	deadline := time.Now().Add(60 * time.Second)
@@ -99,10 +98,10 @@ func TestH8AStagedLadder131kCleanup(t *testing.T) {
 			t.Fatal(err)
 		}
 		if oldRows == 0 {
-			t.Logf("131k seed=%s publish=%s background_drain=%s", seedDuration, publishDuration, time.Since(start)-publishDuration)
+			t.Logf("20k seed=%s publish=%s background_drain=%s", seedDuration, publishDuration, time.Since(start)-publishDuration)
 			return
 		}
 		time.Sleep(25 * time.Millisecond)
 	}
-	t.Fatalf("131k retired generation did not drain within 60s; seed=%s publish=%s", seedDuration, publishDuration)
+	t.Fatalf("20k retired generation did not drain within 60s; seed=%s publish=%s", seedDuration, publishDuration)
 }

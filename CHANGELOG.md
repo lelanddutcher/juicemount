@@ -17,6 +17,68 @@
   most 2.5 seconds. Nothing more is asked of the server for a folder that nobody
   changed. Nothing waits while this Mac saves or uploads itself, and nothing
   changes offline.
+- A program that opens a project gets hundreds of cached files at once. Before the
+  first read of a cached file the app asks the server whether the path still leads to
+  it. Four such questions ran at the same moment, the others were refused, and each
+  refused read came back after 4 to 5 seconds. After somebody saved into the project
+  folder, 500 small files took more than two minutes, and without macFUSE some of
+  them ended in "input/output error". Now many files ask in one round trip, and a
+  read waits for its turn. The same holds for the lists of blocks of these files,
+  for more than 128 reads at the same moment, and for files that are not in the
+  cache yet.
+- Without macFUSE, a read over a slow link could end in "input/output error" about a
+  second after it began. The helper process saw the end of the time for the call a
+  moment before the app did, and the app took that for an error of the file. Now the
+  Mac asks again, as after every other answer that comes too late.
+- A program that opens or saves a file right after the start no longer gets "input/output
+  error" when an earlier save of that file is in the menu's list. The app first asks the
+  server which version the name shows. That takes a moment, or some seconds when the first
+  question fails, and programs wait for it now.
+- A file that is larger than the free space of the Mac can be saved, exported and
+  copied. It ended with "no space left" after hours. Now the first part of a large
+  file goes up to the server while the program still writes, into a hidden file, and
+  its space on the Mac is free again. The file gets its name when all of it is there:
+  until then every Mac shows the old version, or none. The program can go back and
+  change what it wrote before, as `ffmpeg -movflags +faststart` does. After a crash
+  of the app the program goes on; after a power cut the part that came is in the list
+  of failed saves, and "Save to this Mac" puts it together. A file that fits is saved
+  as before.
+- `ls` and Finder answer at once beside a program that writes a large file. macOS took
+  each new date of that file for a change by another computer: it wrote out all that it
+  held of the file before it answered, up to 18 s on a slow link. JuiceMount now tells it
+  which changes are its own.
+- A copy that waits for space on the Mac no longer blocks everything else. Small saves
+  keep a part of the space, and a request waits for 8 s at most before the Mac is told
+  to try again. A Mac sends only 128 writes of a volume at once, and a large file that
+  waits had them all: no other program could save. Now four of them get an answer in
+  each second, as long as a last part of the space lasts. When not one byte reaches the
+  server for 12 minutes, or for 3 when that part is used up, the program gets "no space
+  left", and the app says that the server was the reason, how much of the file is safe
+  and what to do. Before, offline copies waited without an end.
+- A program that changes many bytes inside a file of the server uses the link: a
+  database, `rsync --inplace`, `dd conv=notrunc`. macOS cuts such a change into
+  requests of 128 KB to 1 MB and sends up to 128 of them at once. Each one was a
+  whole operation with seven round trips to the server, one after the other, and
+  the server got one small piece for each. On a link with 10 Mbit/s and 200 ms the
+  program had 0.6 of the 10 Mbit/s, and 60 MB took 25 s on a fast link. Now the
+  requests that wait for the same file go to the server together, as one
+  operation, and each one gets its own answer when the server has its bytes.
+  60 MB in requests of 128 KB take 0.7 s on a fast link (1.1 s with the mount).
+  Nobody is answered before the server has the bytes. When an operation fails,
+  each request is done again by itself, so each one hears the answer to its own
+  bytes. Bytes that overlap are written in the order in which the requests came.
+  One small change alone costs what it did.
+  - With the helper (engine `direct`), and for a file that keeps its length, the
+    next bytes go to the server while it commits the ones before: one operation
+    has rounds, and each round is answered when the server has it. The slow link
+    then carries 7 to 8 of its 10 Mbit/s. This needs a new call between the app
+    and its helper (JuiceFS patch 0055, `-jm39`): "send what is written so far,
+    and do not hold the later writes".
+  - With the mount, and for a file that grows, one operation is one round. The
+    slow link carries about 5 of its 10 Mbit/s there. With the mount, one
+    operation also asked the server six times for the free space of the volume
+    (twelve round trips); it asks once for each mount now.
+
 - A program that empties a file and writes it again (`cat > x`, `cp` over a file,
   many editors and exporters) no longer waits for the server. Such a save changed
   the server's file directly: on a slow link it took minutes or failed, and it
@@ -29,10 +91,9 @@
   meanwhile, that change stays and the save becomes a conflict copy beside it. The
   file keeps its mode, group, Finder tags and other attributes. The server is
   changed directly, as before, for a file with several hard links, a file of
-  another user, a file larger than the space for local copies, and for logs, lock
-  files and database journals (`.log`, `.lock`, `.pid`, `-journal`, `-wal` and the
-  like). If this Mac's disk gets full during the save, the program gets "no space
-  left" and the server keeps the old file.
+  another user, and for logs, lock files and database journals (`.log`, `.lock`,
+  `.pid`, `-journal`, `-wal` and the like). If this Mac's disk gets full during the
+  save, the program gets "no space left" and the server keeps the old file.
 - A program that keeps a file open can go on with it after the upload, also when
   another program on this Mac saved over that file, as in `: > output.txt` under a
   running job. The file got a new number after the upload, and Linux clients
@@ -47,6 +108,13 @@
   replaced or deleted `out_old.mov`. A player or a copy that still had the old one open
   then got the bytes of the new `out.mov`, with no error. Files on the server were never
   damaged this way.
+- Copies to the volume are faster, most of all on a Mac with little memory, where macOS
+  sends many small writes. For each write the app asked its own database four to six
+  questions, and the database read their text anew each time. In a test on Linux with
+  writes of 128 KB: about 190 MB/s before, 360 MB/s after.
+- A program that changes a part of a file no longer stands still for four seconds or
+  more now and then. The part had arrived on the server, but when the app was busy with
+  the same file just then, macOS heard "try again later" and sent it once more.
 - After such a save an open program could still read the old bytes of the file
   for some seconds. The app now closes the replaced file when the upload ends.
 - When a Mac's disk is full and a program sends only some of the refused parts
@@ -167,6 +235,28 @@
   moment, and the app looks at what it has there. When a file was replaced by a moved
   one, it goes only after that one has its name. A change that the server refuses for
   a minute, or cannot do for ten, is given up, and every file has its name again.
+- Folders that you make while the Mac is offline reach the server. They stayed on the
+  Mac without a word, and only the ones that got a file came later. Now an empty tree
+  is there within a minute after the link is back, also when the app stopped or
+  crashed meanwhile, and a folder that you removed or renamed before that never shows
+  up under its old name. If a teammate made a folder with the same name, there is one
+  folder with the files of both. If a teammate made a file with that name, the file
+  stays, and your folder is beside it with "conflict" in its name. A folder that was
+  just on its way when the link went cannot be renamed or removed until the link is
+  back, as any folder that is on the server.
+- Rights and dates that you set while the Mac is offline reach the server too, for
+  files and folders. Before, they were on the Mac only and went away later. If a
+  teammate changed the same file after you did, the teammate's change stays. The
+  server has one time for all changes of a file, and it comes from the clock of the
+  Mac that made the change. A folder gets its date after the files that go into it.
+- A program that sets the rights of a file is no longer stuck until the link is back.
+  It happened when the link went at the very end of an upload of that file. Now it
+  gets the answer "not available offline" at once.
+- A volume that is stopped and started again at once no longer fails now and then with
+  "metadata store already open". A helper program that began at that moment kept the
+  lock for some milliseconds.
+- A save after a trip does not wait for thousands of new folders: they go to the server
+  beside the uploads, and the folders that a save needs go first.
 - Offline, a delete or a rename no longer takes six seconds when the disk of the Mac
   is slow for one.
 - Offline, deleting a file that is on the server, and renaming or deleting a
@@ -242,8 +332,14 @@
   connections, and has room for 32 to 85 MB of them on a Mac with less than 32 GB.
   The app let macOS keep up to 128 MB there. On a test Mac with 7 GB a copy of 500
   MB then ran at 5 MB/s or stopped, although nothing was slow. Now it runs at 200
-  to 500 MB/s: on such a Mac macOS sends smaller writes, which take at most three
-  quarters of that room.
+  to 500 MB/s: on such a Mac macOS sends smaller writes.
+- A program that writes a large file no longer stands still for 20 to 30 seconds. When
+  that same room is used up, macOS puts the program to sleep and can forget to wake it.
+  A test Mac with 8 GB stood still in 3 of 24 files. All writes together now leave enough
+  of the room for others: macOS sends 64 KB at a time on a Mac with 8 GB, 256 KB with
+  16 GB and 1 MB, as before, with 32 GB or more.
+  A change inside a file on the server sends these one after the other and gets slower
+  for now on such a Mac. A save of a whole file does not.
 - The upload of a large file over a slow link no longer begins again from its first
   byte. JuiceFS ended an upload with an error when 16 MB took longer than five
   minutes, also while the bytes were still moving. Bundled JuiceFS patch 0053,
@@ -266,8 +362,7 @@
   second once.
 - A date that an app sets is kept. `cp -p`, `ditto`, Finder copies and `touch`
   set the date of a file, and the app ignored that: every copy got the time of
-  the copy. While this Mac is offline, the date of a file that is already
-  uploaded still cannot be changed.
+  the copy.
 - A date that an app sets reaches only the file that the app means. When a
   teammate has put another file at the name, that file keeps its date, and the
   app gets the same answer as for a write. The date of an offline save that
@@ -614,9 +709,19 @@
   that uses the SQLite of macOS could not make a database there ("disk I/O error"). A
   lock holds between the programs of one Mac. Other Macs do not see it: open a database
   on the volume on one Mac at a time.
+- The date that a program gives a file on the server (`touch`, a copy tool) no longer
+  jumps back to the former one for up to a second. An answer of the server that was
+  older than the change could still be shown, most often in a busy folder.
 - A folder list no longer misses files. Before, when programs made or deleted files in
   a folder while another program listed it, the list could leave out files that were
   there, and a backup or a sync program could take them for deleted.
+- A folder list no longer ends with an I/O error when a file goes away and comes back
+  while two programs list its folder, as with temporary files of a render.
+- For developers, no change for users: the safe-save lab (`test/safe-save`) no longer
+  fails by chance at its end. A look at a folder of the second client that read a file
+  just before the file's last save arrived, and then waited a minute for the next file,
+  counted the first file as wrong. The lab now also tells which save a reader got, and
+  asks the second client's server itself beside its kernel.
 
 ### Server
 

@@ -1,5 +1,3 @@
-//go:build h8_acceptance
-
 package nfs
 
 import (

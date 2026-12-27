@@ -263,11 +263,10 @@ func TestSpooledMkdirClientWorksInsideFolderBeingCreated(t *testing.T) {
 	}
 
 	fake.mkdirGate <- struct{}{} // w/new
-	<-done
-	// w/new/inner arrived after this pass listed the rows: the next pass
-	// creates it.
-	fake.mkdirGate = nil
-	if remaining := drainer.materializePendingDirs(); remaining {
+	// w/new/inner arrived while this pass was at work: it creates it too.
+	<-fake.mkdirEntered
+	fake.mkdirGate <- struct{}{}
+	if remaining := <-done; remaining {
 		t.Fatal("folders left after materialization")
 	}
 	if got := fake.createdOrder(); len(got) != 2 || got[0] != "w/new" || got[1] != "w/new/inner" {
@@ -496,8 +495,8 @@ func TestSpooledMkdirKeepsSynchronousPathWithoutReservation(t *testing.T) {
 	if err := jfs2.MkdirAll("w/off", 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if spool2.pendingDirCount() != 0 {
-		t.Fatal("offline MKDIR took the online spooled path")
+	if spool2.pendingDirCount() != 1 {
+		t.Fatal("nothing brings a folder that was made offline to the volume")
 	}
 	if _, err := os.Lstat(filepath.Join(fuseRoot2, "w/off")); !os.IsNotExist(err) {
 		t.Fatal("offline MKDIR touched the volume")
@@ -624,8 +623,8 @@ func TestSpooledMkdirSyncChildCreatesPendingParentWithItsInode(t *testing.T) {
 	}
 }
 
-// H1: the streaming drain must not create a pending parent folder.
-func TestSpooledMkdirStreamerWaitsForPendingFolder(t *testing.T) {
+// H1: a large save that goes up while it is written must not create a pending parent folder.
+func TestSpooledMkdirFrontWaitsForPendingFolder(t *testing.T) {
 	jfs, fuseRoot, spool, drainer, fake := newSpooledMkdirFixture(t)
 	if err := jfs.MkdirAll("w/new", 0o755); err != nil {
 		t.Fatal(err)
@@ -641,12 +640,11 @@ func TestSpooledMkdirStreamerWaitsForPendingFolder(t *testing.T) {
 	if !ok {
 		t.Fatal("file not spooled")
 	}
-	drainer.streamer = &streamer{sessions: map[int64]*streamSession{}}
-	if ss := drainer.sessionFor(e); ss != nil {
-		t.Fatal("stream session opened under a pending folder")
+	if _, err := drainer.movePiece(drainer.nsRoute(), e, frontPieceMax, nil); err == nil {
+		t.Fatal("a hidden file was made under a pending folder")
 	}
 	if _, err := os.Lstat(filepath.Join(fuseRoot, "w/new")); !os.IsNotExist(err) {
-		t.Fatalf("streamer created the pending folder: %v", err)
+		t.Fatalf("the pending folder was created: %v", err)
 	}
 	drainer.materializePendingDirs()
 	assertCreatedWithReservedInode(t, jfs, fake, "w/new", ino)

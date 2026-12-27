@@ -68,6 +68,17 @@ func (d *Drainer) settleWaitingMoves(rt drainRoute, sentWait map[string]bool) (w
 	var inos []uint64
 	spool.eachMove(func(m metadata.WaitingMove) bool { inos = append(inos, m.File.Ino); return true })
 	slices.Sort(inos)
+	touched := func(ino uint64) []string {
+		m, _ := spool.moveOf(ino)
+		return moveNames(m)
+	}
+	if d.ns.store.CountWaitingAttrs() > 0 {
+		var all []string
+		for _, ino := range inos {
+			all = append(all, touched(ino)...)
+		}
+		d.foldersReady(rt, all...)
+	}
 	var names []string // that wait, and why the last one does
 	var why error
 	defer func() { d.tellWaitingMoves(names, why) }()
@@ -75,7 +86,13 @@ func (d *Drainer) settleWaitingMoves(rt drainRoute, sentWait map[string]bool) (w
 		if ok, _ := rt.canDrain(); !ok || pin.IsOffline() || d.stopAsked() {
 			return true
 		}
+		if slices.ContainsFunc(touched(ino), func(name string) bool { return len(d.unreadyAbove(name)) > 0 }) {
+			wait = true // the change moves the date of its folder
+			continue
+		}
+		done := d.ownChanges.begin(touched(ino)...)
 		err := d.settleMove(rt, ino, sentWait, nil)
+		done(err)
 		if err == nil {
 			continue
 		}
@@ -416,6 +433,7 @@ func (d *Drainer) settleStep(rt drainRoute, ino uint64, leave bool) (again bool,
 	case f.other != "":
 		return true, d.returnOther(rt, m, f.other)
 	case f.at != "" && m.To != "":
+		d.lookBeforeOwnChange(m.File.Ino, &f.st)
 		return d.settleRenamed(rt, f, leave)
 	case f.at != "":
 		return d.settleDelete(rt, f, leave)

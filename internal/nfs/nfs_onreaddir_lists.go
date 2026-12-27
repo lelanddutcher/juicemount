@@ -272,15 +272,16 @@ func (d *DirLists) after(handle []byte, in *listed, cookie uint64) (next int, ok
 	if next, ok = in.after(cookie); ok {
 		return next, true
 	}
-	gone := d.goneName(handle, cookie)
-	if gone == "" {
+	name := d.nameOf(handle, cookie)
+	if name == "" {
 		return 0, false
 	}
-	return sort.Search(len(in.entries), func(i int) bool { return readdirEntryLess(gone, in.entries[i].Name()) }), true
+	return sort.Search(len(in.entries), func(i int) bool { return readdirEntryLess(name, in.entries[i].Name()) }), true
 }
 
-// goneName is the name of a cookie that was in a list and no longer is, or "".
-func (d *DirLists) goneName(handle []byte, cookie uint64) string {
+// nameOf is the name that a cookie stands for, or "". Each name that a list
+// showed is in the newest list or in gone.
+func (d *DirLists) nameOf(handle []byte, cookie uint64) string {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	l := d.folder(handle)
@@ -290,7 +291,17 @@ func (d *DirLists) goneName(handle []byte, cookie uint64) string {
 	if name := l.gone[cookie]; name != "" {
 		return name
 	}
-	return l.goneBefore[cookie]
+	if name := l.goneBefore[cookie]; name != "" {
+		return name
+	}
+	// A name that came back is in the newest list only. A program whose own read
+	// began before that one does not find it there.
+	for i := range l.length() {
+		if name := l.name(i); nameCookie(name) == cookie {
+			return name
+		}
+	}
+	return ""
 }
 
 // listPage is where a READDIR or READDIRPLUS goes on.

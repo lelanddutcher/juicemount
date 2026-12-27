@@ -104,16 +104,12 @@ func (jfs *juiceFS) acceptOfflineReplacement(source, destination *metadata.Entry
 	if !ok {
 		return refuse(syscall.EAGAIN)
 	}
-	if !e.streamAdmission.TryLock() {
-		return refuse(syscall.EAGAIN)
-	}
-	defer e.streamAdmission.Unlock()
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	if prior == nil && !e.retired.Load() && !e.readBlocked.Load() && e.nfsPath == source.Path && (e.punchedEnd != 0 || e.streamDest != "" || e.contiguousEnd != e.writtenEnd) {
+	if prior == nil && !e.retired.Load() && !e.readBlocked.Load() && e.nfsPath == source.Path && (e.front != nil || e.contiguousEnd != e.writtenEnd) {
 		return false, nil
 	}
-	if e.retired.Load() || e.readBlocked.Load() || e.replacement != nil || e.refcount != 0 || e.punchedEnd != 0 || e.streamDest != "" || e.contiguousEnd != e.writtenEnd || s.hasPendingBoundContinuation(e.id) || e.nfsPath != source.Path {
+	if e.retired.Load() || e.readBlocked.Load() || e.replacement != nil || e.refcount != 0 || e.front != nil || e.contiguousEnd != e.writtenEnd || s.hasPendingBoundContinuation(e.id) || e.nfsPath != source.Path {
 		return refuse(syscall.EAGAIN)
 	}
 	var predecessor *SpoolEntry

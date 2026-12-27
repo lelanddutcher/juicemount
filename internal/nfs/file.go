@@ -257,6 +257,13 @@ type ResidentRead struct {
 	Check func() error
 }
 
+// serverAsker is a file whose READ may have to ask the server something before
+// it can be answered from this machine. nil: nothing to ask. The question is
+// asked while the READ holds no place and no buffer.
+type serverAsker interface {
+	ServerQuestion(offset uint64, count uint32) func() error
+}
+
 type residentReadPreparer interface {
 	PrepareResidentRead(offset uint64, count uint32) (*ResidentRead, error)
 }

@@ -65,7 +65,7 @@ func (a *offlineApp) atStep(name, step string, do func()) (came *atomic.Bool, do
 		once.Do(func() {
 			came.Store(true)
 			go func() { defer close(done); do() }()
-			wait := 10 * time.Second
+			wait := stepWait
 			if step == "naming" || step == "opening" || step == "ending" {
 				wait = 150 * time.Millisecond
 			}
@@ -97,8 +97,9 @@ func (a *offlineApp) atStep(name, step string, do func()) (came *atomic.Bool, do
 
 // stepNow is what atStep waits for, and stepped the drainer that it watches.
 var (
-	stepNow atomic.Pointer[func(step string, row *metadata.SpoolRow)]
-	stepped *Drainer
+	stepNow  atomic.Pointer[func(step string, row *metadata.SpoolRow)]
+	stepped  *Drainer
+	stepWait = 10 * time.Second // how long a step waits for what comes in it
 )
 
 // noUploadSteps takes the hooks away after the app has stopped, so call it before the app
@@ -601,29 +602,6 @@ func TestHowLongASaveHasToBeQuiet(t *testing.T) {
 	e.wrongEnds = 1
 	if six, eleven := quiet(6*time.Second), quiet(11*time.Second); six || !eleven {
 		t.Errorf("after a wrong guess the save has to be quiet for 10 s: ended after 6 s %v, after 11 s %v", six, eleven)
-	}
-}
-
-// A large save that waits for its upload goes on at once too. It was refused from 1 GiB
-// on, and its WRITE waited for the whole upload.
-func TestALargeWaitingSaveGoesOn(t *testing.T) {
-	was := spoolStreamMinSize
-	defer func() { spoolStreamMinSize = was }()
-	spoolStreamMinSize = 1 << 10
-	s := newTestSpoolStore(t, 0)
-	e, err := s.OpenWrite("/copy.mov")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := e.WriteAt(make([]byte, 4<<10), 0); err != nil {
-		t.Fatal(err)
-	}
-	if err := e.Close(); err != nil {
-		t.Fatal(err)
-	}
-	start := time.Now()
-	if now, err := s.OpenWrite("/copy.mov"); err != nil || now != e || e.IsClosed() || time.Since(start) > time.Second {
-		t.Fatalf("open: %v after %v", err, time.Since(start))
 	}
 }
 

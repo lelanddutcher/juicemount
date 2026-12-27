@@ -12,6 +12,11 @@
 #   SS_JM5=/path/to/jm5         another build of the server (a before/after)
 #   SS_IMAGE=NAME               a ready image with juicefs
 #   SS_STRICT=1                 fail also on what README.md calls known
+#   SS_SECOND=10                seconds that the second client has to show each save (0: only the last one is checked)
+#   SS_CHASE=3                  seconds that a reader on the second client reads a file while the new one takes its name
+#   SS_END=45                   seconds that each side has to show the last save of each file
+#   SS_WATCHERS=2               readers that ask the second client's server itself, in NFS calls
+#   SS_ENGINE=direct            both servers use the engine without a mount (fuse: over their mount)
 #   SS_ENV="JM_X=1"             extra settings for the server
 #   SS_NAMES=60                 seconds that the kernel keeps a file name; 0, as a Mac's mount does
 #   SS_OUT=DIR                  keep the report and the servers' logs there
@@ -51,6 +56,7 @@ trap cleanup EXIT
 
 mkdir -p "$WORK/bin" "$OUT"
 chmod 755 "$WORK" "$WORK/bin"
+python3 "$HERE/probe.py" --self-test || die "probe.py --self-test: the lab's own rule for the last look is wrong"
 cp "$HERE/probe.py" "$WORK/bin/"
 if [ -n "${SS_JM5:-}" ]; then
   cp "$SS_JM5" "$WORK/bin/jm5"
@@ -100,8 +106,14 @@ mount t --attr-cache 0 --entry-cache 0 --dir-entry-cache 0 --negative-entry-cach
 client mkdir -p /mnt/t/lab
 
 start() { # start CLIENT PORT: jm5 over the client's mount; prints its export path
-  client sh -c "cd /var/jm/$1 && : > jm5.log && HOME=/var/jm/$1 ${SS_ENV:-} JM_NET_FORCE_CLASS=fast JM_SPOOL_ENABLE=1 \
-    JM_SPOOL_DIR=/var/jm/$1/spool JM_SPOOL_SIZE_GB=4 nohup /bin2/jm5 --redis $META --fuse-path /mnt/$1 --no-fuse --no-mount \
+  local jm5=/bin2/jm5 over="--fuse-path /mnt/$1 --no-fuse"
+  if [ "${SS_ENGINE:-fuse}" = direct ]; then
+    # The engine without a mount starts juicefs itself, and takes only the one beside the server.
+    client sh -c "cp /bin2/jm5 /var/jm/$1/jm5 && cp \"\$(command -v juicefs)\" /var/jm/$1/juicefs"
+    jm5="/var/jm/$1/jm5" over=""
+  fi
+  client sh -c "cd /var/jm/$1 && : > jm5.log && HOME=/var/jm/$1 ${SS_ENV:-} JM_ENGINE=${SS_ENGINE:-fuse} JM_NET_FORCE_CLASS=fast JM_SPOOL_ENABLE=1 \
+    JM_SPOOL_DIR=/var/jm/$1/spool JM_SPOOL_SIZE_GB=4 nohup $jm5 --redis $META $over --no-mount \
     --log-level ${SS_LOG:-info} --listen 127.0.0.1:$2 --metrics-addr 127.0.0.1:$(($2 + 1)) --db /var/jm/$1/metadata.db >> jm5.log 2>&1 &"
   local x
   for _ in $(seq 240); do
@@ -133,5 +145,6 @@ fi
 log "running"
 ok=0
 client python3 /bin2/probe.py --saves "${SS_SAVES:-10}" --ways "${SS_WAYS:-textedit:36,quick:4,preview:4,blender:4,late:8}" \
-  --mounts "${SS_MOUNTS:-noac,product}" --export "$A" --limit "${SS_LIMIT:-600}" ${SS_STRICT:+--strict} | tee "$OUT/result.txt" || ok=1
+  --mounts "${SS_MOUNTS:-noac,product}" --export "$A" --export-b "$B" --limit "${SS_LIMIT:-600}" ${SS_STRICT:+--strict} \
+  --second "${SS_SECOND:-0}" --chase "${SS_CHASE:-0}" --end "${SS_END:-45}" --watchers "${SS_WATCHERS:-2}" | tee "$OUT/result.txt" || ok=1
 exit "$ok"

@@ -132,21 +132,28 @@ func TestOwnerServingStartShutdownStartAcceptance(t *testing.T) {
 	if os.Geteuid() == 0 {
 		t.Fatal("selected owner refuses root; run as the logged-in user")
 	}
-	bin := os.Getenv("JM_OWNER_ACCEPTANCE_JUICEFS_BIN")
-	if bin == "" || !filepath.IsAbs(bin) {
-		t.Fatal("JM_OWNER_ACCEPTANCE_JUICEFS_BIN must name the real absolute JuiceFS executable")
-	}
-	if st, err := os.Stat(bin); err != nil || st.IsDir() || st.Mode()&0111 == 0 {
-		t.Fatalf("JuiceFS executable unavailable: %q %v", bin, err)
-	}
 	exe, err := os.Executable()
 	if err != nil {
 		t.Fatal(err)
 	}
-	probe := filepath.Join(filepath.Dir(exe), "juicemount-mount-probe")
-	if st, err := os.Stat(probe); err != nil || st.IsDir() || st.Mode()&0111 == 0 {
-		t.Fatalf("real sibling mount probe required: %s: %v", probe, err)
+	// Both programs are taken only from the folder of this one, and go test
+	// builds this one in a folder of its own.
+	beside := func(name, from string) string {
+		b, err := os.ReadFile(os.Getenv(from))
+		if err != nil {
+			t.Fatalf("%s must name the real %s: %v", from, name, err)
+		}
+		p := filepath.Join(filepath.Dir(exe), name)
+		if os.Getenv(from) == p {
+			return p
+		}
+		if err := os.WriteFile(p, b, 0700); err != nil {
+			t.Fatal(err)
+		}
+		return p
 	}
+	bin := beside("juicefs", "JM_OWNER_ACCEPTANCE_JUICEFS_BIN")
+	beside("juicemount-mount-probe", "JM_OWNER_ACCEPTANCE_PROBE")
 	base := os.TempDir()
 	if base == "/tmp" || strings.HasPrefix(base, "/tmp/") || base == "/private/tmp" || strings.HasPrefix(base, "/private/tmp/") || base == "/var/tmp" || strings.HasPrefix(base, "/var/tmp/") {
 		t.Fatalf("private approved TMPDIR required, got %q", base)
@@ -339,8 +346,10 @@ func TestOwnerServingStartShutdownStartAcceptance(t *testing.T) {
 		if err := store.DB().Ping(); err != nil {
 			t.Fatalf("generation %d SQLite store unavailable: %v", generation, err)
 		}
-		if got := pin.CacheBudgetBytes(); got != 1024<<20 {
-			t.Fatalf("generation %d effective cache budget %d", generation, got)
+		// No mount yet, so nobody knows how large the cache can be: a guess
+		// would refuse or approve pins wrongly.
+		if got := pin.CacheBudgetBytes(); got != 0 {
+			t.Fatalf("generation %d claims a cache budget of %d before the first mount", generation, got)
 		}
 		if server.Addr() != listenAddr || !server.IsRunning() {
 			t.Fatalf("generation %d NFS listener absent: %q", generation, server.Addr())

@@ -41,12 +41,14 @@ func TestLocalControlProductionClients(t *testing.T) {
 	}
 	defer rc.Stop()
 	globalMu.Lock()
-	oldSpool, oldRC := globalSpool, globalRC
+	oldSpool, oldRC, oldPrefetcher := globalSpool, globalRC, globalPrefetcher
 	globalSpool, globalRC = spool, rc
+	// A pin is refused without a prefetcher. This one never starts.
+	globalPrefetcher = pin.NewPrefetcher(globalPinStore, globalFUSEPath, globalMountPath, 1)
 	globalMu.Unlock()
 	defer func() {
 		globalMu.Lock()
-		globalSpool, globalRC = oldSpool, oldRC
+		globalSpool, globalRC, globalPrefetcher = oldSpool, oldRC, oldPrefetcher
 		globalMu.Unlock()
 	}()
 	selfTestMu.Lock()
