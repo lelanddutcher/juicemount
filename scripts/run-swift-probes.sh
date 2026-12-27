@@ -63,6 +63,7 @@ only SpoolStatusDecisionProbe SpoolStatus.swift
 only ReplacementDispositionProbe SpoolStatus.swift
 only QuitEjectCountdownProbe QuitEjectCountdown.swift
 only QuitCountdownTerminateLaterHarness QuitEjectCountdown.swift QuitCountdownDriver.swift
+only QuitFromAClickHarness QuitStart.swift
 only UnmountHelperDecisionProbe UnmountHelperService.swift
 only UnmountHelperCommandProbe UnmountHelperService.swift UnmountHelperCommand.swift
 only EjectNowReplyWalkProbe UnmountHelperService.swift
@@ -85,7 +86,7 @@ says() { # name, command...: one line when it passes, everything when it fails
   else cat "$work/out"; echo "FAIL $name"; status=1; fi
 }
 for p in PermissionCheckProbe ShutdownOutcomeProbe SpoolStatusDecisionProbe QuitEjectCountdownProbe \
-         QuitCountdownTerminateLaterHarness UnmountHelperDecisionProbe UnmountHelperCommandProbe \
+         QuitCountdownTerminateLaterHarness QuitFromAClickHarness UnmountHelperDecisionProbe UnmountHelperCommandProbe \
          EjectNowReplyWalkProbe EjectNowSequenceProbe; do
   says "$p" "$work/$p"
 done

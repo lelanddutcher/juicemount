@@ -30,6 +30,9 @@
   of the app the program goes on; after a power cut the part that came is in the list
   of failed saves, and "Save to this Mac" puts it together. A file that fits is saved
   as before.
+- "Cancel Quit" works again when you quit from JuiceMount's menu while a program has a
+  file open. The button did not react, and the countdown went on until the volume was
+  ejected by force.
 - `ls` and Finder answer at once beside a program that writes a large file. macOS took
   each new date of that file for a change by another computer: it wrote out all that it
   held of the file before it answered, up to 18 s on a slow link. JuiceMount now tells it
