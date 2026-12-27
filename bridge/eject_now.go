@@ -333,7 +333,8 @@ func handleEjectNowHTTP(w http.ResponseWriter, r *http.Request) {
 	if phase == ejectNowPhaseStart {
 		ordinary = rc.StartRetireWithHelperAt
 	}
-	alive := !saveInPlaceOpen() || volumeAlive(c) // before the unmount: a dead mount is no clean exit
+	alive := !saveCanBeCut() || volumeAlive(c) // before the unmount: a dead mount is no clean exit
+	ejectNowBegins(rc)
 	out, err := ordinary(ctx, gen, client.RetireRequest{Liveness: client.LivenessAlive}, ejectNowOrdinaryWait)
 	if errors.Is(err, nfscustody.ErrHelperRetireWithdrawn) {
 		writeEjectNowWithdrawn(w, op)
@@ -354,6 +355,7 @@ func handleEjectNowHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err == nil {
+		ejectNowOver()
 		jmlog.Info("eject-now: ordinary helper retire finished", "op", op)
 		if alive && c.LeftCleanly() || volumeSaidGoodbye() {
 			tellVolumeLeft(true)
@@ -363,6 +365,7 @@ func handleEjectNowHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !errors.Is(err, client.ErrPending) {
+		ejectEnds(ejectSettles)
 		writeEjectNow(w, http.StatusBadGateway, ejectNowReply{Error: err.Error(), State: out.State, OpID: op})
 		return
 	}
@@ -395,10 +398,12 @@ func handleEjectNowHTTP(w http.ResponseWriter, r *http.Request) {
 		if len(out.Descendants) > 0 {
 			msg += fmt.Sprintf(" (%d volume(s) mounted inside; eject them first)", len(out.Descendants))
 		}
+		ejectEnds(ejectSettles)
 		jmlog.Warn("eject-now: helper did not retire the NFS mount", "op", op, "state", out.State, "error", msg)
 		writeEjectNow(w, status, ejectNowReply{Error: msg, State: out.State, OpID: op})
 		return
 	}
+	ejectNowOver()
 	jmlog.Info("eject-now: helper retired the NFS mount", "op", op, "forced", out.Forced)
 	if !out.LeftCleanly() {
 		tellVolumeLeft(false)
@@ -407,11 +412,70 @@ func handleEjectNowHTTP(w http.ResponseWriter, r *http.Request) {
 	writeEjectNow(w, http.StatusOK, ejectNowReply{OK: true, State: out.State, OpID: op})
 }
 
+// ejectNowTakes is how long an eject goes on after one request of the panel: the countdown,
+// the next request, and the force that it can ask for.
+func ejectNowTakes() time.Duration { return ejectNowFloor + ejectNowOrdinaryWait + ejectNowWait }
+
+// ejectNowLeft takes an eject back when nobody asks for it any more. The panel sends its next
+// request when the countdown ends, or a DELETE. An app that died sends neither, and the helper
+// would try the unmount every 30 s for ever: the volume would go at a moment that nobody
+// chose, and each try would look to the saves like the close of their files.
+var ejectNowLeft struct {
+	mu    sync.Mutex
+	timer *time.Timer // nil: no eject of the panel is under way
+}
+
+func ejectNowBegins(rc helperRetiringNFS) {
+	l := &ejectNowLeft
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	takes := ejectNowTakes()
+	ejectBegins(takes + ejectTakes) // the last try can be just before the end
+	if l.timer != nil {
+		l.timer.Stop()
+	}
+	var mine *time.Timer
+	mine = time.AfterFunc(takes, func() {
+		l.mu.Lock() // a request that comes now begins a new eject after this
+		defer l.mu.Unlock()
+		if l.timer != mine {
+			return
+		}
+		l.timer = nil
+		jmlog.Warn("eject-now: nobody asks for this eject any more; it is taken back", "op", rc.HelperStatus().OpID)
+		rc.CancelHelperRetire()
+		ejectEnds(ejectSettles)
+	})
+	l.timer = mine
+}
+
+// ejectNowOver: the helper does nothing more for the panel.
+func ejectNowOver() {
+	ejectNowLeft.mu.Lock()
+	defer ejectNowLeft.mu.Unlock()
+	if ejectNowLeft.timer != nil {
+		ejectNowLeft.timer.Stop()
+		ejectNowLeft.timer = nil
+	}
+}
+
+// ejectNowGoesOn: a Stop goes on with the helper's work, which must not be taken back in the
+// middle of it.
+func ejectNowGoesOn() {
+	ejectNowLeft.mu.Lock()
+	defer ejectNowLeft.mu.Unlock()
+	if ejectNowLeft.timer != nil {
+		ejectNowLeft.timer.Reset(ejectNowTakes())
+	}
+}
+
 // writeEjectNowWithdrawn answers a POST that the user's DELETE overtook:
 // nothing was forced, and any ordinary job it started was withdrawn again.
 // Only a user withdrawal reaches here (nfscustody.ErrHelperRetireWithdrawn);
 // JuiceMount's own withdrawals never refuse a POST.
 func writeEjectNowWithdrawn(w http.ResponseWriter, op string) {
+	ejectNowOver()
+	ejectEnds(ejectSettles)
 	jmlog.Info("eject-now: request withdrawn while in flight; nothing forced", "op", op)
 	writeEjectNow(w, http.StatusConflict, ejectNowReply{State: "withdrawn", OpID: op,
 		Error: "the eject was withdrawn (Quit was cancelled) while this request was in flight; nothing was forced"})
@@ -442,11 +506,14 @@ func handleEjectNowWithdraw(w http.ResponseWriter, r *http.Request) {
 	case err != nil:
 		writeEjectNow(w, http.StatusBadGateway, ejectNowReply{Error: err.Error(), State: out.State, OpID: op})
 	case out.State == "RETIRED":
+		ejectNowOver()
 		// Nothing left to withdraw: the job had already ejected the volume.
 		jmlog.Info("eject-now: withdraw found the volume already ejected", "op", op)
 		noteVolumeEjected()
 		writeEjectNow(w, http.StatusOK, ejectNowReply{OK: true, State: out.State, OpID: op})
 	default:
+		ejectNowOver()
+		ejectEnds(ejectSettles)
 		jmlog.Info("eject-now: ordinary helper retirement withdrawn", "op", op, "state", out.State)
 		writeEjectNow(w, http.StatusOK, ejectNowReply{OK: true, State: out.State, OpID: op})
 	}

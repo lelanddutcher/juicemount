@@ -56,11 +56,51 @@ func noteNFSGoodbye() {
 	})
 }
 
+// ejectTakes is how long macOS may take from the announcement of an eject to the unmount. It
+// asks each program that wants to know, and gives up after ten seconds on one that is silent.
+// All that time the volume is there. A save that is silent has not ended then: the unmount
+// can go by force, and it first writes out what macOS still holds of an open file.
+//
+// An unmount of our own (Eject and Quit in the menu, Stop) goes through the helper, and
+// macOS announces nothing. It does the same with open files, at each try. So it is announced
+// here, for as long as the helper can go on with it (ejectNowTakes).
+const ejectTakes = 30 * time.Second
+
+// ejectSettles is how long the COMMITs of its last try can still come when an eject is over.
+// A program that closes its file in this time waits for its end, so it is short: after a
+// cancelled eject a finished file was 30 s late, and the next eject by force found it open.
+const ejectSettles = 10 * time.Second
+
+func ejectBegins(takes time.Duration) {
+	if s := savesOnThisMac(); s != nil {
+		s.EjectAsked(takes)
+	}
+}
+
+func ejectEnds(after time.Duration) {
+	if s := savesOnThisMac(); s != nil {
+		s.EjectOver(after)
+	}
+}
+
+func ejectUnderWay() bool {
+	s := savesOnThisMac()
+	return s != nil && s.EjectUnderWay()
+}
+
+func savesOnThisMac() *jmnfs.SpoolStore {
+	globalMu.Lock()
+	defer globalMu.Unlock()
+	return globalSpool
+}
+
 // volumeState answers for the mount of this service. It can take some seconds.
 func volumeState() jmnfs.VolumeState {
 	for began := time.Now(); ; time.Sleep(goodbyeLook) {
 		state, gone := lookAtVolume()
 		switch {
+		case !gone && state == jmnfs.VolumeThere && ejectUnderWay():
+			return jmnfs.VolumeUnknown
 		case !gone:
 			return state
 		case volumeSaidGoodbye():
@@ -143,7 +183,7 @@ func leftCleanly(c nfsMountController, alive bool) bool {
 		if alive && c.LeftCleanly() || volumeSaidGoodbye() {
 			return true
 		}
-		if time.Since(began) >= goodbyeGrace || !saveInPlaceOpen() {
+		if time.Since(began) >= goodbyeGrace || !saveCanBeCut() {
 			return false
 		}
 	}
@@ -158,9 +198,9 @@ func fileService() *jmnfs.JuiceMountHandler {
 	return globalServer.Handler()
 }
 
-func saveInPlaceOpen() bool {
+func saveCanBeCut() bool {
 	h := fileService()
-	return h != nil && h.SavesInPlaceOpen()
+	return h != nil && h.SavesThatCanBeCut()
 }
 
 // tellVolumeLeft tells the file service that its volume is gone, and how. The saves that
@@ -172,6 +212,7 @@ var tellVolumeLeft = func(clean bool) {
 }
 
 func tellVolumeMounted() {
+	ejectEnds(0) // an eject of the mount before
 	if h := fileService(); h != nil {
 		h.VolumeMounted()
 	}

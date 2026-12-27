@@ -204,28 +204,47 @@ func TestAWriteTakesTheEndBack(t *testing.T) {
 // The database refuses the list for a moment. The save is not uploaded meanwhile, also not
 // when somebody says later that the volume has left cleanly, and it is listed after all.
 func TestACutSaveIsNeverUploaded(t *testing.T) {
-	a := startVolumeApp(t)
-	a.half("x")
-	db := a.store.DB()
-	if _, err := db.Exec(`CREATE TRIGGER no_list BEFORE UPDATE ON spool_entries WHEN NEW.drain_state='failed' BEGIN SELECT RAISE(ABORT, 'no'); END`); err != nil {
-		t.Fatal(err)
+	for what, small := range map[string]bool{"over a file": false, "a small new file": true} {
+		t.Run(what, func(t *testing.T) {
+			a := startVolumeApp(t)
+			if small {
+				a.old = nil
+				a.write(a.created("x"), 0, a.part, stOK)
+			} else {
+				a.half("x")
+			}
+			db := a.store.DB()
+			if _, err := db.Exec(`CREATE TRIGGER no_list BEFORE UPDATE ON spool_entries WHEN NEW.drain_state='failed' BEGIN SELECT RAISE(ABORT, 'no'); END`); err != nil {
+				t.Fatal(err)
+			}
+			a.srv.Handler().VolumeLeft(false)
+			if _, open := a.spool.LookupActive("x"); !open {
+				t.Fatal("the test does not reach its case")
+			}
+			a.mac(VolumeThere)
+			a.srv.Handler().VolumeLeft(true)
+			for end := time.Now().Add(1500 * time.Millisecond); time.Now().Before(end); time.Sleep(50 * time.Millisecond) {
+				a.send()
+			}
+			if got := a.volume("x"); len(got) != len(a.old) {
+				t.Errorf("the server has %d bytes", len(got))
+			}
+			if _, err := db.Exec(`DROP TRIGGER no_list`); err != nil {
+				t.Fatal(err)
+			}
+			untilTrue(t, "it is listed", func() bool {
+				a.send()
+				saves, err := a.spool.FailedSaves()
+				return err == nil && len(saves) == 1 && a.spool.namesToShow.empty()
+			})
+			if saves, err := a.spool.FailedSaves(); err != nil || saves[0].LastError != cutNotFinished || saves[0].Size != int64(len(a.part)) {
+				t.Errorf("listed: %+v, %v", saves, err)
+			}
+			if got := a.volume("x"); len(got) != len(a.old) {
+				t.Errorf("the server has %d bytes", len(got))
+			}
+		})
 	}
-	a.srv.Handler().VolumeLeft(false)
-	if _, open := a.spool.LookupActive("x"); !open {
-		t.Fatal("the test does not reach its case")
-	}
-	a.mac(VolumeThere)
-	a.srv.Handler().VolumeLeft(true)
-	for end := time.Now().Add(1500 * time.Millisecond); time.Now().Before(end); time.Sleep(50 * time.Millisecond) {
-		a.send()
-	}
-	if got := a.volume("x"); len(got) != len(a.old) {
-		t.Errorf("the server has %d bytes", len(got))
-	}
-	if _, err := db.Exec(`DROP TRIGGER no_list`); err != nil {
-		t.Fatal(err)
-	}
-	a.kept("x", cutNotFinished, len(a.part), a.old)
 }
 
 // A program that starts the file again makes it whole again.

@@ -30,6 +30,17 @@
   in the menu's list. Before, that part replaced the file some seconds later. This
   needs room on this Mac for a copy of the file, and a program that writes the file
   again from its beginning.
+- The same goes for a new file of more than 16 MB. Before, half of an export stood on
+  the server under its final name, and nothing showed that it was half. Now it is in the
+  menu's list, unless something shows that its program was done: it set the date, gave
+  the file another name, or ended in the middle of a block. A smaller file is in the
+  list when its program still had it open and more bytes had come.
+- Ejecting the volume while a program saves no longer shows others half a new file. Before
+  macOS refuses an eject because a file is open, it sends the app all that it holds, and
+  that looked like the end of the save. The app now waits until the eject is over: from
+  Finder, from the app's menu, and at a Stop. After a refused eject such a file can reach
+  the server up to half a minute later than usual. An eject that the app began before it crashed is
+  taken back; the volume no longer goes some time later.
 - A program that saves over a file and pauses in the middle shows others no cut file
   while the new one is still much shorter than the old one (by more than a tenth and
   by more than 1 MB). The app then waits 30 seconds, not five, before it takes the

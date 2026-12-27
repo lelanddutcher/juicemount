@@ -245,6 +245,7 @@ func TestErrorOfACallThatTheLinkEnded(t *testing.T) {
 		"the server's answer":              {func() {}, func() { pin.SetOffline(true) }, syscall.ENOTEMPTY, false},
 	} {
 		pin.SetOffline(false)
+		liveness.Reset() // a test before this one can have asked a real server a moment ago
 		liveness.NoDoubt()
 		time.Sleep(2 * time.Millisecond)
 		tc.before()

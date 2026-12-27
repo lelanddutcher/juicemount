@@ -726,10 +726,14 @@ func TestQuitInTheMiddleOfASaveInPlace(t *testing.T) {
 	a.full(func() { a.write(fh, 1<<20, body, stNoSpace) })
 	a.restart()
 	a.kept("x", savedNoRoom, len(body), old)
-	// A new file replaces nothing.
+	// A small new file replaces nothing: it goes up once its program had closed it.
 	a = startStoppableApp(t, false)
 	a.forced = true
-	a.write(a.created("new"), 0, body, stOK)
+	fh = a.created("new")
+	a.write(fh, 0, body, stOK)
+	if st := a.c.commit(fh); st != stOK {
+		t.Fatal(st)
+	}
 	a.restart()
 	a.ends(map[string][]byte{"new": body})
 }
@@ -774,8 +778,12 @@ func TestForcedEjectWhileTheAppLivesOn(t *testing.T) {
 	a := startStoppableApp(t, false)
 	a.onServer("/dated", old)
 	a.onServer("/closed", old)
-	a.write(a.created("new"), 0, part, stOK)
-	fh := a.emptied("dated")
+	fh := a.created("new")
+	a.write(fh, 0, part, stOK)
+	if st := a.c.commit(fh); st != stOK {
+		t.Fatal(st)
+	}
+	fh = a.emptied("dated")
 	a.write(fh, 0, part, stOK)
 	if st := a.c.commit(fh); st != stOK {
 		t.Fatal(st)

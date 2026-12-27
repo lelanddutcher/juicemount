@@ -143,6 +143,7 @@ func ejectAsked(path string) {
 	}
 	held := spool.StallWaiters() > 0
 	spool.EndWaits(jmnfs.WaitsEndedByEject)
+	spool.EjectAsked(ejectTakes)
 	if !held {
 		return
 	}

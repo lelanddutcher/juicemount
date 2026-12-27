@@ -22,6 +22,7 @@ import (
 	"github.com/lelanddutcher/juicemount/health"
 	"github.com/lelanddutcher/juicemount/internal/cache/pin"
 	"github.com/lelanddutcher/juicemount/internal/mounttable"
+	"github.com/lelanddutcher/juicemount/internal/unmountd/client"
 	"github.com/lelanddutcher/juicemount/metadata"
 	jmnfs "github.com/lelanddutcher/juicemount/nfs"
 )
@@ -40,6 +41,7 @@ type saveMac struct {
 	leaving atomic.Bool // the kernel: the unmount runs
 	asked   atomic.Int32
 	gone    []mounttable.MountEntry
+	mounted nfsMountController // the real one, while a test puts another in its place
 	ended   bool
 }
 
@@ -177,6 +179,20 @@ func (m *saveMac) write(fh, body []byte, off int) uint32 {
 			Data          []byte
 		}{h, fh, uint64(off), uint32(len(body)), 0, body}
 	})
+}
+
+func (m *saveMac) commit(fh []byte) {
+	m.t.Helper()
+	if st := m.send(nfsc.NFSProc3Commit, func(h rpc.Header) any {
+		return &struct {
+			rpc.Header
+			FH     []byte
+			Offset uint64
+			Count  uint32
+		}{h, fh, 0, 0}
+	}); st != 0 {
+		m.t.Fatalf("COMMIT: %d", st)
+	}
 }
 
 // tryLater sends a call again while the server answers "try later", as macOS does. This
@@ -469,15 +485,89 @@ func TestASaveWaitsUntilMacOSSays(t *testing.T) {
 	}
 }
 
-// A new file has nothing to spoil: it goes up as its program left it, and costs no question.
+// A small new file that its program closed goes up, and costs no question: there can be
+// thousands. macOS sends a COMMIT at the close.
 func TestANewFileGoesUpWithoutAQuestion(t *testing.T) {
 	m := newSaveMac(t)
-	m.file("new.mov", halfNew, false)
+	m.commit(m.file("new.mov", halfNew, false))
 	m.byForce()
 	m.until("it is on the server", func() bool { return m.open() == 0 && bytes.Equal(m.server("new.mov"), halfNew) })
 	if n := m.asked.Load(); n != 0 {
 		t.Errorf("%d questions", n)
 	}
+}
+
+// One that its program had open is a part: it is in the list, and nobody else sees it.
+func TestANewFileThatWasOpenIsSetAside(t *testing.T) {
+	m := newSaveMac(t)
+	m.file("new.mov", halfNew, false)
+	m.byForce()
+	m.until("the save is over", func() bool { return m.open() == 0 })
+	if got := m.server("new.mov"); got != nil {
+		t.Errorf("the server has %d bytes", len(got))
+	}
+	if saves, err := m.spool.FailedSaves(); err != nil || len(saves) != 1 || saves[0].Kind != jmnfs.FailedKept || saves[0].Path != "new.mov" || saves[0].Size != int64(len(halfNew)) {
+		t.Errorf("the list has %+v, %v", saves, err)
+	}
+}
+
+// macOS asks each program before it ejects the volume, and one that does not answer takes ten
+// seconds. All that time the volume is there and the save is silent. Then the unmount writes
+// out what macOS still held of the open file, and the volume is gone.
+func TestAnAnnouncedEjectDoesNotEndASave(t *testing.T) {
+	first, all := halfNew[:len(halfNew)/2], halfNew
+	begin := func(t *testing.T) (*saveMac, []byte) {
+		m := newSaveMac(t)
+		fh := m.file("new.mov", first, false)
+		ejectAsked(m.cfg.MountPoint)
+		before := m.asked.Load()
+		m.until("it is asked twice", func() bool { return m.asked.Load() >= before+2 || m.open() == 0 })
+		if m.open() != 1 || m.server("new.mov") != nil {
+			t.Fatal("the save did not wait")
+		}
+		return m, fh
+	}
+	t.Run("by force", func(t *testing.T) {
+		m, fh := begin(t)
+		if st := m.write(fh, all[len(first):], len(first)); st != 0 {
+			t.Fatalf("WRITE: %d", st)
+		}
+		m.byForce()
+		m.until("the save is over", func() bool { return m.open() == 0 })
+		if got := m.server("new.mov"); got != nil {
+			t.Errorf("the server has %d bytes", len(got))
+		}
+		if saves, err := m.spool.FailedSaves(); err != nil || len(saves) != 1 || saves[0].Path != "new.mov" || saves[0].Size != int64(len(all)) {
+			t.Errorf("the list has %+v, %v", saves, err)
+		}
+	})
+	t.Run("macOS refuses it, because the file is open", func(t *testing.T) {
+		m := newSaveMac(t)
+		fh := m.file("new.mov", first, false)
+		ejectAsked(m.cfg.MountPoint)
+		m.commit(fh) // macOS writes all out before it refuses
+		before := m.asked.Load()
+		m.until("it is asked twice", func() bool { return m.asked.Load() >= before+2 || m.open() == 0 })
+		if m.open() != 1 || m.server("new.mov") != nil {
+			t.Fatal("a part of the file is on the server")
+		}
+		if st := m.write(fh, all[len(first):], len(first)); st != 0 {
+			t.Fatalf("WRITE: %d", st)
+		}
+		m.commit(fh)
+		m.spool.EjectOver(0)
+		m.until("the whole save is on the server", func() bool { return m.open() == 0 && bytes.Equal(m.server("new.mov"), all) })
+	})
+	t.Run("another program objects", func(t *testing.T) {
+		m, _ := begin(t)
+		m.spool.EjectOver(0)
+		m.until("the save is on the server", func() bool { return m.open() == 0 && bytes.Equal(m.server("new.mov"), first) })
+	})
+	t.Run("the volume was mounted again", func(t *testing.T) {
+		m, _ := begin(t)
+		tellVolumeMounted()
+		m.until("the save is on the server", func() bool { return m.open() == 0 && bytes.Equal(m.server("new.mov"), first) })
+	})
 }
 
 // WRITEs of the mount before can still wait in the socket when its save is set aside. They
@@ -552,5 +642,156 @@ func TestOneLookAtTheVolume(t *testing.T) {
 		if flights.busy() {
 			flights.end()
 		}
+	}
+}
+
+func nfsController() nfsMountController {
+	globalMu.Lock()
+	defer globalMu.Unlock()
+	return globalNFSController
+}
+
+// quiet waits three times the silence that ends a save here, and reports what the server has
+// of new.mov then, and how many saves are open.
+func (m *saveMac) quiet() ([]byte, int) {
+	for end := time.Now().Add(3 * time.Second); time.Now().Before(end) && m.open() == 1; {
+		time.Sleep(20 * time.Millisecond)
+	}
+	if m.open() == 0 {
+		time.Sleep(200 * time.Millisecond)
+	}
+	return m.server("new.mov"), m.open()
+}
+
+// Eject and Quit in the app's menu, and Stop, unmount through the helper. macOS announces
+// nothing then, but does the same as for Finder at each try: it writes out each open file and
+// sends its COMMIT before it says that the volume is busy.
+func TestTheAppsOwnEjectOfAnOpenNewFile(t *testing.T) {
+	first := halfNew[:len(halfNew)/2]
+	begin := func(t *testing.T, idle string) (*saveMac, *time.Time) {
+		m := newSaveMacIdle(t, idle)
+		fh := m.file("new.mov", first, false) // its program has it open, and pauses
+		m.mounted = nfsController()
+		useFakeServiceHelper(t, &fakeServiceHelper{})
+		now := fakeEjectClock(t)
+		ctl := &helperNFSCustody{fakeNFSCustody: fakeNFSCustody{path: m.cfg.MountPoint}, ordinaryErr: client.ErrPending, out: client.Outcome{State: "BACKOFF"}}
+		ctl.onOrdinary = func() { m.commit(fh) } // the kernel, inside each ordinary unmount that it refuses
+		publishNFSController(t, ctl)
+		if code, body := doEjectNowPhase(t, "start"); code != http.StatusAccepted {
+			t.Fatalf("start: %d %v", code, body)
+		}
+		return m, now
+	}
+	t.Run("while the panel counts its 30 s", func(t *testing.T) {
+		m, _ := begin(t, "1")
+		if got, open := m.quiet(); open != 1 || got != nil {
+			t.Fatalf("the volume is still there, the program has the file open, and the server has %d of %d bytes as a finished file; %d saves are open", len(got), len(halfNew), open)
+		}
+	})
+	t.Run("the user takes it back", func(t *testing.T) {
+		m, _ := begin(t, "1")
+		if code, body := doEjectNow(t, http.MethodDelete, true); code != http.StatusOK {
+			t.Fatalf("withdraw: %d %v", code, body)
+		}
+		publishNFSController(t, m.mounted) // the volume is there
+		if got, open := m.quiet(); open != 1 || got != nil {
+			t.Fatalf("the last try was a moment ago, and the server has %d of %d bytes; %d saves are open", len(got), len(halfNew), open)
+		}
+		m.spool.EjectOver(0)
+		m.until("the save is on the server", func() bool { return m.open() == 0 && bytes.Equal(m.server("new.mov"), first) })
+	})
+	t.Run("then by force", func(t *testing.T) {
+		m, now := begin(t, "30")
+		*now = now.Add(31 * time.Second)
+		if code, body := doEjectNowPhase(t, "escalate"); code != http.StatusOK {
+			t.Fatalf("escalate: %d %v", code, body)
+		}
+		m.until("the save is over", func() bool { return m.open() == 0 })
+		saves, err := m.spool.FailedSaves()
+		if got := m.server("new.mov"); got != nil || err != nil || len(saves) != 1 {
+			t.Fatalf("after the forced eject the server has %d of %d bytes as a finished file, and the list has %d saves (%v)", len(got), len(halfNew), len(saves), err)
+		}
+	})
+}
+
+// The panel asks for its eject again, or takes it back. An app that died does neither, and
+// the helper would try the unmount every 30 s for ever.
+func TestAnEjectThatNobodyAsksForIsTakenBack(t *testing.T) {
+	f, o, w := ejectNowFloor, ejectNowOrdinaryWait, ejectNowWait
+	ejectNowFloor, ejectNowOrdinaryWait, ejectNowWait = 200*time.Millisecond, 200*time.Millisecond, 200*time.Millisecond
+	t.Cleanup(func() { ejectNowFloor, ejectNowOrdinaryWait, ejectNowWait = f, o, w })
+	for what, tc := range map[string]struct {
+		next func(*testing.T, *helperNFSCustody) // what comes after the first request, some moments later
+		back int                                 // how often the service itself takes the eject back
+	}{
+		"the app died": {next: func(*testing.T, *helperNFSCustody) {}, back: 1},
+		"the user cancels": {next: func(t *testing.T, _ *helperNFSCustody) {
+			if code, body := doEjectNow(t, http.MethodDelete, true); code != http.StatusOK {
+				t.Errorf("withdraw: %d %v", code, body)
+			}
+		}},
+		"the cancel did not get through": {next: func(t *testing.T, c *helperNFSCustody) {
+			c.withdrawErr = errors.New("no answer from the helper")
+			if code, body := doEjectNow(t, http.MethodDelete, true); code != http.StatusBadGateway {
+				t.Errorf("withdraw: %d %v", code, body)
+			}
+		}, back: 1},
+		"the programs close their files": {next: func(t *testing.T, c *helperNFSCustody) {
+			c.ordinaryErr = nil
+			if code, body := doEjectNowPhase(t, "escalate"); code != http.StatusOK {
+				t.Errorf("escalate: %d %v", code, body)
+			}
+		}},
+	} {
+		t.Run(what, func(t *testing.T) {
+			m := newSaveMacIdle(t, "30")
+			m.mounted = nfsController()
+			useFakeServiceHelper(t, &fakeServiceHelper{})
+			fakeEjectClock(t)
+			ctl := &helperNFSCustody{fakeNFSCustody: fakeNFSCustody{path: m.cfg.MountPoint}, ordinaryErr: client.ErrPending, out: client.Outcome{State: "BACKOFF"}}
+			publishNFSController(t, ctl)
+			begun := time.Now()
+			for range 2 { // the second request gives the eject its whole time again
+				if code, body := doEjectNowPhase(t, "start"); code != http.StatusAccepted {
+					t.Fatalf("start: %d %v", code, body)
+				}
+				time.Sleep(400 * time.Millisecond)
+			}
+			back := func() int { ctl.mu.Lock(); defer ctl.mu.Unlock(); return ctl.cancels }
+			if n, after := back(), time.Since(begun); n != 0 && after < 900*time.Millisecond {
+				t.Errorf("taken back %d times after %v, before its time", n, after)
+			}
+			tc.next(t, ctl)
+			time.Sleep(700 * time.Millisecond)
+			if n := back(); n != tc.back {
+				t.Errorf("the service took the eject back %d times, want %d", n, tc.back)
+			}
+			ejectNowLeft.mu.Lock()
+			if ejectNowLeft.timer != nil {
+				t.Error("the service still waits for the panel")
+			}
+			ejectNowLeft.mu.Unlock()
+			if tc.back > 0 && !m.spool.EjectUnderWay() {
+				t.Error("the last try was a moment ago, and its COMMITs count already")
+			}
+		})
+	}
+}
+
+// A Stop that the volume refuses.
+func TestARefusedStopLeavesNoHalfFile(t *testing.T) {
+	m := newSaveMac(t)
+	fh := m.file("new.mov", halfNew[:len(halfNew)/2], false)
+	m.mounted = nfsController()
+	publishNFSController(t, &fakeNFSCustody{path: m.cfg.MountPoint, stop: func() error {
+		m.commit(fh) // the kernel, before it refuses
+		return errors.New("the volume is busy")
+	}})
+	if stopOwnedNFSMount(m.cfg.MountPoint) {
+		t.Fatal("stopped")
+	}
+	publishNFSController(t, m.mounted) // the volume is there
+	if got, open := m.quiet(); open != 1 || got != nil {
+		t.Fatalf("the server has %d of %d bytes as a finished file; %d saves are open", len(got), len(halfNew), open)
 	}
 }
