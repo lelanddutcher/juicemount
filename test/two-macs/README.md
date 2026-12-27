@@ -40,6 +40,9 @@ same in the end.
 | `offline` | One loses its link. Both go on with the same files. The link returns. |
 | `far` | One Mac is 200 ms away, and one folder has 5,000 files. |
 | `mix` | Both work at random on 24 files for `--minutes`, with `--cuts` if you like. No save is lost, and a Mac that has its server takes every save. |
+| `gone` | One Mac saves each of `--files` files while the other reads and deletes it, `--rounds` times. The delete comes a random time from `--window` after the save (with `--lead`, the read comes that long before the save). A delete may remove only the version that its Mac read: every other save stays. |
+| `mine` | One Mac changes files that it made itself (a copy over it, a tag, a date, a mode, a write in place, a new file, a new file whose upload has just ended) and deletes each one at once. Nothing may stay. |
+| `cost` | One Mac deletes a folder of `--files` files with `rm -r`, near and far: the time, and with `--counter` the server's requests for one delete. |
 
 ## With simulated Macs
 
