@@ -41,10 +41,17 @@
   the same length and date as the old file, and when the app was started again before
   the save. For the last of these the app now writes down when it last heard from the
   server. After a crash that note can be some minutes old, and then a second file can
-  appear where nobody else changed anything. One case is left: a file that this Mac had
-  not read, which a teammate changed in the last seconds before the app noticed that
-  the link was gone, with the same length and date. The save then replaces that version.
-  The comparison goes by the clocks of the two Macs, so they must be right.
+  appear where nobody else changed anything. What counts is the last answer of the
+  server, not when the app noticed that the link was gone, so this also holds for a Mac
+  that slept. One case is left: a file that this Mac had not read, which a teammate
+  changed in the very moment in which the link went, with the same length and date. The
+  save then replaces that version. The comparison goes by the clocks of the two Macs, so
+  they must be right.
+- After a day on which nobody changed anything, the next start of the app did not read
+  the list of files again, and what teammates had changed while the app was not running
+  could stay unseen for up to a day. Now each start reads the list, beside your work. Only
+  on a slow link the app still skips it after a stop of less than 15 minutes or a list
+  that is less than a day old.
 - A program that opens a project gets hundreds of cached files at once. Before the
   first read of a cached file the app asks the server whether the path still leads to
   it. Four such questions ran at the same moment, the others were refused, and each

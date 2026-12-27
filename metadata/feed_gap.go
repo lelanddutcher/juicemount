@@ -722,10 +722,10 @@ func (rc *RedisClient) settleByFolders(token scanBaselineToken, differ []*Entry,
 	}
 	rc.listIsWholeLocked()
 	rc.mu.Lock()
-	start := rc.lastSyncStartedAt
+	start, began := rc.lastSyncStartedAt, rc.scanBegan
 	rc.lastSyncTime, rc.lastSyncDuration = time.Now(), time.Since(start)
 	rc.mu.Unlock()
-	rc.noteHeard(start)
+	rc.noteHeard(began)
 	jmlog.Info("metadata feed: the volume was in use during the SCAN; read the folders that differ",
 		"folders", len(folders), "ms", time.Since(start).Milliseconds())
 	return nil

@@ -173,6 +173,7 @@ type RedisClient struct {
 	scanResumeRev    map[string][2]string
 	scanResumeCursor string
 	scanResumeAt     time.Time
+	scanBegan        time.Time // when the first piece of the last SCAN was read
 	scanResumeToken  scanBaselineToken
 
 	lifecycleMu sync.Mutex
@@ -3161,6 +3162,12 @@ func (rc *RedisClient) syncMetadataLocked() (err error) {
 		token.store = storeEpoch
 	}
 	resumed, readFrom, far := cursor != "0", time.Now(), onFarLink()
+	rc.mu.Lock()
+	if !resumed {
+		rc.scanBegan = start
+	}
+	began := rc.scanBegan
+	rc.mu.Unlock()
 	for {
 		var res []string
 		var err error
@@ -3725,7 +3732,7 @@ func (rc *RedisClient) syncMetadataLocked() (err error) {
 		return rc.settleByFolders(token, toUpsert, redisPaths)
 	}
 	completed = true
-	rc.noteHeard(start)
+	rc.noteHeard(began)
 	rc.readAbsentLater(existingPaths, redisPaths, toDelete)
 	rc.mu.Lock()
 	rc.lastSyncDuration = duration

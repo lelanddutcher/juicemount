@@ -4,6 +4,7 @@ package nfs
 
 import (
 	"bytes"
+	"fmt"
 	"path/filepath"
 	"testing"
 	"time"
@@ -40,6 +41,12 @@ func (a *offlineApp) startsWithoutALink(killed bool) {
 	}
 	pin.SetOffline(false) // a new process knows nothing of the time before it
 	pin.SetOffline(true)
+	a.follows()
+}
+
+// follows says to the list of the app that it follows a server.
+func (a *offlineApp) follows() {
+	a.t.Helper()
 	rc, err := metadata.NewRedisClientDeferred("redis://127.0.0.1:1/1", a.store)
 	if err != nil {
 		a.t.Fatal(err)
@@ -113,4 +120,68 @@ func TestSaveOverAnUploadBeforeTheListIsWhole(t *testing.T) {
 	a.saveByRename("x", teamAgain)
 	a.online()
 	a.bothStay(teamAgain)
+}
+
+// The Mac sleeps, and nothing arrives. A teammate changes a file that nobody read here and
+// sets the old date again. The Mac wakes without a link, and only then the app notices. The
+// last answer of the server counts, not the notice: both versions stay. And a file that
+// this Mac sent after that answer is its own version: no second file.
+func TestSaveAfterASleep(t *testing.T) {
+	theirs := patternedPayload(len(teamOld), 11)
+	for _, how := range []string{"by rename", "in place"} {
+		for engine, direct := range map[string]bool{"fuse": false, "direct": true} {
+			for _, changed := range []bool{true, false} {
+				t.Run(fmt.Sprintf("%s, %s, a teammate changed the file %v", how, engine, changed), func(t *testing.T) {
+					fixConflictClock(t)
+					a := startStoppableApp(t, direct)
+					a.follows()
+					a.onServer("/x", teamOld)
+					a.known("x")
+					a.store.NoteHeard(time.Now()) // the last answer
+					time.Sleep(20 * time.Millisecond)
+					versions := [][]byte{teamMine}
+					if changed {
+						a.link(false) // the lid closes, and the app notices nothing
+						a.keepsTheDate("x", theirs)
+						versions = append(versions, theirs)
+					} else {
+						a.saveByRename("x", teamAgain)
+						a.bothStay(teamAgain)
+						a.known("x")
+						a.link(false)
+					}
+					time.Sleep(20 * time.Millisecond)
+					pin.SetOffline(true) // the lid opens
+					waysToSave[how](a, teamMine, func() {})
+					a.online()
+					a.bothStay(versions...)
+				})
+			}
+		}
+	}
+}
+
+// The same change at the last moment of a large save: after the app compared the file on
+// the server, and before the save takes its name.
+func TestTeammateKeepsTheDateAtTheEndOfALargeSave(t *testing.T) {
+	old, body, theirs := patternedPayload(3<<20, 9), patternedPayload(testLarge, 1), patternedPayload(3<<20, 8)
+	eachSmallRoom(t, func(t *testing.T, a *offlineApp) {
+		a.onServer("/x.mov", old)
+		fh := a.emptied("x.mov")
+		a.put(fh, 0, body)
+		if a.c.commit(fh) != stOK {
+			t.Fatal(a.c.log)
+		}
+		came, _ := a.atStep("x.mov", "dated", func() {
+			if a.cl == nil { // the link is there
+				overwrite(t, filepath.Join(a.nas, "x.mov"), theirs, true)
+				return
+			}
+			a.keepsTheDate("x.mov", theirs)
+		})
+		a.serverHasBoth("x.mov", theirs, body)
+		if !came.Load() {
+			t.Fatal("the step never came")
+		}
+	})
 }

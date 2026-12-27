@@ -811,8 +811,10 @@ func (rc *RedisClient) runKeyspaceSubscribe() (established bool) {
 			}
 			return true
 		}, func(asked time.Time) {
-			// Only a feed that is trusted, and that reports changes of files, has it all.
-			if attrCo != nil && keyspaceEngagement(rc.engaged.Load()) == keyspaceEnabled {
+			// Only a feed that is trusted, and that reports changes of files, has it all. A
+			// first session can be trusted without a SCAN (shouldSkipBootGapFill): then nothing
+			// has read what changed while the app did not run.
+			if attrCo != nil && keyspaceEngagement(rc.engaged.Load()) == keyspaceEnabled && rc.scansDone.Load() > 0 {
 				rc.noteHeard(asked)
 			}
 		})
@@ -874,7 +876,7 @@ func (rc *RedisClient) runKeyspaceSubscribe() (established bool) {
 	// exists (EDGE Bug C). The SCAN is single-flighted internally, so a
 	// concurrent periodic doReconcile cannot double-run it.
 	//
-	// [#6/C1 skip-SCAN-when-fresh] EXCEPTION: on the FIRST subscribe of this
+	// [#6/C1 skip-SCAN-when-fresh] EXCEPTION, on a far link only: on the FIRST subscribe of this
 	// process, if the previous process's push heartbeat is recent (downtime <
 	// the freshness window), the gap the SCAN would fill is bounded and tiny —
 	// and on a cellular/tunnel link that SCAN costs 160s+ of boot latency plus
@@ -936,6 +938,9 @@ func (rc *RedisClient) shouldSkipBootGapFill() bool {
 	}
 	if rc.baselineIncomplete() {
 		return false
+	}
+	if !onFarLink() {
+		return false // some seconds, beside the session; and without it this run never knows what it missed
 	}
 	window := bootScanFreshWindow
 	if v := os.Getenv("JM_BOOT_SCAN_FRESH_WINDOW_SEC"); v != "" {
