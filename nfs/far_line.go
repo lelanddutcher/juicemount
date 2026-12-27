@@ -64,12 +64,21 @@ import (
 // All of this compares with best, and best can be from another link: a laptop
 // leaves the office, and each trip takes 15 times as long. To the line that
 // looks like a crowd. It gets as narrow as it can, and the files stay as slow,
-// because it never was the crowd (macOS: 500 files in 108 s, and 57 s for the
-// next 500 two minutes later). So when the line is at its narrowest and files
-// still look slow, it measures the link again: farProbeWidth files at a time.
-// With so few there is no crowd of its own, and what they cost is best.
+// because it never was the crowd (macOS: 500 files in 57 s, the line 64 wide,
+// then 44, and then 4 to the end). So when the line is small (farWidthStart) and what
+// it remembers makes it narrower, or keeps it from getting wider, it measures the
+// link again: farProbeWidth files at a time. With so few there is no crowd of its
+// own, and what they cost is best. (Only at the narrowest was too late: a link that
+// became 4 to 8 times slower held the line between 5 and 8, 500 files in 40 s.)
 //
 // A turn is the whole of one READ at the far server: the open and the bytes.
+//
+// A read can hang: its connection is dead, and the helper ends it after a minute. Its
+// turn must not keep the others for that long. So its place goes back after farHoldSmall
+// (back), and the read goes on: it is OVERDUE. On a dead or a very slow link that alone
+// would send more and more requests after those that hang. So while reads are overdue at
+// most farBlindMax others are under way. For each that comes back in time as many more
+// may begin: the link works, and the overdue ones hang by themselves.
 const (
 	// farSmallMax: a READ from the start of a file and at most this long is a
 	// small one. It is the old limit of the lane for such reads.
@@ -99,8 +108,15 @@ const (
 	// farWaitingMax and farWaitingBytes bound the READs in the line. A READ
 	// that waits holds a goroutine and a buffer of its own length. Past either
 	// bound a READ is told at once to come again.
+	// (farWaitingBytes counts that buffer. While the READ itself waits it holds a
+	// second one, for the answer: up to farSilence, then only the first is left.)
 	farWaitingMax   = 2048
 	farWaitingBytes = 256 << 20
+
+	// While reads are overdue, no more than farBlindMax begin before one ends in time, and no
+	// more than farOverdueRoom over the limit of the engine are under way in all.
+	farBlindMax    = 8
+	farOverdueRoom = 8
 
 	// farSilenceDefault is the longest that a READ says nothing. Then it is told
 	// to come again. Its turn stays, and its bytes come for the READ that comes
@@ -125,14 +141,23 @@ const (
 	farProbeWidth = 2
 	farProbeTrips = 4
 
-	// It does not measure again for this long: farProbeSame when the link was
-	// the one that it knew (then others fill it), farProbeOther when it was not.
-	farProbeSame  = 60 * time.Second
-	farProbeOther = 10 * time.Second
+	// It does not measure again for this long. It costs less than a second. A wait of
+	// a minute when it had found the link that it knew was too long: one slow moment in
+	// the office, and then the laptop left (lab: 500 files in 48 s).
+	farProbeAgain = 10 * time.Second
 )
 
 // farSilence is farSilenceDefault. Tests make it short.
 var farSilence = farSilenceDefault
+
+// farHoldSmall and farHoldLong are how long a read of the bytes keeps its place in the
+// line of the small ones, and its bulk place. A small one is already "too slow" for the
+// line after farNarrowOver. A long one may need some seconds on a thin link; the lane
+// always gave its place back when the READ was told to come again. Tests make them short.
+var (
+	farHoldSmall = 5 * time.Second
+	farHoldLong  = farSilenceDefault
+)
 
 // errFarLineFull: the line has no room for one more READ.
 var errFarLineFull = errors.New("the line for the far server is full")
@@ -140,8 +165,10 @@ var errFarLineFull = errors.New("the line for the far server is full")
 // farLine is the line. The zero value is not usable; see newFarLine.
 type farLine struct {
 	mu      sync.Mutex
-	width   float64 // turns that may be under way
-	running int
+	width   float64    // turns that may be under way
+	running int        // without the overdue ones
+	overdue int        // reads whose place went back before they ended
+	blind   int        // turns that began while reads were overdue, and since one came back in time
 	queue   []*farTurn // in the order of arrival
 	bytes   int64      // of the READs in the queue
 
@@ -156,6 +183,7 @@ type farLine struct {
 	askBaseAt time.Time
 
 	probing   bool      // the line measures the link again
+	after     float64   // its width after that, when the link is the one it knew
 	probeNext time.Time // it does not do so before
 
 	passes map[pendingReadKey]time.Time // READs whose turn has been, and until when
@@ -176,6 +204,7 @@ type farTurn struct {
 	began   time.Time
 	probe   bool // it began while the line measured the link
 	granted bool
+	late    bool // its place went back, its read goes on
 	ended   bool
 }
 
@@ -199,7 +228,7 @@ func (l *farLine) enter(key *pendingReadKey, n int) (*farTurn, error) {
 			first = now.Before(until)
 		}
 	}
-	if first || (l.running < int(l.width) && len(l.queue) == 0) {
+	if first || (l.room() && len(l.queue) == 0) {
 		// A READ with a pass has its bytes on this machine: it takes no
 		// place from one that waits for the server.
 		l.begin(t, now)
@@ -218,19 +247,38 @@ func (l *farLine) enter(key *pendingReadKey, n int) (*farTurn, error) {
 
 func (l *farLine) max() int { return max(farWidthMin, l.maxWidth()) }
 
+// room reports whether one more turn may begin.
+func (l *farLine) room() bool {
+	if l.running >= int(l.width) {
+		return false
+	}
+	if l.overdue == 0 {
+		return true
+	}
+	most := l.max()
+	if most > farWidthStart {
+		most += farOverdueRoom
+	} // else macFUSE: an overdue read keeps its slot in the gate, and one more file would only wait there
+	return l.blind < farBlindMax && l.running+l.overdue < most
+}
+
 func (l *farLine) begin(t *farTurn, now time.Time) {
 	l.running++
+	if l.overdue > 0 {
+		l.blind++
+	}
 	t.granted, t.began, t.probe = true, now, l.probing
 	close(t.ready)
 }
 
-// wait returns when the turn begins (true), or when gone is closed first and
+// wait returns when the turn begins (true), or when gone or stop is closed first and
 // the READ has left the line (false).
-func (t *farTurn) wait(gone <-chan struct{}) bool {
+func (t *farTurn) wait(gone, stop <-chan struct{}) bool {
 	select {
 	case <-t.ready:
 		return true
 	case <-gone:
+	case <-stop:
 	}
 	l := t.line
 	l.mu.Lock()
@@ -258,6 +306,43 @@ func (t *farTurn) end(atServer time.Duration, pass *pendingReadKey) {
 		return
 	}
 	t.ended = true
+	l.blind = max(0, l.blind-1)
+	if t.late {
+		l.overdue-- // the line has learned from it (back)
+	} else {
+		l.leave(t, atServer, now)
+		if atServer > 0 {
+			l.blind = 0 // a trip in time: the link works
+		}
+	}
+	if l.overdue == 0 {
+		l.blind = 0
+	}
+	if pass != nil {
+		l.pass(*pass, now)
+	}
+	l.next(now)
+}
+
+// back gives the place to the next READ while the read of this turn goes on: it takes too
+// long (atServer until now, as in end). end must still be called. It always returns true:
+// the place is free.
+func (t *farTurn) back(atServer time.Duration) bool {
+	l := t.line
+	now := l.now()
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if t.granted && !t.late && !t.ended {
+		t.late = true
+		l.overdue++
+		l.leave(t, atServer, now)
+		l.next(now)
+	}
+	return true
+}
+
+// leave takes a turn out of those under way and learns from its trip.
+func (l *farLine) leave(t *farTurn, atServer time.Duration, now time.Time) {
 	l.running--
 	l.lastEnd = now
 	switch {
@@ -266,10 +351,11 @@ func (t *farTurn) end(atServer time.Duration, pass *pendingReadKey) {
 	case t.probe:
 		l.probed(atServer, now)
 	}
-	if pass != nil {
-		l.pass(*pass, now)
-	}
-	for l.running < int(l.width) && len(l.queue) > 0 {
+}
+
+// next begins the turns that have room now.
+func (l *farLine) next(now time.Time) {
+	for len(l.queue) > 0 && l.room() {
 		next := l.queue[0]
 		l.queue = l.queue[1:]
 		l.bytes -= int64(next.bytes)
@@ -342,12 +428,18 @@ func (l *farLine) learn(took time.Duration, now time.Time) {
 		l.width = limit // nothing to learn under the limit of this engine
 		return
 	}
-	switch {
-	case middle > farOverTimes*l.best || middle > farNarrowOver || ask > farAskFull:
-		if int(l.width) <= farWidthMin && !now.Before(l.probeNext) {
-			l.probing, l.width, l.asks = true, farProbeWidth, l.asks[:0]
-			return
+	narrower := middle > farOverTimes*l.best || middle > farNarrowOver || ask > farAskFull
+	held := waited && (middle > farFullTimes*l.best || ask > farAskCrowded) // not wider, for what it remembers
+	if (narrower || held) && int(l.width) <= farWidthStart && !now.Before(l.probeNext) {
+		l.after = l.width
+		if narrower {
+			l.after = max(farWidthMin, l.width*0.7)
 		}
+		l.probing, l.width, l.asks = true, farProbeWidth, l.asks[:0]
+		return
+	}
+	switch {
+	case narrower:
 		l.width = max(farWidthMin, l.width*0.7)
 	case !waited || middle > farWidenUnder || ask > farAskCrowded:
 		// Nobody waited: the width was not what kept the files. Or the link
@@ -379,9 +471,9 @@ func (l *farLine) probed(took time.Duration, now time.Time) {
 	other := best > 2*l.best || best < l.best/2 || l.askBase > 0 && ask > 2*l.askBase
 	l.best, l.bestAt, l.askBase, l.askBaseAt = best, now, ask, now
 	l.probing, l.hadLine = false, len(l.queue) > 0
-	l.width, l.probeNext = farWidthMin, now.Add(farProbeSame)
+	l.width, l.probeNext = l.after, now.Add(farProbeAgain)
 	if other {
-		l.width, l.probeNext = farWidthStart, now.Add(farProbeOther)
+		l.width = farWidthStart
 	}
 }
 
@@ -407,6 +499,13 @@ func (l *farLine) state() (width, running, waiting int, best time.Duration) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	return int(l.width), l.running, len(l.queue), l.best
+}
+
+// overdueNow is how many reads go on without a place.
+func (l *farLine) overdueNow() int {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.overdue
 }
 
 // askCost is askBase: what a small question costs on a link with room.

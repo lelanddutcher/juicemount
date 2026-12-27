@@ -245,6 +245,15 @@ type pendingFUSERead struct {
 	err   error
 	start time.Time
 	stale atomic.Bool
+	leave func() // not nil: the read has not begun, perhaps, and need not (far_read.go)
+}
+
+// void: the bytes of this pread answer nobody.
+func (pr *pendingFUSERead) void() {
+	pr.stale.Store(true)
+	if pr.leave != nil {
+		pr.leave()
+	}
 }
 
 // pendingFUSEReads holds preads that timed out and are still running, so a
@@ -326,13 +335,19 @@ func pendingReadJoinEnabled() bool {
 // epoch is r.epoch(key.ino, key.name) read before the pread started: if the inode was
 // invalidated since, the pread may hold old bytes and is not registered.
 func (r *pendingFUSEReads) adopt(key pendingReadKey, buf []byte, late <-chan readResult, epoch uint64) bool {
+	return r.adoptUntil(key, buf, late, epoch, nil)
+}
+
+// adoptUntil is adopt for a read that may still wait for its turn. leave is called when
+// its bytes can answer nobody any more. It must not wait for anything.
+func (r *pendingFUSEReads) adoptUntil(key pendingReadKey, buf []byte, late <-chan readResult, epoch uint64, leave func()) bool {
 	id := key.id()
 	r.mu.Lock()
 	if _, ok := r.m[id]; ok || len(r.m) >= r.max || r.epochLocked(key.ino, key.name) != epoch {
 		r.mu.Unlock()
 		return false
 	}
-	pr := &pendingFUSERead{name: key.name, done: make(chan struct{}), buf: buf, start: time.Now()}
+	pr := &pendingFUSERead{name: key.name, done: make(chan struct{}), buf: buf, start: time.Now(), leave: leave}
 	r.m[id] = pr
 	r.mu.Unlock()
 	go func() {
@@ -374,7 +389,7 @@ func (r *pendingFUSEReads) forget(name string, tree bool) {
 	}
 	for k, pr := range r.m {
 		if pr.name == name || tree && strings.HasPrefix(pr.name, prefix) {
-			pr.stale.Store(true)
+			pr.void()
 			delete(r.m, k)
 		}
 	}
@@ -401,7 +416,7 @@ func (r *pendingFUSEReads) forgetIno(ino uint64) {
 	r.epochs[ino] = r.seq
 	for k, pr := range r.m {
 		if k.ino == ino {
-			pr.stale.Store(true)
+			pr.void()
 			delete(r.m, k)
 		}
 	}
@@ -413,7 +428,7 @@ func (r *pendingFUSEReads) forgetAll() {
 	r.mu.Lock()
 	r.bumpAllLocked()
 	for k, pr := range r.m {
-		pr.stale.Store(true)
+		pr.void()
 		delete(r.m, k)
 	}
 	r.mu.Unlock()

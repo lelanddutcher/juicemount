@@ -66,6 +66,10 @@ func (h *farHandle) ReadAt(_ context.Context, p []byte, off int64) (int, error) 
 	return n, nil
 }
 
+func (h *farHandle) Stat(context.Context) (EngineAttr, error) {
+	return EngineAttr{Ino: h.ino, Size: farFileSize, Mode: 0o644, Mtime: time.Unix(1_700_000_000, 0)}, nil
+}
+
 func (e *farEngine) enter() {
 	if now := e.under.Add(1); now > e.most.Load() {
 		e.most.Store(now)
