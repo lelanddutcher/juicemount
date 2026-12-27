@@ -214,3 +214,29 @@ func TestAFileThatIsNotUnderstoodStays(t *testing.T) {
 		}
 	}
 }
+
+// A client that did not hear the answer sends the same rating again: it is accepted, and
+// the file stays as it is. Another value or person with that date is not the same.
+func TestTheSameRatingAgain(t *testing.T) {
+	const at = "2026-06-27T18:40:00Z"
+	first := SidecarAssertion{Namespace: "rating", Key: "value", Value: json.RawMessage(`{"stars": 4, "of": 5}`), AssertedBy: "a", AssertedAt: at}
+	text, _, err := EditAssertionSidecar([]byte(`{"notes": "n"}`), "", "clip.mov", first)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for what, change := range map[string]func(*SidecarAssertion){
+		"the same":           func(*SidecarAssertion) {},
+		"other white space":  func(a *SidecarAssertion) { a.Value = json.RawMessage(`{"stars":4,"of":5}`) },
+		"another value":      func(a *SidecarAssertion) { a.Value = json.RawMessage(`3`) },
+		"another person":     func(a *SidecarAssertion) { a.AssertedBy = "b" },
+		"the same, but late": func(a *SidecarAssertion) { a.AssertedAt = "2026-06-27T18:39:00Z" },
+	} {
+		again := first
+		change(&again)
+		now, res, err := EditAssertionSidecar(text, "", "clip.mov", again)
+		same := what == "the same" || what == "other white space"
+		if err != nil || now != nil || res.Accepted != same || res.WinningAssertedAt != at {
+			t.Errorf("%s: %+v, %v, new text %s", what, res, err, now)
+		}
+	}
+}

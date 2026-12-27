@@ -73,7 +73,10 @@ const DefaultStuckEscalationWindow = 10 * time.Minute
 // Threadsafe — OpenWrite and lookups can race freely. Per-entry state is
 // guarded by the entry's own mutex.
 type SpoolStore struct {
-	editTemps []string // names that RecoverOnBoot took out of the spool (edit_file.go)
+	// Temporary files of edits (edit_file.go): editTemps by their own name, while this run
+	// has them; editLeft are the paths that a crash left, and the start took away.
+	editTemps sync.Map
+	editLeft  []string
 	root      string
 	capacity  int64 // 0 means unlimited — the CONFIGURED cap; see effectiveCapacity
 	used      atomic.Int64
@@ -1086,8 +1089,8 @@ func (s *SpoolStore) sweepOnce(idle time.Duration) int {
 	entries := s.index.Snapshot()
 	n := 0
 	for _, e := range entries {
-		if editTempRe.MatchString(e.NFSPath()) {
-			continue // an edit renames it or takes it away (edit_file.go)
+		if _, edit := s.editTemps.Load(path.Base(e.NFSPath())); edit {
+			continue // the edit renames it or takes it away
 		}
 		if e.finalizeIfIdle(idle) {
 			n++
@@ -1489,7 +1492,7 @@ func (s *SpoolStore) RecoverOnBoot(ctx context.Context) (RecoveryReport, error) 
 	if err != nil {
 		return report, fmt.Errorf("recover: %w", err)
 	}
-	s.dropEditTemps()
+	s.endCutEdits()
 	// Such a save is on the server. The row kept its name from showing the other
 	// version for as long as the row was there.
 	if n, err := s.meta.RetireConflictCopies(conflictCopyMarker); err != nil {

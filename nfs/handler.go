@@ -1633,7 +1633,7 @@ func (h *JuiceMountHandler) SetSpool(spool *SpoolStore, drainer *Drainer) {
 	h.spool.Store(spool)
 	h.store.SetMovedHere(spool.onlyMoved)
 	if spool != nil {
-		for _, name := range spool.editTemps {
+		for _, name := range spool.editLeft {
 			if err := h.store.Delete(name); err != nil {
 				jmlog.Warn("the temporary file of an edit stays in the list", "path", name, "error", err.Error())
 			}

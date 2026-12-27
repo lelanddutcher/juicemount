@@ -7445,6 +7445,19 @@ func sidecarErrorStatus(err error) int {
 	return http.StatusServiceUnavailable
 }
 
+// sidecarCutOffWait is how long a program can need for the rest of a file that it writes.
+const sidecarCutOffWait = time.Minute
+
+// restsFor reports that the first of names that is there has not changed for that long.
+func restsFor(store *metadata.Store, long time.Duration, names []string) bool {
+	for _, name := range names {
+		if row := store.LookupByPath(name); row != nil {
+			return time.Since(row.Mtime) > long
+		}
+	}
+	return false
+}
+
 func handleAssertionsPost(w http.ResponseWriter, r *http.Request) {
 	var req assertRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
@@ -7567,8 +7580,12 @@ func handleAssertionsPost(w http.ResponseWriter, r *http.Request) {
 			return text, err
 		})
 		if err != nil {
+			status := sidecarErrorStatus(err)
+			if errors.Is(err, farm.ErrSidecarCutOff) && restsFor(store, sidecarCutOffWait, farm.AssertionSidecarNames(mediaRel)) {
+				status = http.StatusConflict // nobody is writing it: it stays like that
+			}
 			jmlog.Warn("assertion sidecar write failed", "media", mediaRel, "error", err.Error())
-			http.Error(w, "the sidecar stays as it is: "+err.Error(), sidecarErrorStatus(err))
+			http.Error(w, "the sidecar stays as it is: "+err.Error(), status)
 			return
 		}
 		sidecarWritten = true

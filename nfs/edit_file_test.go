@@ -56,6 +56,9 @@ func noTemporaries(t *testing.T, jfs *juiceFS, dir string) {
 			t.Errorf("%s stays in the folder", fi.Name())
 		}
 	}
+	if marks, err := jfs.handler.store.MetaUnder(editMark); err != nil || len(marks) != 0 {
+		t.Errorf("the marks %v stay (%v)", marks, err)
+	}
 }
 
 // A program saved the file a moment ago and it is not uploaded. The edit starts from
@@ -442,6 +445,98 @@ func TestEditFileCutOffByACrash(t *testing.T) {
 		}
 		a.ends(map[string][]byte{"x.json": []byte("old new")})
 	})
+}
+
+// The app ends inside the rename: the save that waited here is deleted, and the temporary
+// file has no name yet. It is the only file with the person's text, so the next start gives
+// it the name: beside a version of the server, or as the file when there is none.
+func TestEditFileCutOffInsideItsRename(t *testing.T) {
+	for _, onServer := range []bool{true, false} {
+		t.Run(fmt.Sprintf("on the server=%v", onServer), func(t *testing.T) {
+			eachEngine(t, func(t *testing.T, a *offlineApp) {
+				a.uploads(false)
+				if onServer {
+					a.uploads(true)
+					a.onServer("/x.json", teamOld)
+					a.known("x.json")
+				}
+				a.saveByRename("x.json", []byte("notes "))
+				if a.waiting() != 1 {
+					t.Fatalf("setup: %s", a.rows())
+				}
+				defer func() { beforeEditRename = func(_, _ string) {} }()
+				beforeEditRename = func(_, _ string) {
+					if _, err := a.spool.cancelForDelete("x.json"); err != nil {
+						t.Error(err)
+					}
+					panic("the app ends here")
+				}
+				func() {
+					defer func() { _ = recover() }()
+					_ = a.srv.Handler().EditFile([]string{"x.json"}, 1<<20, add("new"))
+				}()
+				beforeEditRename = func(_, _ string) {}
+				a.uploads(true)
+				a.kill()
+				if marks, err := a.store.MetaUnder(editMark); err != nil || len(marks) != 0 {
+					t.Errorf("marks: %v (%v)", marks, err)
+				}
+				if onServer {
+					a.beside("x.json", teamOld, []byte("notes new"))
+				} else {
+					a.ends(map[string][]byte{"x.json": []byte("notes new")})
+				}
+				noTemporaries(t, a.fs(), "")
+			})
+		})
+	}
+}
+
+// A program has a file whose name looks like a temporary file of an edit. It is a file like
+// any other.
+func TestAFileNamedLikeATemporaryFileOfAnEdit(t *testing.T) {
+	const name = ".jm-0123456789abcdef.tmp"
+	a := startOfflineDirectApp(t)
+	a.onServer("/"+name, teamMine)
+	a.saveByRename(name, teamAgain)
+	a.kill()
+	a.ends(map[string][]byte{name: teamAgain})
+}
+
+// The rename waits for another change of the name. Meanwhile a program sweeps hidden files
+// away, also the temporary one. The edit is made all the same, or fails; it is never
+// "done" without the text.
+func TestEditFileWhoseTemporaryFileIsRemoved(t *testing.T) {
+	jfs, _, _, _ := newSpoolWiredHandlerNoDrain(t)
+	h := jfs.handler
+	saved(t, jfs, "a.json", "old ")
+	t.Setenv("JM_MUTATION_OP_TIMEOUT_MS", "50")
+	defer func() { beforeEditRename, afterEditLook = func(_, _ string) {}, func(string) {} }()
+	var tmp string
+	beforeEditRename = func(_, name string) { tmp = name }
+	var once sync.Once
+	afterEditLook = func(string) {
+		once.Do(func() {
+			held := make(chan struct{})
+			go func() {
+				_ = jfs.namespaceMutation([]string{"a.json"}, func(*namespaceOperation) error { close(held); time.Sleep(200 * time.Millisecond); return nil })
+			}()
+			<-held
+			sweep := tmp
+			time.AfterFunc(70*time.Millisecond, func() {
+				if err := jfs.Remove(sweep); err != nil {
+					t.Error(err)
+				}
+			})
+		})
+	}
+	if err := h.EditFile([]string{"a.json"}, 1<<20, add("new")); err != nil {
+		t.Fatal(err)
+	}
+	if got := readShown(t, jfs, "a.json"); got != "old new" {
+		t.Errorf("the edit is done, and the file is %q", got)
+	}
+	noTemporaries(t, jfs, "")
 }
 
 // Nothing changes when the edit refuses the text, has nothing to do, or the file is

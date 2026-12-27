@@ -130,6 +130,10 @@ func setMember(text []byte, name string, v any) ([]byte, error) {
 	return splice(text, at, at, []byte(comma+lead+`"`+name+`"`+colon+string(b))), nil
 }
 
+// errSameAgain: the list has this very triple already. A client repeats a request when it
+// did not hear the answer.
+var errSameAgain = errors.New("the triple is there already")
+
 // editAssertion returns the document old with the triple in applied. A nil text
 // means that the stored triple is as new or newer; winner is its asserted_at.
 // Only the text of that one triple changes. A document with JuiceMount's own tag also
@@ -206,9 +210,10 @@ func editList(list []byte, lead string, in SidecarAssertion) (text []byte, winne
 		if have == nil || have.Namespace != in.Namespace || have.Key != in.Key {
 			continue
 		}
-		if in.AssertedAt <= have.AssertedAt {
+		if in.AssertedAt < have.AssertedAt {
 			return nil, have.AssertedAt, nil
 		}
+		stored := triple
 		// A retract stays as value:null. What else the triple has stays too.
 		for _, m := range []struct {
 			name  string
@@ -217,6 +222,13 @@ func editList(list []byte, lead string, in SidecarAssertion) (text []byte, winne
 			if triple, err = setMember(triple, m.name, m.value); err != nil {
 				return nil, "", err
 			}
+		}
+		if in.AssertedAt == have.AssertedAt {
+			var was, now bytes.Buffer
+			if json.Compact(&was, stored) == nil && json.Compact(&now, triple) == nil && bytes.Equal(was.Bytes(), now.Bytes()) {
+				return nil, "", errSameAgain
+			}
+			return nil, have.AssertedAt, nil
 		}
 		return splice(list, it.value, it.end, triple), in.AssertedAt, nil
 	}
