@@ -5919,6 +5919,12 @@ func (jfs *juiceFS) rename(oldpath, newpath string, op *namespaceOperation) erro
 				asked()
 				err := d.nsRename(d.nsRoute(), from, to, wire.RenameFlagNoReplace)
 				if errors.Is(err, os.ErrExist) {
+					if uploaded != nil {
+						// The file under the old name is the one that the upload of this
+						// save made. The save goes beside the teammate's file; what the
+						// upload left is removed when its bytes say so (sent_files.go).
+						return errTheirs
+					}
 					jmlog.Warn("rename: another client's file has the new name; the file of this save keeps its old one on the volume", "old", from, "new", to)
 					return nil
 				}

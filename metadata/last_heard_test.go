@@ -2,6 +2,7 @@ package metadata
 
 import (
 	"context"
+	"errors"
 	"path/filepath"
 	"strconv"
 	"sync"
@@ -63,15 +64,15 @@ func TestLastHeardOfTheRunBefore(t *testing.T) {
 				t.Errorf("the link went before that, and the answer is %v", got)
 			}
 			s.NoteUploaded(7)
-			if got := s.HeardUntil(7, start); !got.Equal(start) {
+			if got := s.HeardUntil(7, start); !got.Equal(start) { // the link went before the upload was noted
 				t.Errorf("its own upload: heard until %v, want %v", got, start)
 			}
 			if got := s.HeardUntil(8, start); !got.Equal(tc.want) {
 				t.Errorf("another file than the upload: heard until %v, want %v", got, tc.want)
 			}
-			s.NoteHeard(start.Add(-time.Minute)) // from now on it goes by its own link
-			if got := s.HeardUntil(8, start); !got.Equal(start) {
-				t.Errorf("after the server answered this run: heard until %v, want %v", got, start)
+			s.NoteHeard(start.Add(-time.Minute)) // from now on it goes by its own answers
+			if got := s.HeardUntil(8, start); !got.Equal(start.Add(-time.Minute)) {
+				t.Errorf("after the server answered this run: heard until %v, want a minute before %v", got, start)
 			}
 		})
 	}
@@ -192,4 +193,121 @@ func TestAnswerCountsFromItsQuestion(t *testing.T) {
 			}
 		}
 	})
+}
+
+// A start of the app over a far link can trust the feed without a SCAN. Then nothing has
+// read what changed while the app did not run, and the answers of the feed must not count.
+func TestAStartWithoutAScanHasNotHeard(t *testing.T) {
+	l := newFeedLab(t)
+	driveNetprofileHighLatency(t)
+	bootGapFillEvaluated.Store(false)
+	for key, v := range map[string]string{
+		metaKeyPushSessionDirty: "0", metaKeyIncompleteBaseline: "0",
+		metaKeyPushLastAlive: strconv.FormatInt(time.Now().Add(-10*time.Minute).Unix(), 10),
+	} {
+		if err := l.rc.store.SetMeta(key, v); err != nil {
+			t.Fatal(err)
+		}
+	}
+	began, later := time.Now(), time.Now().Add(time.Hour)
+	l.rc.Start()
+	l.wait("the feed is trusted", func() bool { return l.state() == keyspaceEnabled })
+	time.Sleep(8 * testFeedPing) // some answers of the feed
+	if n := l.scans.Load(); n != 0 {
+		t.Fatalf("%d SCANs ran, and this test is about a start without one", n)
+	}
+	if h := l.rc.store.HeardUntil(11, later); h.After(began) {
+		t.Errorf("without a SCAN this run has heard everything until %v after its start", h.Sub(began))
+	}
+	if h := l.lastHeardOnDisk(); h.After(began) {
+		t.Errorf("and the next run goes by %v after the start of this one", h.Sub(began))
+	}
+	if err := l.rc.SyncOnce(); err != nil {
+		t.Fatal(err)
+	}
+	l.wait("after the SCAN the answers count", func() bool { return l.rc.store.HeardUntil(11, later).After(began) })
+}
+
+// The link cuts a SCAN, and it goes on later from where it was. What its first piece read
+// is as old as that piece.
+func TestAScanInPiecesCountsFromItsFirstPiece(t *testing.T) {
+	l := newFeedLab(t)
+	l.tree.put(10, "b.mov", feedChild{inode: 12, size: 100})
+	rows := l.tree.rows() // "0", then one row for each of: media, a.mov, b.mov
+	calls := 0
+	l.rc.testScanBatch = func(_ context.Context, cursor string, _ string) ([]string, error) {
+		calls++
+		switch {
+		case calls == 1:
+			return []string{"7", rows[1], rows[2]}, nil
+		case calls == 3 && cursor == "7":
+			return append([]string{"0"}, rows[3:]...), nil
+		}
+		return nil, errors.New("the link is cut")
+	}
+	if err := l.rc.SyncOnce(); err == nil {
+		t.Fatal("the first SCAN was to fail")
+	}
+	time.Sleep(20 * time.Millisecond)
+	teammate := time.Now() // a file of the first piece is changed now
+	time.Sleep(20 * time.Millisecond)
+	if err := l.rc.SyncOnce(); err != nil {
+		t.Fatal(err)
+	}
+	if h := l.lastHeard(); h.After(teammate) || h.Before(teammate.Add(-10*time.Second)) {
+		t.Errorf("heard until %v after a change that no piece of the SCAN read", h.Sub(teammate))
+	}
+}
+
+// A feed that does not report changes of files says nothing about them: only a SCAN does.
+func TestAFeedWithoutChangesOfFilesDoesNotCount(t *testing.T) {
+	t.Setenv("JM_METADATA_ATTR_PUSH", "0")
+	l := newFeedLab(t)
+	l.start()
+	scanned := time.Now()
+	time.Sleep(8 * testFeedPing) // some answers of the feed
+	if h := l.lastHeard(); h.After(scanned) || h.Before(scanned.Add(-time.Minute)) {
+		t.Errorf("heard until %v after the only SCAN", h.Sub(scanned))
+	}
+}
+
+// Also an app that starts with its link goes by the run before it, until it has read what
+// changed in between.
+func TestAStartWithALinkHasNotHeardYet(t *testing.T) {
+	l := newFeedLab(t)
+	if h := l.rc.store.HeardUntil(11, time.Now()); h.UnixNano() != neverHeard {
+		t.Errorf("a new list has heard until %v", h)
+	}
+	l.start()
+	began := time.Now()
+	l.wait("it has heard", func() bool { return l.rc.store.HeardUntil(11, time.Now()).After(began) })
+}
+
+// The app notices a lost link late, after a sleep of the Mac hours late. What counts is the
+// last answer, and for a file that this Mac sent after it the end of the upload.
+func TestHeardIsTheLastAnswerNotTheNotice(t *testing.T) {
+	s := openTestStore(t)
+	s.followServer()
+	answer, notice := time.Now().Add(-time.Hour), time.Now().Add(time.Hour)
+	s.NoteHeard(answer)
+	if got := s.HeardUntil(7, notice); !got.Equal(answer) {
+		t.Errorf("heard until %v, want the last answer %v", got, answer)
+	}
+	before := time.Now()
+	s.NoteUploaded(7)
+	sent := s.HeardUntil(7, notice)
+	if sent.Before(before) || sent.After(time.Now()) {
+		t.Errorf("a file that was sent just now is known until %v", sent)
+	}
+	if got := s.HeardUntil(8, notice); !got.Equal(answer) {
+		t.Errorf("the upload of one file makes another known until %v", got)
+	}
+	s.NoteHeard(before.Add(-time.Second)) // an answer to a question from before the upload
+	if got := s.HeardUntil(7, notice); !got.Equal(sent) {
+		t.Errorf("an older answer sets the file that was sent back to %v", got)
+	}
+	s.NoteHeard(sent.Add(time.Second))
+	if len(s.heard.uploaded) != 0 {
+		t.Error("the upload is still remembered after a newer answer")
+	}
 }

@@ -14,28 +14,31 @@ import (
 // A save without a link replaces the version of a file that this Mac knew. At the
 // upload a file that has the number, the length and the date of that version, but was
 // changed after this Mac last heard from the server, is another version (knownBase in
-// package nfs). While the app runs, "last heard" is when the link went. An app that
-// starts without a link has heard nothing itself: it goes by what the run before it
-// wrote down here.
+// package nfs). It is not when the link went: the app notices that some seconds later, and
+// after a sleep of the Mac hours later. An app that has not read all changes since its
+// start goes by what the run before it wrote down here.
 //
 // The time is when a question was sent that the feed has answered. The answers come in
-// the order of the changes, so no earlier change is missing. Without a feed it is when
-// the last complete SCAN began. It is written once in heardEvery, and when the link goes
-// or the app stops, without a flush of its own. So after a kill or a power cut it can be
-// a minute old, or older. That is the safe side: a file that changed in between, also by
-// this Mac's own upload, is taken for a teammate's, and both versions stay.
+// the order of the changes, so no earlier change is missing. Without a feed of changes of
+// files it is when the last complete SCAN began. A file that this Mac sent later is known
+// as of the end of its upload. The time is written once in heardEvery, and when the link
+// goes or the app stops, without a flush of its own. So after a kill or a power cut it can
+// be a minute old, or older. That is the safe side: a file that changed in between, also
+// by this Mac's own upload, is taken for a teammate's, and both versions stay.
 //
 // It is this Mac's clock, as OfflineSince is. The change times that it is compared with
-// come from the clock of the Mac that made the change. A time that lies ahead at the start
-// says that the clock was set, and then nothing is known.
+// come from the clock of the Mac that made the change, read just before the change is
+// sent: a change that was on its way when the link went can look heard. A time that lies
+// ahead at the start says that the clock was set, and then nothing is known.
 
 const metaKeyLastHeard = "last_heard_ns"
 
 const (
 	heardEvery = time.Minute
-	// scanLongest is more than a SCAN can take (scanContextTimeout). Versions without
-	// metaKeyLastHeard only wrote down when their last SCAN ended.
-	scanLongest = 10 * time.Minute
+	// scanLongest is more than a SCAN can take: two attempts (scanContextTimeout), and
+	// scanResumeMaxAge between them. Versions without metaKeyLastHeard only wrote down when
+	// their last SCAN ended.
+	scanLongest = 30 * time.Minute
 	// neverHeard is before every change of a file.
 	neverHeard = int64(1)
 )
@@ -48,8 +51,9 @@ type lastHeard struct {
 	followed, whole bool
 	at, saved       int64
 	savedAt         time.Time // with Go's own clock, which nobody sets
-	// uploaded are files that this run sent before whole: it knows these versions.
-	uploaded map[uint64]struct{}
+	// uploaded are the files that this run sent after at (before whole: all of them), and
+	// when: it knows these versions.
+	uploaded map[uint64]int64
 }
 
 // followServer: the list of this store follows a server from now on. Before that, and
@@ -95,7 +99,12 @@ func (s *Store) heardBefore(now time.Time) int64 {
 func (s *Store) NoteHeard(at time.Time) {
 	h := &s.heard
 	h.mu.Lock()
-	h.whole, h.at, h.uploaded = true, at.UnixNano(), nil
+	h.whole, h.at = true, at.UnixNano()
+	for inode, sent := range h.uploaded {
+		if sent <= h.at {
+			delete(h.uploaded, inode)
+		}
+	}
 	due := h.savedAt.IsZero() || time.Since(h.savedAt) >= heardEvery
 	h.mu.Unlock()
 	if due {
@@ -127,13 +136,13 @@ func (s *Store) NoteUploaded(inode uint64) {
 	h := &s.heard
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	if !h.followed || h.whole {
+	if !h.followed {
 		return
 	}
 	if h.uploaded == nil {
-		h.uploaded = map[uint64]struct{}{}
+		h.uploaded = map[uint64]int64{}
 	}
-	h.uploaded[inode] = struct{}{}
+	h.uploaded[inode] = time.Now().UnixNano()
 }
 
 // HeardUntil is up to when this Mac heard of changes to the file inode. since is when the
@@ -142,11 +151,15 @@ func (s *Store) HeardUntil(inode uint64, since time.Time) time.Time {
 	h := &s.heard
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	if _, ours := h.uploaded[inode]; ours || h.whole || !h.followed {
+	if !h.followed {
 		return since
 	}
-	if at := time.Unix(0, h.earlier); at.Before(since) {
-		return at
+	at := h.earlier
+	if h.whole {
+		at = h.at
+	}
+	if at = max(at, h.uploaded[inode]); at < since.UnixNano() {
+		return time.Unix(0, at)
 	}
 	return since
 }

@@ -433,6 +433,7 @@ func TestSecondSubscribeReplyEndsTheSession(t *testing.T) {
 // The first session of a process trusts a fresh mirror without a SCAN.
 func TestFirstSessionMaySkipTheScan(t *testing.T) {
 	l := newFeedLab(t)
+	driveNetprofileHighLatency(t) // only there; near, a SCAN costs some seconds
 	bootGapFillEvaluated.Store(false)
 	for key, v := range map[string]string{
 		metaKeyPushSessionDirty: "0", metaKeyIncompleteBaseline: "0",
