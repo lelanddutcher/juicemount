@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"syscall"
 	"testing"
+	"time"
 
 	"github.com/lelanddutcher/juicemount/metadata"
 )
@@ -196,6 +197,43 @@ func TestARenameOfAServerFileThatDoesNotHappen(t *testing.T) {
 	}
 }
 
+// As before, and the version of the server that the save replaces looks like the renamed
+// file: the same length, the same second. This Mac made both, so their rows can have this
+// Mac's own numbers. The look after the error must not take the one for the other.
+func TestARenameOfAServerFileThatIsGoneAndHasATwin(t *testing.T) {
+	for _, known := range []bool{false, true} {
+		t.Run(fmt.Sprintf("the server's number is in the row=%v", known), func(t *testing.T) {
+			eachEngine(t, func(t *testing.T, a *offlineApp) {
+				for time.Now().Nanosecond() > 500e6 {
+					time.Sleep(5 * time.Millisecond)
+				}
+				a.onServer("/x.json", []byte("old 5"))
+				a.onServer("/theirs.json", []byte("the 5"))
+				a.known("x.json")
+				if known {
+					a.known("theirs.json")
+				}
+				if a.store.LookupByPath("x.json").Mtime.Unix() != a.store.LookupByPath("theirs.json").Mtime.Unix() {
+					t.Skip("the machine is slow: not of one second")
+				}
+				a.uploads(false)
+				a.saveByRename("x.json", []byte("notes "))
+				at := func() error { a.gone("theirs.json"); return nil }
+				a.atRename.Store(&at)
+				st := a.c.renameStatus("/theirs.json", "/x.json")
+				a.atRename.Store(nil)
+				if st == stOK {
+					t.Errorf("status %d for a file that is gone", st)
+				}
+				want := map[string][]byte{"x.json": []byte("notes ")}
+				a.shows("after the error", want)
+				a.uploads(true)
+				a.ends(want)
+			})
+		})
+	}
+}
+
 // The server has made the rename, and then the save that waited cannot end: the disk is
 // full, or the app stops. The save is not lost: it goes beside the file that has its name.
 func TestARenameOfAServerFileThatIsCutOff(t *testing.T) {
@@ -253,11 +291,14 @@ func TestARenameOfAServerFileOverASaveBesideATeammate(t *testing.T) {
 // save that waited ends when the file has its new name, and stays when a teammate has
 // removed that file.
 func TestARenameOfAServerFileWithoutAnAnswer(t *testing.T) {
-	for _, made := range []bool{true, false} {
-		t.Run(fmt.Sprintf("made=%v", made), func(t *testing.T) {
+	for _, k := range []struct{ made, known bool }{{true, true}, {true, false}, {false, true}} {
+		made := k.made
+		t.Run(fmt.Sprintf("made=%v, the server's number is in the row=%v", made, k.known), func(t *testing.T) {
 			eachEngine(t, func(t *testing.T, a *offlineApp) {
 				a.onServer("/theirs.json", teamTheirs)
-				a.known("theirs.json")
+				if k.known {
+					a.known("theirs.json")
+				}
 				a.uploads(false)
 				a.saveByRename("x.json", []byte("notes "))
 				row := *a.store.LookupByPath("theirs.json")
