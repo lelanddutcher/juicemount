@@ -1,0 +1,89 @@
+--- a/pkg/meta/interface.go
++++ b/pkg/meta/interface.go
+@@ -82,6 +82,9 @@
+ 	// JMRenameExpect says what the file that a rename replaces must still be
+ 	// (JuiceMount patch 0048, pkg/vfs/jm_rename_expect.go).
+ 	JMRenameExpect = 1109
++	// JMUnlinkExpect says which file an unlink may remove (JuiceMount patch
++	// 0058, pkg/vfs/jm_unlink_expect.go).
++	JMUnlinkExpect = 1112
+ )
+ 
+ const (
+--- a/pkg/meta/redis.go
++++ b/pkg/meta/redis.go
+@@ -98,6 +98,8 @@
+ 	jmAhead jmAhead
+ 	// JuiceMount (patch 0048): what a rename may replace.
+ 	jmExpect jmRenameExpects
++	// JuiceMount (patch 0058): what an unlink may remove.
++	jmUnlink jmUnlinkExpects
+ 	// JuiceMount (patch 0051): the client that waits for a dead link (jm_link.go).
+ 	jmWaiting redis.UniversalClient
+ }
+@@ -1589,6 +1591,8 @@
+ 	var _type uint8
+ 	var opened bool
+ 	var newSpace, newInode int64
++	asked := name // JuiceMount (patch 0058): what the caller said ends with this unlink
++	defer m.jmUnlink.forget(parent, asked)
+ 	err := m.txn(ctx, func(tx *redis.Tx) error {
+ 		opened = false
+ 		*attr = Attr{}
+@@ -1640,6 +1644,9 @@
+ 		}
+ 		if rs[1] != nil {
+ 			m.parseAttr([]byte(rs[1].(string)), attr)
++			if !m.jmMayUnlink(parent, asked, inode, attr) { // JuiceMount (patch 0058)
++				return syscall.EBUSY
++			}
+ 			if pattr.Mode&01000 != 0 && !m.jmOwns(ctx, &pattr) && !m.jmOwns(ctx, attr) {
+ 				return syscall.EACCES
+ 			}
+@@ -1661,10 +1668,16 @@
+ 				attr.Parent = trash
+ 			}
+ 		} else {
++			if !m.jmMayUnlink(parent, asked, inode, nil) { // JuiceMount (patch 0058)
++				return syscall.EBUSY
++			}
+ 			logger.Warnf("no attribute for inode %d (%d, %s)", inode, parent, name)
+ 			trash = 0
+ 		}
+ 
++		if jmBeforeUnlinkExec != nil { // JuiceMount (patch 0058): tests
++			jmBeforeUnlinkExec()
++		}
+ 		_, err = tx.TxPipelined(ctx, func(pipe redis.Pipeliner) error {
+ 			pipe.HDel(ctx, m.entryKey(parent), name)
+ 			if updateParent {
+--- a/pkg/vfs/internal.go
++++ b/pkg/vfs/internal.go
+@@ -323,6 +323,8 @@
+ 	case meta.JMReserveInodes, meta.JMMkdirInode, meta.JMReleaseInodes, meta.JMCreateFiles,
+ 		meta.JMPinCache, meta.JMLinkPolicy, meta.JMRefreshInode, meta.JMRenameExpect:
+ 		return true
++	case meta.JMUnlinkExpect: // JuiceMount patch 0058
++		return true
+ 	}
+ 	return false
+ }
+@@ -400,6 +402,8 @@
+ 		}
+ 	case meta.JMRenameExpect:
+ 		return validateJMRenameExpect(payload)
++	case meta.JMUnlinkExpect:
++		return validateJMUnlinkExpect(payload)
+ 	}
+ 	return 0
+ }
+@@ -731,6 +735,9 @@
+ 	case meta.JMRenameExpect:
+ 		// JuiceMount patch 0048 (jm_rename_expect.go).
+ 		v.jmRenameExpectMsg(r, out)
++	case meta.JMUnlinkExpect:
++		// JuiceMount patch 0058 (jm_unlink_expect.go).
++		v.jmUnlinkExpectMsg(r, out)
+ 	case meta.JMReleaseInodes:
+ 		// JuiceMount patch 0022. Reply: errno (1 byte), released count (4).
+ 		first := Ino(r.Get64())
