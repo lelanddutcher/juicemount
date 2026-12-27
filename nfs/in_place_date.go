@@ -32,7 +32,7 @@ import (
 //     such an answer. A COMMIT in the middle moves nothing.
 //  3. The answer to the last WRITE brings the server's date. When it could not (a later
 //     question was answered before), the COMMIT does.
-//  4. A client that sends no COMMIT hears it stillFor after the last change.
+//  4. A client that sends no COMMIT hears it quietFor after the last change.
 
 const (
 	// inPlaceDatesMax bounds the files. One that is dropped shows the date of its row,
@@ -41,6 +41,8 @@ const (
 	// lateChange is how long a change of a teammate can be on its way to this Mac. An
 	// older one was heard, or never will be.
 	lateChange = 10 * time.Minute
+	// quietFor: after this time without a change the server's date shows in any case.
+	quietFor = 2 * time.Second
 )
 
 // inPlaceDate is one file. shown and at are equal when no date waits.
@@ -150,7 +152,7 @@ func (h *JuiceMountHandler) shownDate(row *metadata.Entry) time.Time {
 	if f == nil || !f.waits() {
 		return row.NFSMtime()
 	}
-	if row.Mtime.Equal(f.at) && time.Since(f.ended) > stillFor && !h.writeTurns.busy(row.Path) {
+	if row.Mtime.Equal(f.at) && time.Since(f.ended) > quietFor && !h.writeTurns.busy(row.Path) {
 		f.show(time.Time{}) // no COMMIT came
 	}
 	return f.shown

@@ -9,6 +9,7 @@ import (
 	"math/rand/v2"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 
@@ -394,8 +395,14 @@ func dateTeammate(l *lab, r *result) {
 	calls, x := l.dialNFS(), rand.New(rand.NewPCG(uint64(l.options.run), 66))
 	kept, dropped, theirs, stale := 0, 0, 0, 0
 	var slowest time.Duration
-	for _, rel := range names {
+	for n, rel := range names {
 		m := openMac(calls, rel)
+		var did []string // shown when the Mac keeps old bytes
+		note := func(format string, args ...any) {
+			m.mu.Lock()
+			defer m.mu.Unlock()
+			did = append(did, fmt.Sprintf("%s "+format+" (the Mac has the date %x, forgot %d times)", append(append([]any{time.Now().Format("05.000")}, args...), m.known, m.drops)...))
+		}
 		their := func() {
 			theirs++
 			at := filepath.Join(mate, rel)
@@ -403,19 +410,22 @@ func dateTeammate(l *lab, r *result) {
 			must(err, "the teammate's look")
 			f, err := os.OpenFile(at, os.O_WRONLY, 0)
 			must(err, "the teammate's open")
-			_, err = f.WriteAt(content(x.Uint64(), datePage), int64(x.IntN(8)*datePage))
+			part, page, keeps := content(x.Uint64(), datePage), x.IntN(8), false
+			_, err = f.WriteAt(part, int64(page*datePage))
 			must(err, "the teammate's write")
-			if x.IntN(3) == 0 {
+			if keeps = x.IntN(3) == 0; keeps {
 				must(os.Chtimes(at, st.ModTime(), st.ModTime()), "the teammate keeps the date")
 			}
 			must(f.Close(), "the teammate's close")
+			note("the teammate changed page %d, keeps the date %v: %x", page, keeps, onServer(rel))
 		}
 		for range 12 {
 			switch x.IntN(9) {
 			case 0, 1, 2:
 				var wait []chan uint32
-				for range 1 + x.IntN(4) {
-					page, part := x.IntN(8), content(x.Uint64(), datePage)
+				for _, page := range x.Perm(8)[:1+x.IntN(4)] { // macOS never has two WRITEs of one page on the way
+					part := content(x.Uint64(), datePage)
+					note("WRITE of page %d", page)
 					ch := m.write(page*datePage, part)
 					m.mu.Lock()
 					m.pages[page] = part
@@ -428,15 +438,20 @@ func dateTeammate(l *lab, r *result) {
 				for _, ch := range wait {
 					ended(ch, "WRITE")
 				}
+				note("the WRITEs have their answers")
 			case 3:
 				ended(m.commit(), "COMMIT")
+				note("COMMIT")
 			case 4:
 				their()
 				time.Sleep(time.Duration(x.IntN(300)) * time.Millisecond)
 			case 5:
 				m.look()
+				note("a look")
 			default:
-				m.read(x.IntN(8))
+				page := x.IntN(8)
+				m.read(page)
+				note("READ of page %d", page)
 			}
 		}
 		begin := time.Now()
@@ -444,14 +459,18 @@ func dateTeammate(l *lab, r *result) {
 			m.look()
 			is, err := os.ReadFile(filepath.Join(mate, rel))
 			must(err, "the teammate reads")
-			same := true
+			var old []int
 			for page, part := range m.pages {
-				same = same && bytes.Equal(part, is[page*datePage:(page+1)*datePage])
+				if !bytes.Equal(part, is[page*datePage:(page+1)*datePage]) {
+					old = append(old, page)
+				}
 			}
+			same := len(old) == 0
 			if took := time.Since(begin); same || took > 40*time.Second {
 				if !same {
 					stale++
-					logf("%s keeps old bytes", rel)
+					note("the end: old bytes of the pages %v, on the server %x", old, onServer(rel))
+					logf("file %d keeps old bytes:\n%s", n, strings.Join(did, "\n"))
 				}
 				slowest = max(slowest, took)
 				break

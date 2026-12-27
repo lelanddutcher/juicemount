@@ -395,7 +395,7 @@ func TestOneDateInsideAServerFile(t *testing.T) {
 		for _, s := range all {
 			p.redis.changed("i", s.name)
 		}
-		time.Sleep(stillFor + 500*time.Millisecond)
+		time.Sleep(quietFor + 500*time.Millisecond)
 		later := func(when string, c *saveClient) {
 			for _, s := range all {
 				if got, err := c.date(s.name); err != nil || got != s.close {
@@ -553,7 +553,7 @@ func TestTheDateComesWithTheCommitOrSoon(t *testing.T) {
 	if shown() != was {
 		t.Error("the date moved without an answer to a WRITE")
 	}
-	time.Sleep(stillFor + 100*time.Millisecond)
+	time.Sleep(quietFor + 100*time.Millisecond)
 	if shown() != is {
 		t.Error("without a COMMIT the server's date does not come")
 	}
