@@ -1,5 +1,3 @@
-//go:build redisoptionsacceptance
-
 package nfs
 
 import (
@@ -423,8 +421,10 @@ func TestOfflineSaveOfAnUploadThatBegan(t *testing.T) {
 		t.Fatal(err)
 	}
 	e, _ := spool.LookupActive(temp)
+	begun := &front{}
+	begun.ino.Store(1)
 	e.mu.Lock()
-	e.front = &front{ino: 1}
+	e.front = begun
 	e.mu.Unlock()
 	original := x.store.LookupByPath("media/clip.mov")
 	x.session.SetOnline(false)

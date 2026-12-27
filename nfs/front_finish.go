@@ -413,8 +413,13 @@ func (d *Drainer) removeFront(rt drainRoute, r metadata.SpoolFront) (removed boo
 	if missing(err) || errors.Is(err, syscall.ENOTDIR) || err == nil && r.Ino != 0 && uint64(st.Ino) != r.Ino { //nolint:unconvert // int types differ on Darwin
 		return false, nil
 	}
+	if err == nil && !d.folderReady(rt, name) {
+		return false, errFolderNotReady
+	}
 	if err == nil {
+		done := d.ownChanges.begin(r.Stage)
 		err = d.nsUnlink(rt, name)
+		done(err)
 	}
 	if missing(err) {
 		return false, nil

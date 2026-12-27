@@ -10,6 +10,7 @@
 //	edlab hold -arm direct [-seconds 60] start and mount the server, then wait
 //	edlab mv FROM TO                   one rename, with the time it took
 //	edlab peer [-rounds 5]             the teammate of offlinemove -peer (peer.go)
+//	edlab teammate [-seconds 600]      the teammate of offlinefolders -peer
 //	edlab summary RESULTS.jsonl        the table
 //
 // A case prints one JSON line. Exit status 0: the case passed; 1: it failed.
@@ -77,6 +78,7 @@ type options struct {
 	mb, pauses   int      // longcopy: the size in MB, and how often the writer stops
 	part         int      // longcopy: the KB of one WRITE
 	pause        time.Duration
+	later        bool // openproject, opencold: wait for another link before the server starts
 	over         bool // longcopy: over a file that the server has
 	dated        bool // longcopy: the writer sets a date at its end
 }
@@ -118,12 +120,19 @@ var cases = map[string]caseFunc{
 	"insidekill":  caseInsideKill,
 	"newdatabase": caseNewDatabase,
 	"oldnumber":   caseOldNumber,
+	"openproject": caseOpenProject,
+	"opencold":    caseOpenCold,
 
 	"largesave": caseLargeSave,
 	"largekill": caseLargeKill,
 	"largecut":  caseLargeCut,
 
 	"cutduringsave": caseCutDuringSave,
+
+	"offlinefolders": caseOfflineFolders,
+	"offlinerandom":  caseOfflineRandom,
+	"onlinecost":     caseOnlineCost,
+
 	"writeaftercut": caseWriteAfterCut,
 
 	"cutduringchanges": caseCutDuringChanges,
@@ -144,6 +153,11 @@ func main() {
 		hold(os.Args[2:])
 	case "noio":
 		noIO(os.Args[2:])
+	case "teammate":
+		if err := runTeammate(os.Args[2:]); err != nil {
+			fmt.Fprintln(os.Stderr, "edlab teammate:", err)
+			os.Exit(1)
+		}
 	case "mv":
 		mv(os.Args[2:])
 	case "case":
@@ -216,6 +230,7 @@ func runCase(args []string) int {
 	fs.IntVar(&o.part, "part", 1024, "longcopy: the KB of one WRITE")
 	fs.IntVar(&o.pauses, "pauses", 2, "longcopy: how often the writer sends a COMMIT and stops")
 	fs.DurationVar(&o.pause, "pause", 6500*time.Millisecond, "longcopy: for how long")
+	fs.BoolVar(&o.later, "link-later", false, "openproject, opencold: make the files, then wait until the link was changed and /var/ed-link-changed is there")
 	fs.BoolVar(&o.over, "over", false, "longcopy: write over a file that the server has")
 	fs.BoolVar(&o.dated, "dated", false, "longcopy: set a date after the last COMMIT, as cp -p and Finder do")
 	fs.Func("env", "NAME=VALUE for the server (repeatable), for example JM_NFS_TRACE=1", func(v string) error {

@@ -10,7 +10,6 @@ import posixpath
 import re
 import shlex
 import sys
-import yaml
 
 TEST_FUNC_RE = re.compile(
     r"^func\s+(Test[A-Za-z0-9_]*)\s*\(\s*[A-Za-z0-9_]+\s+\*testing\.T\s*\)",
@@ -216,6 +215,8 @@ def _parse_go_test_argv(job: str, job_os: str, argv: list[str]) -> GoTestInvocat
 
 
 def parse_ci_go_tests(ci_path: Path, sdk_rel: str = "third_party/juicefs") -> list[GoTestInvocation]:
+    import yaml  # only here: `tagged-tests.py run` works without it
+
     workflow = yaml.safe_load(ci_path.read_text())
     if not isinstance(workflow, dict):
         raise ValueError("workflow YAML did not parse as a mapping")

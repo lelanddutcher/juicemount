@@ -1,5 +1,3 @@
-//go:build redisoptionsacceptance
-
 package nfs
 
 import (
@@ -115,22 +113,6 @@ func TestBoundCacheRetainedHandleRefusesReplacement(t *testing.T) {
 	n, err := cf.ReadAt(got, 0)
 	if n != 0 || !errors.Is(err, syscall.EAGAIN) || cf.lease != nil || !bytes.Equal(got, make([]byte, len(got))) {
 		t.Fatalf("retained handle crossed local replacement = %d %v", n, err)
-	}
-}
-
-func replaceBoundCacheEntry(t *testing.T, x *boundCacheFixture, name string) {
-	t.Helper()
-	e := x.store.LookupByPath(name)
-	if e == nil {
-		t.Fatal("missing replacement source")
-	}
-	if err := x.store.Delete(name); err != nil {
-		t.Fatal(err)
-	}
-	fresh := metadata.MakeEntry(e.Path, e.IsDir, e.Size, e.Mtime, e.Inode)
-	fresh.Mode, fresh.LocalOnly, fresh.MtimeNsecKnown = e.Mode, e.LocalOnly, e.MtimeNsecKnown
-	if err := x.store.Insert(fresh); err != nil {
-		t.Fatal(err)
 	}
 }
 

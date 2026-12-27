@@ -152,12 +152,20 @@ func TestReplacementCleanupSubstitutionRefusesDeletion(t *testing.T) {
 				t.Fatal("substitution refunded capacity")
 			}
 			_, recovered := reopenReplacementPublicationFixture(t, x, s.root)
-			recovered.used.Store(777) // failed boot must not reach its counter reset
-			if _, err := recovered.RecoverOnBoot(context.Background()); err == nil {
-				t.Fatal("boot adopted substituted custody")
+			// One damaged save never keeps the volume from starting: the start
+			// lists it, and touches neither of the two files.
+			report, err := recovered.RecoverOnBoot(context.Background())
+			if err != nil || report.SetAside == 0 {
+				t.Fatalf("boot with a substituted file: %+v %v", report, err)
 			}
-			if got, _ := recovered.Capacity(); got != 777 {
-				t.Fatal("failed boot reset capacity")
+			if got, err := os.ReadFile(row.SpoolFile); err != nil || string(got) != "unexpected replacement" {
+				t.Fatalf("boot changed the unexpected file: %v", err)
+			}
+			if got, err := os.ReadFile(saved); err != nil || !bytes.Equal(got, body) {
+				t.Fatalf("boot changed the retained original: %v", err)
+			}
+			if _, ok := recovered.index.Lookup(row.NFSPath); ok {
+				t.Fatal("boot serves the unexpected file under the name of the save")
 			}
 		})
 	}

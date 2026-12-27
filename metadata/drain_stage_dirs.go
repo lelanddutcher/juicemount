@@ -2,6 +2,7 @@ package metadata
 
 import (
 	"fmt"
+	"math"
 	"unicode/utf8"
 )
 
@@ -26,8 +27,11 @@ func (s *SpoolStore) NoteStageDir(dir string, noted int64) error {
 }
 
 // StageDirs returns every noted folder.
-func (s *SpoolStore) StageDirs() ([]string, error) {
-	rows, err := s.db.Query(`SELECT dir FROM drain_stage_dirs ORDER BY dir`)
+func (s *SpoolStore) StageDirs() ([]string, error) { return s.StageDirsBefore(math.MaxInt64) }
+
+// StageDirsBefore returns the folders that were noted before that time.
+func (s *SpoolStore) StageDirsBefore(noted int64) ([]string, error) {
+	rows, err := s.db.Query(`SELECT dir FROM drain_stage_dirs WHERE noted_ns<? ORDER BY dir`, noted)
 	if err != nil {
 		return nil, fmt.Errorf("list stage folders: %w", err)
 	}

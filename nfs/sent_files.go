@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"sync"
 	"time"
 
@@ -133,6 +134,13 @@ func (d *Drainer) settleSentFiles(rt drainRoute) (wait map[string]bool) {
 	}
 	sent := &d.spool.sent
 	d.sweepSentCopies()
+	var moved []string
+	for _, f := range files {
+		if f.Moved {
+			moved = append(moved, f.Name)
+		}
+	}
+	d.foldersReady(rt, moved...)
 	for _, f := range files {
 		if !f.Moved {
 			sent.mu.Lock()
@@ -144,7 +152,17 @@ func (d *Drainer) settleSentFiles(rt drainRoute) (wait map[string]bool) {
 		}
 		row, err := d.spool.Meta().SaveOfFile(f.Claim.Ino)
 		if err == nil {
-			err = d.settleSentFile(rt, f, row)
+			names := []string{f.Name}
+			if row != nil {
+				names = append(names, row.NFSPath)
+			}
+			if slices.ContainsFunc(names, func(name string) bool { return len(d.unreadyAbove(name)) > 0 }) {
+				err = errSentBusy // a rename there moves the date of the folder
+			} else {
+				done := d.ownChanges.begin(names...)
+				err = d.settleSentFile(rt, f, row)
+				done(err)
+			}
 		}
 		if err == nil {
 			delete(sent.fails, f.Claim.Ino)

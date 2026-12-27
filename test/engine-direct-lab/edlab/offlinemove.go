@@ -191,25 +191,7 @@ func caseOfflineMove(l *lab, r *result) {
 		shown("offline")
 
 		if l.again { // the app ends in the middle, and starts without a link
-			if l.arm == "direct" {
-				_ = l.server.Process.Kill() // the app only, as in a crash
-				<-l.exited
-				l.server = nil
-				unmountVol()
-			} else {
-				// Without a link the JuiceFS mount stays after a quit, and only the Mac's app
-				// can take it over. So this is a quit and a restart of the machine.
-				unmountVol()
-				l.stop()
-				cleanProcesses()
-				must(errors.Join(os.RemoveAll(state+"/fuse.generations"), os.RemoveAll(state+"/fuse.generations.anchor")), "restart")
-			}
-			l.away = true
-			l.startApp(4000)
-			l.away = false
-			for !l.offline() && time.Since(begin) < 5*time.Minute {
-				time.Sleep(200 * time.Millisecond)
-			}
+			l.startAgainOffline()
 			shown("after a start without a link")
 			for range 2 {
 				slowest = max(slowest, save("after a start without a link"))
@@ -286,6 +268,36 @@ func caseOfflineMove(l *lab, r *result) {
 	r.check("the server is right within 60 s in every round", wrong == 0, "%d of %d wrong; slowest %.1f s; %s", wrong, rounds, right.Seconds(), strings.Join(said, "; "))
 	r.check("the server has no other name", len(wrongNames) == 0, "%d: %v", len(wrongNames), wrongNames)
 	l.rec.report(r)
+}
+
+// startAgainOffline ends the app and starts it while the link is cut.
+func (l *lab) startAgainOffline() {
+	if l.arm == "direct" {
+		_ = l.server.Process.Kill() // the app only, as in a crash
+		<-l.exited
+		l.server = nil
+		unmountVol()
+	} else {
+		// Without a link the JuiceFS mount stays after a quit, and only the Mac's app
+		// can take it over. So this is a quit and a restart of the machine.
+		unmountVol()
+		l.stop()
+		cleanProcesses()
+		must(errors.Join(os.RemoveAll(state+"/fuse.generations"), os.RemoveAll(state+"/fuse.generations.anchor")), "restart")
+	}
+	l.away = true
+	l.startApp(4000)
+	l.away = false
+	l.untilOffline()
+}
+
+// untilOffline waits until the app knows that the link is cut.
+func (l *lab) untilOffline() {
+	for end := time.Now().Add(3 * time.Minute); !l.offline(); time.Sleep(200 * time.Millisecond) {
+		if time.Now().After(end) {
+			fail("the app does not notice that the link is gone")
+		}
+	}
 }
 
 func errIf(wrong bool, what string) error {

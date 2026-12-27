@@ -8,6 +8,7 @@ import (
 	"path"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 
@@ -419,11 +420,24 @@ func (d *Drainer) noteConflictCopySent(p *pendingDrain) {
 		return
 	}
 	st, err := d.lookNow(d.nsRoute(), p.dest)
+	if ino, ok := serverFileOf(p.backingIdentity); ok && err != nil && !errors.Is(err, os.ErrNotExist) {
+		// The link went in this moment. The next save compares the copy with what we sent
+		// before it takes its place (besideName), so a change by somebody else stays safe.
+		c.sent(p.row.ID, ino, p.mtime.UnixNano(), p.row.Size)
+		return
+	}
 	if err != nil || st.Size != p.row.Size || time.Unix(0, st.Mtim.Nano()).Sub(p.mtime).Abs() > time.Millisecond ||
 		!strings.HasSuffix(p.backingIdentity, fmt.Sprintf(":%d", uint64(st.Ino))) { //nolint:unconvert // int types differ on Darwin
 		return // somebody changed it already
 	}
 	c.sent(p.row.ID, uint64(st.Ino), st.Mtim.Nano(), st.Size) //nolint:unconvert // int types differ on Darwin
+}
+
+// serverFileOf takes the number of the server's file from a backing identity, "device:number".
+func serverFileOf(identity string) (ino uint64, ok bool) {
+	_, number, _ := strings.Cut(identity, ":")
+	ino, err := strconv.ParseUint(number, 10, 64)
+	return ino, err == nil && ino != 0
 }
 
 // isUnder reports that name is dir or below it.

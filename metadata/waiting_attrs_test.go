@@ -20,30 +20,36 @@ func openWithSpool(t *testing.T, path string) (*Store, *SpoolStore) {
 	return store, NewSpoolStore(store.DB())
 }
 
-// The wish outlives a restart of the app, and moves with the folder's number.
-func TestFolderRightsOutliveARestart(t *testing.T) {
+// What waits outlives a restart of the app, and moves with the number of its folder.
+func TestWaitingAttrsOutliveARestart(t *testing.T) {
 	path := t.TempDir() + "/meta.db"
 	store, _ := openWithSpool(t, path)
-	want := FolderRights{Inode: 1<<63 + 7, Path: "a/b", Mode: 0o555, Open: 0o755}
-	for _, w := range []FolderRights{{Inode: want.Inode, Path: "a/b", Mode: 0o500, Open: 0o700}, want, {Inode: 9, Path: "c", Mode: 0o500, Open: 0o700}, {Inode: 10, Path: "d", Mode: 0o500, Open: 0o700}} {
-		if err := store.PutFolderRights(w); err != nil {
+	put := func(ino uint64, change func(w *WaitingAttrs)) {
+		t.Helper()
+		if err := store.ChangeWaitingAttrs(ino, change); err != nil {
 			t.Fatal(err)
 		}
 	}
-	if err := store.DropFolderRights(9); err != nil {
-		t.Fatal(err)
-	}
-	if err := store.MoveFolderRights(10, 11); err != nil {
-		t.Fatal(err)
-	}
+	want := WaitingAttrs{Inode: 1<<63 + 7, Path: "a/b", Dir: true, OnServer: 1<<63 - 1, SetsMode: true, Mode: 0o555, Open: 0o755, ModeAt: 5,
+		SetsDate: true, Date: -12, Was: 1<<62 + 1, DateAt: 9, Ours: true}
+	put(want.Inode, func(w *WaitingAttrs) { w.SetsMode, w.Mode = true, 0o500 })
+	put(want.Inode, func(w *WaitingAttrs) { *w = want })
+	put(9, func(w *WaitingAttrs) { w.SetsDate = true })
+	put(9, func(w *WaitingAttrs) { w.SetsDate = false }) // nothing is left
+	put(10, func(w *WaitingAttrs) { w.SetsMode, w.Mode, w.Date = true, 0o500, 77 })
+	put(10, func(w *WaitingAttrs) { w.Inode = 11 })
+	put(12, func(w *WaitingAttrs) {}) // there was none, and there is none
 	store.Close()
 	store, _ = openWithSpool(t, path)
 	defer store.Close()
-	if got, ok := store.WaitingFolderRights(want.Inode); !ok || got != want {
+	if got, ok := store.WaitingAttrsOf(want.Inode); !ok || got != want {
 		t.Errorf("after a restart: %+v, %v", got, ok)
 	}
-	if got, ok := store.WaitingFolderRights(11); !ok || got.Mode != 0o500 || len(store.ListFolderRights()) != 2 {
-		t.Errorf("after a restart: %+v", store.ListFolderRights())
+	if got, ok := store.WaitingAttrsOf(11); !ok || got != (WaitingAttrs{Inode: 11, SetsMode: true, Mode: 0o500}) {
+		t.Errorf("the moved one: %+v, %v", got, ok)
+	}
+	if n := store.CountWaitingAttrs(); n != 2 || len(store.ListWaitingAttrs()) != 2 {
+		t.Errorf("%d wait: %+v", n, store.ListWaitingAttrs())
 	}
 }
 
@@ -81,7 +87,7 @@ func TestUploadWaitsBelow(t *testing.T) {
 		t.Fatal(err)
 	}
 	want("failed", "d", false)
-	if _, err := s.PutPendingDir("d/new", 5); err != nil {
+	if _, err := s.PutPendingDir("d/new", 5, false); err != nil {
 		t.Fatal(err)
 	}
 	want("a folder", "d", true)
@@ -154,7 +160,9 @@ func TestMirrorKeepsFolderRightsThatWait(t *testing.T) {
 		}
 	}
 	read("before", 0o755)
-	if err := store.PutFolderRights(FolderRights{Inode: 880103, Path: "theirs/sub", Mode: 0o555, Open: 0o755}); err != nil {
+	if err := store.ChangeWaitingAttrs(880103, func(w *WaitingAttrs) {
+		w.Path, w.Dir, w.SetsMode, w.Mode, w.Open = "theirs/sub", true, true, 0o555, 0o755
+	}); err != nil {
 		t.Fatal(err)
 	}
 	if err := store.UpdateMode("theirs/sub", 0o555); err != nil {
@@ -165,7 +173,7 @@ func TestMirrorKeepsFolderRightsThatWait(t *testing.T) {
 	binary.BigEndian.PutUint64(attr[23:], 1700000555)
 	db.Set(ctx, "i880103", string(attr), 0)
 	read("after an upload", 0o555)
-	if err := store.DropFolderRights(880103); err != nil {
+	if err := store.ChangeWaitingAttrs(880103, func(w *WaitingAttrs) { w.SetsMode = false }); err != nil {
 		t.Fatal(err)
 	}
 	read("afterwards", 0o755)

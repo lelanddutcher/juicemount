@@ -65,6 +65,7 @@ type SpoolRow struct {
 // serializes writes via WAL; the mutex is a contention-tracking aid.)
 type SpoolStore struct {
 	db      *sql.DB
+	kept    keptRows
 	writeMu sync.Mutex
 	owner   atomic.Pointer[Store]
 	// Test-only reply-loss seam after a real READY COMMIT, before admission.
@@ -1232,6 +1233,24 @@ func (s *SpoolStore) markFolderWaits(byFolder map[int64][]folderWait) error {
 		}
 	}
 	return tx.Commit()
+}
+
+// FoldersWaitedFor returns the ids of the pending folders that a listing saw a
+// finished save wait for.
+func (s *SpoolStore) FoldersWaitedFor() (ids []int64, _ error) {
+	rows, err := s.db.Query(`SELECT DISTINCT waiting_folder FROM spool_entries WHERE waiting_folder<>0`)
+	if err != nil {
+		return nil, fmt.Errorf("the folders that saves wait for: %w", err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		ids = append(ids, id)
+	}
+	return ids, rows.Err()
 }
 
 // ClearFolderWaitsFor releases the rows marked waiting for one pending
