@@ -323,6 +323,8 @@ func IsAllowedJMControlCmd(cmd uint32) bool {
 	case meta.JMReserveInodes, meta.JMMkdirInode, meta.JMReleaseInodes, meta.JMCreateFiles,
 		meta.JMPinCache, meta.JMLinkPolicy, meta.JMRefreshInode, meta.JMRenameExpect:
 		return true
+	case meta.JMUnlinkExpect: // JuiceMount patch 0058
+		return true
 	}
 	return false
 }
@@ -400,6 +402,8 @@ func ValidateJMControlPayload(cmd uint32, payload []byte) syscall.Errno {
 		}
 	case meta.JMRenameExpect:
 		return validateJMRenameExpect(payload)
+	case meta.JMUnlinkExpect:
+		return validateJMUnlinkExpect(payload)
 	}
 	return 0
 }
@@ -731,6 +735,9 @@ func (v *VFS) handleInternalMsg(ctx meta.Context, cmd uint32, r *utils.Buffer, o
 	case meta.JMRenameExpect:
 		// JuiceMount patch 0048 (jm_rename_expect.go).
 		v.jmRenameExpectMsg(r, out)
+	case meta.JMUnlinkExpect:
+		// JuiceMount patch 0058 (jm_unlink_expect.go).
+		v.jmUnlinkExpectMsg(r, out)
 	case meta.JMReleaseInodes:
 		// JuiceMount patch 0022. Reply: errno (1 byte), released count (4).
 		first := Ino(r.Get64())
