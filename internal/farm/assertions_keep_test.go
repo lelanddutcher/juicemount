@@ -2,12 +2,10 @@ package farm
 
 import (
 	"encoding/json"
-	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
 	"strings"
-	"sync"
 	"testing"
 )
 
@@ -44,9 +42,22 @@ func read(t *testing.T, p string) string {
 	return string(b)
 }
 
+// applyToFile is what nfs.EditFile does with EditAssertionSidecar, on a plain file.
+func applyToFile(p, assetKey, media string, in SidecarAssertion) (ApplyAssertionResult, error) {
+	old, err := os.ReadFile(p)
+	if err != nil && !os.IsNotExist(err) {
+		return ApplyAssertionResult{}, err
+	}
+	text, res, err := EditAssertionSidecar(old, assetKey, media, in)
+	if err == nil && text != nil {
+		err = os.WriteFile(p, text, 0o644)
+	}
+	return res, err
+}
+
 func apply(t *testing.T, p string, in SidecarAssertion) {
 	t.Helper()
-	res, err := ApplyAssertion(p, "xxh3:2e9cf3ae98300fda", "clip.mov", in)
+	res, err := applyToFile(p, "xxh3:2e9cf3ae98300fda", "clip.mov", in)
 	if err != nil || !res.Accepted || res.WinningAssertedAt != in.AssertedAt {
 		t.Fatalf("result %+v, error %v", res, err)
 	}
@@ -123,9 +134,6 @@ func TestARatingChangesNoOtherByte(t *testing.T) {
 	if got := read(t, p); got != want {
 		t.Errorf("got\n%s\nwant\n%s", got, want)
 	}
-	if fi, err := os.Stat(p); err != nil || fi.Mode().Perm() != 0o600 {
-		t.Errorf("rights: %v %v, want 0600 as before", fi.Mode(), err)
-	}
 }
 
 // The other triples of the list stay as they are, with keys and numbers that this
@@ -186,15 +194,12 @@ func TestAFileThatIsNotUnderstoodStays(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			p := put(t, text)
-			res, err := ApplyAssertion(p, "k", "clip.mov", rating(4, "2026-06-27T18:40:00Z"))
+			res, err := applyToFile(p, "k", "clip.mov", rating(4, "2026-06-27T18:40:00Z"))
 			if err == nil || res.Accepted {
 				t.Errorf("result %+v, error %v; want an error", res, err)
 			}
 			if got := read(t, p); got != text {
 				t.Errorf("the file is now %q", got)
-			}
-			if left, _ := os.ReadDir(filepath.Dir(p)); len(left) != 1 {
-				t.Errorf("files beside it: %v", left)
 			}
 		})
 	}
@@ -202,74 +207,9 @@ func TestAFileThatIsNotUnderstoodStays(t *testing.T) {
 	apply(t, p, rating(4, "2026-06-27T18:40:00Z"))
 	before := read(t, p)
 	for _, at := range []string{"2026-06-27T18:40:00Z", "2026-06-27T18:39:00Z"} {
-		res, err := ApplyAssertion(p, "k", "clip.mov", rating(1, at))
+		res, err := applyToFile(p, "k", "clip.mov", rating(1, at))
 		if err != nil || res.Accepted || res.WinningAssertedAt != "2026-06-27T18:40:00Z" || read(t, p) != before {
 			t.Errorf("an older rating: %+v %v\n%s", res, err, read(t, p))
 		}
-	}
-}
-
-// The other program saves the file while the new text is on its way to the disk.
-// Its save stays and gets the rating.
-func TestASaveOfTheOtherProgramInBetweenStays(t *testing.T) {
-	defer func() { beforeSidecarCommit = func(string) {} }()
-	for name, start := range map[string]string{"the file was there": otherProgramsFile, "the file was not there": ""} {
-		t.Run(name, func(t *testing.T) {
-			p := put(t, start)
-			if start == "" {
-				if err := os.Remove(p); err != nil {
-					t.Fatal(err)
-				}
-			}
-			saves := 0
-			beforeSidecarCommit = func(string) {
-				if saves++; saves <= 2 {
-					text := fmt.Sprintf(`{"user":{"title":"save %d"}}`, saves)
-					if err := os.WriteFile(p, []byte(text), 0o600); err != nil {
-						t.Error(err)
-					}
-				}
-			}
-			apply(t, p, rating(4, "2026-06-27T18:40:00Z"))
-			got := topLevel(t, read(t, p))
-			if string(got["user"]) != `{"title":"save 2"}` || len(got) != 2 {
-				t.Errorf("the file is now %s", read(t, p))
-			}
-		})
-	}
-	// A file that never stops changing is an error, not a guess.
-	p := put(t, `{"n":0}`)
-	n := 0
-	beforeSidecarCommit = func(string) {
-		n++
-		if err := os.WriteFile(p, []byte(fmt.Sprintf(`{"n":%d}`, n)), 0o600); err != nil {
-			t.Error(err)
-		}
-	}
-	res, err := ApplyAssertion(p, "k", "clip.mov", rating(4, "2026-06-27T18:40:00Z"))
-	if err == nil || res.Accepted || read(t, p) != fmt.Sprintf(`{"n":%d}`, n) {
-		t.Errorf("%+v %v %s", res, err, read(t, p))
-	}
-}
-
-// Many ratings at one moment: each one is in the file at the end.
-func TestRatingsAtOneMomentAllStay(t *testing.T) {
-	p := put(t, otherProgramsFile)
-	var wg sync.WaitGroup
-	for i := 0; i < 30; i++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			in := rating(i, "2026-06-27T18:40:00Z")
-			in.Key = fmt.Sprint(i)
-			if res, err := ApplyAssertion(p, "k", "clip.mov", in); err != nil || !res.Accepted {
-				t.Errorf("rating %d: %+v %v", i, res, err)
-			}
-		}()
-	}
-	wg.Wait()
-	var list []SidecarAssertion
-	if err := json.Unmarshal(topLevel(t, read(t, p))["assertions"], &list); err != nil || len(list) != 30 {
-		t.Errorf("%d of 30 ratings are in the file (%v)", len(list), err)
 	}
 }

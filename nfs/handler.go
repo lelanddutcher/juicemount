@@ -41,6 +41,7 @@ type JuiceMountHandler struct {
 	// resends: the requests of the run before a crash (internal/nfs/resend_log.go).
 	resends        *nfslib.ResendLog
 	export         exportIdentity // immutable for this handler/server lifetime
+	edits          fileEdits      // edit_file.go
 	store          *metadata.Store
 	fusePath       string                 // path to hidden JuiceFS FUSE mount
 	mountPoint     atomic.Pointer[string] // user-facing NFS mount; published with pinStore

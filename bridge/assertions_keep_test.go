@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"maps"
+	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
@@ -108,24 +109,36 @@ func TestContractAssertionsKeepUnknown(t *testing.T) {
 		}
 	}
 
-	// A file that does not parse stays as it is.
+	// A file that does not parse stays as it is, and the client hears it: neither the
+	// file nor the index has the value.
 	broken := fullSidecar[:200]
 	if err := os.WriteFile(p, []byte(broken), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	postAssertion(t, `{"inode":1180621,"namespace":"pick","key":"value","value":false,"asserted_by":"a","asserted_at":"2026-06-27T19:00:00Z"}`)
+	rr = httptest.NewRecorder()
+	handleAssertionsHTTP(rr, httptest.NewRequest("POST", "/assertions", strings.NewReader(
+		`{"inode":1180621,"namespace":"later","key":"value","value":false,"asserted_by":"a","asserted_at":"2026-06-27T19:00:00Z"}`)))
+	if rr.Code != http.StatusConflict {
+		t.Errorf("status %d: %s", rr.Code, rr.Body)
+	}
 	if raw, err := os.ReadFile(p); err != nil || string(raw) != broken {
 		t.Errorf("a file that does not parse is now %s (%v)", raw, err)
 	}
+	rr = httptest.NewRecorder()
+	handleAssertionsHTTP(rr, httptest.NewRequest("GET", "/assertions?inode=1180621", nil))
+	if !strings.Contains(rr.Body.String(), `"person"`) || strings.Contains(rr.Body.String(), `"later"`) {
+		t.Errorf("the index has %s", rr.Body)
+	}
 }
 
-// The other program saved the sidecar a moment ago and this Mac has not uploaded
-// it. The server's file stays as it is; the index has the rating.
-func TestAssertionPostLeavesASidecarThatWaitsForItsUpload(t *testing.T) {
+// The other program saved the sidecar a moment ago and this Mac has not uploaded it: the
+// volume has no file yet. The rating goes into that save, and the save stays whole.
+// An edit on the FUSE path made a second file here, without the title.
+func TestAssertionPostGoesIntoASaveThatWaits(t *testing.T) {
 	mount, restore := seedAdditive(t)
 	defer restore()
 	globalMu.Lock()
-	store, oldSpool := globalStore, globalSpool
+	store, srv := globalStore, globalServer
 	globalMu.Unlock()
 	if err := metadata.InitSpoolSchema(store.DB()); err != nil {
 		t.Fatal(err)
@@ -134,38 +147,24 @@ func TestAssertionPostLeavesASidecarThatWaitsForItsUpload(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	globalMu.Lock()
-	globalSpool = spool
-	globalMu.Unlock()
-	defer func() {
-		globalMu.Lock()
-		globalSpool = oldSpool
-		globalMu.Unlock()
-		spool.Stop()
-	}()
+	srv.Handler().SetSpool(spool, nil)
 
 	rel := "Project_Foo/clip_205.mov.logger.json"
-	if _, err := spool.OpenWrite(rel); err != nil {
+	if err := srv.Handler().EditFile([]string{rel}, 1<<20, func([]byte) ([]byte, error) { return []byte(fullSidecar), nil }); err != nil {
 		t.Fatal(err)
 	}
-	body := `{"inode":1180621,"namespace":"rating","key":"value","value":4,"asserted_by":"a","asserted_at":"2026-06-27T18:40:00Z"}`
-	out := postAssertion(t, body)
+	postAssertion(t, `{"inode":1180621,"namespace":"rating","key":"value","value":4,"asserted_by":"a","asserted_at":"2026-06-27T18:40:00Z"}`)
+	if !spool.HasPending(rel) {
+		t.Error("nothing waits for its upload")
+	}
 	if _, err := os.Stat(filepath.Join(mount, rel)); !os.IsNotExist(err) {
-		t.Errorf("a sidecar is on the server while the save of it waits: %v", err)
+		t.Errorf("a sidecar is on the volume beside the save that waits: %v", err)
 	}
-	if out["accepted"] != true {
-		t.Errorf("answer %v", out)
+	var now string
+	if err := srv.Handler().EditFile([]string{rel}, 1<<20, func(old []byte) ([]byte, error) { now = string(old); return nil, nil }); err != nil {
+		t.Fatal(err)
 	}
-	rr := httptest.NewRecorder()
-	handleAssertionsHTTP(rr, httptest.NewRequest("GET", "/assertions?inode=1180621", nil))
-	if !strings.Contains(rr.Body.String(), `"value":4`) {
-		t.Errorf("the index does not have the rating: %s", rr.Body)
-	}
-
-	// Nothing waits any more: the next rating goes into the file.
-	spool.CancelForDelete(rel)
-	postAssertion(t, strings.Replace(body, "18:40", "18:41", 1))
-	if got, err := os.ReadFile(filepath.Join(mount, rel)); err != nil || !strings.Contains(string(got), "18:41") {
-		t.Errorf("the file: %s %v", got, err)
+	if !strings.HasPrefix(now, strings.TrimSuffix(fullSidecar, "\n}\n")+",\n  \"assertions\": ") || !strings.Contains(now, `"value": 4`) {
+		t.Errorf("the save is now\n%s", now)
 	}
 }

@@ -22,6 +22,7 @@ import (
 	"github.com/lelanddutcher/juicemount/internal/cplane"
 	"github.com/lelanddutcher/juicemount/internal/derivatives"
 	"github.com/lelanddutcher/juicemount/metadata"
+	jmnfs "github.com/lelanddutcher/juicemount/nfs"
 )
 
 // seedAdditive builds a self-contained control plane over a real temp mount:
@@ -37,7 +38,7 @@ func seedAdditive(t *testing.T) (string, func()) {
 	t.Helper()
 	mount := t.TempDir()
 
-	mstore, err := metadata.Open(":memory:")
+	mstore, err := metadata.Open(filepath.Join(t.TempDir(), "meta.db")) // changes need a WAL on disk
 	if err != nil {
 		t.Fatalf("metadata.Open: %v", err)
 	}
@@ -107,7 +108,10 @@ func seedAdditive(t *testing.T) (string, func()) {
 		deriv                       *derivatives.Store
 		mount, fuse, want, vol, dbp string
 		caps                        []string
-	}{globalStore, globalDerivStore, globalMountPath, globalFUSEPath, globalWantMountPoint, globalVolumeName, globalDBPath, globalCapabilities}
+		srv                         *jmnfs.Server
+	}{globalStore, globalDerivStore, globalMountPath, globalFUSEPath, globalWantMountPoint, globalVolumeName, globalDBPath, globalCapabilities, globalServer}
+	srv := jmnfs.NewServer(jmnfs.Config{FUSEPath: mount}, mstore)
+	globalServer = srv
 	globalStore = mstore
 	globalDerivStore = ds
 	globalMountPath = mount
@@ -120,6 +124,7 @@ func seedAdditive(t *testing.T) (string, func()) {
 
 	return mount, func() {
 		globalMu.Lock()
+		globalServer = old.srv
 		globalStore = old.store
 		globalDerivStore = old.deriv
 		globalMountPath = old.mount
@@ -129,6 +134,7 @@ func seedAdditive(t *testing.T) (string, func()) {
 		globalDBPath = old.dbp
 		globalCapabilities = old.caps
 		globalMu.Unlock()
+		srv.Handler().StopHandler()
 		mstore.Close()
 		ds.Close()
 	}
@@ -278,7 +284,7 @@ func TestContractAssertionsConformance(t *testing.T) {
 	// The sidecar is the source of truth — it must exist next to the media + validate.
 	// Wire-term cutover (2026-08-03): the portable sidecar is written under
 	// `.logger.json`. The legacy `.loupe.json` is still READ — covered by
-	// farm.TestAssertionSidecarPath_PrefersNewButFindsLegacy.
+	// farm.TestAssertionSidecarNames_NewFirstThenLegacy.
 	scPath := filepath.Join(mount, "Project_Foo", "clip_205.mov.logger.json")
 	scRaw, err := os.ReadFile(scPath)
 	if err != nil {
