@@ -49,20 +49,21 @@ func (e *SpoolEntry) ModTime() time.Time {
 // While the WRITEs wait for room, that takes as long as the uploads: each look at the
 // folder waited 10 s. A new date is expected only in the answer to a WRITE that names the
 // one before (nfslib.DatedWriter). A COMMIT cannot bring one.
+//
+// The date stands still in a pause of the program too, however long: with the bytes that
+// macOS writes out at an unexpected date comes a COMMIT, and that looks like the close of
+// the file. A program that only looked at the file put half of it on the server.
 
 // dateEvery: the date of a large save moves once in this time. A look at the file beside
 // each move is a chance that macOS hears of it in the wrong order.
 const dateEvery = time.Second
-
-// stillFor: after this time without a WRITE a save shows its real date in any case.
-const stillFor = 2 * time.Second
 
 func (e *SpoolEntry) ShownDate() time.Time {
 	at := e.still.Load()
 	if at == nil {
 		return e.ModTime()
 	}
-	if e.writing.Load() && (time.Since(e.LastWrite()) < stillFor || time.Since(e.ModTime()).Abs() < stillFor || e.store.clock.sleeps(e.id)) {
+	if e.writing.Load() {
 		return *at
 	}
 	e.still.CompareAndSwap(at, nil)
