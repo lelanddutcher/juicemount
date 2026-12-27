@@ -805,6 +805,7 @@ func (rc *RedisClient) runKeyspaceSubscribe() (established bool) {
 				return false
 			}
 			rc.notePushEvent()
+			rc.payOwedScan()
 			if isFile {
 				noteAttrPushDelivered()
 				attrCo.add(inode)
@@ -813,7 +814,15 @@ func (rc *RedisClient) runKeyspaceSubscribe() (established bool) {
 				co.event(inode)
 			}
 			return true
+		}, func(asked time.Time) {
+			// Only a feed that is trusted, and that reports changes of files, has it all. A
+			// first session can be trusted without a SCAN (shouldSkipBootGapFill): then nothing
+			// has read what changed while the app did not run.
+			if attrCo != nil && keyspaceEngagement(rc.engaged.Load()) == keyspaceEnabled && rc.scansDone.Load() > 0 {
+				rc.noteHeard(asked)
+			}
 		})
+		rc.store.SaveHeard() // the link is gone, or the app stops
 		if ctx.Err() == nil {
 			jmlog.Warn("metadata feed: cut; changes by other clients may have been missed, so the list is read again",
 				"cause", describeFeedEnd(err))
@@ -871,13 +880,14 @@ func (rc *RedisClient) runKeyspaceSubscribe() (established bool) {
 	// exists (EDGE Bug C). The SCAN is single-flighted internally, so a
 	// concurrent periodic doReconcile cannot double-run it.
 	//
-	// [#6/C1 skip-SCAN-when-fresh] EXCEPTION: on the FIRST subscribe of this
+	// [#6/C1 skip-SCAN-when-fresh] EXCEPTION, on a far link only: on the FIRST subscribe of this
 	// process, if the previous process's push heartbeat is recent (downtime <
 	// the freshness window), the gap the SCAN would fill is bounded and tiny —
 	// and on a cellular/tunnel link that SCAN costs 160s+ of boot latency plus
 	// real data (measured live: 297k entries, 163s, every boot). Skip it, flip
 	// to ENABLED on the fresh mirror, and let the push + the periodic backstop
-	// (which still runs on its normal cadence) cover the bounded gap. A STALE
+	// (which still runs on its normal cadence) cover the bounded gap. The SCAN is
+	// owed, and comes with the first change (payOwedScan). A STALE
 	// stamp, a disabled kill-switch (JM_BOOT_SCAN_FRESH_SKIP=0), or any later
 	// re-subscribe runs the full gap-fill exactly as before.
 	if skipBootGapFill {
@@ -893,7 +903,12 @@ func (rc *RedisClient) runKeyspaceSubscribe() (established bool) {
 			return true
 		}
 		rc.setEngagement(keyspaceEnabled)
+		rc.scanOwed.Store(true)
+		if rc.scanToken().events != bootToken.events {
+			rc.payOwedScan()
+		}
 	} else {
+		rc.scanOwed.Store(false)
 		// The SCAN runs beside the session on every link, not only on a far one
 		// (where it takes minutes): this function has to see the feed's end
 		// while it runs. The mirror as it is serves in the meantime.
@@ -908,6 +923,16 @@ func (rc *RedisClient) runKeyspaceSubscribe() (established bool) {
 	case <-pumpDone:
 	}
 	return true
+}
+
+// payOwedScan has the SCAN run that the start of the app went without. As long as nobody
+// changes anything the list is right without it. With the first change the volume is in
+// use, and the next start would read the list anyway; until it was read, this run does not
+// know what it missed (last_heard.go).
+func (rc *RedisClient) payOwedScan() {
+	if rc.scanOwed.CompareAndSwap(true, false) {
+		rc.requestCatchUp("the first change in a run that began without a SCAN")
+	}
 }
 
 // pushHeartbeatInterval is how often the live subscription persists its
@@ -933,6 +958,9 @@ func (rc *RedisClient) shouldSkipBootGapFill() bool {
 	}
 	if rc.baselineIncomplete() {
 		return false
+	}
+	if !onFarLink() {
+		return false // some seconds, beside the session; and without it this run never knows what it missed
 	}
 	window := bootScanFreshWindow
 	if v := os.Getenv("JM_BOOT_SCAN_FRESH_WINDOW_SEC"); v != "" {

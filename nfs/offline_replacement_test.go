@@ -21,10 +21,17 @@ import (
 
 const replacementOriginalSize = int64(cache.ChunkSize + 12)
 
+// formerWay keeps the saves of a test in the way of versions 0.5.0 to 0.5.2.
+func formerWay(t *testing.T) {
+	keepAcceptedImages = true
+	t.Cleanup(func() { keepAcceptedImages = false })
+}
+
 // The remote file has two observed chunks and a sparse middle. Its FUSE
 // backing stays small: graph preparation transfers metadata, not 64 MiB.
 func newOfflineReplacementFixture(t *testing.T, prepareSecondChunk bool) (*boundCacheFixture, *SpoolStore, string) {
 	t.Helper()
+	formerWay(t)
 	useSpoolFixtureMutationBound(t)
 	x := newBoundCacheFixture(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
