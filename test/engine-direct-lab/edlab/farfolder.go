@@ -116,56 +116,8 @@ func caseFarFolder(l *lab, r *result) {
 		logf("ENGINE for %d files: %s", single, line)
 	}
 
-	// Many at once.
-	type many struct {
-		all        time.Duration
-		over, bad  int
-		tryLater   int
-		took       []time.Duration
-		totalBytes int
-	}
-	open := func(count int, name func(int) string, want func(int) []byte) many {
-		var m many
-		wants := make([][]byte, count)
-		for i := range wants {
-			wants[i] = want(i)
-			m.totalBytes += len(wants[i])
-		}
-		refusedBefore, began := refused(), time.Now()
-		m.took = make([]time.Duration, count)
-		var wrong atomic.Int64
-		each(count, count, func(i int) {
-			start := time.Now()
-			got, err := readDirect(filepath.Join(vol, name(i)), len(wants[i]))
-			m.took[i] = time.Since(start)
-			if err != nil || !bytes.Equal(got, wants[i]) {
-				if wrong.Add(1) <= 3 {
-					logf("%s: %d bytes, %v", name(i), len(got), err)
-				}
-			}
-		})
-		m.all, m.tryLater, m.bad = time.Since(began), refused()-refusedBefore, int(wrong.Load())
-		for _, t := range m.took {
-			if t > time.Second {
-				m.over++
-			}
-		}
-		slices.Sort(m.took)
-		return m
-	}
-	note := func(part string, m many) {
-		logf("RESULT %s: %d files, %.1f MB: all after %.2f s, median %.2f s, %d over 1 s, %d told try later, %d wrong",
-			part, len(m.took), float64(m.totalBytes)/1e6, m.all.Seconds(), m.took[len(m.took)/2].Seconds(), m.over, m.tryLater, m.bad)
-		r.set(part+"_all_s", round3(m.all))
-		r.set(part+"_median_s", round3(m.took[len(m.took)/2]))
-		r.set(part+"_over_1s", m.over)
-		r.set(part+"_try_later", m.tryLater)
-		r.set(part+"_mb", round(float64(m.totalBytes)/1e6))
-		if line := farLineLine.Find(metricsText()); line != nil {
-			logf("LINE after %s: %s", part, strings.Join(strings.Fields(string(line)), ""))
-		}
-		r.check(part+": the right bytes", m.bad == 0, "%d wrong", m.bad)
-	}
+	open := l.openMany
+	note := func(part string, m many) { m.note(r, part) }
 	cold := func(set string) many {
 		return open(n, func(i int) string { return file(set, i) }, func(i int) []byte { return content(seed(set, i), size(i)) })
 	}
@@ -294,6 +246,60 @@ func caseFarFolder(l *lab, r *result) {
 		return from, to
 	})
 	phase("end")
+}
+
+// many is what happened when a program asked for many files at once.
+type many struct {
+	all        time.Duration
+	over, bad  int
+	tryLater   int
+	took       []time.Duration
+	totalBytes int
+}
+
+// openMany reads count files at the same moment, each by a reader of its own.
+func (l *lab) openMany(count int, name func(int) string, want func(int) []byte) many {
+	var m many
+	wants := make([][]byte, count)
+	for i := range wants {
+		wants[i] = want(i)
+		m.totalBytes += len(wants[i])
+	}
+	refusedBefore, began := refused(), time.Now()
+	m.took = make([]time.Duration, count)
+	var wrong atomic.Int64
+	each(count, count, func(i int) {
+		start := time.Now()
+		got, err := readDirect(filepath.Join(vol, name(i)), len(wants[i]))
+		m.took[i] = time.Since(start)
+		if err != nil || !bytes.Equal(got, wants[i]) {
+			if wrong.Add(1) <= 3 {
+				logf("%s: %d bytes, %v", name(i), len(got), err)
+			}
+		}
+	})
+	m.all, m.tryLater, m.bad = time.Since(began), refused()-refusedBefore, int(wrong.Load())
+	for _, t := range m.took {
+		if t > time.Second {
+			m.over++
+		}
+	}
+	slices.Sort(m.took)
+	return m
+}
+
+func (m many) note(r *result, part string) {
+	logf("RESULT %s: %d files, %.1f MB: all after %.2f s, median %.2f s, %d over 1 s, %d told try later, %d wrong",
+		part, len(m.took), float64(m.totalBytes)/1e6, m.all.Seconds(), m.took[len(m.took)/2].Seconds(), m.over, m.tryLater, m.bad)
+	r.set(part+"_all_s", round3(m.all))
+	r.set(part+"_median_s", round3(m.took[len(m.took)/2]))
+	r.set(part+"_over_1s", m.over)
+	r.set(part+"_try_later", m.tryLater)
+	r.set(part+"_mb", round(float64(m.totalBytes)/1e6))
+	if line := farLineLine.Find(metricsText()); line != nil {
+		logf("LINE after %s: %s", part, strings.Join(strings.Fields(string(line)), ""))
+	}
+	r.check(part+": the right bytes", m.bad == 0, "%d wrong", m.bad)
 }
 
 // writeLarge writes a file of content(seed) piece by piece.
