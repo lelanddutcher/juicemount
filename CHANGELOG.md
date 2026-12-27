@@ -30,6 +30,22 @@
   of the app the program goes on; after a power cut the part that came is in the list
   of failed saves, and "Save to this Mac" puts it together. A file that fits is saved
   as before.
+- A save ends when its program closes the file. NFS has no "close", so the app took
+  silence for the end: a program that paused for longer than 45 s with its file open
+  still showed teammates half of it, and a file from a program that gave no sign of
+  its end waited 45 s for its name. Now the app asks macOS which programs have a file
+  of the volume open for writing. While one has, a new file gets no name on the server
+  and an old file is not replaced, however long the program is silent; the bytes go
+  up meanwhile into a hidden file. When the program has closed it, the file gets its
+  name about a second later. This holds for a file from 1 MiB on whose program the
+  app can see; every other save ends by silence as before: a smaller file, a lock or
+  log file, a copy by the Finder (its helper belongs to another user), and a program
+  that was gone before the app could look. A file that stays open and silent for ten
+  minutes goes up as it is, so that a render or a recording that runs for hours is
+  on the server. For this the drive is mounted with the kind of login that names the
+  user of each call (AUTH_SYS); a mount that the app kept over an update has the old
+  kind, and ends its saves by silence until the next mount. `JM_NFS_AUTH=null` in the
+  app's environment goes back to the old kind for every mount.
 - A program that pauses in the middle of a large new file no longer shows teammates
   half of it. NFS has no "close": a flush and five seconds of silence counted as the
   end of a save, so the half file got its name on the server, and teammates watched it
