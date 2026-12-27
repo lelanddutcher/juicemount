@@ -2553,7 +2553,7 @@ func (h *JuiceMountHandler) Mount(ctx context.Context, conn net.Conn, req nfslib
 	if h.ExportPath() == "" || string(req.Dirpath) != h.ExportPath() {
 		return nfslib.MountStatusErrAcces, nil, nil
 	}
-	return nfslib.MountStatusOk, &juiceFS{handler: h}, []nfslib.AuthFlavor{nfslib.AuthFlavorNull}
+	return nfslib.MountStatusOk, &juiceFS{handler: h}, exportAuth()
 }
 
 // Change returns the change interface (for write ops).
