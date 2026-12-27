@@ -276,6 +276,8 @@ func TestTheServerSaysWhichFileIsCompared(t *testing.T) {
 	}
 	known := changedAt()
 	k.change(dest, func(dest string) { overwrite(t, dest, patternedPayload(900, 7), true) })
+	// The feed answered after that, so the change time alone does not say "a teammate's".
+	jfs.handler.store.NoteHeard(time.Now())
 	pin.SetOffline(true)
 	t.Cleanup(func() { pin.SetOffline(false) })
 	simulateNFSCreateThenWrite(t, jfs, name+".tmp", patternedPayload(900, 2), 1<<20)
