@@ -5723,7 +5723,7 @@ func (jfs *juiceFS) rename(oldpath, newpath string, op *namespaceOperation) erro
 	}
 	sourceToken, destinationToken, destinationParentToken := tokens.source, tokens.destination, tokens.destinationParent
 
-	if alone == nil {
+	if alone == nil && keepAcceptedImages {
 		if handled, err := jfs.acceptOfflineReplacement(oldEntry, destEntry, op); handled {
 			if err == nil {
 				jfs.handler.noteEnded(destEntry)

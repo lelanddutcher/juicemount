@@ -27,6 +27,9 @@ var (
 )
 
 func init() {
+	if os.Getenv("JM_LAB_OFFLINE") == "1" {
+		pin.SetOffline(true) // a start without a link
+	}
 	if labListen != "" {
 		http.HandleFunc("/offline", func(w http.ResponseWriter, r *http.Request) {
 			pin.SetOffline(r.URL.Query().Get("on") == "1")

@@ -169,6 +169,7 @@ func TestReplacementProcessHelper(t *testing.T) {
 	if root == "" {
 		return
 	}
+	formerWay(t)
 	raw := os.Getenv("JM_REPLACEMENT_PROCESS_REDIS")
 	if !filepath.IsAbs(root) || raw == "" {
 		t.Fatal("process fixture requires absolute root and owned logical Redis URL")

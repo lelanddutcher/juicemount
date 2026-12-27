@@ -85,6 +85,7 @@ func (k *staleKernel) serve(jfs *juiceFS, d *Drainer) *metadata.RedisClient {
 		k.t.Fatal(err)
 	}
 	k.t.Cleanup(rc.Stop)
+	jfs.handler.store.NoteHeard(time.Now()) // the app has its link
 	jfs.handler.SetRedisClient(rc)
 	d.ns = jfs.handler
 	return rc

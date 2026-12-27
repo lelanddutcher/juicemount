@@ -41,7 +41,8 @@ import (
 // (outageRest). What the server proves goes at once (movedAway); the other
 // folders are read again when the minute is over (lateFolders).
 
-// feedPingEvery is how long a quiet feed waits before it asks "are you there".
+// feedPingEvery is how often a feed asks "are you there". A busy one asks too: the
+// answer also says up to when this Mac has heard everything (last_heard.go).
 const feedPingEvery = 3 * time.Second
 
 // feedSilenceLimit is how long the feed may be mute, pings unanswered, before
@@ -82,8 +83,10 @@ var (
 // readFeed hands every message of sub to handle until the connection ends,
 // the server is mute for too long, ctx ends, or handle returns false (nil
 // error). confirmations is how many subscribe replies are still to come; one
-// more means that a new connection took the place of this one.
-func readFeed(ctx context.Context, sub *redis.PubSub, confirmations int, handle func(*redis.Message) bool) error {
+// more means that a new connection took the place of this one. answered, when it is
+// set, gets the time of each question that was answered: everything that the server
+// published before it was handed to handle.
+func readFeed(ctx context.Context, sub *redis.PubSub, confirmations int, handle func(*redis.Message) bool, answered func(asked time.Time)) error {
 	// go-redis dials again inside a failed read or ping. With a context that
 	// has ended that dial fails at once; reads and writes use only their
 	// timeouts. (With TLS it can still connect; the read reports its error
@@ -95,11 +98,11 @@ func readFeed(ctx context.Context, sub *redis.PubSub, confirmations int, handle 
 	if testFeedPing > 0 {
 		every = testFeedPing
 	}
-	var heard atomic.Int64 // when the last frame came
-	heard.Store(time.Now().UnixNano())
 	defer context.AfterFunc(ctx, func() { _ = sub.Close() })() // ends a read that waits
 	done := make(chan struct{})
 	pinger := make(chan struct{})
+	var askedMu sync.Mutex
+	var open []time.Time // questions without an answer, the oldest first
 	go func() {
 		defer close(pinger)
 		t := time.NewTicker(every / 3)
@@ -110,8 +113,11 @@ func readFeed(ctx context.Context, sub *redis.PubSub, confirmations int, handle 
 			case <-done:
 				return
 			case <-t.C:
-				if time.Since(time.Unix(0, heard.Load())) >= every && time.Since(asked) >= every {
+				if time.Since(asked) >= every {
 					asked = time.Now()
+					askedMu.Lock()
+					open = append(open, asked)
+					askedMu.Unlock()
 					_ = sub.Ping(once) // a failed write ends the read below
 				}
 			}
@@ -123,7 +129,6 @@ func readFeed(ctx context.Context, sub *redis.PubSub, confirmations int, handle 
 	for {
 		limit, began := feedSilenceLimit(), time.Now()
 		got, err := sub.ReceiveTimeout(once, limit)
-		heard.Store(time.Now().UnixNano())
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
@@ -149,6 +154,16 @@ func readFeed(ctx context.Context, sub *redis.PubSub, confirmations int, handle 
 		case *redis.Message:
 			if !handle(m) {
 				return nil
+			}
+		case *redis.Pong:
+			askedMu.Lock()
+			var asked time.Time
+			if len(open) > 0 {
+				asked, open = open[0], open[1:]
+			}
+			askedMu.Unlock()
+			if answered != nil && !asked.IsZero() {
+				answered(asked)
 			}
 		}
 	}
@@ -710,6 +725,7 @@ func (rc *RedisClient) settleByFolders(token scanBaselineToken, differ []*Entry,
 	start := rc.lastSyncStartedAt
 	rc.lastSyncTime, rc.lastSyncDuration = time.Now(), time.Since(start)
 	rc.mu.Unlock()
+	rc.noteHeard(start)
 	jmlog.Info("metadata feed: the volume was in use during the SCAN; read the folders that differ",
 		"folders", len(folders), "ms", time.Since(start).Milliseconds())
 	return nil

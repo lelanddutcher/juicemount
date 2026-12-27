@@ -306,6 +306,7 @@ func (s *Store) completeDrains(items []DrainCommitItem, exactSize bool) ([]Drain
 		if !results[i].Done {
 			continue
 		}
+		s.NoteUploaded(backingInode(it.BackingIdentity))
 		// Before a write can miss the save, and before the row shows.
 		e, ok := s.pathCache[it.NFSPath]
 		save := it.Inode

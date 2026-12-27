@@ -942,6 +942,9 @@ func NewRedisClient(redisURL string, store *Store) (*RedisClient, error) {
 	// #10 (task #73): resume the durable prune ladder BEFORE any goroutine or
 	// SyncOnce can run a cycle — see the safety analysis on the method.
 	rc.loadDurablePruneLadder()
+	if store != nil {
+		store.followServer()
+	}
 	return rc, nil
 }
 
@@ -990,6 +993,9 @@ func NewRedisClientDeferred(redisURL string, store *Store) (*RedisClient, error)
 	// safety analysis on the method; offline cycles are RecentlyDegraded, so
 	// resumed counts sit inert until the first stable SCAN).
 	rc.loadDurablePruneLadder()
+	if store != nil {
+		store.followServer()
+	}
 	return rc, nil
 }
 
@@ -1749,6 +1755,9 @@ func (rc *RedisClient) Stop() {
 	rc.attrRetryWG.Wait()
 	rc.background.Wait()
 	rc.sealStoppedPushSession()
+	if rc.store != nil {
+		rc.store.SaveHeard()
+	}
 }
 
 // waitSubscribeReady waits for Redis to acknowledge the self-write metadata
@@ -1848,7 +1857,7 @@ func (rc *RedisClient) runSubscribe() {
 		}
 		rc.applyEventFromSubscription(evt, generation)
 		return true
-	})
+	}, nil)
 	if ctx.Err() == nil {
 		jmlog.Warn("metadata feed: the event channel was cut", "cause", describeFeedEnd(err))
 	}
@@ -3716,6 +3725,7 @@ func (rc *RedisClient) syncMetadataLocked() (err error) {
 		return rc.settleByFolders(token, toUpsert, redisPaths)
 	}
 	completed = true
+	rc.noteHeard(start)
 	rc.readAbsentLater(existingPaths, redisPaths, toDelete)
 	rc.mu.Lock()
 	rc.lastSyncDuration = duration

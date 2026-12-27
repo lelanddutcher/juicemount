@@ -810,7 +810,13 @@ func (rc *RedisClient) runKeyspaceSubscribe() (established bool) {
 				co.add(inode)
 			}
 			return true
+		}, func(asked time.Time) {
+			// Only a feed that is trusted, and that reports changes of files, has it all.
+			if attrCo != nil && keyspaceEngagement(rc.engaged.Load()) == keyspaceEnabled {
+				rc.noteHeard(asked)
+			}
 		})
+		rc.store.SaveHeard() // the link is gone, or the app stops
 		if ctx.Err() == nil {
 			jmlog.Warn("metadata feed: cut; changes by other clients may have been missed, so the list is read again",
 				"cause", describeFeedEnd(err))
