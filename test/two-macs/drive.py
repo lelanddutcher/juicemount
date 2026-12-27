@@ -218,21 +218,25 @@ class Run:
         """Wait until all three show the same files and nothing changes for 8 s."""
         limit = limit or self.o.settle
         began, last, since = now(), None, now()
+        stored, stored_at = None, began  # when the server got its last file
         while True:
             started = [p.start({"op": "tree", "path": folder}, worker="look") for p in (self.a, self.b, self.server)]
             trees = [wait(s, 180)[0] for s in started]
             same = all(not t.get("err") and not t["errors"] and t["files"] == trees[2].get("files") for t in trees)
+            if trees[2].get("files") != stored:
+                stored, stored_at = trees[2].get("files"), now()
             key = json.dumps([t.get("files") for t in trees], sort_keys=True)
             if key != last:
                 last, since = key, now()
             if same and now() - since >= 8:
-                took = max(0.0, since - began)
+                took, after = max(0.0, since - began), max(0.0, since - stored_at)
                 break
             if now() - began > limit:
-                took = None
+                took = after = None
                 break
             time.sleep(1)
-        out = {"settled_s": None if took is None else round(took, 1), "files": trees[2].get("files", {})}
+        out = {"settled_s": None if took is None else round(took, 1), "files": trees[2].get("files", {}),
+               "after_the_server_s": None if after is None else round(after, 1)}
         if took is None:
             out["differ"] = {p.name: {k: v for k, v in t.get("files", {}).items() if out["files"].get(k, 0) != v}
                              or {"missing": [k for k in out["files"] if k not in t.get("files", {})][:8], "errors": t.get("errors"), "err": t.get("err")}
@@ -257,7 +261,7 @@ class Run:
         if at is not None:
             show.update(followed(s["files"], *at), twice=len(j["twice"]))
             ok = ok and not show["at_the_old_name"] and not j["twice"] and show["at_the_new_name"] == at[2]
-        show.update(saves=j["saves"], last=j["last_versions"], copies=j["copies_beside"], settled_s=s["settled_s"])
+        show.update(saves=j["saves"], last=j["last_versions"], copies=j["copies_beside"], settled_s=s["settled_s"], after_the_server_s=s["after_the_server_s"])
         for k in ("lost", "old_version_shown", "damaged", "twice"):
             if j[k]:
                 show[k] = len(j[k])

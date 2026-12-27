@@ -155,6 +155,10 @@ func onFollowApps(t *testing.T, run func(t *testing.T, a *followApp)) {
 func (a *followApp) restart() {
 	a.t.Helper()
 	a.stop()
+	// The app has its connection to Redis before the uploads start. This one gets it later.
+	was := pin.IsUserOffline()
+	pin.SetOffline(true)
+	defer pin.SetOffline(was)
 	a.peerApp = startPeerAppIn(a.t, a.dir)
 	a.c = a.dial()
 }
