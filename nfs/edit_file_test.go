@@ -467,8 +467,8 @@ func TestEditFileCutOffAfterTheUpload(t *testing.T) {
 		}, nil},
 		{"renamed", func(a *offlineApp) { a.move("x.json", "y.json") }, map[string][]byte{"y.json": []byte("notes ")}},
 	} {
-		for _, stop := range []func(a *offlineApp){(*offlineApp).kill, (*offlineApp).restart} {
-			t.Run(k.name, func(t *testing.T) {
+		for how, stop := range map[string]func(a *offlineApp){"killed": (*offlineApp).kill, "restarted": (*offlineApp).restart} {
+			t.Run(k.name+", "+how, func(t *testing.T) {
 				eachEngine(t, func(t *testing.T, a *offlineApp) {
 					a.uploads(false)
 					a.saveByRename("x.json", []byte("notes "))
