@@ -119,6 +119,8 @@ func (l *lab) launch(o serverOpts) {
 	bin := binDir
 	if o.binDir != "" {
 		bin = o.binDir
+	} else if l.bin != "" {
+		bin = binDir + "/" + l.bin
 	}
 	login := os.Getenv("ED_PRINCIPAL")
 	if !takesPasswordFromEnv(bin + "/jm5") {
@@ -127,6 +129,9 @@ func (l *lab) launch(o serverOpts) {
 	args := []string{"--redis", "redis://" + login + "@" + proxyAddr(),
 		"--no-mount", "--listen", fmt.Sprintf("127.0.0.1:%d", nfsPort), "--metrics-addr", httpAddr,
 		"--db", state + "/metadata.db", "--fuse-path", state + "/fuse", "--manager-minio-url", "http://" + os.Getenv("ED_SILO") + ":9000"}
+	if contains(l.env, "ED_LOG=debug") { // -env ED_LOG=debug: the server's log with its debug lines
+		args = append(args, "--log-level", "debug")
+	}
 	env := []string{"META_PASSWORD=" + secret("mac.pass"), "JM_ENGINE=" + o.engine, "JM_NET_FORCE_CLASS=" + o.class,
 		"JM_SPOOL_ENABLE=1", "JM_SPOOL_DIR=" + state + "/spool"}
 	if o.spoolGB > 0 {

@@ -84,6 +84,17 @@ type PathBackend interface {
 	Resolve(ctx context.Context, parent uint64, path []byte) (wire.Attr, syscall.Errno)
 }
 
+// SoFarBackend (patch 0055) flushes what was written through a handle up to a call,
+// and holds no write that comes later. MarkSoFar starts it and does not wait.
+// SentSoFar waits until the blocks of all up to a mark are uploaded, KeptSoFar
+// until the volume has all of it. An engine without it does not list OpSyncNow in
+// its hello.
+type SoFarBackend interface {
+	MarkSoFar(ctx context.Context, ino, handle uint64) (mark uint64, st syscall.Errno)
+	SentSoFar(ctx context.Context, ino, handle, mark uint64) syscall.Errno
+	KeptSoFar(ctx context.Context, ino, handle, mark uint64) syscall.Errno
+}
+
 // RenameGuessBackend (patch 0046) takes the app's guess of the two inodes of
 // the rename that follows at once, so its reads take one round trip.
 type RenameGuessBackend interface {
@@ -565,6 +576,9 @@ func (s *Server) helloReply() []byte {
 	}
 	if s.writeBackend() != nil {
 		all = append(all, WriteOps...)
+		if _, ok := s.cfg.Engine.(SoFarBackend); ok {
+			all = append(all, wire.OpSyncNow)
+		}
 		if s.controlBackend() != nil {
 			control = append(control, AllowedWriteControlCmds...)
 		}
@@ -729,7 +743,7 @@ func (s *Server) handle(parentCtx context.Context, req wire.Request) (wire.Reply
 			return s.statFS(ctx, parentCtx, mb), false, nil
 		}
 	case wire.OpMkdir, wire.OpUnlink, wire.OpRmdir, wire.OpRename, wire.OpSetAttr,
-		wire.OpSymlink, wire.OpLink, wire.OpCreate, wire.OpWrite, wire.OpFsync:
+		wire.OpSymlink, wire.OpLink, wire.OpCreate, wire.OpWrite, wire.OpFsync, wire.OpSyncNow:
 		wb := s.writeBackend()
 		if wb == nil {
 			if _, ok := s.cfg.Engine.(WriteBackend); ok && s.cfg.Engine.ReadOnly() {
@@ -765,7 +779,7 @@ func opClass(req wire.Request) wire.Class {
 	case wire.OpLookup, wire.OpReadDir, wire.OpReadlink, wire.OpStatFS, wire.OpResolve,
 		wire.OpMkdir, wire.OpUnlink, wire.OpRmdir, wire.OpRename, wire.OpSetAttr, wire.OpSymlink, wire.OpLink:
 		return wire.ClassMeta
-	case wire.OpCreate, wire.OpWrite, wire.OpFsync:
+	case wire.OpCreate, wire.OpWrite, wire.OpFsync, wire.OpSyncNow:
 		return wire.ClassWrite
 	case wire.OpPrefetch:
 		return wire.ClassBulk
@@ -1303,6 +1317,8 @@ func (s *Server) handleWrite(ctx, parentCtx context.Context, wb WriteBackend, re
 		return s.write(ctx, wb, req), false, nil
 	case wire.OpFsync:
 		return s.fsync(ctx, wb, req), false, nil
+	case wire.OpSyncNow:
+		return s.syncNow(ctx, wb, req), false, nil
 	}
 	return errReply(syscall.ENOSYS), false, nil
 }
@@ -1374,6 +1390,43 @@ func (s *Server) fsync(ctx context.Context, wb WriteBackend, req wire.Request) w
 	defer s.unuseHandle(s.readBackend(), wb, h)
 	if st := wb.Fsync(ctx, h.ino, h.fh, r.Flush); st != 0 {
 		return errReply(st)
+	}
+	s.objOK.Store(time.Now().UnixNano())
+	return wire.Reply{}
+}
+
+// syncNow answers OpSyncNow (patch 0055).
+func (s *Server) syncNow(ctx context.Context, wb WriteBackend, req wire.Request) wire.Reply {
+	r, ok := parseReq[wire.SyncNowRequest](req.Body)
+	if !ok || r.Ino == 0 {
+		return errReply(syscall.EINVAL)
+	}
+	sf, ok := wb.(SoFarBackend)
+	if !ok {
+		return errReply(syscall.ENOSYS)
+	}
+	h := s.useHandle(r.Ino, r.FH, true)
+	if h == nil {
+		return errReply(syscall.EBADF)
+	}
+	defer s.unuseHandle(s.readBackend(), wb, h)
+	switch r.Wait {
+	case wire.SyncNowMark:
+		mark, st := sf.MarkSoFar(ctx, h.ino, h.fh)
+		if st != 0 {
+			return errReply(st)
+		}
+		return jsonReply(wire.SyncNowReply{Mark: mark})
+	case wire.SyncNowSent:
+		if st := sf.SentSoFar(ctx, h.ino, h.fh, r.Mark); st != 0 {
+			return errReply(st)
+		}
+	case wire.SyncNowKept:
+		if st := sf.KeptSoFar(ctx, h.ino, h.fh, r.Mark); st != 0 {
+			return errReply(st)
+		}
+	default:
+		return errReply(syscall.EINVAL)
 	}
 	s.objOK.Store(time.Now().UnixNano())
 	return wire.Reply{}

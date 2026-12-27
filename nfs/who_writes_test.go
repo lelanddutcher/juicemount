@@ -691,7 +691,7 @@ func TestKillLeavesNoCloseThatNobodySaw(t *testing.T) {
 				}
 				untilTrue(t, "the save is in the list", func() bool { a.send(); return a.waiting() == 0 && a.spool.namesToShow.empty() })
 				saves, err := a.spool.FailedSaves()
-				if err != nil || len(saves) != 1 || saves[0].Path != "x.mov" || saves[0].Size != int64(testHalf) || saves[0].LastError != savedHalfUp {
+				if err != nil || len(saves) != 1 || saves[0].Path != "x.mov" || saves[0].Size != int64(testHalf) || saves[0].LastError != savedNoName {
 					t.Fatalf("the list: %+v, %v; %s", saves, err, a.rows())
 				}
 				if seen := stop(); len(seen) != 0 {

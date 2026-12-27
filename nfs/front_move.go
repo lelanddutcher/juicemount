@@ -54,13 +54,13 @@ func (d *Drainer) moveFronts() {
 // there is nothing to do, or when something failed and a wait is better.
 func (d *Drainer) moveOne() bool {
 	s := d.spool
-	rt := d.nsRoute()
-	if ok, _ := rt.canDrain(); pin.IsOffline() || !ok {
+	if s.freeKept() > 0 {
+		// Room at once, and nothing sent for it, so it needs no link. The WRITEs that wait
+		// take it first: only when that was not enough does a piece go up, at the next look.
 		return false
 	}
-	if s.freeKept() > 0 {
-		// Room at once, and nothing sent for it. The WRITEs that wait take it first: only
-		// when that was not enough does a piece go up, at the next look.
+	rt := d.nsRoute()
+	if ok, _ := rt.canDrain(); pin.IsOffline() || !ok {
 		return false
 	}
 	for _, e := range s.savesToMove() {
@@ -80,11 +80,10 @@ func (d *Drainer) moveOne() bool {
 			continue
 		case err != nil:
 			jmlog.Warn("spool: a piece of a large save did not reach the server; it is sent again", "path", e.NFSPath(), "error", err.Error())
-			select {
-			case <-d.stop:
-			case <-time.After(frontRetryWait):
-			}
-			return false
+			e.mu.Lock()
+			e.moveAfter = time.Now().Add(frontRetryWait) // the others go on meanwhile
+			e.mu.Unlock()
+			continue
 		}
 		return true
 	}
@@ -150,7 +149,7 @@ func (s *SpoolStore) savesToMove() []*SpoolEntry {
 		// under the lock of the save, which holds the WRITEs of a program that goes on after
 		// its pause. Its bytes go up when it is silent again (goesAheadLocked).
 		steady := e.front != nil && len(e.front.away) != 0 && here >= frontAlign && e.front.again <= extentBytes(e.front.moved)/8
-		can := !e.closed && (e.front != nil || e.mayGetFrontLocked()) && e.staysHere == "" && here > 0 &&
+		can := !e.closed && !time.Now().Before(e.moveAfter) && (e.front != nil || e.mayGetFrontLocked()) && e.staysHere == "" && here > 0 &&
 			(scattered || steady || short && (e.front != nil || here >= least) || e.goesAheadLocked(idle))
 		e.mu.RUnlock()
 		if can {
@@ -381,11 +380,12 @@ func (d *Drainer) settlePiece(e *SpoolEntry, f *front, sent []spoolExtent) (int6
 // the local copy runs, and the record with the moved ranges is on the disk. From here on
 // this Mac reads them from the front.
 func (e *SpoolEntry) freeMovedLocked(rw *os.File) {
-	freed, err := punchBlocks(rw, cutExtents(blocksIn(e.front.moved), e.freed))
+	want := cutExtents(blocksIn(e.front.moved), e.freed)
+	freed, err := punchBlocks(rw, want)
 	if err != nil {
 		jmlog.Warn("spool: this disk does not give blocks back; a save must fit in the room", "path", e.nfsPath, "error", err.Error())
 		e.staysHere = "the local disk does not give blocks back"
-		e.front.away = addExtents(e.front.away, freed)
+		e.front.away = addExtents(e.front.away, want[:len(freed)+1]) // the one that failed can be free in part
 	} else {
 		e.front.away = e.front.moved
 	}

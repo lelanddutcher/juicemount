@@ -386,8 +386,17 @@ func TestJMPinRefusesBelowFreeSpaceFloor(t *testing.T) {
 	if _, err := m.jmRoomFor(k, 1<<20); err != nil {
 		t.Fatalf("room on a roomy disk: %v", err)
 	}
-	m.stores[0].rawFull.Store(true)
-	if _, err := m.jmRoomFor(k, 1<<20); !errors.Is(err, ErrJMPinNoSpace) {
+	// checkFreeSpace looks at the disk each second and takes the mark away, by chance
+	// between the two lines (patch 0055). It cannot do that each time.
+	err = nil
+	for try := 0; try < 20 && err == nil; try++ {
+		var release func()
+		m.stores[0].rawFull.Store(true)
+		if release, err = m.jmRoomFor(k, 1<<20); err == nil {
+			release()
+		}
+	}
+	if !errors.Is(err, ErrJMPinNoSpace) {
 		t.Fatalf("room on a full store: %v", err)
 	}
 }
