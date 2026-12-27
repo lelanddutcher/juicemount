@@ -158,6 +158,7 @@ func (r *Reader) trimMappings(limit int) (loose int, known bool) {
 func (r *Reader) dropMappingsLocked(inode uint64, keys []string) {
 	r.inodeEpoch[inode]++
 	delete(r.inodeAttr, inode)
+	delete(r.inodeCtime, inode)
 	for _, key := range keys {
 		delete(r.sliceCache, key)
 		delete(r.sliceFetched, key)

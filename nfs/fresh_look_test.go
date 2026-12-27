@@ -85,6 +85,7 @@ func (k *staleKernel) serve(jfs *juiceFS, d *Drainer) *metadata.RedisClient {
 		k.t.Fatal(err)
 	}
 	k.t.Cleanup(rc.Stop)
+	jfs.handler.store.NoteHeard(time.Now()) // the app has its link
 	jfs.handler.SetRedisClient(rc)
 	d.ns = jfs.handler
 	return rc
@@ -170,6 +171,9 @@ func listAsFeed(t *testing.T, jfs *juiceFS, dest, name string) {
 	if err := jfs.handler.store.Insert(e); err != nil {
 		t.Fatal(err)
 	}
+	// The next question to the feed was answered. Without that a save without a link
+	// takes the file for a teammate's (metadata/last_heard.go).
+	jfs.handler.store.NoteHeard(time.Now())
 }
 
 // wantFiles checks the file at dest, and the conflict copies beside it.
