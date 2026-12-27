@@ -130,6 +130,12 @@ func (c *inodeCoalescer) moveLocked(inode uint64, batch, told map[uint64]struct{
 // jumpTheQueue puts the folders that requests asked for before the others that
 // the running flush has left to read: those of its queue, and changed ones that
 // are not in it yet. It reports how many of the queue they are.
+//
+// While programs go on asking for folders that go on changing, this flush does not end,
+// and the next one waits for it. So when the pause of the other changed folders is over they
+// join the queue, at its end, and get their turn there (freshFolderRow). When that
+// would be more than a flush reads folder by folder, it takes no more, not even one
+// that a request asked for: it ends, and the next one has a full SCAN.
 func (c *inodeCoalescer) jumpTheQueue(queue []uint64) ([]uint64, int) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -148,11 +154,23 @@ func (c *inodeCoalescer) jumpTheQueue(queue []uint64) ([]uint64, int) {
 			rest = append(rest, inode)
 		}
 	}
+	over := !c.quietAt.IsZero() && !time.Now().Before(c.quietAt)
+	if over && len(queue)+len(c.dirty) > c.tuning().burstCeiling {
+		return append(first, rest...), len(first)
+	}
 	for inode := range c.wanted {
 		_, queued := c.running[inode]
 		// One that is in the queue too is read once: that read is still to begin.
 		if c.moveLocked(inode, c.running, c.toldRunning) && !queued {
 			first = append(first, inode)
+		}
+	}
+	if over {
+		for inode := range c.dirty {
+			_, queued := c.running[inode]
+			if c.moveLocked(inode, c.running, c.toldRunning) && !queued {
+				rest = append(rest, inode)
+			}
 		}
 	}
 	c.due = time.Time{} // the flush that it stood for is this one

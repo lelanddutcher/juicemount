@@ -2,6 +2,7 @@ package metadata
 
 import (
 	"maps"
+	"runtime"
 	"slices"
 	"sync"
 	"testing"
@@ -524,4 +525,99 @@ func TestARequestDuringAReadTakesThatRead(t *testing.T) {
 		t.Fatal("the request waits for a second read")
 	}
 	r.noRead(t, "the later change waits for the debounce, or for the next request")
+}
+
+// A teammate changes some folders without an end, and programs look at files in them. A
+// changed folder that nobody looks at is read all the same, and only one flush waits for
+// the one that runs.
+func TestAFolderThatNobodyAsksForIsReadInALongCopy(t *testing.T) {
+	const busy, quiet = 4, uint64(100)
+	rc := &RedisClient{stopCh: make(chan struct{})}
+	defer close(rc.stopCh)
+	var mu sync.Mutex
+	reads := map[uint64]int{}
+	rc.testReconcileDir = func(inode uint64) error {
+		time.Sleep(20 * time.Millisecond)
+		mu.Lock()
+		defer mu.Unlock()
+		reads[inode]++
+		return nil
+	}
+	co := newInodeCoalescer(rc)
+	co.tuningFn = func() coalescerTuning {
+		return coalescerTuning{debounce: 50 * time.Millisecond, maxWait: 200 * time.Millisecond, burstCeiling: 200}
+	}
+	rc.dirFeed.Store(co)
+	defer co.stop()
+	before, most := runtime.NumGoroutine(), 0
+	for end := time.Now().Add(3 * time.Second); time.Now().Before(end); time.Sleep(2 * time.Millisecond) {
+		co.event(quiet)
+		for i := uint64(1); i <= busy; i++ {
+			co.event(i)
+			// These programs look at the folders again and again: the limit for one folder
+			// (urgentRepeat) is not what this test is about.
+			co.mu.Lock()
+			co.hurried = nil
+			co.mu.Unlock()
+			rc.HurryFolder(i, 0)
+		}
+		most = max(most, runtime.NumGoroutine()-before)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if reads[quiet] < 5 || reads[1] < 5 {
+		t.Errorf("in 3 s the folder that nobody asked for was read %d times, one that a program looks at %d times", reads[quiet], reads[1])
+	}
+	if most > 10 {
+		t.Errorf("%d goroutines more than before: a flush waits for each event", most)
+	}
+}
+
+// When the pause of the other changed folders is over they join the queue at its end. Too
+// many for one flush: it takes none, so that it ends.
+func TestTheOthersJoinTheQueueAfterTheirPause(t *testing.T) {
+	for _, tc := range []struct {
+		what    string
+		quiet   time.Duration
+		ceiling int
+		want    []uint64
+		left    int
+	}{
+		{"in the pause", time.Hour, 200, []uint64{1, 7}, 2},
+		{"after it", -time.Second, 200, []uint64{1, 7, 2, 3}, 0},
+		{"after it, too many", -time.Second, 3, []uint64{7}, 3},
+	} {
+		c := newInodeCoalescer(&RedisClient{})
+		c.tuningFn = func() coalescerTuning { return coalescerTuning{burstCeiling: tc.ceiling} }
+		c.quietAt = time.Now().Add(tc.quiet)
+		c.running = map[uint64]struct{}{7: {}}
+		for inode := uint64(1); inode <= 3; inode++ {
+			c.dirty[inode] = struct{}{}
+		}
+		c.wantLocked(1)
+		got, _ := c.jumpTheQueue([]uint64{7})
+		if len(got) == 4 {
+			slices.Sort(got[2:]) // the two come in any order
+		}
+		if !slices.Equal(got, tc.want) || len(c.dirty) != tc.left {
+			t.Errorf("%s: the queue is %v and %d wait, want %v and %d", tc.what, got, len(c.dirty), tc.want, tc.left)
+		}
+	}
+}
+
+// A request waits no longer than what folderWaits has left for it.
+func TestARequestWaitsNoLongerThanWhatIsLeft(t *testing.T) {
+	r := newFreshRig(t)
+	hold := make(chan struct{})
+	defer close(hold)
+	r.hold = hold
+	r.rc.folderWaits.one = 100 * time.Millisecond
+	r.co.event(7)
+	began := time.Now()
+	if r.rc.HurryFolder(7, 8*time.Second) {
+		t.Error("the folder counts as read")
+	}
+	if took := time.Since(began); took > 4*time.Second {
+		t.Errorf("the request waited %v, with 100 ms left", took)
+	}
 }

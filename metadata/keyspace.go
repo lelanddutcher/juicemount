@@ -1050,6 +1050,7 @@ type inodeCoalescer struct {
 	batchStart time.Time
 	timer      *time.Timer
 	stopped    bool
+	waits      bool // a flush waits for the one that runs
 	// quietAt is the end of the pause: then all changed folders are read. A
 	// request can ask for some of them (wanted): those are read at due,
 	// whatever else is added. asked keeps a folder that the app wants at once
@@ -1195,8 +1196,20 @@ func (c *inodeCoalescer) addNow(inode uint64) {
 // flush swaps out the dirty set and reconciles each unique inode (or promotes
 // to one full SCAN if the batch is too large).
 func (c *inodeCoalescer) flush() {
+	// One waiting flush is enough: it takes all that is due when its turn comes, and sets
+	// the timer for the rest. In a long copy the timer fires for each event of Redis.
+	c.mu.Lock()
+	if c.waits {
+		c.mu.Unlock()
+		return
+	}
+	c.waits = true
+	c.mu.Unlock()
 	c.runMu.Lock()
 	defer c.runMu.Unlock()
+	c.mu.Lock()
+	c.waits = false
+	c.mu.Unlock()
 	if !c.rc.backendAdmitted(c.backendGeneration) {
 		return
 	}
