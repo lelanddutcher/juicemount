@@ -78,9 +78,12 @@ type options struct {
 	mb, pauses   int      // longcopy: the size in MB, and how often the writer stops
 	part         int      // longcopy: the KB of one WRITE
 	pause        time.Duration
-	later        bool // openproject, opencold: wait for another link before the server starts
-	over         bool // longcopy: over a file that the server has
-	dated        bool // longcopy: the writer sets a date at its end
+	later        bool   // opencold, openproject: wait for another link before the server starts
+	over         bool   // longcopy: over a file that the server has
+	dated        bool   // longcopy: the writer sets a date at its end
+	way          string // insidespeed: prepare, mac, dd or small
+	atOnce       int    // insidespeed: how many WRITEs wait for an answer at most
+	bin          string // the folder under /lab/bin with another build of jm5 and juicefs
 }
 
 type caseFunc func(*lab, *result)
@@ -127,6 +130,8 @@ var cases = map[string]caseFunc{
 	"largekill": caseLargeKill,
 	"largecut":  caseLargeCut,
 
+	"insidespeed": caseInsideSpeed,
+
 	"cutduringsave": caseCutDuringSave,
 
 	"offlinefolders": caseOfflineFolders,
@@ -151,6 +156,10 @@ func main() {
 		}
 	case "hold":
 		hold(os.Args[2:])
+	case "trips": // count this machine's link for 5 s, to try the counter by hand
+		c := countLink()
+		time.Sleep(5 * time.Second)
+		fmt.Printf("%+v\n", c.stop())
 	case "noio":
 		noIO(os.Args[2:])
 	case "teammate":
@@ -233,6 +242,9 @@ func runCase(args []string) int {
 	fs.BoolVar(&o.later, "link-later", false, "openproject, opencold: make the files, then wait until the link was changed and /var/ed-link-changed is there")
 	fs.BoolVar(&o.over, "over", false, "longcopy: write over a file that the server has")
 	fs.BoolVar(&o.dated, "dated", false, "longcopy: set a date after the last COMMIT, as cp -p and Finder do")
+	fs.StringVar(&o.way, "way", "mac", "insidespeed: prepare (make -files files), mac (send the WRITEs as macOS does), dd (through the kernel's mount) or small (-rounds small writes)")
+	fs.StringVar(&o.bin, "bin", "", "run the jm5 and juicefs of this folder under /lab/bin, for example a build of before a change")
+	fs.IntVar(&o.atOnce, "at-once", 128, "insidespeed: how many WRITEs wait for an answer at most")
 	fs.Func("env", "NAME=VALUE for the server (repeatable), for example JM_NFS_TRACE=1", func(v string) error {
 		o.env = append(o.env, v)
 		return nil

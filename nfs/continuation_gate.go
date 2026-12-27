@@ -22,6 +22,7 @@ type continuationGate struct {
 	looks    int // that wait, in a line or for an operation (AwaitName)
 	limit    int // of the waiters; 0: continuationWaiterCap
 	inFlight int
+	entered  uint64 // callers that are not looks and took the turn or a place in a line, so far
 	stopping bool
 	changed  chan struct{}
 }
@@ -30,12 +31,16 @@ type continuationLane struct {
 	held  bool
 	moved time.Time // when the last holder that did its work left, or the first one came
 	queue []*continuationWaiter
+	alone int // so many of the next holders take nobody along (write_gather.go)
 }
 
 type continuationWaiter struct {
 	ready   chan bool
 	granted bool
 	look    bool
+	part    *gatherPart // of a WRITE that a holder may take along (write_gather.go)
+	claimed bool        // a holder writes its bytes now: it does not give up
+	taken   bool        // a holder has written its bytes: it leaves without a turn
 }
 
 func (g *continuationGate) fullLocked() bool {
@@ -76,6 +81,7 @@ type gateTurn struct {
 	gate  *continuationGate
 	path  string
 	moved time.Time // the patience counts from here
+	taken bool      // no turn: a holder did the caller's work (gateWait.part)
 }
 
 func (t gateTurn) done() { t.gate.release(t.path, true) }
@@ -131,6 +137,7 @@ type gateWait struct {
 	look     bool            // goes to the front of the line, not to its end
 	gone     <-chan struct{} // the caller's client has left
 	onQueued func()          // the caller has to wait
+	part     *gatherPart     // the caller is a WRITE of these bytes; a holder may take it along
 }
 
 func (wait gateWait) left(lane *continuationLane) time.Duration {
@@ -160,7 +167,10 @@ func (g *continuationGate) acquireAs(path string, wait gateWait) (turn gateTurn,
 		lane = &continuationLane{held: true, moved: time.Now()}
 		g.lanes[path] = lane
 		g.inFlight++
-		turn = gateTurn{g, path, lane.moved}
+		if !wait.look {
+			g.entered++
+		}
+		turn = gateTurn{gate: g, path: path, moved: lane.moved}
 		g.mu.Unlock()
 		return turn, nil
 	}
@@ -169,12 +179,13 @@ func (g *continuationGate) acquireAs(path string, wait gateWait) (turn gateTurn,
 		g.mu.Unlock()
 		return turn, errFUSETimeout
 	}
-	w := &continuationWaiter{ready: make(chan bool, 1), look: wait.look}
+	w := &continuationWaiter{ready: make(chan bool, 1), look: wait.look, part: wait.part}
 	if wait.look {
 		lane.queue = append([]*continuationWaiter{w}, lane.queue...)
 	} else {
 		lane.queue = append(lane.queue, w)
 		g.waiters++
+		g.entered++
 	}
 	g.inFlight++
 	g.signalLocked()
@@ -185,42 +196,68 @@ func (g *continuationGate) acquireAs(path string, wait gateWait) (turn gateTurn,
 	}
 	timer := time.NewTimer(left)
 	defer timer.Stop()
-	stopped := false
+	stopped, left1 := false, false // left1: the client has left
+	gone := wait.gone
 	for waiting := true; waiting; {
 		select {
 		case ok := <-w.ready:
+			g.mu.Lock()
+			if w.taken {
+				g.inFlight--
+				g.signalLocked()
+				g.mu.Unlock()
+				return gateTurn{gate: g, path: path, taken: true}, nil
+			}
+			g.mu.Unlock()
 			if ok && (wait.patience > 0 || time.Until(wait.deadline) > 0) {
 				g.mu.Lock()
-				turn = gateTurn{g, path, lane.moved}
+				turn = gateTurn{gate: g, path: path, moved: lane.moved}
 				g.mu.Unlock()
 				return turn, nil
 			}
 			stopped = !ok // only beginStop sends false
 			waiting = false
-		case <-wait.gone:
-			waiting = false
+		case <-gone:
+			// A holder that writes this caller's bytes now ends the wait (claim): the
+			// caller looks again in a moment.
+			g.mu.Lock()
+			if waiting = w.claimed; waiting {
+				gone, left1 = nil, true
+				timer.Reset(gatherLook)
+			} else {
+				g.leaveLocked(lane, w)
+			}
+			g.mu.Unlock()
 		case <-timer.C:
 			g.mu.Lock()
-			left = wait.left(lane)
+			switch left = wait.left(lane); {
+			case w.claimed:
+				left = gatherLook
+			case left <= 0 || left1:
+				g.leaveLocked(lane, w)
+				left = 0
+			}
 			g.mu.Unlock()
-			timer.Reset(left)
-			waiting = left > 0
+			if waiting = left > 0; waiting {
+				timer.Reset(left)
+			}
 		}
 	}
 	g.mu.Lock()
+	if w.taken {
+		// Its bytes were written in the moment in which it gave up.
+		g.inFlight--
+		g.signalLocked()
+		g.mu.Unlock()
+		return gateTurn{gate: g, path: path, taken: true}, nil
+	}
 	if w.granted {
 		g.mu.Unlock()
 		g.release(path, false)
 		metrics.Default().IncAdmissionRefusal(metrics.AdmissionContinuationQueuedExpired)
 		return turn, errFUSETimeout
 	}
-	for i, queued := range lane.queue {
-		if queued == w {
-			lane.queue = append(lane.queue[:i], lane.queue[i+1:]...)
-			g.leftLocked(w)
-			break
-		}
-	}
+	g.leaveLocked(lane, w)
 	g.inFlight--
 	g.signalLocked()
 	g.mu.Unlock()
@@ -230,6 +267,18 @@ func (g *continuationGate) acquireAs(path string, wait gateWait) (turn gateTurn,
 		metrics.Default().IncAdmissionRefusal(metrics.AdmissionContinuationQueuedExpired)
 	}
 	return turn, errFUSETimeout
+}
+
+// leaveLocked takes a waiter that gives up out of the queue, so that no holder
+// claims it later. It does nothing for one that is not in the queue any more.
+func (g *continuationGate) leaveLocked(lane *continuationLane, w *continuationWaiter) {
+	for i, queued := range lane.queue {
+		if queued == w {
+			lane.queue = append(lane.queue[:i], lane.queue[i+1:]...)
+			g.leftLocked(w)
+			return
+		}
+	}
 }
 
 func (g *continuationGate) beginStop() {

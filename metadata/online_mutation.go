@@ -173,8 +173,9 @@ func (s *Store) UnsettledOnlineWrites() ([]string, error) {
 }
 
 // SettleOnlineMutations ends the journal rows of writes to name that failed,
-// or whose process died. No client was told that such a write succeeded, so
-// the server's file is the truth: backing is what the server shows now, nil
+// or whose process died. A client was told "done" only for bytes that the server
+// has (nfs/write_rounds.go answers some before the row ends), so the server's
+// file is the truth: backing is what the server shows now, nil
 // when the name is gone. The mirror takes its length and time. Without a row
 // nothing changes: a mirror that differs for another reason still refuses a
 // write. The caller owns name in the namespace coordinator, so no row can
