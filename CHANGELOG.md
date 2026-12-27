@@ -48,6 +48,11 @@
   each new date of that file for a change by another computer: it wrote out all that it
   held of the file before it answered, up to 18 s on a slow link. JuiceMount now tells it
   which changes are its own.
+- A program that only looks at a file no longer puts half of it on the server. When a
+  program paused in the middle of a new file, and Finder, `ls` or Quit looked at that
+  file, it showed a date that macOS did not know yet. macOS then wrote out what it held,
+  as it does when a file is closed. Five seconds later teammates saw a half film. The
+  date now stands still until the program goes on or closes the file.
 - A copy that waits for space on the Mac no longer blocks everything else. Small saves
   keep a part of the space, and a request waits for 8 s at most before the Mac is told
   to try again. A Mac sends only 128 writes of a volume at once, and a large file that
