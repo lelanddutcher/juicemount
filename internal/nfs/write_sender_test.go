@@ -43,8 +43,8 @@ func TestSenderOfAWrite(t *testing.T) {
 // arrivals is a Handler that notes what it is told of requests that came.
 type arrivals struct {
 	Handler
-	writes, asked [][]byte
-	ended         int
+	writes [][]byte
+	ended  int
 }
 
 func (a *arrivals) WriteArrived(handle []byte) func() {
@@ -52,37 +52,35 @@ func (a *arrivals) WriteArrived(handle []byte) func() {
 	return func() { a.ended++ }
 }
 
-func (a *arrivals) FileAsked(handle []byte) { a.asked = append(a.asked, bytes.Clone(handle)) }
-
-// The handler hears of a WRITE, and of a request that an open can send, with the handle of
-// the file. The body stays whole for the request itself.
-func TestHandlerHearsOfARequestThatCame(t *testing.T) {
+// The handler hears of a WRITE with the handle of the file. The body stays whole for the
+// request itself.
+func TestHandlerHearsOfAWriteThatCame(t *testing.T) {
 	var body bytes.Buffer
 	if err := xdr.Write(&body, []byte("the handle")); err != nil {
 		t.Fatal(err)
 	}
 	body.WriteString("the rest")
 	for _, tc := range []struct {
-		proc          NFSProcedure
-		body          []byte
-		writes, asked int
+		proc   NFSProcedure
+		body   []byte
+		writes int
 	}{
-		{NFSProcedureWrite, body.Bytes(), 1, 0},
-		{NFSProcedureGetAttr, body.Bytes(), 0, 1},
-		{NFSProcedureAccess, body.Bytes(), 0, 1},
-		{NFSProcedureRead, body.Bytes(), 0, 0},
-		{NFSProcedureCommit, body.Bytes(), 0, 0},
-		{NFSProcedureWrite, body.Bytes()[:9], 0, 0},               // it ends within the handle
-		{NFSProcedureWrite, []byte{0xff, 0xff, 0xff, 0xff}, 0, 0}, // longer than a handle can be
-		{NFSProcedureWrite, nil, 0, 0},
+		{NFSProcedureWrite, body.Bytes(), 1},
+		{NFSProcedureGetAttr, body.Bytes(), 0},
+		{NFSProcedureAccess, body.Bytes(), 0},
+		{NFSProcedureRead, body.Bytes(), 0},
+		{NFSProcedureCommit, body.Bytes(), 0},
+		{NFSProcedureWrite, body.Bytes()[:9], 0},               // it ends within the handle
+		{NFSProcedureWrite, []byte{0xff, 0xff, 0xff, 0xff}, 0}, // longer than a handle can be
+		{NFSProcedureWrite, nil, 0},
 	} {
 		h := &arrivals{}
 		r := bytes.NewReader(tc.body)
 		done := requestArrived(h, &request{Header: rpc.Header{Prog: nfsServiceID, Proc: uint32(tc.proc)}, Body: r})
-		if len(h.writes) != tc.writes || len(h.asked) != tc.asked || (done != nil) != (tc.writes == 1) {
-			t.Errorf("%v with %d bytes: %d WRITEs, %d questions", tc.proc, len(tc.body), len(h.writes), len(h.asked))
+		if len(h.writes) != tc.writes || (done != nil) != (tc.writes == 1) {
+			t.Errorf("%v with %d bytes: %d WRITEs", tc.proc, len(tc.body), len(h.writes))
 		}
-		for _, handle := range append(h.writes, h.asked...) {
+		for _, handle := range h.writes {
 			if string(handle) != "the handle" {
 				t.Errorf("%v: the handle is %q", tc.proc, handle)
 			}

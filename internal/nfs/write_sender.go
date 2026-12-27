@@ -36,19 +36,12 @@ func senderOf(r *request) (uid uint32, named bool) {
 // its client has gone.
 type WriteArriver interface {
 	WriteArrived(handle []byte) (done func())
-	// FileAsked: a request for the attributes of the file, or for the rights to it, came. A
-	// program that opens a file sends one, unless its system still knows them.
-	FileAsked(handle []byte)
 }
 
-// requestArrived tells the handler of a WRITE, and of a request that an open can send. It
-// reads the handle without taking it from the body.
+// requestArrived tells the handler of a WRITE. It reads the handle without taking it from
+// the body.
 func requestArrived(h Handler, r *request) (done func()) {
-	if r.Header.Prog != nfsServiceID {
-		return nil
-	}
-	proc := NFSProcedure(r.Header.Proc)
-	if proc != NFSProcedureWrite && proc != NFSProcedureGetAttr && proc != NFSProcedureAccess {
+	if r.Header.Prog != nfsServiceID || NFSProcedure(r.Header.Proc) != NFSProcedureWrite {
 		return nil
 	}
 	a, ok := h.(WriteArriver)
@@ -64,10 +57,6 @@ func requestArrived(h Handler, r *request) (done func()) {
 	}
 	size := binary.BigEndian.Uint32(head[:4])
 	if size > longest || int(size) > n-4 {
-		return nil
-	}
-	if proc != NFSProcedureWrite {
-		a.FileAsked(head[4 : 4+size])
 		return nil
 	}
 	return a.WriteArrived(head[4 : 4+size])

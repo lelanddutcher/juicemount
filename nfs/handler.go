@@ -5324,7 +5324,8 @@ func (jfs *juiceFS) commitFile(path string, sync func(*SpoolEntry) error) error 
 		// #105: mark committed so the sweeper finalizes even a large entry on the
 		// short idle — a Premiere save/export close finalizes ~seconds after its
 		// COMMIT instead of waiting the full window (safe via the reopen-defer).
-		e.markCommitted(asked.closedNow(spool))
+		closed := asked.closedNow(spool)
+		e.markCommitted(closed)
 		// #105 COMMIT instrumentation: capture macOS's COMMIT cadence on a real
 		// export. written_end = how many bytes the client has asked to make
 		// durable; since_last_write_ms distinguishes a close-time COMMIT (large,
@@ -5336,7 +5337,9 @@ func (jfs *juiceFS) commitFile(path string, sync func(*SpoolEntry) error) error 
 			"path", path,
 			"written_end", e.WrittenEnd(),
 			"since_last_write_ms", time.Since(e.LastWrite()).Milliseconds(),
-			"sync_ms", time.Since(start).Milliseconds())
+			"sync_ms", time.Since(start).Milliseconds(),
+			"asked", asked != nil, // who has the file open (askAtCommit)
+			"nobody_has_it", closed)
 		return err
 	}
 	return jfs.handler.showInPlaceDate(path)

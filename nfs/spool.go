@@ -3958,7 +3958,7 @@ func (e *SpoolEntry) idleLocked(idle time.Duration) bool {
 	switch e.whoLocked() {
 	case whoClosed:
 		// Its program closed it, and nothing came since: no more silence is needed.
-		return e.silentLocked(whoSettle)
+		return e.silentLocked(e.store.who.settleTime())
 	case whoOpen:
 		if e.endSignLocked() && !e.writeInLineLocked() {
 			// It has its last name or its date, and the program keeps it open, as an

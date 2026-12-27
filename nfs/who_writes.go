@@ -50,19 +50,20 @@ import (
 //     what follows: the last WRITEs of a close were seen to stand still on a Mac for up to
 //     30 s. So the server asks who has the file before it answers a COMMIT
 //     (askAtCommit): a program that waits for its flush cannot close the file meanwhile. Only
-//     when nobody has it then was that COMMIT the one of a close.
+//     when nobody has it then was that COMMIT the one of a close. When no program is known
+//     to have it, the question is a walk: one can have opened the file since the last look.
 //     A program that flushes its file and then closes it without a change sends no COMMIT at
 //     the close. While it runs, nothing tells that close from one whose last WRITEs stand
 //     still. When it has ended, and its parent has taken note of it, all its closes are over,
 //     with their WRITEs (proc_exit of macOS closes the files first): a copy tool, a script.
 //   - A look after that read every program and saw nobody with the file, and so did a
 //     second one that began whoSettle later or more. A program that opened the file again
-//     in between is seen by the second one.
-//   - When somebody asked for the attributes of the file between the COMMIT and the second
-//     look, that look comes after whoTouched and not after whoSettle. A program can have
-//     opened the file, written its header and closed it again between two looks, with that
-//     last WRITE still on its way. macOS forgets the attributes when it has flushed a closed
-//     file (nfs_vnop_close), so the first one that opens it or looks at it asks for them.
+//     and still has it is seen by the second one.
+//     The two lie five seconds apart, the usual silence after a COMMIT, for two reasons. A
+//     program can have opened the file, written its header and closed it again between two
+//     looks, with that last WRITE still on its way. And threads of the macOS kernel send a
+//     COMMIT of their own while a close still sends (nfs_buf_commit_thread): nobody has the
+//     file then, and its last WRITEs are to come.
 //   - No WRITE came since the COMMIT, and none waits in line for its turn (writeInLine). A
 //     WRITE after the COMMIT of a close is a new change, by a memory map or by a program
 //     that opened the file again. It needs a program that a new look sees.
@@ -113,9 +114,8 @@ const (
 	whoEnded = 2 * time.Second
 	// whoFresh: "open" counts for so long after the kernel said it last.
 	whoFresh = 3 * time.Second
-	// whoSettle lies between the two looks that must both see nobody.
-	whoSettle      = 500 * time.Millisecond
-	whoTouched     = smallSpoolFinalizeIdle // the usual silence after a COMMIT
+	// whoSettle lies between the two looks that must both see nobody (whoWatch.settle).
+	whoSettle      = smallSpoolFinalizeIdle // the usual silence after a COMMIT
 	whoLongestWait = 10 * time.Minute       // whoLongest, unless a test changes it
 	// whoShare and whoBank: looks take at most 1/whoShare of the time, and up to whoBank
 	// of look time can be saved for a moment in which several saves end.
@@ -237,14 +237,13 @@ type whoWatch struct {
 	// inLine counts the WRITEs of each file that the server has read and not done yet.
 	lineMu sync.Mutex
 	inLine map[uint64]int
-	// settling has the files that wait for the second look, and whether somebody asked for
-	// their attributes since the COMMIT. settles is how many there are.
-	settling map[uint64]bool
-	settles  atomic.Int64
 
+	settle     atomic.Int64 // whoSettle, unless a test changes it
 	gone       atomic.Int64 // how often the volume was not there
 	atCommit   atomic.Int64 // questions of COMMITs that run
 	commitRest atomic.Int64 // UnixNano: no COMMIT asks before this
+	commitLate atomic.Int64 // COMMITs that waited for whoCommitWait in vain
+	commitPaid atomic.Int64 // UnixNano: when the walks of COMMITs are down to 1/whoShare of the time
 	missedSaid atomic.Bool
 
 	// awake counts the time in which the sweeper ran: a Mac that sleeps in the middle
@@ -372,49 +371,10 @@ func (e *SpoolEntry) writeInLineLocked() bool {
 	return w.inLine[e.who.file] > 0
 }
 
-// FileAsked implements internal/nfs.WriteArriver: a client wants the attributes of a file. It
-// costs nothing while no save waits for its second look.
-func (h *JuiceMountHandler) FileAsked(handle []byte) {
-	s := h.spool.Load()
-	if s == nil || s.who.settles.Load() == 0 {
-		return
-	}
-	file, err := h.export.inode(handle)
-	if err != nil {
-		return
-	}
-	w := &s.who
-	w.lineMu.Lock()
-	if _, settles := w.settling[file]; settles {
-		w.settling[file] = true
-	}
-	w.lineMu.Unlock()
-}
-
-// whoSettlesLocked notes whether the save waits for its second look. The caller holds e.mu.
-func (e *SpoolEntry) whoSettlesLocked(settles bool) {
-	w := &e.store.who
-	w.lineMu.Lock()
-	defer w.lineMu.Unlock()
-	if settles {
-		if w.settling == nil {
-			w.settling = make(map[uint64]bool)
-		}
-		w.settling[e.who.file] = false
-	} else {
-		delete(w.settling, e.who.file)
-	}
-	w.settles.Store(int64(len(w.settling)))
-}
-
-// whoSettleLocked is how long after the first look that saw nobody the second one begins.
-// The caller holds e.mu.
-func (e *SpoolEntry) whoSettleLocked() time.Duration {
-	w := &e.store.who
-	w.lineMu.Lock()
-	defer w.lineMu.Unlock()
-	if w.settling[e.who.file] {
-		return whoTouched
+// settleTime lies between the two looks that must both see nobody.
+func (w *whoWatch) settleTime() time.Duration {
+	if d := w.settle.Load(); d != 0 {
+		return time.Duration(d)
 	}
 	return whoSettle
 }
@@ -432,7 +392,7 @@ func (e *SpoolEntry) whoLocked() whoSays {
 		if !w.sure.IsZero() && e.coveredLocked() {
 			return whoClosed
 		}
-		if time.Since(w.nobody) <= e.whoSettleLocked()+whoFresh {
+		if time.Since(w.nobody) <= e.store.who.settleTime()+whoFresh {
 			return whoOpen // not yet: the second look has not come
 		}
 		return whoNotKnown
@@ -455,9 +415,6 @@ func (e *SpoolEntry) whoForgetLocked() {
 	if w.since = time.Now(); !w.seen.IsZero() {
 		w.maybe = w.since
 	}
-	if w.ofClose || !w.left.IsZero() {
-		e.whoSettlesLocked(false)
-	}
 	w.seen, w.looked, w.left, w.nobody, w.sure = time.Time{}, time.Time{}, time.Time{}, time.Time{}, time.Time{}
 	w.holders, w.pids, w.ofClose, w.again = nil, nil, false, true
 }
@@ -467,9 +424,6 @@ func (e *SpoolEntry) writtenByLocked(from writeSender) {
 	w := &e.who
 	if from.file != w.file && from.file != 0 {
 		// Another number is another open file for the kernel: what was seen is not of this one.
-		if w.ofClose {
-			e.whoSettlesLocked(false)
-		}
 		*w = whoState{file: from.file, hidden: w.hidden, hiddenUID: w.hiddenUID, hiddenNamed: w.hiddenNamed, hiddenSaid: w.hiddenSaid, watched: w.watched}
 	}
 	if !from.named || !seesUser(from.uid) {
@@ -479,6 +433,8 @@ func (e *SpoolEntry) writtenByLocked(from writeSender) {
 	}
 	switch {
 	case w.ofClose || !w.nobody.IsZero():
+		jmlog.Info("spool: a WRITE came after the COMMIT that counted as the one of a close; what was seen of its program does not count any more",
+			"path", e.nfsPath, "after_the_commit_ms", time.Since(w.commit).Milliseconds(), "bytes", e.writtenEnd)
 		// It came after the COMMIT of the close: what was seen is not the program of this
 		// change. A new look finds that one, if it is one that a look can see.
 		e.whoForgetLocked()
@@ -522,13 +478,12 @@ func (e *SpoolEntry) whoWatchLocked() {
 }
 
 // whoCommittedLocked notes a COMMIT that is answered next. A look before it does not count.
-// closed: its question found that the program had closed the file. The caller holds e.mu.
+// closed: its question found that nobody had the file. A program that a look saw since then
+// can have written after the question. The caller holds e.mu.
 func (e *SpoolEntry) whoCommittedLocked(closed bool) {
 	w := &e.who
 	w.commit, w.nobody, w.sure = time.Now(), time.Time{}, time.Time{}
-	if w.ofClose = !w.seen.IsZero() && (closed || len(w.holders) == 0); w.ofClose {
-		e.whoSettlesLocked(true)
-	}
+	w.ofClose = !w.seen.IsZero() && closed && len(w.holders) == 0
 	e.whoWatchLocked()
 	if w.watched {
 		e.store.whoWake()
@@ -541,8 +496,8 @@ type commitAsk struct {
 	closed chan bool
 }
 
-// askAtCommit asks whether the programs that have the save open still have it, while a
-// COMMIT of it is on its way. The answer must come before that of the COMMIT (closedNow):
+// askAtCommit asks whether a program has the save open, while a COMMIT of it is on its way:
+// the programs that were seen with it, or all when none is known to have it. The answer must come before that of the COMMIT (closedNow):
 // only then is it certain that a program which waits for its flush did not close the file
 // in between. It holds no lock of the save. nil: there is nothing to ask.
 func (e *SpoolEntry) askAtCommit() *commitAsk {
@@ -557,9 +512,10 @@ func (e *SpoolEntry) askAtCommit() *commitAsk {
 	}
 	e.mu.RLock()
 	holders, mount := e.who.holders, e.who.mount
-	counts := len(holders) != 0 && !e.who.hidden && e.whoCountsLocked()
+	counts := !e.who.seen.IsZero() && !e.who.hidden && e.whoCountsLocked()
 	e.mu.RUnlock()
-	if !counts || time.Now().UnixNano() < w.commitRest.Load() {
+	now := time.Now()
+	if !counts || now.UnixNano() < w.commitRest.Load() || len(holders) == 0 && w.commitPaid.Load() > now.Add(whoBank*whoShare).UnixNano() {
 		return nil
 	}
 	if w.atCommit.Add(1) > whoCommitAsks {
@@ -574,6 +530,10 @@ func (e *SpoolEntry) askAtCommit() *commitAsk {
 			q.closed <- false // the goroutine finds that out too, and forgets the program
 			return
 		}
+		if len(holders) == 0 {
+			q.closed <- s.whoNobody(e, files, mount)
+			return
+		}
 		holds := s.whoHolds(files, holders)
 		w.shorts.Add(1)
 		w.spent.Add(int64(time.Since(q.began)))
@@ -583,6 +543,36 @@ func (e *SpoolEntry) askAtCommit() *commitAsk {
 		q.closed <- closed
 	}()
 	return q
+}
+
+// whoNobody is the question of a COMMIT when no program is known to have the save open: a
+// walk. It reports whether that saw nobody. Its time is counted by itself, because the
+// goroutine alone uses the bank: a COMMIT asks no walk while those before it are not
+// paid for, and counts as a flush then.
+func (s *SpoolStore) whoNobody(e *SpoolEntry, files OpenFiles, mount whoMount) bool {
+	w := &s.who
+	done := whoTimed("a walk over all programs, for a COMMIT")
+	look, err := files.Writers()
+	done()
+	took := time.Since(look.Began)
+	w.looks.Add(1)
+	w.spent.Add(int64(took))
+	for {
+		paid := w.commitPaid.Load()
+		if w.commitPaid.CompareAndSwap(paid, max(paid, time.Now().UnixNano())+int64(took)*whoShare) {
+			break
+		}
+	}
+	if err != nil {
+		if errors.Is(err, openfiles.ErrNoVolume) {
+			s.whoNoVolume([]*SpoolEntry{e})
+		}
+		return false
+	}
+	s.whoHeard([]*SpoolEntry{e}, look, took, mount)
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	return look.Whole && took <= whoLookLimit && len(e.who.holders) == 0 && !e.who.seen.IsZero() && !e.who.since.After(look.Began)
 }
 
 // closedNow waits for the answer, for whoCommitWait at most. No answer in that time: the
@@ -603,6 +593,10 @@ func (q *commitAsk) closedNow(s *SpoolStore) bool {
 		return closed
 	case <-limit.C:
 		s.who.commitRest.Store(time.Now().Add(whoCommitRest).UnixNano())
+		if s.who.commitLate.Add(1) == 1 {
+			jmlog.Info("spool: a COMMIT waited in vain for the answer who has its file open, and counts as a flush. The next lines about the cost have the number of these",
+				"waited_ms", time.Since(q.began).Milliseconds())
+		}
 		return false
 	}
 }
@@ -684,11 +678,8 @@ func (e *SpoolEntry) whoNextLocked(now time.Time, poll time.Duration) (ask whoAs
 		if !e.coveredLocked() {
 			return whoAskLater, whoSoon
 		}
-		if since := now.Sub(w.nobody); !w.nobody.IsZero() && since < e.whoSettleLocked() {
-			if since < whoSettle {
-				return whoAskLater, whoSettle - since // somebody can still ask for its attributes
-			}
-			return whoAskLater, whoTouched - since
+		if since := now.Sub(w.nobody); !w.nobody.IsZero() && since < e.store.who.settleTime() {
+			return whoAskLater, e.store.who.settleTime() - since
 		}
 		return whoAskAll, 0
 	case !w.seen.IsZero() && !w.ofClose && !w.left.IsZero():
@@ -757,9 +748,6 @@ func (s *SpoolStore) whoStep(now time.Time) (next time.Duration) {
 		switch ask, in := e.whoNextLocked(now, poll); ask {
 		case whoAskNothing:
 			e.who.watched = false
-			if e.who.ofClose || !e.who.left.IsZero() {
-				e.whoSettlesLocked(false)
-			}
 			w.mu.Lock()
 			delete(w.saves, e)
 			w.mu.Unlock()
@@ -905,7 +893,6 @@ func (e *SpoolEntry) whoToldLocked(asked []openfiles.Holder, answer holds, began
 	case holdsNone:
 		// Only a walk can say whether another program has it.
 		w.holders, w.left, w.maybe = nil, began, time.Now()
-		e.whoSettlesLocked(true)
 	}
 	e.whoSayLocked()
 	return answer == holdsNone
@@ -947,7 +934,7 @@ func (s *SpoolStore) whoShort(files OpenFiles, want whoWant) (more bool) {
 	return true
 }
 
-// whoHeard puts the answer of a walk on every save.
+// whoHeard puts the answer of a walk on every save. The goroutine and a COMMIT call it.
 func (s *SpoolStore) whoHeard(saves []*SpoolEntry, look openfiles.Look, took time.Duration, mount whoMount) {
 	by := make(map[uint64][]openfiles.Holder, len(look.Writers))
 	for _, h := range look.Writers {
@@ -966,15 +953,14 @@ func (s *SpoolStore) whoHeard(saves []*SpoolEntry, look openfiles.Look, took tim
 		holders := by[w.file]
 		switch {
 		case w.file == 0 || w.hidden || e.closed || w.since.After(look.Began):
+		case w.looked.After(look.Began) || w.told.After(look.Began):
+			// A COMMIT asks beside the goroutine, and that answer is the newer one.
 		case len(holders) != 0 && w.left.After(look.Began):
 			w.looked = look.Began // a later question found it closed
 		case len(holders) != 0:
 			w.looked, w.seen, w.holders, w.mount = look.Began, look.Began, holders, mount
 			if look.Began.After(w.told) {
 				w.told, w.maybe = look.Began, look.Began
-			}
-			if w.ofClose || !w.left.IsZero() {
-				e.whoSettlesLocked(false)
 			}
 			w.left, w.nobody, w.sure, w.ofClose = time.Time{}, time.Time{}, time.Time{}, false
 			for _, h := range holders {
@@ -984,23 +970,19 @@ func (s *SpoolStore) whoHeard(saves []*SpoolEntry, look openfiles.Look, took tim
 			}
 		case !trusted:
 			// It cannot say "nobody", and the next one cannot either.
-			if w.ofClose || !w.left.IsZero() {
-				e.whoSettlesLocked(false)
-			}
 			w.looked, w.nobody, w.sure, w.ofClose = look.Began, time.Time{}, time.Time{}, false
 			w.left = time.Time{} // and nothing more is asked until a COMMIT
 		case look.Began.After(w.wrote):
 			w.looked = look.Began
 			if len(w.holders) != 0 {
 				w.holders, w.left, w.maybe = nil, look.Began, time.Now()
-				e.whoSettlesLocked(true)
 			}
 			if w.seen.IsZero() || !w.ofClose || !look.Began.After(w.commit) || !e.coveredLocked() {
 				break
 			}
 			if w.nobody.IsZero() {
 				w.nobody = look.Began
-			} else if look.Began.Sub(w.nobody) >= e.whoSettleLocked() {
+			} else if look.Began.Sub(w.nobody) >= s.who.settleTime() {
 				w.sure = look.Began
 				s.whoSweepNow()
 			}
@@ -1062,7 +1044,8 @@ func (s *SpoolStore) whoSayCost() {
 	}
 	s.who.costSaid = looks + shorts
 	jmlog.Info("spool: what the looks at open files took, since the start",
-		"walks", looks, "short_questions", shorts, "spent_ms", float64(spent.Microseconds())/1000, "while_saves_waited_s", over.Seconds())
+		"walks", looks, "short_questions", shorts, "spent_ms", float64(spent.Microseconds())/1000, "while_saves_waited_s", over.Seconds(),
+		"commits_without_an_answer", s.who.commitLate.Load())
 }
 
 // OpenFilesAt asks about the volume that this machine has mounted at path, when it has.

@@ -181,8 +181,15 @@ func quietFor(e *SpoolEntry, d time.Duration) {
 	e.who.told, e.who.maybe, e.who.signed = e.who.told.Add(-d), e.who.maybe.Add(-d), e.who.signed.Add(-d)
 }
 
+// testSettle lies between the two looks that must both see nobody, where a test does not need
+// the five seconds of the app.
+const testSettle = 500 * time.Millisecond
+
 // asksKernel: the app that runs now asks k. After a.run() it is another app.
-func (a *offlineApp) asksKernel(k *fakeKernel) { a.spool.SetOpenFiles(func() OpenFiles { return k }) }
+func (a *offlineApp) asksKernel(k OpenFiles) {
+	a.spool.who.settle.Store(int64(testSettle))
+	a.spool.SetOpenFiles(func() OpenFiles { return k })
+}
 
 // fileOf is the number that the kernel has for an open file: the one in its handle.
 func (a *offlineApp) fileOf(fh []byte) uint64 {
@@ -282,7 +289,7 @@ func TestSaveThatAProgramHasOpenDoesNotEnd(t *testing.T) {
 }
 
 // RULE 0, the way it is met. A program writes a whole large file and closes it: the save
-// ends about half a second after the COMMIT, not after 5 or 45 s.
+// ends at the second look after the COMMIT, not after 45 s.
 func TestSaveEndsWhenItsProgramClosesIt(t *testing.T) {
 	eachPauseApp(t, func(t *testing.T, a *offlineApp) {
 		k := a.withKernel()
@@ -295,8 +302,8 @@ func TestSaveEndsWhenItsProgramClosesIt(t *testing.T) {
 			t.Fatal(a.c.log)
 		}
 		took := endsSoon(t, e, "after the close")
-		if took < whoSettle {
-			t.Errorf("the save ended %v after the COMMIT: the last WRITEs of a close can come within %v", took, whoSettle)
+		if took < testSettle {
+			t.Errorf("the save ended %v after the COMMIT: the last WRITEs of a close can come within %v", took, testSettle)
 		}
 		a.allSent(map[string][]byte{"x.mov": body})
 		stop()
@@ -322,7 +329,7 @@ func (a *offlineApp) notKnown(e *SpoolEntry, what string, body []byte) {
 
 func (a *offlineApp) endsBySilence(e *SpoolEntry, what string) {
 	a.t.Helper()
-	time.Sleep(whoSettle + 4*whoPoll) // time enough for a look and its wait
+	time.Sleep(testSettle + 4*whoPoll) // time enough for a look and its wait
 	if says, state := whoOf(e); says == whoClosed {
 		a.t.Fatalf("%s: the save counts as closed: %+v", what, state)
 	}
@@ -444,7 +451,7 @@ func TestALookBeforeTheLastWriteDoesNotCount(t *testing.T) {
 			t.Fatal(a.c.log)
 		}
 		untilTrue(t, "the walk after the close ran", func() bool { walks, _ := k.counts(); return walks > first })
-		a.staysOpen(e, 2*whoSettle+4*whoPoll, "after a look that began before the last WRITE")
+		a.staysOpen(e, 2*testSettle+4*whoPoll, "after a look that began before the last WRITE")
 		if _, state := whoOf(e); !state.nobody.IsZero() {
 			t.Errorf("the look counts as one that saw nobody: %+v", state)
 		}
@@ -474,7 +481,7 @@ func TestTheLastWritesOfACloseComeAfterTheLook(t *testing.T) {
 		fh, e, p := a.begun(k, "x.mov", body[:testHalf]) // with a COMMIT of macOS's own
 		p.closes()
 		untilTrue(t, "a question finds it closed", func() bool { _, s := whoOf(e); return !s.left.IsZero() })
-		time.Sleep(2 * whoSettle)
+		time.Sleep(2 * testSettle)
 		if says, s := whoOf(e); says == whoClosed || s.ofClose || e.IsClosed() {
 			t.Fatalf("the save counts as closed (%d) before the last WRITEs: %+v", says, s)
 		}
@@ -482,8 +489,8 @@ func TestTheLastWritesOfACloseComeAfterTheLook(t *testing.T) {
 		if a.c.commit(fh) != stOK {
 			t.Fatal(a.c.log)
 		}
-		if took := endsSoon(t, e, "after the COMMIT of the close"); took < whoSettle {
-			t.Errorf("the save ended %v after the COMMIT; the second look comes after %v", took, whoSettle)
+		if took := endsSoon(t, e, "after the COMMIT of the close"); took < testSettle {
+			t.Errorf("the save ended %v after the COMMIT; the second look comes after %v", took, testSettle)
 		}
 		a.allSent(map[string][]byte{"x.mov": body})
 		onlyWhole(t, stop(), len(body))
@@ -937,7 +944,7 @@ func (m *modelProgram) run() {
 	for m.wrote < len(m.body) && m.wrote < killAt && m.failed == "" {
 		if m.again < 2 && rng.IntN(10) == 0 { // it closes the file, and opens it again within half a second
 			shut := m.close()
-			m.nap(whoSettle)
+			m.nap(testSettle)
 			m.p = m.k.opens(m.a.fileOf(m.fh))
 			m.c.size(m.fh) // macOS forgot the attributes at the close, so the open asks for them
 			if m.again++; time.Since(shut) > whoSettle {
@@ -1032,6 +1039,7 @@ func TestRandomOrdersShowNoHalfFile(t *testing.T) {
 		// uploads. Their WRITEs wait and come again then, as those of a Mac do. With the
 		// limit of the other tests (50 ms without an upload) they got "no space".
 		capacityWaitDeadline = time.Minute // startStoppableApp puts it back
+		a.spool.who.settle.Store(0)        // the five seconds of the app: last WRITEs come up to four late
 		seed := uint64(time.Now().UnixNano())
 		if s := os.Getenv("JM_TEST_SEED"); s != "" {
 			seed, _ = strconv.ParseUint(s, 10, 64)
@@ -1119,7 +1127,7 @@ func TestRandomOrdersShowNoHalfFile(t *testing.T) {
 			}
 		}
 		slow := 0
-		for deadline := time.Now().Add(8 * time.Second); ; time.Sleep(50 * time.Millisecond) {
+		for deadline := time.Now().Add(12 * time.Second); ; time.Sleep(50 * time.Millisecond) {
 			left := 0
 			for _, e := range a.spool.index.Snapshot() {
 				if !e.IsClosed() {

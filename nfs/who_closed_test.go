@@ -4,6 +4,7 @@ package nfs
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"strings"
 	"sync"
@@ -83,7 +84,7 @@ func TestRemountBetweenTheTwoLooks(t *testing.T) {
 	a.c.commit(fh)
 	untilTrue(t, "a look sees nobody", func() bool { _, s := whoOf(e); return !s.nobody.IsZero() })
 	k.remount(func() time.Duration { return 0 })
-	time.Sleep(2 * whoSettle)
+	time.Sleep(2 * testSettle)
 	if says, s := whoOf(e); says != whoNotKnown || !s.seen.IsZero() || e.IsClosed() {
 		t.Errorf("two looks at two mounts gave the answer %d: %+v", says, s)
 	}
@@ -143,7 +144,7 @@ func TestProgramThatEndedHasClosedItsFile(t *testing.T) {
 		p.closes()
 		a.noHalfFile(e, 2*time.Second, "while the program runs") // it is whole, but nobody knows that
 		p.ends()
-		if took := endsSoon(t, e, "after the end of the program"); took < whoSettle {
+		if took := endsSoon(t, e, "after the end of the program"); took < testSettle {
 			t.Errorf("the save ended %v after its program, before the second look", took)
 		}
 		a.allSent(map[string][]byte{"x.mov": body})
@@ -188,11 +189,11 @@ func TestOpenedAgainWithinTheWait(t *testing.T) {
 }
 
 // The same, but the program has closed the file again before the second look, and its last WRITE
-// stands still. No look saw it. The server saw that somebody asked for the attributes, as
-// each open does after a close, and it waits for the usual silence.
+// stands still. No look saw it. The five seconds between the looks are for this, too.
 func TestOpenedAndClosedAgainWithinTheWait(t *testing.T) {
 	a := pauseApp(t, true)
 	k := a.withKernel()
+	a.spool.who.settle.Store(0)
 	body := patternedPayload(testLarge, 1)
 	fh, e, p := a.begun(k, "x.mov", body[:testHalf])
 	p.closes()
@@ -207,24 +208,140 @@ func TestOpenedAndClosedAgainWithinTheWait(t *testing.T) {
 	a.notKnown(e, "a change that no look saw a program for", body)
 }
 
-// Somebody looks at a file that was closed (a Finder window). It ends after the usual 5 s, and
-// not after 45.
-func TestFileThatSomebodyLooksAtEndsAfterFiveSeconds(t *testing.T) {
+// The second look comes five seconds after the first one, whether somebody looks at the file
+// or not: macOS itself asks for the attributes after each close.
+func TestSaveEndsFiveSecondsAfterItsClose(t *testing.T) {
 	a := pauseApp(t, true)
 	k := a.withKernel()
+	a.spool.who.settle.Store(0)
 	fh, e, p := a.begun(k, "x.mov", patternedPayload(testLarge, 1))
 	p.closes()
 	a.c.commit(fh)
 	began := time.Now()
-	for !e.IsClosed() && time.Since(began) < 8*time.Second {
+	for !e.IsClosed() && time.Since(began) < 9*time.Second {
 		a.c.size(fh)
 		time.Sleep(50 * time.Millisecond)
 	}
-	if took := time.Since(began); took < whoTouched || took > whoTouched+time.Second {
-		t.Errorf("the save ended after %v, want %v", took, whoTouched)
+	if took := time.Since(began); took < smallSpoolFinalizeIdle || took > smallSpoolFinalizeIdle+2*time.Second {
+		t.Errorf("the save ended after %v, want %v", took, smallSpoolFinalizeIdle)
 	}
-	if n := a.spool.who.settles.Load(); n != 0 {
-		t.Errorf("%d files are left in the list of those that wait", n)
+}
+
+// lateKernel is a kernel whose walk reaches the program in question 20 ms after it began, as
+// a real one does: it is asked for one program after the other.
+type lateKernel struct{ *fakeKernel }
+
+func (k lateKernel) Writers() (openfiles.Look, error) {
+	began := time.Now()
+	time.Sleep(20 * time.Millisecond)
+	look, err := k.fakeKernel.Writers()
+	look.Began, look.Took = began, time.Since(began)
+	return look, err
+}
+
+// No look has seen a program that opened the file a moment ago. It flushes, writes its last
+// part and closes, and these WRITEs stand still. The question at the COMMIT must find it.
+func TestFlushOfAProgramThatNoLookSawIsNotAClose(t *testing.T) {
+	const more = 4 << 20
+	for _, withCommit := range []bool{false, true} {
+		t.Run(fmt.Sprintf("closed before with a COMMIT %v", withCommit), func(t *testing.T) {
+			a := pauseApp(t, true)
+			k := a.withKernel()
+			a.asksKernel(lateKernel{k})
+			body := patternedPayload(testLarge, 1)
+			fh, e, p := a.begun(k, "x.mov", body[:testHalf])
+			sent := testHalf
+			p.closes()
+			if withCommit {
+				a.c.commit(fh)
+				untilTrue(t, "a look sees nobody", func() bool { _, s := whoOf(e); return !s.nobody.IsZero() })
+				time.Sleep(100 * time.Millisecond)
+				p = k.opens(a.fileOf(fh))
+			} else { // nothing new since its flush: macOS sends no COMMIT, and the program runs on
+				untilTrue(t, "a question finds the file closed", func() bool { _, s := whoOf(e); return !s.left.IsZero() })
+				time.Sleep(300 * time.Millisecond)
+				p = k.opens(a.fileOf(fh))
+				a.put(fh, sent, body[sent:sent+more])
+				sent += more
+			}
+			if a.c.commit(fh) != stOK { // the flush: the program has the file, and waits for this answer
+				t.Fatal(a.c.log)
+			}
+			p.closes()
+			a.noHalfFile(e, 3*time.Second, "after the flush of a program that no look saw")
+			a.committed(fh, sent, body[sent:])
+			endsSoon(t, e, "after the COMMIT of the close")
+		})
+	}
+}
+
+// Threads of the macOS kernel send a COMMIT of their own while a close still sends its last
+// WRITEs. Nobody has the file then. The five seconds between the two looks are for that.
+func TestCommitOfTheKernelDuringAClose(t *testing.T) {
+	const more = 4 << 20
+	a := pauseApp(t, true)
+	k := a.withKernel()
+	a.spool.who.settle.Store(0)
+	body := patternedPayload(testLarge, 1)
+	fh, e, p := a.begun(k, "x.mov", body[:testHalf])
+	a.put(fh, testHalf, body[testHalf:testHalf+more])
+	p.closes()
+	if a.c.commit(fh) != stOK {
+		t.Fatal(a.c.log)
+	}
+	a.noHalfFile(e, 4*time.Second, "after a COMMIT in the middle of the close")
+	a.committed(fh, testHalf+more, body[testHalf+more:])
+	a.notKnown(e, "last WRITEs that came after the COMMIT", body)
+}
+
+// The question of a COMMIT found the file closed. While the COMMIT writes to the disk, a
+// second program opens it and a look sees that. The older answer must not count.
+func TestAnswerOfACommitThatIsOlderThanALook(t *testing.T) {
+	a := pauseApp(t, true)
+	k := a.withKernel()
+	fh, e, first := a.begun(k, "x.mov", patternedPayload(testLarge, 1)[:testHalf])
+	first.closes()
+	q := e.askAtCommit()
+	if q == nil {
+		t.Fatal("the COMMIT asks nothing")
+	}
+	untilTrue(t, "its question finds the file closed", func() bool { _, s := whoOf(e); return !s.left.IsZero() })
+	second := k.opens(a.fileOf(fh))
+	untilTrue(t, "a look sees the second program", func() bool {
+		_, s := whoOf(e)
+		return len(s.holders) == 1 && s.holders[0] == second.h
+	})
+	e.markCommitted(q.closedNow(a.spool))
+	if _, s := whoOf(e); s.ofClose {
+		t.Error("a program has the file open, and the COMMIT counts as the one of a close")
+	}
+	second.closes() // its WRITEs and its COMMIT stand still
+	a.noHalfFile(e, 2*time.Second, "after the close of the second program")
+}
+
+// The walks of COMMITs are paid for as those of the goroutine: when they have used up their
+// share, a COMMIT asks none, and counts as a flush.
+func TestWalksOfCommitsAreLimited(t *testing.T) {
+	a := pauseApp(t, true)
+	k := a.withKernel()
+	fh, e, p := a.begun(k, "x.mov", patternedPayload(testLarge, 1))
+	p.closes()
+	untilTrue(t, "a question finds the file closed", func() bool { _, s := whoOf(e); return !s.left.IsZero() })
+	a.spool.who.commitPaid.Store(time.Now().Add(whoBank*whoShare + time.Minute).UnixNano())
+	if e.askAtCommit() != nil {
+		t.Error("a COMMIT asks for a walk that is not paid for")
+	}
+	a.c.commit(fh)
+	if _, s := whoOf(e); s.ofClose {
+		t.Error("a COMMIT that asked nobody counts as the one of a close")
+	}
+	a.spool.who.commitPaid.Store(0)
+	a.c.commit(fh)
+	if _, s := whoOf(e); !s.ofClose {
+		t.Errorf("the COMMIT of the close does not count: %+v", s)
+	}
+	if a.spool.who.commitPaid.Load() == 0 {
+		t.Error("the walk of a COMMIT is not counted")
 	}
 }
 
@@ -293,7 +410,7 @@ func TestWriteInLineHoldsTheSave(t *testing.T) {
 	done := a.srv.Handler().WriteArrived(fh)
 	p.closes()
 	a.c.commit(fh)
-	time.Sleep(3 * whoSettle)
+	time.Sleep(3 * testSettle)
 	if says, s := whoOf(e); says != whoOpen || e.IsClosed() {
 		t.Errorf("a WRITE waits in line, and the answer is %d: %+v", says, s)
 	}
@@ -462,6 +579,7 @@ func closedSave() *SpoolEntry {
 	s := &SpoolStore{}
 	ask := func() OpenFiles { return &fakeKernel{} }
 	s.who.ask.Store(&ask)
+	s.who.settle.Store(int64(testSettle))
 	e := &SpoolEntry{store: s, nfsPath: "x.mov", committed: true}
 	e.setEndLocked(testLarge)
 	ago := func(d time.Duration) time.Time { return time.Now().Add(-d) }
@@ -486,10 +604,10 @@ func TestWhichWalksCount(t *testing.T) {
 	}
 	e := closedSave()
 	heard(e, now.Add(-1900*time.Millisecond), 0, true)
-	if s := heard(e, now.Add(-1900*time.Millisecond+whoSettle/2), 0, true); !s.sure.IsZero() {
-		t.Errorf("a second walk counts before %v have passed", whoSettle)
+	if s := heard(e, now.Add(-1900*time.Millisecond+testSettle/2), 0, true); !s.sure.IsZero() {
+		t.Errorf("a second walk counts before %v have passed", testSettle)
 	}
-	if s := heard(e, now.Add(-1900*time.Millisecond+whoSettle), 0, true); s.sure.IsZero() {
+	if s := heard(e, now.Add(-1900*time.Millisecond+testSettle), 0, true); s.sure.IsZero() {
 		t.Error("the second walk does not count")
 	}
 	if says, _ := whoOf(e); says != whoClosed {
@@ -560,4 +678,69 @@ func TestSaveWithItsAnswerLeavesTheList(t *testing.T) {
 	a.put(fh, 2<<20, body[2<<20:]) // a new change of a file that was closed
 	e = a.save("x.mov")
 	untilTrue(t, "the save is asked about again", func() bool { _, s := whoOf(e); return s.looked.After(s.since) })
+}
+
+// A COMMIT asks beside the goroutine. The older of two answers can come last: it says nothing.
+func TestAnOlderAnswerDoesNotReplaceANewerOne(t *testing.T) {
+	was := []openfiles.Holder{{PID: 9, FD: 3, File: 5}}
+	now := time.Now()
+	for _, newer := range []string{"a walk", "a short question"} {
+		e := closedSave()
+		e.who.ofClose, e.who.left, e.who.holders = false, time.Time{}, was
+		if newer == "a walk" {
+			e.who.looked = now.Add(-time.Second)
+		} else {
+			e.who.told = now.Add(-time.Second)
+		}
+		if s := heard(e, now.Add(-2*time.Second), 0, true); len(s.holders) != 1 || !s.left.IsZero() {
+			t.Errorf("%s saw the program, and an older walk made it closed: %+v", newer, s)
+		}
+	}
+	e := closedSave()
+	e.who.ofClose, e.who.left, e.who.holders = false, time.Time{}, was
+	if e.whoToldLocked([]openfiles.Holder{{PID: 8, FD: 3, File: 5}}, holdsNone, now) || len(e.who.holders) != 1 {
+		t.Errorf("an answer about another program closed the save: %+v", e.who)
+	}
+}
+
+// endedKernel says that the programs have ended, and a WRITE comes while it is asked.
+type endedKernel struct {
+	*fakeKernel
+	e *SpoolEntry
+}
+
+func (k endedKernel) Ended([]int32) (bool, error) {
+	if k.e != nil {
+		k.e.who.wrote = time.Now()
+	}
+	return true, nil
+}
+
+func TestAWriteWhileTheProgramsAreAskedForIsNotCovered(t *testing.T) {
+	for _, wrote := range []bool{false, true} {
+		e := closedSave()
+		e.who.ofClose, e.who.pids = false, []int32{9}
+		k := endedKernel{fakeKernel: &fakeKernel{}}
+		if wrote {
+			k.e = e
+		}
+		e.store.whoShort(k, whoWant{e: e, pids: e.who.pids})
+		if e.who.ofClose == wrote {
+			t.Errorf("a WRITE during the question %v, and its closes count as over: %v", wrote, e.who.ofClose)
+		}
+	}
+}
+
+// The volume was gone for a moment and has the same number again. That is another mount.
+func TestTheSameMountNumberAgainIsAnotherMount(t *testing.T) {
+	a := pauseApp(t, true)
+	k := a.withKernel()
+	fh, e, p := a.begun(k, "x.mov", patternedPayload(testLarge, 1)[:testHalf])
+	p.closes()
+	a.spool.whoNoVolume(nil) // a question about another save found that
+	a.c.commit(fh)
+	if _, s := whoOf(e); s.ofClose {
+		t.Error("a COMMIT counts as the one of a close that nobody saw on this mount")
+	}
+	a.noHalfFile(e, 2*time.Second, "after the volume was gone")
 }
