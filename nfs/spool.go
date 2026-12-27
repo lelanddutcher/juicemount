@@ -2467,12 +2467,16 @@ func (s *SpoolStore) MigrateForRename(oldPath, newPath string) (int, bool, error
 // none). It counts when the server does not say what the file is.
 func (s *SpoolStore) migrateForRename(oldPath, newPath string, known *knownFile) (int, bool, error) {
 	n, requeued, _, remove, err := s.renameOver(oldPath, newPath, known)
+	s.index.dropFormer(oldPath)
 	if err == nil {
 		_ = remove()
 	}
 	return n, requeued, err
 }
 
+// The saves that move stay in index.former: the caller drops them (dropFormer) when the mirror
+// follows.
+//
 // renameOver is migrateForRename, and the save that waits at newPath ends in the same step:
 // both happen, or none. When nothing moves, that save stays (endReplaced). had: it ended. remove removes its local copy; that is
 // for the time when the new name is on the disk, because a power cut before brings the
@@ -2550,6 +2554,7 @@ func (s *SpoolStore) renameOver(oldPath, newPath string, known *knownFile) (move
 		if m.Requeued {
 			requeued = true
 		}
+		s.index.keepFormer(m.OldPath)
 		s.followMigration(m)
 	}
 	// The new save has the name already. In the other order, a program that opens the
