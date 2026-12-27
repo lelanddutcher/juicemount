@@ -307,7 +307,7 @@ func TestTheAskedFolderJumpsTheQueue(t *testing.T) {
 		t.Fatalf("folders %v wait for the next flush, want 8; folder 9 taken: %v", dirty, taken)
 	}
 	r.co.beginRead(4, 9)
-	if _, asked := r.co.jumpTheQueue([]uint64{2, 3, 5}); asked != 0 {
+	if len(r.co.wanted) != 0 {
 		t.Fatal("a folder whose read began still counts as asked for")
 	}
 	r.co.allRead()

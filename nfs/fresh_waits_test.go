@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -82,20 +83,43 @@ func lookIn(c *saveClient, folder []byte, name string) error {
 	return nil
 }
 
-// A LOOKUP waits in vain for the read of a folder. Meanwhile another program of
-// this Mac makes the file. The answer is not "no such file".
+// A teammate changes a folder twice. A LOOKUP gets the first read, for the
+// attributes of the folder, and then waits in vain for the second one, for the
+// name. Meanwhile another program of this Mac makes the file. The answer is not
+// "no such file".
 func TestALookupThatWaitedInVainLooksAgain(t *testing.T) {
 	p := freshApp(t, 1)
 	c, maker := p.dial(), p.dial()
 	folder := maker.handleOf(t, "/d00")
-	began, _ := p.holdFolders(t)
+	began, held := make(chan struct{}), make(chan struct{})
+	t.Cleanup(func() { close(held) })
+	var reads atomic.Int32
+	p.redis.mu.Lock()
+	p.redis.late = func(cmd, key string) {
+		if cmd != "HGETALL" || !strings.HasPrefix(key, "d") {
+			return
+		}
+		switch reads.Add(1) {
+		case 1: // the second change comes while the first read runs
+			p.redis.changed("d", "/d00")
+			time.Sleep(50 * time.Millisecond)
+		case 2:
+			close(began)
+			<-held
+		}
+	}
+	p.redis.mu.Unlock()
 	p.redis.changed("d", "/d00")
 	if !pollUntil(t, 5*time.Second, p.rc.AnyFolderUnread) {
 		t.Fatal("setup: no event")
 	}
 	got := make(chan error, 1)
 	go func() { got <- lookIn(c, folder, "mine.txt") }()
-	<-began
+	select {
+	case <-began:
+	case err := <-got:
+		t.Fatalf("setup: the LOOKUP did not wait twice (%v)", err)
+	}
 	if st, err := maker.once(nfsc.NFSProc3Create, &struct {
 		rpc.Header
 		FH   []byte
@@ -107,7 +131,7 @@ func TestALookupThatWaitedInVainLooksAgain(t *testing.T) {
 	}
 	select {
 	case err := <-got:
-		t.Skipf("the LOOKUP ended before the file was made (%v)", err)
+		t.Skipf("a slow machine: the LOOKUP ended before the file was made (%v)", err)
 	default:
 	}
 	if err := <-got; errors.Is(err, os.ErrNotExist) {
