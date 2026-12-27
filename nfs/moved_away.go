@@ -104,9 +104,10 @@ func (h *JuiceMountHandler) movedForASave(name string) (movedFile, bool) {
 }
 
 // removeKnown deletes the server's file at name, or keeps it as a conflict copy when
-// it is a teammate's version that a program moved away without having seen it. save
-// is what waited at name.
-func (h *JuiceMountHandler) removeKnown(name string, save localSave) (err error) {
+// it is a teammate's version that a program moved away without having seen it. row
+// and save are what this Mac shows at name (delete_known.go). errTheirs: a teammate's
+// version has the name, and it stays.
+func (h *JuiceMountHandler) removeKnown(name string, row *metadata.Entry, save localSave) (err error) {
 	f, moved := h.movedForASave(name)
 	defer func() {
 		if !errors.Is(err, errFUSETimeout) { // else the next try has to know it too
@@ -114,7 +115,7 @@ func (h *JuiceMountHandler) removeKnown(name string, save localSave) (err error)
 		}
 	}()
 	if !moved {
-		return h.fsRemove(name)
+		return h.removeShown(name, shownFile{entry: row, save: save})
 	}
 	d := h.drainer.Load()
 	rt := d.nsRoute()
@@ -125,8 +126,16 @@ func (h *JuiceMountHandler) removeKnown(name string, save localSave) (err error)
 	case err != nil:
 		return errNotSent
 	}
-	if now.Mode&unix.S_IFMT != unix.S_IFREG || now.Size == 0 || h.isMoved(f, name, save, &now) {
+	if now.Mode&unix.S_IFMT != unix.S_IFREG {
 		return h.fsRemove(name)
+	}
+	if now.Size == 0 || h.isMoved(f, name, save, &now) {
+		// The file that was looked at, and no other (delete_known.go).
+		there := fileNow(&now)
+		if err = h.fsRemoveOver(name, &there); nameTaken(err) || errors.Is(err, errExpectNotSaid) {
+			return errNotSent // it changed since the look: the next try looks again
+		}
+		return err
 	}
 	for n := 1; n <= besideNames; n++ {
 		copied := conflictName(f.was, "teammate", n)

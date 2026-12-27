@@ -4,6 +4,14 @@
 
 ### App
 
+- When you deleted a file in the same moment in which a teammate saved a new version
+  of it, the delete removed the teammate's new version, which you had never seen. Now a
+  delete removes only the version that your Mac showed you, or one that your Mac made
+  itself. A teammate's newer version stays under its name, and your Mac shows it again
+  a moment later. This also holds when the teammate wrote into the file. The program
+  that deleted the file is told that the delete is done, so `rm -r` of a folder in which
+  this happens ends with "directory not empty". It needs the server part of this version
+  (JuiceFS -jm42); with an older one a delete goes by the name, as before.
 - A save that you make without a link, over a file that this Mac had read before,
   now goes to the server when the link is back. Versions 0.5.0 to 0.5.2 kept it on
   this Mac without an end, and the next save over the same file failed. Saves that

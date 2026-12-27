@@ -137,9 +137,9 @@ func (s shownFile) lookedAt(d *Drainer, name string) (over metadata.FileNow, err
 	if s.entry == nil {
 		return over, errTheirs
 	}
-	if rt.active() {
-		// Without a mount this look is the only one that there is: what the list
-		// shows must be the same file.
+	if rt.active() || d.ns.redisClient.Load() == nil {
+		// Without a mount, or without Redis, this look is the only one that there
+		// is: what the list shows must be the same file.
 		if _, other, _ := d.showsOther(name, s.entry, fileNow(&now)); other {
 			return over, errTheirs
 		}

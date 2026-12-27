@@ -60,6 +60,9 @@ type offlineApp struct {
 	atRename atomic.Pointer[func() error]
 	// onRemove, when set, runs before each delete that reaches the server.
 	onRemove atomic.Pointer[func(name string)]
+	// atRemove, when set, runs just before the mount deletes the file at its path. Its
+	// error is the server's.
+	atRemove atomic.Pointer[func(name string) error]
 	cfg      Config // of the next start
 	forced   bool   // a restart ejects the volume by force
 	untold   bool   // a restart does not say how the volume went away
@@ -315,6 +318,11 @@ func init() {
 		}
 		if a := offlineAppNow.Load(); a != nil {
 			a.removes(filepath.Base(name))
+			if f := a.atRemove.Load(); f != nil {
+				if err := (*f)(name); err != nil {
+					return &os.PathError{Op: "remove", Path: name, Err: err}
+				}
+			}
 		}
 		return rem(name)
 	}

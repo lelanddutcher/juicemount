@@ -6335,13 +6335,17 @@ func (jfs *juiceFS) remove(filename string, rmdir bool, op *namespaceOperation) 
 	op.checkpoint("remove", filename)
 	var removeErr error
 	taken := false // a teammate has a new file at the name by now
+	kept := false  // that file had the name already: the delete left it (delete_known.go)
 	if !skipBackendRemove {
 		var gone bool
 		done := jfs.handler.ownChange(filename)
-		gone, removeErr = askAgain(func() error { return jfs.handler.removeKnown(filename, save) }, func() (is became, _ error) {
+		gone, removeErr = askAgain(func() error { return jfs.handler.removeKnown(filename, e, save) }, func() (is became, _ error) {
 			is, taken = jfs.handler.deleteBecame(filename, e, jfs.handler.numberOf(filename, e, save))
 			return is, nil
 		})
+		if errors.Is(removeErr, errTheirs) {
+			kept, taken, removeErr = true, true, nil
+		}
 		done(removeErr)
 		if save.doneAlone(gone, removeErr) {
 			skipBackendRemove, removeErr = true, nil
@@ -6360,7 +6364,7 @@ func (jfs *juiceFS) remove(filename string, rmdir bool, op *namespaceOperation) 
 		return removeErr
 	}
 	op.mutated = true
-	if removeErr == nil && (!skipBackendRemove || waits) {
+	if removeErr == nil && (!skipBackendRemove || waits) && !kept {
 		jfs.handler.noteEnded(e)
 	}
 	op.checkpoint("publish", filename)
@@ -6404,8 +6408,11 @@ func (jfs *juiceFS) remove(filename string, rmdir bool, op *namespaceOperation) 
 	// Rename already carries/clears the mark (see Rename); Remove never did.
 	jfs.handler.clearWriteSize(filename)
 	jfs.handler.inPlaceHoles.forget(filename)
-	if spool := jfs.handler.spool.Load(); spool != nil && !skipBackendRemove {
+	if spool := jfs.handler.spool.Load(); spool != nil && !skipBackendRemove && !kept {
 		spool.conflicts.over(filename, true)
+	}
+	if kept {
+		jfs.handler.keptTheirs(filename)
 	}
 
 	// Publish delete event. It goes by the name, and other Macs would drop a teammate's
