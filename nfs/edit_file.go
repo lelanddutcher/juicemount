@@ -488,7 +488,11 @@ func (h *JuiceMountHandler) markEdit(tmpName string) error {
 	if err := h.store.SetMeta(editMark+tmpName, "1"); err != nil {
 		return err
 	}
-	return testFlushLog(h.store)
+	if err := testFlushLog(h.store); err != nil {
+		h.unmarkEdit(tmpName)
+		return err
+	}
+	return nil
 }
 
 func (h *JuiceMountHandler) unmarkEdit(tmpName string) {

@@ -5824,10 +5824,6 @@ func (jfs *juiceFS) rename(oldpath, newpath string, op *namespaceOperation) erro
 					jmlog.Warn("a rename failed here, and the server can still follow it", "old", oldpath, "new", newpath, "error", err.Error())
 				}
 			}
-		} else if pendingSource {
-			if err := spool.moveFolder(oldpath, newpath); err != nil {
-				return err
-			}
 		}
 		rowMoved, err := jfs.handler.keepSent(oldpath, save, newpath, known, offline, alone)
 		if err != nil {
@@ -5851,15 +5847,18 @@ func (jfs *juiceFS) rename(oldpath, newpath string, op *namespaceOperation) erro
 		rowMoved()
 		if err != nil {
 			stays()
-			if pendingSource {
-				op.poison = true // moveFolder has changed the names that the server will hear
-			}
 			jmlog.Warn("rename: spool migration failed — failing RPC",
 				"old", oldpath, "new", newpath, "error", err.Error())
-			return err // else nothing has changed yet
+			return err // nothing has changed yet
 		}
 		migrated = n
 		op.mutated = replaced || n > 0
+		if pendingSource && alone == nil {
+			op.mutated = true
+			if err := spool.moveFolder(oldpath, newpath); err != nil {
+				return err
+			}
+		}
 		if oldEntry == nil || !oldEntry.IsDir {
 			// The save has its new name on disk. The rest of the rename is not
 			// flushed: the start after a power cut ends it (settleRenamedSaves).
