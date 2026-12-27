@@ -9,6 +9,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/lelanddutcher/juicemount/internal/cache/pin"
 	"github.com/lelanddutcher/juicemount/internal/jmlog"
 	"github.com/lelanddutcher/juicemount/internal/metrics"
 )
@@ -34,7 +35,11 @@ import (
 //     and the turn finds the file open;
 //  4. is told to come again after farSilence, wherever it is. Its turn stays:
 //     the bytes come, and the READ that comes again joins it
-//     (pendingFUSEReadResults) or finds them on this machine (a pass).
+//     (pendingFUSEReadResults) or finds them on this machine (a pass). When
+//     nobody can take the bytes any more (the file was changed, the helper is
+//     a new one, the volume stops) a turn that has not begun leaves the line;
+//  5. gives its place in the line back when the read of the bytes takes too
+//     long (farHoldSmall, farHoldLong). The read goes on.
 //
 // Without macFUSE the gate for FUSE calls (fusedatagate.go) is not asked: it
 // protects macFUSE, and here is none. The width of the line and the places of
@@ -43,8 +48,11 @@ import (
 
 // farPlace is a place in a line for the far server.
 type farPlace interface {
-	// wait returns true when the turn begins, false when gone closed first.
-	wait(gone <-chan struct{}) bool
+	// wait returns true when the turn begins, false when gone or stop closed first.
+	wait(gone, stop <-chan struct{}) bool
+	// back gives the place back while the read goes on; end follows all the same. false:
+	// not now, too many reads do that already.
+	back(atServer time.Duration) bool
 	// end gives the place back. atServer is how long the trip for the bytes
 	// took, 0 when the bytes were on this machine. pass: this READ was told to
 	// come again and does not wait a second time.
@@ -52,19 +60,27 @@ type farPlace interface {
 }
 
 // farLongWaitingMax bounds the long READs that wait for a bulk place. Each
-// holds a buffer of up to 1 MiB.
+// holds two buffers of up to 1 MiB: its own, and the one for the answer.
 const farLongWaitingMax = 256
 
-var farLongWaiting atomic.Int64
+// farLongOverdueMax bounds the long reads that go on without their bulk place. With the
+// four that have one they are the 8 that the gate of a far link lets through (fusedatagate.go),
+// which was the limit before the line.
+const farLongOverdueMax = 4
+
+var farLongWaiting, farLongOverdue atomic.Int64
 
 // bulkPlace is one of the places for long reads (readQoS.bulk), for a READ
 // that waits for it without a place of the NFS server.
 type bulkPlace struct {
 	q       *readQoS
 	waiting bool
+
+	mu          sync.Mutex
+	late, ended bool
 }
 
-func (b *bulkPlace) wait(gone <-chan struct{}) bool {
+func (b *bulkPlace) wait(gone, stop <-chan struct{}) bool {
 	defer func() {
 		if b.waiting {
 			b.waiting = false
@@ -75,17 +91,80 @@ func (b *bulkPlace) wait(gone <-chan struct{}) bool {
 	case b.q.bulk <- struct{}{}:
 		return true
 	case <-gone:
+	case <-stop:
+	}
+	return false
+}
+
+func (b *bulkPlace) back(time.Duration) bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.late || b.ended {
+		return true
+	}
+	if farLongOverdue.Add(1) > farLongOverdueMax {
+		farLongOverdue.Add(-1)
 		return false
+	}
+	b.late = true
+	<-b.q.bulk
+	return true
+}
+
+func (b *bulkPlace) end(time.Duration, *pendingReadKey) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.ended = true
+	if b.late {
+		farLongOverdue.Add(-1)
+	} else {
+		<-b.q.bulk
 	}
 }
 
-func (b *bulkPlace) end(time.Duration, *pendingReadKey) { <-b.q.bulk }
+// farBackAgain is the time between two tries of back.
+const farBackAgain = time.Second
+
+// farHold gives the place back when the read that begins now has not ended after hold.
+// learn: the line may learn from the read. The caller calls ended when it has.
+func farHold(place farPlace, hold time.Duration, learn bool) (ended func()) {
+	start, over := time.Now(), make(chan struct{})
+	go func() {
+		timer := time.NewTimer(hold)
+		defer timer.Stop()
+		for {
+			select {
+			case <-over:
+				return
+			case <-timer.C:
+			}
+			took := time.Duration(0)
+			if learn {
+				took = time.Since(start)
+			}
+			if place.back(took) {
+				return
+			}
+			timer.Reset(farBackAgain)
+		}
+	}()
+	return func() { close(over) }
+}
+
+// farOpenError is an open that failed in the turn of a READ. It is no failed read: there is
+// no open file on which to try again, and the error leads somewhere ("replaced" to the new
+// file, "helper away" to "come again").
+type farOpenError struct{ err error }
+
+func (e *farOpenError) Error() string { return "open for a far read: " + e.err.Error() }
+func (e *farOpenError) Unwrap() error { return e.err }
 
 // farRoute reports whether a read of n bytes at off waits for the far server
 // in a line: the link is far or thin (the lanes are active), and the name is
-// not one whose bytes also go into the cache of small metadata files.
+// not one whose bytes also go into the cache of small metadata files. Offline
+// nothing goes to the far server, so nothing waits for it.
 func (f *cachedFile) farRoute(off int64, n int) bool {
-	return farLineOn && n > 0 && f.handler != nil && f.handler.farLine != nil && f.reads != nil && defaultReadQoS.active() &&
+	return farLineOn && n > 0 && !pin.IsOffline() && f.handler != nil && f.handler.farLine != nil && f.reads != nil && defaultReadQoS.active() &&
 		!isAppleDoubleNFSPath(f.name) && !cacheableMetaName(path.Base(f.name))
 }
 
@@ -110,7 +189,7 @@ func (f *cachedFile) farRead(p []byte, off int64, notHere bool) (n int, took tim
 	// From here the READ waits for the far server, also when it joins the
 	// read of the READ before it.
 	arrived := f.farArrive()
-	whole := farSilence // read once: the call below may go on after this READ was answered
+	whole, hold := farSilence, farHoldLong // read once: the call below may go on after this READ was answered
 	silence := max(time.Until(arrived.Add(whole)), time.Millisecond)
 	key := f.farKey(off, len(p))
 	if key != nil {
@@ -127,7 +206,7 @@ func (f *cachedFile) farRead(p []byte, off int64, notHere bool) (n int, took tim
 		if err != nil {
 			return 0, 0, errFUSETimeout
 		}
-		place = turn
+		place, hold = turn, farHoldSmall
 	} else {
 		if farLongWaiting.Add(1) > farLongWaitingMax {
 			farLongWaiting.Add(-1)
@@ -142,12 +221,13 @@ func (f *cachedFile) farRead(p []byte, off int64, notHere bool) (n int, took tim
 	// A buffer of the READ's own length, and its own: the call may go on after
 	// the READ was told to come again.
 	tmp := make([]byte, len(p))
-	gone := make(chan struct{})
+	gone := make(chan struct{}) // nobody can take the bytes
+	leave := sync.OnceFunc(func() { close(gone) })
 	var readNS atomic.Int64
 	var reading atomic.Bool // the trip for the bytes has begun
 	reads, ref, fusePath, gated := f.reads, f.readRef(), f.fusePath, h.engine.Caps().UsesFUSE
 	call := func(buf []byte, off int64) (int, error) {
-		if !place.wait(gone) {
+		if !place.wait(gone, h.farStop) {
 			return 0, errFUSETimeout
 		}
 		ok, atServer := false, time.Duration(0)
@@ -158,13 +238,21 @@ func (f *cachedFile) farRead(p []byte, off int64, notHere bool) (n int, took tim
 			}
 			place.end(atServer, pass)
 		}()
+		select {
+		case <-gone: // at the same moment as the turn began
+			return 0, errFUSETimeout
+		default:
+		}
+		if pin.IsOffline() { // since the READ came: it comes again, and takes the way for that
+			return 0, errFUSETimeout
+		}
 		l, err := f.farLease(reads, ref, fusePath)
 		if err != nil {
-			return 0, err
+			return 0, &farOpenError{err}
 		}
 		read, unused := leasedRead(l)
 		if gated {
-			release, admitted := acquireFUSEDataWithin(time.Until(arrived.Add(2 * whole)))
+			release, admitted := acquireFUSEDataWithin(2 * whole) // from here, however long the READ waited for its turn
 			if !admitted {
 				unused()
 				noteFUSEDataRefused()
@@ -174,9 +262,11 @@ func (f *cachedFile) farRead(p []byte, off int64, notHere bool) (n int, took tim
 		}
 		defer foregroundDemand.begin()()
 		reading.Store(true)
+		ended := farHold(place, hold, notHere)
 		start := time.Now()
 		n, err := read(buf, off)
 		readTook := time.Since(start)
+		ended()
 		readNS.Store(int64(readTook))
 		if n >= demandSlowPreadMin && readTook > demandSlowPread {
 			noteDemandSlowPread() // demand_first.go, rule 4: two in a minute find the link slow
@@ -193,8 +283,8 @@ func (f *cachedFile) farRead(p []byte, off int64, notHere bool) (n int, took tim
 	}
 	n, err, done, late := readAtCallBoundedLate(call, tmp, off, silence, nil)
 	if !done {
-		if key == nil || !pendingFUSEReadResults.adopt(*key, tmp, late, epoch) {
-			close(gone) // nobody can take its bytes: it leaves the line
+		if key == nil || !pendingFUSEReadResults.adoptUntil(*key, tmp, late, epoch, leave) {
+			leave() // nobody can take its bytes: it leaves the line
 		}
 		if reading.Load() {
 			noteDemandJukebox() // the read itself was too slow, not the line: rule 4
@@ -247,13 +337,15 @@ var (
 )
 
 // farAsk waits for one of the farAsksMax questions, in the order of arrival,
-// without a place in the NFS server. done gives it back. After farSilence, or
-// with farWaitingMax READs before it, the READ is told to come again.
+// without a place in the NFS server. done gives it back; more calls do
+// nothing. After farSilence, or with farWaitingMax READs before it, the READ is
+// told to come again.
 func (f *cachedFile) farAsk() (done func(), err error) {
 	arrived := f.farArrive()
+	done = sync.OnceFunc(func() { <-farAsks })
 	select {
 	case farAsks <- struct{}{}:
-		return func() { <-farAsks }, nil
+		return done, nil
 	default:
 	}
 	if farAsking.Add(1) > farWaitingMax {
@@ -265,10 +357,11 @@ func (f *cachedFile) farAsk() (done func(), err error) {
 	defer wait.Stop()
 	select {
 	case farAsks <- struct{}{}:
-		return func() { <-farAsks }, nil
+		return done, nil
 	case <-wait.C:
-		return nil, errFUSETimeout
+	case <-f.handler.farStop:
 	}
+	return nil, errFUSETimeout
 }
 
 // farLease is the open of the file, inside the turn. When the READ has gone
@@ -318,6 +411,8 @@ func init() {
 		return &metrics.FarLineSnapshot{
 			Width: width, Running: running, Waiting: waiting, BestMS: best.Milliseconds(), AskMS: l.askCost().Milliseconds(),
 			OpensAhead: farOpensAhead.Load(), LongWaiting: farLongWaiting.Load(),
+			Overdue: int64(l.overdueNow()), LongOverdue: farLongOverdue.Load(),
+			Asking: len(farAsks), AskWaiting: farAsking.Load(),
 		}
 	})
 }

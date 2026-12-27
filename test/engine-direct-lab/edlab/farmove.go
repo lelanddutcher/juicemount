@@ -20,6 +20,8 @@ import (
 //	first    the first new folder, the first thing on the slow link
 //	local    the 200 files
 //	second   the next new folder, at once after the first
+//	third    one more, -pause after the second; the link does not change any more
+//	fourth   one more, -pause after the third
 //	look     the longest look at the one file
 func caseFarMove(l *lab, r *result) {
 	n := l.files
@@ -27,7 +29,7 @@ func caseFarMove(l *lab, r *result) {
 		n = 500
 	}
 	const local = 200
-	sets := []string{"near", "first", "second"}
+	sets := []string{"near", "first", "second", "third", "fourth"}
 	size := func(i int) int { return 4000 + i*7919%146_001 }
 	file := func(set string, i int) string { return fmt.Sprintf("%s/%s/f-%04d.pek", l.dir, set, i) }
 	want := func(set string, i int) []byte {
@@ -99,6 +101,10 @@ func caseFarMove(l *lab, r *result) {
 	said("local", <-near)
 	said("first", first)
 	said("second", cold("second"))
+	for _, set := range sets[3:] {
+		time.Sleep(l.pause)
+		said(set, cold(set))
+	}
 	close(stop)
 	longest := <-looked
 	r.set("look_longest_s", round3(longest))

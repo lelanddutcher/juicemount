@@ -128,6 +128,7 @@ var cases = map[string]caseFunc{
 	"opencold":    caseOpenCold,
 	"farfolder":   caseFarFolder,
 	"farmove":     caseFarMove,
+	"killread":    caseKillRead,
 
 	"largesave": caseLargeSave,
 	"largekill": caseLargeKill,
@@ -243,7 +244,7 @@ func runCase(args []string) int {
 	fs.IntVar(&o.pauses, "pauses", 2, "longcopy: how often the writer sends a COMMIT and stops")
 	fs.DurationVar(&o.pause, "pause", 6500*time.Millisecond, "longcopy: for how long; farmove: from the change of the link to the first read")
 	fs.IntVar(&o.film, "film", 50, "farfolder: the Mbit/s of the film that plays beside the files (0: no film)")
-	fs.BoolVar(&o.later, "link-later", false, "openproject, opencold, farfolder, farmove: make the files, then wait until the link was changed and /var/ed-link-changed is there")
+	fs.BoolVar(&o.later, "link-later", false, "openproject, opencold, farfolder, farmove, killread: make the files, then wait until the link was changed and /var/ed-link-changed is there")
 	fs.BoolVar(&o.over, "over", false, "longcopy: write over a file that the server has")
 	fs.StringVar(&o.way, "way", "mac", "insidespeed: prepare (make -files files), mac (send the WRITEs as macOS does), dd (through the kernel's mount) or small (-rounds small writes)")
 	fs.StringVar(&o.bin, "bin", "", "run the jm5 and juicefs of this folder under /lab/bin, for example a build of before a change")

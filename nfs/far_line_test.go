@@ -93,7 +93,7 @@ func TestFarLineReadThatLeavesTakesNoPlace(t *testing.T) {
 	}
 	gone := make(chan struct{})
 	close(gone)
-	if turns[farWidthStart].wait(gone) {
+	if turns[farWidthStart].wait(gone, nil) {
 		t.Fatal("a READ that had not begun reports a turn")
 	}
 	if _, _, waiting, _ := l.state(); waiting != 1 || l.bytes != 5000 {
@@ -108,7 +108,7 @@ func TestFarLineReadThatLeavesTakesNoPlace(t *testing.T) {
 		t.Fatalf("%d under way, want %d", running, farWidthStart)
 	}
 	// A READ whose turn began at the same moment keeps it: it has to end.
-	if !turns[1].wait(gone) {
+	if !turns[1].wait(gone, nil) {
 		t.Fatal("a READ under way was told that it left")
 	}
 }
@@ -201,14 +201,14 @@ func TestFarLineNarrowsWhenFilesTakeTwelveTimesAsLong(t *testing.T) {
 	if width, _, _, _ := l.state(); width != 44 {
 		t.Fatalf("the width is %d, want 44 (64 less 30 %%)", width)
 	}
-	for range 7 {
+	for range 5 {
 		round(t, l, c, 4*time.Second, true)
 	}
-	if width, _, _, _ := l.state(); width != farWidthMin {
-		t.Fatalf("the width is %d, want the least, %d", width, farWidthMin)
+	if width, _, _, _ := l.state(); width > farWidthStart || width <= farProbeWidth {
+		t.Fatalf("the width is %d, want a small one", width)
 	}
 	// Others fill the link. The line looks whether it is another link, finds the one it
-	// knows, and stays narrow; it does not look again for a minute.
+	// knows, and gets as narrow as it can; after farProbeAgain it looks once more.
 	round(t, l, c, 4*time.Second, true)
 	if width, _, _, _ := l.state(); width != farProbeWidth {
 		t.Fatalf("while it measures the link the width is %d, want %d", width, farProbeWidth)
@@ -216,11 +216,18 @@ func TestFarLineNarrowsWhenFilesTakeTwelveTimesAsLong(t *testing.T) {
 	for range farProbeTrips / farProbeWidth {
 		round(t, l, c, 150*time.Millisecond, true)
 	}
-	for i := range 12 {
+	if width, _, _, _ := l.state(); width != 5 {
+		t.Fatalf("after that the width is %d, want 5 (7 less 30 %%)", width)
+	}
+	for i := range 2 {
+		round(t, l, c, 4*time.Second, true)
 		if width, _, _, _ := l.state(); width != farWidthMin {
 			t.Fatalf("round %d after that: the width is %d, want %d", i, width, farWidthMin)
 		}
-		round(t, l, c, 4*time.Second, true)
+	}
+	round(t, l, c, 4*time.Second, true)
+	if width, _, _, _ := l.state(); width != farProbeWidth {
+		t.Fatalf("%v after it measured the width is %d, want %d", farProbeAgain, width, farProbeWidth)
 	}
 }
 
@@ -404,21 +411,10 @@ func TestFarLineForgetsAfterAMinute(t *testing.T) {
 	for range 3 {
 		round(t, l, c, 500*time.Millisecond, true)
 	}
-	c.at = c.at.Add(farPause)
-	mustEnter(t, l, nil, 1).end(0, nil)
-	if width, _, _, _ := l.state(); width != 64 {
-		t.Fatalf("after 5 s the width is %d, want 64", width)
-	}
-	// A longer pause: it begins small, and knows what a file costs.
-	c.at = c.at.Add(farPause + time.Second)
-	mustEnter(t, l, nil, 1).end(0, nil)
-	if width, _, _, best := l.state(); width != farWidthStart || best != 500*time.Millisecond {
-		t.Fatalf("after 6 s: width %d and best %v, want %d and 500ms", width, best, farWidthStart)
-	}
 	c.at = c.at.Add(farIdleReset - time.Second)
 	mustEnter(t, l, nil, 1).end(0, nil)
-	if _, _, _, best := l.state(); best != 500*time.Millisecond {
-		t.Fatalf("after 59 s best is %v, want 500ms", best)
+	if width, _, _, _ := l.state(); width != 64 {
+		t.Fatalf("after 59 s the width is %d, want 64", width)
 	}
 	c.at = c.at.Add(farIdleReset + time.Second)
 	mustEnter(t, l, nil, 1).end(0, nil)
@@ -584,6 +580,50 @@ func TestFarLineOnALinkThatBecameSlow(t *testing.T) {
 		if second > fresh+link.more/3 {
 			t.Errorf("%s: the second folder took %.1f s, want at most %.1f s", link.name, second.Seconds(), (fresh + link.more/3).Seconds())
 		}
+	}
+}
+
+// The new link is only some times slower than the old one: too slow for the line to get
+// wider, and not slow enough to make it narrow. It must not stay small for that.
+func TestFarLineOnALinkThatBecameSomewhatSlower(t *testing.T) {
+	const files, each = 500, 77_000
+	for _, before := range []int{10, 30, 50, 100, 150, 220} {
+		for _, pause := range []time.Duration{2 * time.Second, 8 * time.Second} {
+			l, c := testLine(farWidthMaxDirect)
+			openFolderWith(t, l, c, files, each, time.Duration(before)*time.Millisecond, 12.5e6)
+			c.at = c.at.Add(pause)
+			first, _ := openFolderWith(t, l, c, files, each, 400*time.Millisecond, 12.5e6)
+			c.at = c.at.Add(pause)
+			second, _ := openFolderWith(t, l, c, files, each, 400*time.Millisecond, 12.5e6)
+			t.Logf("trips of %d ms, then of 400 ms %v later: %.1f s and %.1f s", before, pause, first.Seconds(), second.Seconds())
+			if max(first, second) > 12*time.Second {
+				t.Errorf("trips of %d ms, then of 400 ms %v later: %.1f s and %.1f s, want at most 12 s (4.4 s for a line that knows nothing)", before, pause, first.Seconds(), second.Seconds())
+			}
+		}
+	}
+}
+
+// In the office one round is slow for a moment (a busy machine), and the line measures the
+// link: it is the one it knows. 15 s later the laptop is elsewhere. The line must measure
+// again soon (with a wait of a minute: 500 files in 48 s in the lab).
+func TestFarLineMeasuresAgainWhenTheLinkChangesAfterAMeasurement(t *testing.T) {
+	l, c := testLine(farWidthMaxDirect)
+	openFolderWith(t, l, c, 50, 77_000, 10*time.Millisecond, 125e6)
+	l.width, l.turns, l.asks = farWidthStart, nil, nil
+	round(t, l, c, 30*l.best, true)
+	if !l.probing {
+		t.Fatal("the line does not measure")
+	}
+	for range farProbeTrips / farProbeWidth {
+		round(t, l, c, l.best, true)
+	}
+	if l.probing {
+		t.Fatal("the line still measures")
+	}
+	c.at = c.at.Add(15 * time.Second)
+	took, width := openFolderWith(t, l, c, 500, 77_000, 400*time.Millisecond, 12.5e6)
+	if took > 8*time.Second {
+		t.Fatalf("500 files took %.1f s, width %d at the end; want at most 8 s", took.Seconds(), width)
 	}
 }
 

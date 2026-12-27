@@ -698,6 +698,14 @@ type FarLineSnapshot struct {
 	OpensAhead int64 `json:"opens_ahead"`
 	// LongWaiting is how many long reads wait for a bulk place.
 	LongWaiting int64 `json:"long_waiting"`
+	// Overdue and LongOverdue are small and long reads that take so long that their
+	// place went to another one. They go on.
+	Overdue     int64 `json:"overdue"`
+	LongOverdue int64 `json:"long_overdue"`
+	// Asking is how many READs ask the far server for the true size of their file now,
+	// and AskWaiting how many wait to ask.
+	Asking     int   `json:"asking"`
+	AskWaiting int64 `json:"ask_waiting"`
 }
 
 // SetFarLineProvider registers the callback for FarLineSnapshot. Package nfs
