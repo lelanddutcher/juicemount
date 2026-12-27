@@ -299,6 +299,11 @@ func TestEditFileAmongManySaves(t *testing.T) {
 	}()
 	saves, text := 0, ""
 	for start := time.Now(); (saves < 200 || edits.Load() < 200) && time.Since(start) < 20*time.Second; time.Sleep(time.Duration(saves%7) * time.Millisecond) {
+		// On a slow machine an edit takes longer than each pause between two saves. It gives
+		// up after 10 s of that, as it should. So the saves wait for one edit now and then.
+		for n := edits.Load(); saves%10 == 9 && edits.Load() == n && time.Since(start) < 20*time.Second; {
+			time.Sleep(time.Millisecond)
+		}
 		saves++
 		text = fmt.Sprintf("save %d ", saves)
 		saved(t, jfs, "a.json", text)
