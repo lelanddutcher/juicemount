@@ -7464,6 +7464,32 @@ func handleAssertionsGet(w http.ResponseWriter, r *http.Request) {
 	writeContractJSON(w, resp)
 }
 
+// maxSidecarBytes bounds a sidecar that JuiceMount edits: another program writes it, and an
+// edit has it in memory about four times.
+const maxSidecarBytes = 16 << 20
+
+// volumeRel gives the path on the volume of p, a path under the mount point or one
+// that is on the volume already. ok is false for any other path.
+func volumeRel(p, mountPoint string) (rel string, ok bool) {
+	p = filepath.Clean(p)
+	if filepath.IsAbs(p) {
+		if rel, ok = strings.CutPrefix(p, mountPoint+"/"); mountPoint == "" || rel == "" {
+			ok = false
+		}
+		return rel, ok
+	}
+	return p, p != "." && p != ".." && !strings.HasPrefix(p, "../")
+}
+
+// sidecarErrorStatus says if the same request can work later (503) or if the file must
+// change first (409).
+func sidecarErrorStatus(err error) int {
+	if errors.Is(err, farm.ErrNotASidecar) || errors.Is(err, jmnfs.ErrEditTooLarge) {
+		return http.StatusConflict
+	}
+	return http.StatusServiceUnavailable
+}
+
 func handleAssertionsPost(w http.ResponseWriter, r *http.Request) {
 	var req assertRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
@@ -7486,7 +7512,7 @@ func handleAssertionsPost(w http.ResponseWriter, r *http.Request) {
 	globalMu.Lock()
 	ds := globalDerivStore
 	store := globalStore
-	fusePath := globalFUSEPath
+	srv := globalServer
 	mp := globalMountPath
 	if mp == "" {
 		mp = globalWantMountPoint
@@ -7498,19 +7524,27 @@ func handleAssertionsPost(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Resolve identity: asset_key (preferred), else inode/path → live source →
-	// content-hash asset_key, with a path:<basename> fallback. mediaPath is the
-	// FUSE-mount path to the source (for hashing + the sidecar location); empty
-	// when only an asset_key was given (a pure asset_key write has no inode/sidecar).
+	// content-hash asset_key, with a path:<path on the volume> fallback. mediaRel is
+	// the media file on the volume; empty when only an asset_key was given that no
+	// file here is known for.
 	assetKey := req.AssetKey
 	if assetKey == "" {
 		assetKey = req.ContentHash
+	}
+	askedRel := ""
+	if req.Path != "" {
+		var ok bool
+		if askedRel, ok = volumeRel(req.Path, mp); !ok {
+			http.Error(w, "the path is not on this volume", http.StatusBadRequest)
+			return
+		}
 	}
 	var entry *metadata.Entry
 	if store != nil {
 		if req.Inode != 0 {
 			entry = store.LookupByInode(req.Inode)
 		} else if req.Path != "" {
-			entry = store.LookupByPath(metaRelPath(req.Path, mp))
+			entry = store.LookupByPath(askedRel)
 		} else if assetKey != "" {
 			// Pure asset_key write: if this key was previously bound to an
 			// accelerator inode (an earlier inode/path write), resolve the media
@@ -7522,52 +7556,67 @@ func handleAssertionsPost(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
-	var mediaPath, mediaName string
-	resolvedInode := req.Inode
+	resolvedInode, mediaRel := req.Inode, askedRel
 	if entry != nil {
-		resolvedInode = entry.Inode
-		mediaName = entry.Name
-		if fusePath != "" {
-			mediaPath = filepath.Join(fusePath, entry.Path)
-		}
-	} else if req.Path != "" {
-		mediaName = filepath.Base(req.Path)
-		mediaPath = req.Path
+		resolvedInode, mediaRel = entry.Inode, entry.Path
 	}
-	// Hash the live source for the portable asset_key when we have no explicit key.
-	if assetKey == "" && mediaPath != "" {
-		if fi, err := os.Stat(mediaPath); err == nil {
-			if h, herr := farm.SampleHash(mediaPath, fi.Size()); herr == nil {
-				assetKey = "xxh3:" + h
-			}
+	mediaName := filepath.Base(mediaRel)
+	if mediaRel != "" && srv == nil {
+		http.Error(w, "the file server is not ready", http.StatusServiceUnavailable)
+		return
+	}
+	// Hash the media for the portable asset_key when we have no explicit key. It is
+	// read as a program on this Mac reads it: also when it is not uploaded yet, and
+	// with JM_ENGINE=direct, where there is no FUSE path.
+	if mediaRel != "" && (assetKey == "" || entry == nil) {
+		hash := ""
+		err := srv.Handler().ReadFile(mediaRel, func(f io.ReaderAt, size int64) (err error) {
+			hash, err = farm.SampleHashReader(f, size)
+			return err
+		})
+		switch {
+		case errors.Is(err, os.ErrNotExist):
+			http.Error(w, "there is no such file on this volume", http.StatusNotFound)
+			return
+		case assetKey != "":
+		case err == nil:
+			assetKey = "xxh3:" + hash
+		default:
+			// Two cards have a C0001.MP4 each, so the key has the folder too (§2).
+			assetKey = derivatives.PathAssetKey(mediaRel)
 		}
 	}
 	if assetKey == "" {
-		if mediaName != "" {
-			assetKey = derivatives.PathAssetKey(mediaName) // path/name fallback (§2)
-		} else {
-			http.Error(w, "could not resolve an asset_key (need asset_key, inode, or path)", 400)
-			return
-		}
+		http.Error(w, "could not resolve an asset_key (need asset_key, inode, or path)", 400)
+		return
 	}
 
 	// 1) Write the sidecar (the SOURCE OF TRUTH) when we know where the media is.
-	//    The sidecar's LWW result is authoritative; the index mirrors it.
-	var value any
-	_ = json.Unmarshal([]byte(valueJSON), &value) // null → nil; preserves type
+	//    The sidecar's LWW result is authoritative; the index mirrors it. Another
+	//    program keeps its own data in the same file, so the edit goes the way of a
+	//    save on this Mac (EditFile). When it fails, so does the request: with the
+	//    value in the index alone the client would take it for stored with the media.
 	incoming := farm.SidecarAssertion{
-		Namespace: req.Namespace, Key: req.Key, Value: value,
+		Namespace: req.Namespace, Key: req.Key, Value: json.RawMessage(valueJSON),
 		AssertedBy: req.AssertedBy, AssertedAt: req.AssertedAt,
 	}
 	var sidecarRes farm.ApplyAssertionResult
 	sidecarWritten := false
-	if mediaPath != "" {
-		if res, err := farm.ApplyAssertion(farm.AssertionSidecarPath(mediaPath), assetKey, mediaName, incoming); err != nil {
-			jmlog.Warn("assertion sidecar write failed", "media", mediaPath, "error", err.Error())
-		} else {
-			sidecarRes = res
-			sidecarWritten = true
+	if mediaRel != "" {
+		fileKey := assetKey
+		if !derivatives.IsHashAssetKey(fileKey) {
+			fileKey = "" // not hashed: the file's place is the binding (contract §2)
 		}
+		err := srv.Handler().EditFile(farm.AssertionSidecarNames(mediaRel), maxSidecarBytes, func(old []byte) (text []byte, err error) {
+			text, sidecarRes, err = farm.EditAssertionSidecar(old, fileKey, mediaName, incoming)
+			return text, err
+		})
+		if err != nil {
+			jmlog.Warn("assertion sidecar write failed", "media", mediaRel, "error", err.Error())
+			http.Error(w, "the sidecar stays as it is: "+err.Error(), sidecarErrorStatus(err))
+			return
+		}
+		sidecarWritten = true
 	}
 
 	// 2) Upsert the rebuildable Tier-B index (the accelerator GET answers from).

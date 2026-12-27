@@ -1,0 +1,482 @@
+package nfs
+
+import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"hash/fnv"
+	"io"
+	"os"
+	"path"
+	"regexp"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+
+	"github.com/lelanddutcher/juicemount/internal/cache/pin"
+	"github.com/lelanddutcher/juicemount/internal/jmlog"
+	nfslib "github.com/lelanddutcher/juicemount/internal/nfs"
+	"github.com/lelanddutcher/juicemount/metadata"
+)
+
+const editFor = 10 * time.Second // the longest that an edit takes
+
+// ErrEditChanged: other programs kept changing the file, and the edit gave up.
+var ErrEditChanged = errors.New("other programs keep changing the file")
+
+// ErrEditTooLarge: the file is larger than the limit of the edit.
+var ErrEditTooLarge = errors.New("larger than the largest file that is edited")
+
+// errLookAgain: the file, or its folder, is not as the edit saw it.
+var errLookAgain = errors.New("the file changed since the edit looked at it")
+
+var errFolderMoved = fmt.Errorf("its folder is not there any more: %w", os.ErrNotExist)
+
+// editTempRe names the temporary file of an edit. It is no save of a program: it is not
+// uploaded, and one that a crash leaves is removed at the next start (dropEditTemps).
+var editTempRe = regexp.MustCompile(`(^|/)\.jm-[0-9a-f]{16}\.tmp$`)
+
+// fileEdits are the edits under way.
+type fileEdits struct {
+	names [64]sync.Mutex // one edit of a file ends before the next one of it looks at it
+	mu    sync.Mutex
+	ended bool // the file server stops: no edit begins, and those under way end
+	busy  sync.WaitGroup
+}
+
+func (e *fileEdits) of(name string) *sync.Mutex {
+	h := fnv.New32a()
+	_, _ = h.Write([]byte(name))
+	return &e.names[h.Sum32()%uint32(len(e.names))]
+}
+
+func (e *fileEdits) begin() bool {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.ended {
+		return false
+	}
+	e.busy.Add(1)
+	return true
+}
+
+func (e *fileEdits) stopping() bool {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.ended
+}
+
+// stop ends the edits. Each one stops asking again, and takes its temporary file away.
+func (e *fileEdits) stop() <-chan struct{} {
+	e.mu.Lock()
+	e.ended = true
+	e.mu.Unlock()
+	done := make(chan struct{})
+	go func() { e.busy.Wait(); close(done) }()
+	return done
+}
+
+// beforeEditRename is a test hook: the new text is on the disk and the last look at
+// the file has not happened yet. afterEditLook runs between that look and the rename.
+var beforeEditRename, afterEditLook = func(name, tmp string) {}, func(name string) {}
+
+// EditFile changes a small file on the volume for JuiceMount itself. It takes the way
+// of a save by any program on this Mac: a temporary file beside it, then a rename.
+// So the edit starts from the newest save here, also one that is not uploaded, it
+// works without a link and without a FUSE mount, and the rules for a teammate's
+// version hold for it.
+//
+// Do not write to the FUSE path instead: that goes behind the back of this server.
+// The volume then has a version that the mount does not show for some seconds, and
+// a save in that time meets it as if a teammate had made it. And do not go through the
+// mount: a call of this process on its own mount can hang in the kernel.
+//
+// names are the names that the file can have; the first one that is there counts, and
+// a new file gets the first. edit gets the text (nil: no file) and gives the new one
+// (nil: nothing to do). It runs again when the file changed meanwhile. A file that goes
+// away meanwhile, alone or with its folder, is not made again: os.ErrNotExist.
+func (h *JuiceMountHandler) EditFile(names []string, limit int64, edit func(old []byte) ([]byte, error)) error {
+	names = append([]string(nil), names...)
+	for i, n := range names {
+		names[i] = strings.TrimPrefix(path.Clean("/"+n), "/")
+	}
+	if !h.edits.begin() {
+		return errFUSETimeout
+	}
+	defer h.edits.busy.Done()
+	lock := h.edits.of(names[0])
+	lock.Lock()
+	defer lock.Unlock()
+	if h.edits.stopping() {
+		return errFUSETimeout
+	}
+	e := fileEdit{jfs: &juiceFS{handler: h}, until: time.Now().Add(editFor), limit: limit, folder: folderOf(names[0])}
+
+	fi, err := e.stat(e.folder)
+	if err != nil {
+		return fmt.Errorf("its folder: %w", err)
+	} else if !fi.IsDir() {
+		return syscall.ENOTDIR
+	}
+	e.folderID = e.folderNow()
+	for there, wait := false, 5*time.Millisecond; ; {
+		seen, err := e.read(names)
+		if err != nil {
+			return err
+		}
+		if there && seen.old == nil {
+			return fmt.Errorf("it is not there any more: %w", os.ErrNotExist)
+		}
+		there = seen.old != nil
+		text, err := edit(seen.old)
+		if err != nil || text == nil {
+			return err
+		}
+		if err := e.replace(names, seen, text); !lookAgain(err) {
+			return err
+		}
+		if !e.pause(&wait) {
+			return ErrEditChanged
+		}
+	}
+}
+
+// ErrStillWritten: a program on this Mac writes the file now.
+var ErrStillWritten = errors.New("the file is still being written")
+
+// ReadFile gives read a whole file on the volume as a program on this Mac sees it, also
+// when it is not uploaded yet, but not a part: ErrStillWritten. read can be called again.
+func (h *JuiceMountHandler) ReadFile(name string, read func(f io.ReaderAt, size int64) error) error {
+	name = strings.TrimPrefix(path.Clean("/"+name), "/")
+	e := fileEdit{jfs: &juiceFS{handler: h}, until: time.Now().Add(editFor)}
+	return e.again(func() error {
+		fi, err := e.jfs.Stat(name)
+		if err != nil {
+			return err
+		}
+		if !fi.Mode().IsRegular() {
+			return fmt.Errorf("%s is not a file", name)
+		}
+		if spool := h.spool.Load(); spool != nil {
+			if save, ok := spool.LookupActive(name); ok && !save.IsClosed() {
+				return ErrStillWritten
+			}
+		}
+		f, err := e.jfs.OpenFile(name, os.O_RDONLY, 0)
+		if err != nil {
+			return err
+		}
+		defer f.Close()
+		return read(f, fi.Size())
+	})
+}
+
+type fileEdit struct {
+	jfs      *juiceFS
+	until    time.Time
+	limit    int64
+	folder   string
+	folderID uint64
+}
+
+// folderOf is the folder of name, "" for the top of the volume. path.Dir gives "." for
+// it, and a question for that name puts a file with that name in the list.
+func folderOf(name string) string {
+	return strings.TrimPrefix(path.Dir("/"+name), "/")
+}
+
+// folderNow is the number of the folder at its name now, 0 when the list has none.
+func (e fileEdit) folderNow() uint64 {
+	if row := e.jfs.handler.store.LookupByPath(e.folder); row != nil {
+		return row.Inode
+	}
+	return 0
+}
+
+// folderMoved: the folder has another name now, or is gone. The top of the volume cannot.
+func (e fileEdit) folderMoved() bool {
+	return e.folderID != 0 && e.folderNow() != e.folderID
+}
+
+// comeAgain: the server lets a client ask again after err, or opens the file again itself.
+func comeAgain(err error) bool {
+	return errors.Is(err, syscall.EAGAIN) || errors.Is(err, errFUSETimeout) || errors.Is(err, context.DeadlineExceeded) ||
+		pin.IsSpoolBusy(err) || pin.IsSpoolIncomplete(err) || pin.IsSpoolDrained(err)
+}
+
+// lookAgain: what the edit saw is not so any more, or the list of the mount learned about
+// the file or its folder in the middle of a step.
+func lookAgain(err error) bool {
+	return errors.Is(err, errLookAgain) || errors.Is(err, metadata.ErrMirrorConflict)
+}
+
+// pause waits before another try, and reports false when there is no time for one.
+func (e fileEdit) pause(wait *time.Duration) bool {
+	if time.Now().Add(*wait).After(e.until) || e.jfs.handler.edits.stopping() {
+		return false
+	}
+	time.Sleep(*wait)
+	*wait = min(2**wait, 250*time.Millisecond)
+	return true
+}
+
+// again repeats do while its answer is what a client gets as "come again".
+func (e fileEdit) again(do func() error) error {
+	for wait := 20 * time.Millisecond; ; {
+		if err := do(); !comeAgain(err) || !e.pause(&wait) {
+			return err
+		}
+	}
+}
+
+func (e fileEdit) stat(name string) (fi os.FileInfo, err error) {
+	err = e.again(func() error { fi, err = e.jfs.Stat(name); return err })
+	return fi, err
+}
+
+// fileSeen is a file as an edit read it.
+type fileSeen struct {
+	name string
+	old  []byte // nil: none of the names is there
+	mode os.FileMode
+	is   fileState
+}
+
+// fileState changes with each change of a file by a program here or by the feed. It
+// costs no read of the file, so it can be compared while the names are owned.
+type fileState struct {
+	row   metadata.MirrorToken
+	size  int64
+	mtime time.Time
+	save  int64
+	wrote time.Time
+}
+
+func (h *JuiceMountHandler) fileState(name string) (s fileState, written bool) {
+	if row := h.store.LookupByPath(name); row != nil {
+		s.row, s.size, s.mtime = row.Version, row.Size, row.Mtime
+	}
+	if spool := h.spool.Load(); spool != nil {
+		if save, ok := spool.LookupActive(name); ok {
+			s.save, s.wrote = save.ID(), save.LastWrite()
+			save.mu.RLock()
+			written = save.refcount > 0
+			save.mu.RUnlock()
+		}
+	}
+	return s, written || h.hasActiveWriter(name)
+}
+
+// read reads the first of names that is there.
+func (e fileEdit) read(names []string) (fileSeen, error) {
+	h := e.jfs.handler
+	for wait := 20 * time.Millisecond; ; {
+		seen := fileSeen{name: names[0], mode: 0o644}
+		for _, name := range names {
+			at, ok, err := e.find(name)
+			if err != nil {
+				return seen, err
+			}
+			if ok {
+				seen.name = at
+				break
+			}
+		}
+		seen.is, _ = h.fileState(seen.name)
+		fi, err := e.stat(seen.name)
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			return seen, err
+		}
+		if err == nil {
+			seen.old, err = e.text(seen.name, fi)
+			if errors.Is(err, os.ErrNotExist) && e.pause(&wait) {
+				continue // a program puts another file in its place at this moment
+			} else if err != nil {
+				return seen, err
+			}
+			seen.mode = fi.Mode().Perm()
+			if row := h.store.LookupByPath(seen.name); row != nil && row.Mode.Perm() != 0 {
+				seen.mode = row.Mode.Perm() // a save that waits always says 0644
+			}
+		}
+		if now, _ := h.fileState(seen.name); now == seen.is {
+			return seen, nil
+		}
+		if !e.pause(&wait) {
+			return seen, ErrEditChanged
+		}
+	}
+}
+
+// find gives the name that a file has in its folder: name itself, or the same name in
+// the other spelling of its letters (NFC, NFD).
+func (e fileEdit) find(name string) (at string, ok bool, err error) {
+	if _, err = e.stat(name); err == nil {
+		return name, true, nil
+	}
+	if !errors.Is(err, os.ErrNotExist) {
+		return "", false, err
+	}
+	err = e.again(func() error {
+		alias, err := e.jfs.ResolveLookupAlias(folderOf(name), path.Base(name))
+		if err == nil && alias != nil {
+			at, ok = path.Join(folderOf(name), alias.Name), true
+		}
+		return err
+	})
+	if errors.Is(err, os.ErrNotExist) {
+		err = nil
+	}
+	return at, ok, err
+}
+
+func (e fileEdit) text(name string, fi os.FileInfo) (text []byte, err error) {
+	if !fi.Mode().IsRegular() {
+		return nil, fmt.Errorf("%s is not a file", name)
+	}
+	if fi.Size() <= e.limit {
+		err = e.again(func() error {
+			f, err := e.jfs.OpenFile(name, os.O_RDONLY, 0)
+			if err != nil {
+				return err
+			}
+			defer f.Close()
+			text, err = io.ReadAll(io.LimitReader(f, e.limit+1))
+			return err
+		})
+	}
+	if err == nil && (fi.Size() > e.limit || int64(len(text)) > e.limit) {
+		return nil, fmt.Errorf("%s: %w (%d bytes)", name, ErrEditTooLarge, e.limit)
+	}
+	if text == nil {
+		text = []byte{}
+	}
+	return text, err
+}
+
+// replace puts text in the place of the file that the edit saw. errLookAgain: it is not
+// that file any more, and nothing has changed.
+func (e fileEdit) replace(names []string, seen fileSeen, text []byte) (err error) {
+	h, id := e.jfs.handler, [8]byte{}
+	if _, err := rand.Read(id[:]); err != nil {
+		return err
+	}
+	tmp := path.Join(e.folder, ".jm-"+hex.EncodeToString(id[:])+".tmp")
+	number := uint64(0)
+	defer func() {
+		if err != nil {
+			e.drop(tmp, number) // also when the create fails: it can have made the file
+		}
+	}()
+	if err := e.again(func() error {
+		f, err := e.jfs.CreateMode(tmp, nfslib.CreateHow{Mode: nfslib.CreateGuarded})
+		if err != nil {
+			return err
+		}
+		return f.Close()
+	}); err != nil {
+		return err
+	}
+	if row := h.store.LookupByPath(tmp); row != nil {
+		number = row.Inode
+	}
+	if err := e.again(func() error {
+		f, err := e.jfs.OpenFile(tmp, os.O_RDWR, seen.mode)
+		if err != nil {
+			return err
+		}
+		_, err = f.Write(text)
+		return errors.Join(err, f.Close())
+	}); err != nil {
+		return err
+	}
+	if err := e.again(func() error { return h.Change(e.jfs).Chmod(tmp, seen.mode) }); err != nil {
+		return err
+	}
+	if err := e.again(func() error { return e.jfs.CommitFile(tmp) }); err != nil {
+		return err
+	}
+
+	for wait := 20 * time.Millisecond; ; {
+		beforeEditRename(seen.name, tmp)
+		now, err := e.read(names)
+		if err != nil {
+			return err
+		}
+		same := now.name == seen.name && (now.old == nil) == (seen.old == nil) && bytes.Equal(now.old, seen.old)
+		err = errLookAgain
+		if same {
+			afterEditLook(seen.name)
+			// The rename owns the names. No program can change the file any more, so
+			// what is compared there holds until the end.
+			err = e.jfs.namespaceMutation([]string{tmp, seen.name}, func(op *namespaceOperation) error {
+				if e.folderMoved() {
+					return errFolderMoved
+				}
+				if is, written := h.fileState(seen.name); is != now.is || written {
+					return errLookAgain
+				}
+				return e.jfs.renameOnce(tmp, seen.name, op)
+			})
+		}
+		if !comeAgain(err) && !lookAgain(err) {
+			return err
+		}
+		// After "come again" the rename can go on without us. Only it takes the
+		// temporary file away, so the edit is made when that is gone.
+		if _, err := e.stat(tmp); errors.Is(err, os.ErrNotExist) {
+			if e.folderMoved() {
+				return errFolderMoved
+			}
+			return nil
+		} else if err != nil {
+			return err
+		}
+		if !same && !bytes.Equal(now.old, text) || !e.pause(&wait) {
+			return errLookAgain
+		}
+	}
+}
+
+// drop removes the temporary file, also when its folder has another name now.
+func (e fileEdit) drop(tmp string, number uint64) {
+	h := e.jfs.handler
+	if row := h.store.LookupByInode(number); number != 0 && row != nil && editTempRe.MatchString(row.Path) {
+		tmp = row.Path
+	}
+	// Any error can end by itself: a name is held for a moment after a change that failed.
+	// About a second in all, also while the server stops.
+	for wait := 20 * time.Millisecond; ; wait *= 2 {
+		err := e.jfs.Remove(tmp)
+		if err == nil || errors.Is(err, os.ErrNotExist) {
+			return
+		}
+		if wait > time.Second {
+			jmlog.Warn("the temporary file of an edit stays until the next start", "path", tmp, "error", err.Error())
+			return
+		}
+		time.Sleep(wait)
+	}
+}
+
+// dropEditTemps removes what a crash left of an edit, before any of it is uploaded. SetSpool
+// takes the names out of the list.
+func (s *SpoolStore) dropEditTemps() {
+	rows, err := s.meta.ListAll()
+	for _, r := range rows {
+		if editTempRe.MatchString(r.NFSPath) && r.DrainState != metadata.DrainDone {
+			if _, e := s.cancelForDelete(r.NFSPath); e != nil {
+				err = errors.Join(err, e)
+				continue
+			}
+			s.editTemps = append(s.editTemps, r.NFSPath)
+		}
+	}
+	if err != nil {
+		jmlog.Warn("temporary files of edits stay", "error", err.Error())
+	}
+}

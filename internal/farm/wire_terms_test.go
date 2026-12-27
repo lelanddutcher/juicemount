@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 
 	"github.com/lelanddutcher/juicemount/internal/derivatives"
@@ -49,32 +50,14 @@ func TestAssertionSidecarMedia_SubClipAndLegacy(t *testing.T) {
 	}
 }
 
-func TestAssertionSidecarPath_PrefersNewButFindsLegacy(t *testing.T) {
-	dir := t.TempDir()
-	media := filepath.Join(dir, "C0012.MXF")
-
-	// Nothing on disk: a fresh sidecar takes the post-cutover name.
-	if got := AssertionSidecarPath(media); got != media+".logger.json" {
-		t.Fatalf("fresh: got %q, want the .logger.json name", got)
-	}
-
-	// Only a legacy sidecar exists: we must update THAT file, not strand the
-	// user's existing ratings by starting an empty one beside it.
-	legacy := media + ".loupe.json"
-	if err := os.WriteFile(legacy, []byte("{}"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if got := AssertionSidecarPath(media); got != legacy {
-		t.Fatalf("legacy-only: got %q, want %q", got, legacy)
-	}
-
-	// Both exist: the new name wins.
-	newer := media + ".logger.json"
-	if err := os.WriteFile(newer, []byte("{}"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if got := AssertionSidecarPath(media); got != newer {
-		t.Fatalf("both: got %q, want %q", got, newer)
+// The post-cutover name counts first, and is the one of a new file. The legacy name
+// must stay in the list: without it a user's existing ratings would be stranded beside
+// an empty new sidecar. nfs.EditFile takes the first one that is there
+// (TestEditFileTakesTheFirstNameThatIsThere).
+func TestAssertionSidecarNames_NewFirstThenLegacy(t *testing.T) {
+	want := []string{"d/C0012.MXF.logger.json", "d/C0012.MXF.loupe.json"}
+	if got := AssertionSidecarNames("d/C0012.MXF"); !slices.Equal(got, want) {
+		t.Errorf("got %q, want %q", got, want)
 	}
 }
 

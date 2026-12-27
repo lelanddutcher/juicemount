@@ -41,6 +41,7 @@ type JuiceMountHandler struct {
 	// resends: the requests of the run before a crash (internal/nfs/resend_log.go).
 	resends        *nfslib.ResendLog
 	export         exportIdentity // immutable for this handler/server lifetime
+	edits          fileEdits      // edit_file.go
 	store          *metadata.Store
 	fusePath       string                             // path to hidden JuiceFS FUSE mount
 	mountPoint     atomic.Pointer[string]             // user-facing NFS mount; published with pinStore
@@ -1639,6 +1640,11 @@ func (h *JuiceMountHandler) SetSpool(spool *SpoolStore, drainer *Drainer) {
 	h.spool.Store(spool)
 	h.store.SetMovedHere(spool.onlyMoved)
 	if spool != nil {
+		for _, name := range spool.editTemps {
+			if err := h.store.Delete(name); err != nil {
+				jmlog.Warn("the temporary file of an edit stays in the list", "path", name, "error", err.Error())
+			}
+		}
 		if saves := spool.takeRenamedSaves(); len(saves) > 0 {
 			go h.settleRenamedSaves(spool, saves)
 		}
@@ -2481,6 +2487,11 @@ func (h *JuiceMountHandler) stopHandlerWithDeadline(limit time.Duration) bool {
 	refreshDone := h.beginDirRefreshStop()
 	h.continuations.beginStop()
 	h.writeTurns.beginStop()
+	select {
+	case <-h.edits.stop(): // each edit takes its temporary file away, which is a change of names
+	case <-time.After(left()):
+		return false
+	}
 	if !h.namespace.stop(left()) {
 		return false
 	}

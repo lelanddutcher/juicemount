@@ -9,9 +9,12 @@ package farm
 // `assertions` table is a REBUILDABLE INDEX over these sidecars, never the silo.
 //
 // The writer here is LWW + merge-not-clobber: it reads the existing sidecar,
-// applies one incoming triple under last-writer-wins per (namespace,key), leaves
-// every sibling namespace untouched, and writes the result atomically (temp +
-// fsync + rename) so a concurrent reader never sees a torn file. A retract
+// applies one incoming triple under last-writer-wins per (namespace,key), and
+// leaves the write to the caller (nfs.EditFile), which does it atomically (temp +
+// fsync + rename) so a concurrent reader never sees a torn file. JuiceMount is not
+// the only writer of this file: other programs keep their own keys in it. So the
+// writer changes the text of the one triple and copies every other byte
+// (assertions_edit.go). A retract
 // (value:null) is recorded (the triple is kept with value null + the newer
 // asserted_at) rather than deleting the line, so the un-assert is itself durable.
 // An asset whose only assertion is retracted still has a sidecar (the contract's
@@ -20,6 +23,8 @@ package farm
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
+	"io"
 	"os"
 	"regexp"
 	"strings"
@@ -50,7 +55,9 @@ const (
 
 // SidecarAssertion is one triple in the sidecar — the verbatim JM-ASSERT wire
 // shape (assertions-sidecar.schema.json#/$defs/assertion). Value is `any` so it
-// round-trips string|number|bool|null (null == retract).
+// round-trips string|number|bool|null (null == retract). A caller that has the
+// value as JSON text passes json.RawMessage: a number of more than 15 digits does
+// not survive a trip through float64.
 type SidecarAssertion struct {
 	Namespace  string `json:"namespace"`
 	Key        string `json:"key"`
@@ -59,10 +66,9 @@ type SidecarAssertion struct {
 	AssertedAt string `json:"asserted_at"`
 }
 
-// AssertionSidecar is the on-disk `<media>.loupe.json` document. additionalProps
-// are allowed by the schema (forward-compat); we model the known fields and would
-// preserve unknown ones via Extra if needed — for now the writer fully owns the
-// file shape, so the round-trip is lossless for the modeled fields.
+// AssertionSidecar is what JuiceMount knows of the on-disk document. The file can
+// hold more (the schema allows other keys), so this struct is for a READER and for
+// a new file. Never write it over an existing file: that drops every other key.
 type AssertionSidecar struct {
 	Schema        string             `json:"schema"`
 	AssetKey      string             `json:"asset_key"`
@@ -88,75 +94,48 @@ func ReadAssertionSidecar(path string) (*AssertionSidecar, bool, error) {
 	return &sc, true, nil
 }
 
-// ApplyAssertionResult reports what an ApplyAssertion did, so the index write and
+// ApplyAssertionResult reports what EditAssertionSidecar did, so the index write and
 // the HTTP response stay consistent with the sidecar.
 type ApplyAssertionResult struct {
 	Accepted          bool   // true when the incoming triple won LWW + the sidecar was (re)written
 	WinningAssertedAt string // asserted_at of whoever now holds the (namespace,key) slot
 }
 
-// ApplyAssertion applies one incoming triple to the sidecar at sidecarPath under
-// last-writer-wins (merge-not-clobber), writing the result atomically on accept.
-// assetKey + mediaFilename seed a freshly-created sidecar. On a reject-stale
-// (incoming asserted_at <= the stored winner for the same namespace,key) the file
-// is left byte-unchanged and Accepted=false is returned with the stored winner's
-// asserted_at.
-func ApplyAssertion(sidecarPath, assetKey, mediaFilename string, incoming SidecarAssertion) (ApplyAssertionResult, error) {
-	sc, exists, err := ReadAssertionSidecar(sidecarPath)
-	if err != nil {
-		return ApplyAssertionResult{}, err
-	}
-	if !exists {
-		sc = &AssertionSidecar{
-			Schema:        AssertionSidecarSchema,
-			AssetKey:      assetKey,
-			MediaFilename: mediaFilename,
-			Assertions:    []SidecarAssertion{},
-		}
-	}
-	// Fill ONLY when absent. This is load-bearing since the tag was unified
-	// (2026-08-03): an existing sidecar carrying the legacy
-	// "loupe.assertions/1" keeps it, because rewriting the tag inside a file a
-	// shipped reader already parses is a silent break, not a migration. New
-	// sidecars get the new tag from the literal above.
-	if sc.Schema == "" {
-		sc.Schema = AssertionSidecarSchema
-	}
-	// Seed identity fields if the existing sidecar lacked them (path-fallback → hash).
-	if sc.AssetKey == "" {
-		sc.AssetKey = assetKey
-	}
-	if sc.MediaFilename == "" {
-		sc.MediaFilename = mediaFilename
-	}
+// ErrNotASidecar: the text is not one that can take an assertion.
+var ErrNotASidecar = errors.New("not a JSON document that can hold assertions")
 
-	// Find the existing triple for the same (namespace,key).
-	idx := -1
-	for i := range sc.Assertions {
-		if sc.Assertions[i].Namespace == incoming.Namespace && sc.Assertions[i].Key == incoming.Key {
-			idx = i
-			break
-		}
-	}
-	if idx >= 0 && incoming.AssertedAt <= sc.Assertions[idx].AssertedAt {
-		// Reject-stale: leave the file untouched.
-		return ApplyAssertionResult{Accepted: false, WinningAssertedAt: sc.Assertions[idx].AssertedAt}, nil
-	}
-	if idx >= 0 {
-		sc.Assertions[idx] = incoming // LWW replace (retract = value:null kept)
-	} else {
-		sc.Assertions = append(sc.Assertions, incoming) // new (namespace,key) — merge, don't clobber
-	}
+// ErrSidecarCutOff: the text is empty or ends too early. Most often a program is writing
+// it at this moment, so a later try can work.
+var ErrSidecarCutOff = errors.New("the document is not whole")
 
-	b, err := json.MarshalIndent(sc, "", "  ")
+// EditAssertionSidecar applies one incoming triple to old, the text of a sidecar
+// (nil: there is no file yet), under last-writer-wins, and gives the new text.
+// Everything else in the text stays as it is, byte for byte, also what JuiceMount
+// does not know. assetKey + mediaFilename seed a new sidecar. On a reject-stale
+// (incoming asserted_at <= the stored winner for the same namespace,key) the new
+// text is nil and Accepted=false is returned with the stored winner's asserted_at. A
+// text that is not a sidecar is ErrNotASidecar or ErrSidecarCutOff: the caller leaves the
+// file as it is.
+func EditAssertionSidecar(old []byte, assetKey, mediaFilename string, incoming SidecarAssertion) ([]byte, ApplyAssertionResult, error) {
+	if old != nil {
+		text, winner, err := editAssertion(old, assetKey, mediaFilename, incoming)
+		if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+			return nil, ApplyAssertionResult{}, ErrSidecarCutOff
+		} else if err != nil {
+			return nil, ApplyAssertionResult{}, fmt.Errorf("%w: %w", ErrNotASidecar, err)
+		}
+		return text, ApplyAssertionResult{Accepted: text != nil, WinningAssertedAt: winner}, nil
+	}
+	text, err := json.MarshalIndent(AssertionSidecar{
+		Schema:        AssertionSidecarSchema,
+		AssetKey:      assetKey,
+		MediaFilename: mediaFilename,
+		Assertions:    []SidecarAssertion{incoming},
+	}, "", "  ")
 	if err != nil {
-		return ApplyAssertionResult{}, err
+		return nil, ApplyAssertionResult{}, err
 	}
-	b = append(b, '\n')
-	if err := atomicWriteFile(sidecarPath, b, 0o644); err != nil {
-		return ApplyAssertionResult{}, err
-	}
-	return ApplyAssertionResult{Accepted: true, WinningAssertedAt: incoming.AssertedAt}, nil
+	return append(text, '\n'), ApplyAssertionResult{Accepted: true, WinningAssertedAt: incoming.AssertedAt}, nil
 }
 
 // Portable per-file assertion sidecar suffixes.
@@ -172,24 +151,16 @@ const (
 	AssertionSidecarSuffixLegacy = ".loupe.json"
 )
 
-// AssertionSidecarPath returns the sidecar path to USE for a media file.
+// AssertionSidecarNames gives the names that the sidecar of a media file can have, in
+// the order in which they count.
 //
 // Dual-read: if a legacy `<media>.loupe.json` exists and the post-cutover
-// `<media>.logger.json` does not, the legacy path is returned so a read-merge-
-// write updates the file that is actually there instead of silently starting an
-// empty one beside it and stranding the user's existing ratings/names. Once the
-// new name exists it always wins. A media file with no sidecar yet gets the new
-// name.
-func AssertionSidecarPath(mediaPath string) string {
-	newPath := mediaPath + AssertionSidecarSuffix
-	if _, err := os.Stat(newPath); err == nil {
-		return newPath
-	}
-	legacy := mediaPath + AssertionSidecarSuffixLegacy
-	if _, err := os.Stat(legacy); err == nil {
-		return legacy
-	}
-	return newPath
+// `<media>.logger.json` does not, the legacy file is the one to change, instead of
+// silently starting an empty one beside it and stranding the user's existing
+// ratings/names. Once the new name exists it always wins. A media file with no
+// sidecar yet gets the new name.
+func AssertionSidecarNames(media string) []string {
+	return []string{media + AssertionSidecarSuffix, media + AssertionSidecarSuffixLegacy}
 }
 
 // IsAssertionSidecarName reports whether name is a portable assertion sidecar,

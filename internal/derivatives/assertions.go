@@ -243,13 +243,13 @@ func (s *Store) InodeForAssetKey(assetKey string) (uint64, error) {
 	return uint64(inode.Int64), nil
 }
 
-// PathAssetKey derives the path/name fallback asset_key for an asset whose bytes
-// have not been content-hashed yet: "path:<basename>". The portable hash form
-// "xxh3:<16hex>" is always preferred; this is only the binding until a hash is
-// stamped (ASSERTIONS_SIDECAR §2). Kept here so the handler and the sidecar
-// writer derive it identically.
-func PathAssetKey(basename string) string {
-	return "path:" + basename
+// PathAssetKey derives the path fallback asset_key for an asset whose bytes cannot be
+// content-hashed now: "path:<path on the volume>". Not the name alone: cameras count
+// from the start on each card, and two clips with one key lose each other's ratings.
+// The portable hash form "xxh3:<16hex>" is always preferred; this is only the binding
+// until a hash is stamped (ASSERTIONS_SIDECAR §2).
+func PathAssetKey(rel string) string {
+	return "path:" + rel
 }
 
 // IsHashAssetKey reports whether key is the portable content-hash form.
