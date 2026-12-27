@@ -665,6 +665,50 @@ func TestLooksTakeOnePercentAtMost(t *testing.T) {
 	t.Logf("%d COMMITs in %v wanted a look each; %d looks were made, %v in all", writes, over.Round(time.Millisecond), looks, spent.Round(time.Millisecond))
 }
 
+// RULES 1 AND 5 TOGETHER. One program is silent with its file open. Another makes a walk
+// necessary all the time, so the looks use up their share, and each walk waits for its
+// turn. The first save stays "open" the whole time: the short question about it does not
+// wait for a walk. If it did, the save would be "not known" after three seconds, and the
+// silence would end it with half a file.
+func TestOpenSaveStaysOpenWhileTheWalksWait(t *testing.T) {
+	a := pauseApp(t, true)
+	k := a.withKernel()
+	k.takes = 80 * time.Millisecond // the longest walk that was measured: the next one is 8 s away
+	body := patternedPayload(testLarge, 1)
+	stop := a.teammateSees("held.mov", body)
+	_, held, _ := a.begun(k, "held.mov", body[:testHalf])
+	fh, e, p := a.begun(k, "busy.mov", body[:testHalf])
+	p.closes()
+	const each, during = 256 << 10, 2 * whoFresh
+	began, off, late := time.Now(), testHalf, time.Duration(0)
+	for time.Since(began) < during { // each COMMIT makes a new walk necessary
+		a.committed(fh, off, body[off:off+each])
+		off = testHalf + (off-testHalf+each)%(testLarge-testHalf)
+		time.Sleep(20 * time.Millisecond)
+		e.mu.Lock()
+		e.who.seen, e.who.wrong = time.Now(), 0 // keep it a save that asks, whatever the walks said
+		e.mu.Unlock()
+		says, state := whoOf(held)
+		if says != whoOpen {
+			t.Fatalf("after %v the save whose program has it open is no longer \"open\": the kernel said so last %v ago",
+				time.Since(began).Round(10*time.Millisecond), time.Since(state.told).Round(10*time.Millisecond))
+		}
+		late = max(late, time.Since(state.told))
+		silentFor(held, notYet)
+		a.spool.sweepOnce(usualIdle)
+		if held.IsClosed() {
+			t.Fatal("the save ended by silence, with its file open")
+		}
+	}
+	if seen := stop(); len(seen) != 0 {
+		t.Errorf("a teammate saw a file of %v bytes", seen)
+	}
+	if walks, _ := k.counts(); walks > int((whoBank+during/whoShare)/k.takes)+4 {
+		t.Errorf("%d walks in %v: they did not wait for their share, so the test proved nothing", walks, during)
+	}
+	t.Logf("the oldest answer about the open save was %v old", late.Round(10*time.Millisecond))
+}
+
 // RULE 6. The app is killed while a program has the save open, or just after a look saw
 // that it was closed. Nothing on disk says that it was closed: after the start the half
 // is not on the server under its name, and the person finds the save in the list.
@@ -819,7 +863,15 @@ func (m *modelProgram) run() {
 			pause := []time.Duration{2 * time.Second, early, 20 * time.Second, notYet, nameTime, 3 * time.Minute, 9 * time.Minute}[rng.IntN(7)]
 			m.steps = append(m.steps, "pause "+pause.String())
 			if e, ok := m.a.spool.LookupActive(m.name); ok {
-				time.Sleep(whoPoll + 50*time.Millisecond) // the looks go on meanwhile
+				// The looks go on meanwhile. A real pause gives them the five seconds
+				// that a silence needs before it counts; this one is made up, so it
+				// waits for the answer of one question after the last WRITE instead.
+				time.Sleep(whoPoll + 50*time.Millisecond)
+				for end := time.Now().Add(early); time.Now().Before(end); time.Sleep(10 * time.Millisecond) {
+					if _, state := whoOf(e); state.hidden || state.told.After(state.wrote) {
+						break
+					}
+				}
 				silentFor(e, pause)
 				m.a.spool.sweepOnce(usualIdle)
 				m.a.drainer.wakeNonBlocking()
@@ -871,6 +923,10 @@ func TestRandomOrdersShowNoHalfFile(t *testing.T) {
 	const orders, atOnce = 100, 20 // on each of the two engines
 	eachPauseApp(t, func(t *testing.T, a *offlineApp) {
 		k := a.withKernel()
+		// Twenty programs at once fill the room for local copies faster than a slow machine
+		// uploads. Their WRITEs wait and come again then, as those of a Mac do. With the
+		// limit of the other tests (50 ms without an upload) they got "no space".
+		capacityWaitDeadline = time.Minute // startStoppableApp puts it back
 		seed := uint64(time.Now().UnixNano())
 		if s := os.Getenv("JM_TEST_SEED"); s != "" {
 			seed, _ = strconv.ParseUint(s, 10, 64)
@@ -962,6 +1018,9 @@ func TestRandomOrdersShowNoHalfFile(t *testing.T) {
 				a.spool.sweepOnce(usualIdle)
 				deadline, slow = time.Now().Add(time.Second), 0
 			}
+		}
+		for end := time.Now().Add(3 * time.Minute); a.waiting() != 0 && time.Now().Before(end); time.Sleep(20 * time.Millisecond) {
+			a.send() // 2 GB go up: a slow machine needs more than the time of allSent
 		}
 		a.allSent(want)
 		time.Sleep(100 * time.Millisecond)

@@ -62,7 +62,10 @@ import (
 // is older than whoFresh is "not known". A look can stand still in the kernel, at a file
 // of a network volume whose server is silent; then nothing more is asked, and every save
 // is "not known". It looks only while a save waits for an answer, and it pays for each look
-// before the next: all looks together take at most 1/whoShare of the time.
+// before the next: a walk over all programs waits until the looks before it are down to
+// 1/whoShare of the time. The short question about a save that is open does not wait for
+// that, or the save would be "not known" in the meantime and could end by silence. It
+// costs some microseconds, and comes once a second for each such save then (whoPoor).
 //
 // Nothing of this is written to disk. After a stop no save is known to be closed by it.
 
@@ -73,6 +76,10 @@ const (
 	whoFirstBytes = int64(1) << 20
 	// whoPoll lies between two short questions about a save that is silent.
 	whoPoll = 250 * time.Millisecond
+	// whoPoor lies between them for a save that is written, and for every save while the
+	// looks have used up their share. It is well below whoFresh: a save whose program was
+	// seen stays "open" as long as the kernel says so, whatever a walk has to wait for.
+	whoPoor = time.Second
 	// whoFresh: "open" counts for so long after the kernel said it last.
 	whoFresh = 3 * time.Second
 	// whoSettle: nothing may come for so long after the look that saw nobody. It doubles
@@ -392,6 +399,12 @@ func (s *SpoolStore) whoStep(now time.Time) (next time.Duration) {
 		return 0
 	}
 	w.waitsSince = now
+	w.bank = min(w.bank+now.Sub(w.banked)/whoShare, whoBank)
+	w.banked = now
+	poll := whoPoll
+	if w.bank < 0 {
+		poll = whoPoor
+	}
 	sooner := func(d time.Duration) {
 		if d = max(d, time.Millisecond); next == 0 || d < next {
 			next = d
@@ -412,13 +425,13 @@ func (s *SpoolStore) whoStep(now time.Time) (next time.Duration) {
 			left--
 		case ws.looked.IsZero():
 			wants, wantLook = append(wants, whoWant{e: e, look: true}), true
-		case silent < whoPoll && !covered:
-			sooner(whoPoll - silent) // it is written: nothing to ask
+		case silent < whoPoll && !covered && (len(ws.holders) == 0 || now.Sub(ws.told) < whoPoor):
+			sooner(whoPoll - silent) // it is written: nothing to ask now
 		case len(ws.holders) != 0:
-			if since := now.Sub(ws.told); since >= whoPoll {
+			if since := now.Sub(ws.told); since >= poll {
 				wants = append(wants, whoWant{e: e, holders: ws.holders})
 			} else {
-				sooner(whoPoll - since)
+				sooner(poll - since)
 			}
 		case !ws.nobody.IsZero():
 			// It ends when nothing more comes: the sweeper is told at that moment.
@@ -445,19 +458,18 @@ func (s *SpoolStore) whoStep(now time.Time) (next time.Duration) {
 		sooner(w.pause)
 		return next
 	}
-	w.bank = min(w.bank+now.Sub(w.banked)/whoShare, whoBank)
-	w.banked = now
-	if !wantLook {
+	if !wantLook || w.bank < 0 {
+		// The short questions do not wait for a walk that waits: without them a save
+		// that is open would be "not known" after whoFresh, and could end by silence.
 		for _, want := range wants {
-			if !s.whoShort(files, want) {
+			if !want.look && !s.whoShort(files, want) {
 				sooner(time.Millisecond) // nobody of them has it: the walk comes next
 			}
 		}
+		if wantLook {
+			sooner(-w.bank * whoShare) // the looks before took their share already
+		}
 		sooner(whoPoll)
-		return next
-	}
-	if w.bank < 0 {
-		sooner(-w.bank * whoShare) // the looks before took their share already
 		return next
 	}
 	look, err := files.Writers()
