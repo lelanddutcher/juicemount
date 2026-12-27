@@ -269,7 +269,9 @@ func TestP96QueuedOriginalIdentity(t *testing.T) {
 		if err != nil || token.Incarnation == old.incarnation {
 			t.Fatalf("replacement token=(%+v,%v)", token, err)
 		}
-		q.await(call, metadata.ErrMirrorConflict)
+		// The file is there under its new name: the client is told to send the
+		// request again, and then it reaches that file.
+		q.await(call, errFileReplaced)
 		if got := p96SpoolBody(t, next); got != "new" {
 			t.Fatalf("successor bytes %q", got)
 		}
@@ -385,9 +387,6 @@ func TestP96QualifiedFallbackZeroTokenAndAlias(t *testing.T) {
 
 func TestP96QualifiedFallbackDeletedTombstone(t *testing.T) {
 	q := newP96Qualification(t, "clip.mov")
-	oldOffline := pin.IsOffline()
-	pin.SetOffline(true)
-	t.Cleanup(func() { pin.SetOffline(oldOffline) })
 	const deleted = "._finder"
 	const inode = uint64(1<<63 | 0x9f6)
 	q.store.InsertToCache(metadata.MakeEntry(deleted, false, 4096, time.Now(), inode))
@@ -395,6 +394,10 @@ func TestP96QualifiedFallbackDeletedTombstone(t *testing.T) {
 	if err := q.jfs.Remove(deleted); err != nil {
 		t.Fatal(err)
 	}
+	// Offline only now: a delete of a file of the server needs the server.
+	oldOffline := pin.IsOffline()
+	pin.SetOffline(true)
+	t.Cleanup(func() { pin.SetOffline(oldOffline) })
 	fs, parts, err := q.h.FromHandle(handle)
 	if err != nil || strings.Join(parts, "/") != deleted {
 		t.Fatalf("deleted FromHandle=(%T,%v,%v)", fs, parts, err)

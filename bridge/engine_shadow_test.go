@@ -1,3 +1,5 @@
+//go:build !serviceclient
+
 package main
 
 import (
@@ -335,13 +337,13 @@ func TestPersistableAndRecoveryConfigInvariantUnderReadsAndControl(t *testing.T)
 	_ = os.Unsetenv("JM_APP_ISOLATION_ROOT")
 
 	base := ServerConfig{
-		FUSEPath:     "/tmp/jm-recovery-fuse",
-		DBPath:       filepath.Join(t.TempDir(), "metadata.db"),
-		RedisURL:     "redis://127.0.0.1:6379/1",
-		MetricsAddr:  "127.0.0.1:0",
-		ListenAddr:   "127.0.0.1:0",
-		LogFile:      filepath.Join(t.TempDir(), "missing", "dir", "recovery.log"),
-		EngineLevel:  "",
+		FUSEPath:    "/tmp/jm-recovery-fuse",
+		DBPath:      filepath.Join(t.TempDir(), "metadata.db"),
+		RedisURL:    "redis://127.0.0.1:6379/1",
+		MetricsAddr: "127.0.0.1:0",
+		ListenAddr:  "127.0.0.1:0",
+		LogFile:     filepath.Join(t.TempDir(), "missing", "dir", "recovery.log"),
+		EngineLevel: "",
 	}
 	basePersist := persistableServerConfig(base)
 	baseDigest, err := servingConfigDigest(base)

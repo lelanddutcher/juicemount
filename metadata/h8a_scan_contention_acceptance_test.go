@@ -1,5 +1,3 @@
-//go:build h8aacceptance
-
 package metadata
 
 import (
@@ -12,17 +10,19 @@ import (
 	"time"
 )
 
-const h8aScan131kEntries = 131000
+// Ten batches: what is tested is the conflict and the convergence. A folder of
+// 131,000 files gave the same answers in two minutes.
+const h8aScanEntries = 10 * scanMutationChunk
 
-func TestH8AScan131kContentionAndConvergence(t *testing.T) {
+func TestH8AScanContentionAndConvergence(t *testing.T) {
 	store, err := Open(filepath.Join(t.TempDir(), "mirror.db"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer store.Close()
 
-	paths := make([]string, h8aScan131kEntries)
-	entries := make([]*Entry, h8aScan131kEntries)
+	paths := make([]string, h8aScanEntries)
+	entries := make([]*Entry, h8aScanEntries)
 	stamp := time.Unix(1700000000, 0)
 	for i := range paths {
 		paths[i] = fmt.Sprintf("media/%06d.mov", i)

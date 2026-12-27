@@ -651,6 +651,36 @@ func TestTheBoundFollowsTheLink(t *testing.T) {
 	}
 }
 
+// The Mac left the fast link some time ago. The first operation on the slow one must not have
+// the size that was right before: 8 MB took 13 s, and a look at the file waits that long. A
+// bound that was small already stays.
+func TestTheBoundIsForgottenAfterAPause(t *testing.T) {
+	was := gatherForget
+	defer func() { gatherForget = was }()
+	gatherForget = time.Hour
+	var fast, slow gatherPace
+	for range 20 {
+		fast.note(fast.most(), gatherAim/100, true)
+		slow.note(64<<10, 10*gatherAim, false)
+	}
+	if got := fast.most(); got != gatherMostBytes {
+		t.Fatalf("the bound is %d", got)
+	}
+	gatherForget = time.Nanosecond
+	time.Sleep(time.Millisecond)
+	if got := fast.most(); got != gatherFirstBytes {
+		t.Errorf("after a pause the bound is %d, want the first one", got)
+	}
+	if got := slow.most(); got != gatherLeastBytes {
+		t.Errorf("after a pause the small bound is %d", got)
+	}
+	fast.note(gatherFirstBytes, gatherAim/100, true)
+	gatherForget = time.Hour
+	if got := fast.most(); got != 2*gatherFirstBytes {
+		t.Errorf("after the first operation on a fast link the bound is %d, want twice the first", got)
+	}
+}
+
 // A random run: WRITEs that overlap, new lengths, looks, and failures of the server
 // in the middle, against a plain slice of bytes as the truth. The client sends a
 // WRITE again when the answer is not "done", as a program that wants its bytes

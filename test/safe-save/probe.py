@@ -7,6 +7,7 @@ import hashlib
 import json
 import os
 import random
+import re
 import socket
 import struct
 import sys
@@ -14,6 +15,60 @@ import threading
 import time
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
+
+
+def last_look(look, limit, clock=time.time, pause=time.sleep):
+    """Looks until nothing is wrong, or until a look that BEGAN after limit seconds is wrong. -> (what is wrong, former)
+
+    look() returns what is wrong. One look at a folder of the second client can
+    wait a minute for one file (a READ that is answered "try again"). What it read
+    before that wait is old then: a file that it read just before the file's last
+    save arrived is not a wrong file. The former rule took a look that ENDED after
+    the limit for the last one. former is such a look, when it was not the last:
+    (began, ended, what was wrong), else None.
+    """
+    end, former = clock() + limit, None
+    while True:
+        began, out = clock(), look()
+        if out and former is None and began <= end < clock():
+            former = (began, clock(), out)
+        if not out or began > end:
+            return out, former
+        pause(1)
+
+
+def self_test():
+    """The rule of the last look, with a clock of its own. Prints nothing when it is right."""
+    def run(answers, limit=45):
+        now, left, looks = [0.0], list(answers), []
+
+        def look():
+            took, out = left.pop(0) if len(left) > 1 else left[0]
+            looks.append(now[0])
+            now[0] += took
+            return out
+        out, former = last_look(look, limit, clock=lambda: now[0], pause=lambda s: now.__setitem__(0, now[0] + s))
+        return out, former, len(looks)
+    wrong = ["note3.txt"]
+    cases = {
+        "a look that read a file before its last save and then waited a minute is not the last look":
+            (run([(60, wrong), (0.1, [])]), ([], (0.0, 60.0, wrong), 2)),
+        "a file that stays wrong fails, at a look that began after the time":
+            (run([(1, wrong)]), (wrong, None, 24)),
+        "a folder that is right is looked at once":
+            (run([(0.1, [])]), ([], None, 1)),
+        "a long look that is right ends it":
+            (run([(1, wrong), (60, [])]), ([], None, 2)),
+        "a file that is wrong before a long look and after it fails":
+            (run([(60, wrong), (0.1, wrong)]), (wrong, (0.0, 60.0, wrong), 2)),
+    }
+    bad = ["%s: got %r, want %r" % (k, got, want) for k, (got, want) in cases.items() if got != want]
+    print("\n".join(bad), end="\n" if bad else "")
+    return 1 if bad else 0
+
+
+if sys.argv[1:] == ["--self-test"]:
+    sys.exit(self_test())
 
 ap = argparse.ArgumentParser()
 ap.add_argument("--saves", type=int, default=10)
@@ -23,6 +78,11 @@ ap.add_argument("--wait", type=float, default=60, help="seconds that a save has 
 ap.add_argument("--limit", type=float, default=600, help="seconds after which the lab says where it hangs, and ends")
 ap.add_argument("--strict", action="store_true", help="a deleted name that the second client keeps fails the lab too")
 ap.add_argument("--export", required=True, help="the path that the server exports")
+ap.add_argument("--export-b", default="", help="the path that the second client's server exports")
+ap.add_argument("--second", type=float, default=0, help="seconds that the second client has to show each save; 0: only the last one is checked")
+ap.add_argument("--watchers", type=int, default=2, help="readers that ask the second client's server itself, in NFS calls, the whole time")
+ap.add_argument("--end", type=float, default=45, help="seconds that each side has to show the last save of each file")
+ap.add_argument("--chase", type=float, default=0, help="seconds that a reader on the second client reads a file again and again, from the moment the new one takes its name")
 args = ap.parse_args()
 
 # The program's mount is /vol/<mount>. /volb is a second client's server. /mnt/t is the volume itself, with no cache.
@@ -48,10 +108,16 @@ def digest(b):
 
 
 def sha(p):
+    got = take(p)
+    return got if isinstance(got, str) else digest(got)
+
+
+def take(p):
+    """-> the bytes of a file, or the name of the error"""
     for again in (True, False):
         try:
             with open(p, "rb") as f:
-                return digest(f.read())
+                return f.read()
         except OSError as e:
             # At the end of an upload a file gets its number on the volume. Linux
             # calls a file stale when its number changes, once; macOS takes it.
@@ -80,9 +146,9 @@ threading.Thread(target=watchdog, daemon=True).start()
 class Wire(threading.local):
     """Asks the server itself, in NFS calls. A second mount would answer from its own cache."""
 
-    def __init__(self):
-        self.sock, self.xid = socket.create_connection(("127.0.0.1", 21049)), 1
-        self.root = self.opaque(self.call(100005, 1, self.string(args.export.encode())), 4)[0]
+    def __init__(self, port=21049, export=None):
+        self.sock, self.xid = socket.create_connection(("127.0.0.1", port)), 1
+        self.root = self.opaque(self.call(100005, 1, self.string((export or args.export).encode())), 4)[0]
 
     @staticmethod
     def string(b):
@@ -152,20 +218,75 @@ class Wire(threading.local):
             eof = struct.unpack_from(">I", b, at + 4)[0]
         return [n for n in out if n not in (".", "..")]
 
+    def once(self, proc, body):
+        """One NFS call, not repeated. -> its status and the answer after it"""
+        out = self.call(100003, proc, body)
+        return struct.unpack_from(">I", out)[0], out[4:]
+
+    def peek(self, path):
+        """One look at a file, as a kernel that has nothing cached: the name, then its first 64 KiB. "error": no answer now."""
+        fh = self.root
+        for n in path.split("/"):
+            status, out = self.once(3, self.string(fh) + self.string(n.encode()))
+            if status:
+                return {"error": status}
+            fh = self.opaque(out, 0)[0]
+        status, out = self.once(6, self.string(fh) + struct.pack(">QI", 0, 65536))
+        if status:
+            return {"error": status}
+        got, at = {}, 4
+        if out[3]:  # the attributes that came with the bytes
+            got = {"size": struct.unpack_from(">Q", out, 24)[0], "number": struct.unpack_from(">Q", out, 56)[0],
+                   "date": "%d.%09d" % struct.unpack_from(">II", out, 72)}
+            at = 88
+        data = self.opaque(out, at + 8)[0]
+        return {**got, "end": struct.unpack_from(">I", out, at + 4)[0], "data": data, **told(data)}
+
+    def read(self, path):
+        fh, data, eof = self.find(path), b"", 0
+        while not eof:
+            b = self.nfs(6, self.string(fh) + struct.pack(">QI", len(data), 65536))
+            at = 88 if b[3] else 4
+            eof = struct.unpack_from(">I", b, at + 4)[0]
+            data += self.opaque(b, at + 8)[0]
+        return data
+
     def sha(self, path):
         try:
-            fh, data, eof = self.find(path), b"", 0
-            while not eof:
-                b = self.nfs(6, self.string(fh) + struct.pack(">QI", len(data), 65536))
-                at = 88 if b[3] else 4
-                eof = struct.unpack_from(">I", b, at + 4)[0]
-                data += self.opaque(b, at + 8)[0]
-            return digest(data)
+            return digest(self.read(path))
         except OSError as e:
             return name(e)
 
+    def shows(self, path):
+        """What the server says about a file: its attributes, then its bytes."""
+        try:
+            a = self.nfs(1, self.string(self.find(path)))  # GETATTR
+            size, number = struct.unpack_from(">Q", a, 20)[0], struct.unpack_from(">Q", a, 52)[0]
+            date = "%d.%09d" % struct.unpack_from(">II", a, 68)
+            return {"size": size, "date": date, "number": number, **told(self.read(path))}
+        except OSError as e:
+            return {"error": name(e)}
+
 
 wire = Wire()
+wire_b = Wire(22049, args.export_b) if args.export_b else None
+
+
+def told(data):
+    """Each save says its own number in its first line."""
+    m = re.match(rb"(\S+) save (\d+)\n", data[:80])
+    return {"read": len(data), "save": int(m.group(2)) if m else None, "sha": digest(data)[:12]}
+
+
+def shows(p):
+    """What a mount says about a file: its attributes, then its bytes."""
+    try:
+        st = os.stat(p)
+        with open(p, "rb") as f:
+            data = f.read()
+        return {"size": st.st_size, "date": "%d.%09d" % divmod(st.st_mtime_ns, 10**9), "number": st.st_ino, **told(data)}
+    except OSError as e:
+        return {"error": name(e)}
 
 
 class Program:
@@ -178,6 +299,7 @@ class Program:
         self.top = "/vol/%s/lab/%s" % (mount, self.dir)
         self.p = {"preview": "shot%d.psd", "blender": "proj%d.blend"}.get(way, "note%d.txt") % i
         self.other = {}  # another name that must be there -> its content
+        self.bodies = []  # each save
         self.last = ""
         self.rnd = random.Random("%s%s%d" % (mount, way, i))
 
@@ -275,8 +397,37 @@ class Program:
         self.step("mkdir %s" % d, lambda: os.mkdir(self.top + "/" + d), lambda: wire.has(self.inside(d)))
         self.write(d + "/" + p, body)
         time.sleep(self.rnd.uniform(4.5, 6.5))  # an upload starts about 5 seconds after the last write
+        if args.chase:
+            threading.Thread(target=self.chase, args=(time.time() + args.chase,), daemon=True).start()
         self.move(d + "/" + p, p, digest(body))
         self.gone("rmdir", os.rmdir, d)
+
+    def chase(self, end):
+        """A reader on the second client that has the file open while the new one takes its name."""
+        p = self.at(OTHER, self.p)
+        while time.time() < end:
+            sha(p)
+            count["reads"] += 1
+            time.sleep(0.02)
+
+    def everywhere(self, wait=True):
+        """What each side says about the file: for a wrong answer of the second client. Its own two answers can take a minute."""
+        p = self.inside(self.p)
+        out = {"first server": wire.shows(p), "volume": shows(self.at(TRUTH, self.p))}
+        if wait:
+            out.update({"its mount": shows(self.at(OTHER, self.p)), "its server": wire_b.shows(p) if wire_b else None})
+        return out
+
+    def second(self, want):
+        """The save is on the volume. The second client has --second seconds to show it."""
+        p, began = self.at(OTHER, self.p), time.time()
+        while sha(p) != want:
+            if time.time() - began > args.second:
+                note("second client: an older save", file=self.p, save=self.k, mount=self.mount, way=self.way,
+                     seconds=round(time.time() - began, 1), **self.everywhere())
+                return
+            time.sleep(0.25)
+        behind.append(time.time() - began)
 
     def look(self, want):
         """What the server shows now against what the program made. -> the kinds of wrong answers"""
@@ -330,7 +481,10 @@ class Program:
         try:
             for k in range(args.saves):
                 self.k = k
-                body = os.urandom(3000 + k) * 9
+                # Each save says its number, so that a wrong answer tells which save it is.
+                head = b"%s save %d\n" % (self.p.encode(), k)
+                body = (head + os.urandom(3000 + k - len(head))) * 9
+                self.bodies.append(body)
                 getattr(self, self.way)(k, body)
                 self.last = digest(body)
                 count["saves"] += 1
@@ -340,6 +494,8 @@ class Program:
                 elif not self.watch(self.last, lambda: sha(self.at(TRUTH, self.p)) == self.last, time.time() + args.wait):
                     if sha(self.at(TRUTH, self.p)) != self.last:
                         note("did not reach the server", file=self.p, save=k, mount=self.mount, way=self.way)
+                elif args.second:
+                    self.second(self.last)
         except OSError:
             pass  # counted as "gave up"
         except Exception as e:
@@ -349,18 +505,62 @@ class Program:
 
 
 stop = threading.Event()
+behind = []  # seconds until the second client showed a save
+said = set()
+
+
+def judge(who, j, got, newest):
+    """What one look at a file of the second client says. A save's bytes are whole, and no older save comes after a newer one."""
+    data, k = got.pop("data"), got["save"]
+    bodies = list(j.bodies)
+    kind = None
+    if k is None or k >= len(bodies) or data != bodies[k]:
+        kind = "%s: bytes of no save" % who
+        for i, b in enumerate(bodies):  # say what they are like
+            n = min(len(data), len(b))
+            if n and data[:n] == b[:n]:
+                got["like"] = "save %d, %d of its %d bytes, then %d more" % (i, n, len(b), len(data) - n)
+    elif got.get("size", len(data)) != len(data):
+        kind = "%s: the size does not fit the bytes" % who
+    elif k < newest.get(j, 0):
+        kind = "%s: an older save after a newer one" % who
+        got["newer"] = newest[j]
+    newest[j] = max(newest.get(j, 0), k if k is not None and k < len(bodies) and data == bodies[k] else 0)
+    if kind and (kind, j, k) not in said:
+        said.add((kind, j, k))
+        note(kind, file=j.p, mount=j.mount, way=j.way, save=j.k, got=got, **j.everywhere(wait=False))
+
+
+def watcher(jobs):
+    """Asks the second client's server about each file, again and again. Nothing is cached in between."""
+    w, newest = Wire(22049, args.export_b), {}
+    while not stop.is_set():
+        for j in jobs:
+            try:
+                got = w.peek(j.inside(j.p))
+            except (OSError, struct.error) as e:
+                note("the lab itself", what="watcher: %r" % e)
+                return
+            count["looks"] += 1
+            if "error" not in got:
+                judge("second server", j, got, newest)
+        time.sleep(0.05)
 
 
 def reader(dirs):
     """The second client reads everything all the time."""
+    newest = {}
     while not stop.is_set():
         for d in dirs:
             try:
                 for n in os.listdir("%s/lab/%s" % (OTHER, d)):
-                    got = sha("%s/lab/%s/%s" % (OTHER, d, n))
+                    got = take("%s/lab/%s/%s" % (OTHER, d, n))
                     count["reads"] += 1
-                    if len(got) < 64 and got not in ("ENOENT", "ESTALE", "EISDIR"):
-                        note("second client: read " + got, file=n)
+                    if isinstance(got, str):
+                        if got not in ("ENOENT", "ESTALE", "EISDIR"):
+                            note("second client: read " + got, file=n)
+                    elif (d, n) in by_file:
+                        judge("second client", by_file[d, n], {"data": got, **told(got)}, newest)
             except OSError as e:
                 note("second client: folder " + name(e), file=d)
             time.sleep(0.1)
@@ -388,8 +588,11 @@ for m, d in {(j.mount, j.dir) for j in jobs}:
 end = time.time() + 30
 while time.time() < end and not all(os.path.isdir("%s/lab/%s" % (r, d)) for r in (OTHER, TRUTH) for d in dirs):
     time.sleep(0.2)
+by_file = {(j.dir, j.p): j for j in jobs}
 threads = [threading.Thread(target=j.run) for j in jobs]
 readers = [threading.Thread(target=reader, args=(dirs[i::3],), daemon=True) for i in range(3)]
+if wire_b:
+    readers += [threading.Thread(target=watcher, args=(jobs[i::args.watchers],), daemon=True) for i in range(args.watchers)]
 [t.start() for t in readers + threads]
 [t.join() for t in threads]
 took = time.time() - T0
@@ -405,43 +608,101 @@ for j in jobs:
 VIEWS = (("volume", TRUTH), ("server", ""), ("second client", OTHER))
 
 
+late = []  # what the second client showed in place of a last save, and how long
+
+
+def instead(d, n, g, w, seen):
+    """The second client shows other bytes than the last save of a file: what they are, once for each file."""
+    j = by_file.get((d, n))
+    if not j or n in seen or g is None:
+        return
+    sums = [digest(b) for b in j.bodies]
+    rec = {"dir": d, "file": n, "way": j.way, "saves": len(sums), "at": round(time.time() - T0 - took, 1),
+           "showed": "save %d" % sums.index(g) if g in sums else "bytes of no save" if len(g) == 64 else g}
+    try:
+        st = os.stat(j.at(OTHER, j.p))
+        rec["its mount"] = {"size": st.st_size, "date": "%d.%09d" % divmod(st.st_mtime_ns, 10**9), "number": st.st_ino}
+    except OSError as e:
+        rec["its mount"] = {"error": name(e)}
+    if w:
+        try:
+            rec["its server"] = {k: v for k, v in w.peek(j.inside(j.p)).items() if k != "data"}
+        except (OSError, struct.error) as e:
+            rec["its server"] = {"error": repr(e)}
+    seen[n] = rec
+    if rec["showed"] == "bytes of no save":
+        note("end, second client: bytes of no save", **rec)
+
+
+early = []  # looks that the former rule took for the end (last_look)
+
+
 def settle(d, who, root):
-    end = time.time() + 45
-    while True:
-        began, out, got = time.time(), [], walk(root, d)
+    """Looks at one folder until it is right, or until its time (--end) is over: last_look."""
+    seen = {}
+    w = Wire(22049, args.export_b) if root == OTHER and args.export_b else None
+
+    def look():
+        out, got = [], walk(root, d)
         for n in sorted(set(got) | set(want.get(d, {}))):
-            w, g = want.get(d, {}).get(n), got.get(n)
-            if w != g:
-                kind = "conflict copy" if "conflict" in n else "name too many" if w is None else "missing" if g is None else "wrong content"
+            w_, g = want.get(d, {}).get(n), got.get(n)
+            if w_ != g:
+                kind = "conflict copy" if "conflict" in n else "name too many" if w_ is None else "missing" if g is None else "wrong content"
                 out.append(("end, %s: %s" % (who, kind), {"dir": d, "file": n, "got": (g or "")[:12]}))
-        # One file that keeps a look waiting for a minute must not make the look
-        # before it at its neighbour the last one.
-        if not out or began > end:
-            return out
-        time.sleep(1)
+                if root == OTHER and kind == "wrong content":
+                    instead(d, n, g, w, seen)
+            elif n in seen and "seconds" not in seen[n]:
+                seen[n]["seconds"] = round(time.time() - T0 - took, 1)
+        return out
+
+    out, former = last_look(look, args.end)
+    for _, what in out:
+        what.update({k: v for k, v in seen.get(what["file"], {}).items() if k not in what})
+    with lock:
+        late.extend(seen.values())
+        if former:
+            early.append({"who": who, "dir": d, "began": round(former[0] - T0 - took, 1), "ended": round(former[1] - T0 - took, 1),
+                          "wrong": [what["file"] for _, what in former[2]], "after": [what["file"] for _, what in out]})
+    return out
 
 
 with ThreadPoolExecutor(6) as pool:
     left = [x for out in pool.map(lambda a: settle(*a), [(d, *v) for v in VIEWS for d in dirs]) for x in out]
 for kind, what in left:
+    j = by_file.get((what["dir"], what["file"]))
+    if j and kind == "end, second client: wrong content":
+        what.update(j.everywhere())
     note(kind, **what)
 settled = time.time() - T0 - took
 try:
     spool = json.load(urllib.request.urlopen("http://127.0.0.1:21050/spool", timeout=5))
 except Exception as e:
     spool = str(e)
-json.dump({"began": T0, "counts": dict(count), "events": events, "spool": spool}, open("/var/jm/report.json", "w"), indent=1)
+behind.sort()
+json.dump({"began": T0, "counts": dict(count), "events": events, "spool": spool,
+           "second client, seconds behind": [round(b, 2) for b in behind], "second client, late at the end": late,
+           "looks that the former rule took for the end": early}, open("/var/jm/report.json", "w"), indent=1)
 known = {} if args.strict else {k: v for k, v in sorted(count.items()) if k == "end, second client: name too many"}
-wrong = {k: v for k, v in sorted(count.items()) if k not in ("saves", "reads", "stale once", *known)}
+wrong = {k: v for k, v in sorted(count.items()) if k not in ("saves", "reads", "looks", "stale once", *known)}
 longest = collections.defaultdict(float)
 for e in events:
     longest[e["kind"]] = max(longest[e["kind"]], e.get("seconds", 0))
-print("%d of %d saves in %.0f s, the end was right after %.0f s; the second client read %d files; %d stale once; load %.0f" % (
-    count["saves"], len(jobs) * args.saves, took, settled, count["reads"], count["stale once"], os.getloadavg()[0]))
+print("%d of %d saves in %.0f s, the end was right after %.0f s; the second client read %d files, its server was asked %d times; %d stale once; load %.0f" % (
+    count["saves"], len(jobs) * args.saves, took, settled, count["reads"], count["looks"], count["stale once"], os.getloadavg()[0]))
 for k, v in wrong.items():
     print("  %4d  %-45s longest %.1f s" % (v, k, longest[k]))
 for k, v in known.items():
     print("  %4d  known: %s" % (v, k))
+if late:
+    print("  after the last save the second client showed other bytes of %d files: %s; the last one was right after %s s" % (
+        len(late), ", ".join("%d times %s" % (v, k) for k, v in sorted(collections.Counter(
+            "an older save" if x["showed"].startswith("save ") else x["showed"] for x in late).items())),
+        max((x.get("seconds", 0) for x in late), default=0) if all("seconds" in x for x in late) else "more than %d" % args.end))
+for e in early:
+    print("  a look at %s of the %s began %.1f s after the last save and ended after %.1f s: %s was wrong in it, %s after it" % (
+        e["dir"], e["who"], e["began"], e["ended"], ", ".join(e["wrong"]), ", ".join(e["after"]) or "nothing"))
+if behind:
+    print("  the second client showed a save after %.1f s (half of them), %.1f s (the slowest of %d)" % (behind[len(behind) // 2], behind[-1], len(behind)))
 ok = not wrong and count["saves"] == len(jobs) * args.saves
 print("PASS" if ok else "FAIL")
 sys.exit(0 if ok else 1)

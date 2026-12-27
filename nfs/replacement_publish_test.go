@@ -331,7 +331,8 @@ func seedReplacementNestedFixtureBody(t *testing.T, x *boundCacheFixture, body [
 	if err != nil {
 		t.Fatal(err)
 	}
-	d, err := NewDrainer(spool, DrainerConfig{FuseRoot: x.fuseRoot})
+	// As in the app: an image is accepted only when something can publish it.
+	d, err := NewDrainer(spool, DrainerConfig{FuseRoot: x.fuseRoot, ReplacementRecovery: true})
 	if err != nil {
 		t.Fatal(err)
 	}
