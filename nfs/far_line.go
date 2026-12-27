@@ -115,12 +115,6 @@ const (
 	// learned. The link may be another one.
 	farIdleReset = 60 * time.Second
 
-	// farPause: after this long without a turn the line begins with farWidthStart
-	// again, as TCP does, and keeps what it learned. A line that was 64 wide on
-	// a fast link sent 64 requests at the same moment into one that had become slow:
-	// some of them hung for seconds, and 400 READs behind them (macOS, 12.7 s).
-	farPause = 5 * time.Second
-
 	// farBestAge: best may be from a moment of a faster link. After this long
 	// it moves up, at most by a quarter in one look.
 	farBestAge = 30 * time.Second
@@ -191,9 +185,6 @@ func (l *farLine) enter(key *pendingReadKey, n int) (*farTurn, error) {
 	now := l.now()
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	if l.running == 0 && len(l.queue) == 0 && !l.lastEnd.IsZero() && now.Sub(l.lastEnd) > farPause {
-		l.width = min(l.width, farWidthStart)
-	}
 	if l.running == 0 && len(l.queue) == 0 && !l.lastEnd.IsZero() && now.Sub(l.lastEnd) > farIdleReset {
 		l.width, l.best, l.turns, l.hadLine = farWidthStart, 0, l.turns[:0], false
 		l.asks, l.askBase = l.asks[:0], 0

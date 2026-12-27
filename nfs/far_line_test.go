@@ -404,21 +404,10 @@ func TestFarLineForgetsAfterAMinute(t *testing.T) {
 	for range 3 {
 		round(t, l, c, 500*time.Millisecond, true)
 	}
-	c.at = c.at.Add(farPause)
-	mustEnter(t, l, nil, 1).end(0, nil)
-	if width, _, _, _ := l.state(); width != 64 {
-		t.Fatalf("after 5 s the width is %d, want 64", width)
-	}
-	// A longer pause: it begins small, and knows what a file costs.
-	c.at = c.at.Add(farPause + time.Second)
-	mustEnter(t, l, nil, 1).end(0, nil)
-	if width, _, _, best := l.state(); width != farWidthStart || best != 500*time.Millisecond {
-		t.Fatalf("after 6 s: width %d and best %v, want %d and 500ms", width, best, farWidthStart)
-	}
 	c.at = c.at.Add(farIdleReset - time.Second)
 	mustEnter(t, l, nil, 1).end(0, nil)
-	if _, _, _, best := l.state(); best != 500*time.Millisecond {
-		t.Fatalf("after 59 s best is %v, want 500ms", best)
+	if width, _, _, _ := l.state(); width != 64 {
+		t.Fatalf("after 59 s the width is %d, want 64", width)
 	}
 	c.at = c.at.Add(farIdleReset + time.Second)
 	mustEnter(t, l, nil, 1).end(0, nil)
