@@ -501,7 +501,9 @@ class Run:
         Each file has one writer, so its versions have an order. Every read must
         show one whole version, one that was saved before the read ended, and no
         older one than this Mac showed before. A file whose writer moves it away to
-        save it (swap) may be missing for a moment. The last number is how old the
+        save it (swap) may be missing for a moment. Two things are counted and are
+        no fault: "stale file handle" once from the Linux client when a file gets
+        another number, and a half-written file on the Mac that writes it in place. The last number is how old the
         oldest answer was: the time since the save call of the next version ended.
         """
         folder = self.folder("reads")
@@ -560,6 +562,7 @@ class Run:
         for t in readers:
             t.join()
         wrong, shown, oldest, missing, slowest, times = collections.Counter(), {}, 0.0, 0, 0.0, []
+        known = collections.Counter()  # counted, and no fault of the volume
         examples, when = [], time.time() - now()  # when: a read's time on the clock of the servers' logs
 
         def note(kind, mac, path, got):
@@ -577,11 +580,16 @@ class Run:
             if got.get("err"):
                 if got.get("errno") == errno.ENOENT and way[path] == "swap":
                     missing += 1
+                elif got.get("errno") == errno.ESTALE:
+                    known["stale once"] += 1  # the Linux client, when a file gets another number (test/safe-save/README.md)
                 else:
                     note("error", mac, path, got)
                 continue
             if got.get("bad"):
-                note("not one whole version", mac, path, got)
+                if way[path] in INSIDE and owner[path].name == mac:
+                    known["half-written on the Mac that writes it"] += 1  # its own "cat >" is under way
+                else:
+                    note("not one whole version", mac, path, got)
                 continue
             if got["id"] not in order:
                 note("a version of another file", mac, path, got)
@@ -598,7 +606,7 @@ class Run:
         refused = [v["err"] for vs in versions.values() for v in vs if v.get("err")]
         self.note("reads", wrong=dict(wrong), examples=examples, refused=refused[:10], wrong_reads=times)
         self.row("reads: two writers, two readers", not wrong and not crashed and not refused, saves=saves, reads=len(reads), seed=self.o.seed,
-                 missing_during_a_swap=missing, oldest_answer_s=round(oldest, 1), slowest_read_s=round(slowest, 1),
+                 missing_during_a_swap=missing, oldest_answer_s=round(oldest, 1), slowest_read_s=round(slowest, 1), **{"known: " + k: v for k, v in known.items()},
                  **({"wrong": dict(wrong), "examples": examples} if wrong else {}), **({"refused_saves": refused[:3]} if refused else {}),
                  **({"driver_error": crashed} if crashed else {}))
 

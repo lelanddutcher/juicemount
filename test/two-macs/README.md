@@ -33,7 +33,7 @@ same in the end.
 | `see` | One saves, deletes or renames; how long until the other one sees it? |
 | `fresh` | One saves a file: a new one, `cat >` over it, a temporary file renamed over it, moved away and then new (TextEdit), changed in place. The other opens it 0.1, 1 and 5 s (`--delays`) after the save is on the server: once with a name that it has read before, once with one that it never asked for. The number is the time from that open to the first read with the new bytes, for `--rounds` files in each line. |
 | `many` | One copies `--files` files into a folder. When the server has them all, the other opens them one after the other. With `--churn` the folder goes on to change meanwhile. The numbers are the seconds for one file. |
-| `reads` | Both save and read the same 16 files at random, `--saves` saves in all. Every read must show one whole version, one that was saved before the read ended, and none older than this Mac showed before. |
+| `reads` | Both save and read the same 16 files at random, `--saves` saves in all. Every read must show one whole version, one that was saved before the read ended, and none older than this Mac showed before. Counted, and no fault: `stale once` (the Linux client says "stale file handle" once when a file gets another number) and a half-written file on the Mac that writes it in place. |
 | `alone` | One reads `--files` files twice while nobody changes anything. The numbers are the commands and round trips that reached the server's Redis proxy. Linux lab only (`linux.sh counter`). |
 | `same` | Both read 20 files and save them at the same moment, in five ways of saving. |
 | `again` | Both save the same 20 files at the same moment. Then one saves again, first without a look at the file, then after one. |
