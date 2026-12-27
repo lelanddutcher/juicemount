@@ -3187,6 +3187,7 @@ func (e *SpoolEntry) adoptRename(newPath string, newID int64) {
 	// A sign of its end (endSignLocked): its own new name. Not the new name of a folder above
 	// it, which somebody else can give while the program pauses (as in endedBefore).
 	e.rec.renamed = e.rec.renamed || path.Base(e.nfsPath) != path.Base(newPath)
+	e.who.named = time.Now()
 	e.nfsPath = newPath
 	e.id = newID
 	e.cohortID.Store(newID)
@@ -3893,10 +3894,14 @@ const smallSpoolFinalizeIdle = 5 * time.Second
 // MarkCommitted records that the client issued an NFS COMMIT for this entry —
 // an explicit durability request that lets the sweeper finalize it on the short
 // idle even when large (#105). Idempotent; safe under concurrent COMMITs.
-func (e *SpoolEntry) MarkCommitted() {
+func (e *SpoolEntry) MarkCommitted() { e.markCommitted(false) }
+
+// markCommitted: closed says that the program had closed the file before this COMMIT was
+// answered (who_writes.go).
+func (e *SpoolEntry) markCommitted(closed bool) {
 	e.mu.Lock()
 	e.committed = true
-	e.whoCommittedLocked()
+	e.whoCommittedLocked(closed)
 	e.mu.Unlock()
 }
 
@@ -3953,13 +3958,22 @@ func (e *SpoolEntry) idleLocked(idle time.Duration) bool {
 	switch e.whoLocked() {
 	case whoClosed:
 		// Its program closed it, and nothing came since: no more silence is needed.
-		return e.silentLocked(e.whoSettleLocked())
+		return e.silentLocked(whoSettle)
 	case whoOpen:
+		if e.endSignLocked() && !e.writeInLineLocked() {
+			// It has its last name or its date, and the program keeps it open, as an
+			// editor does with its project. Teammates must not wait for the next close.
+			quiet := nameQuiet(idle)
+			return e.silentLocked(quiet) && time.Since(e.who.named) >= quiet
+		}
 		// A program has it open. It ends only as a file that stays open for hours must:
 		// after a silence that no pause of a program lasts (who_writes.go).
 		return e.heldLongLocked() && e.silentLocked(e.quietLocked(idle))
 	}
-	return e.silentLocked(e.quietLocked(idle))
+	// The silence begins after the last moment at which a program had it open. The last
+	// WRITEs of its close can still be on their way.
+	quiet := e.quietLocked(idle)
+	return e.silentLocked(quiet) && time.Since(e.who.maybe) >= quiet
 }
 
 // silentLocked reports that nothing came for the open save for quiet, and nothing of it is

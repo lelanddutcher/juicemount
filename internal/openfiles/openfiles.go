@@ -28,7 +28,8 @@ var ErrNoVolume = errors.New("openfiles: the volume is not mounted")
 // Volume names one mounted volume to the kernel.
 type Volume struct {
 	// FSID is the number of the mount (statfs f_fsid). macOS goes by it, and never by a
-	// path: a path on a dead mount does not answer.
+	// path: a path on a dead mount does not answer. Another mount at the same place has
+	// another number.
 	FSID [2]int32
 	// Path is the place of the mount. Linux goes by it, through /proc/self/mountinfo,
 	// which asks no file system.
@@ -56,6 +57,12 @@ type Look struct {
 	// are programs of this user that did not answer, Files are the descriptors that were
 	// looked at.
 	Programs, Others, Refused, Files int
+	// Missed are descriptors of which the kernel did not say what they are: the file did
+	// not answer, or the list was cut off. MissedBy is a program that has one, and MissedErr is
+	// what the kernel said. Any of them can be a file of the volume, so the look is not whole.
+	Missed    int
+	MissedBy  string
+	MissedErr string
 }
 
 // Has reports whether a program has file open for writing.

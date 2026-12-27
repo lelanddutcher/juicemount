@@ -359,6 +359,9 @@ func BuildSpoolStatus(spool *SpoolStore, drainer *Drainer) (SpoolStatusResponse,
 					if escalate > 0 && now.Sub(e.LastWrite()) >= escalate {
 						v.Stalled = true
 					}
+					if why := e.whyWaiting(); why != "" {
+						v.Stalled, v.LastError = false, why
+					}
 				} else if escalate > 0 && now.Sub(r.UpdatedAt) >= escalate {
 					// A writing row with NO live index entry can never
 					// finalize (nothing holds it); flag once it's old.

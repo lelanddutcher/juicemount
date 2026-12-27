@@ -27,14 +27,46 @@ import (
 type fakeKernel struct {
 	mu      sync.Mutex
 	open    map[uint64][]openfiles.Holder
+	mount   int32         // how often the volume was mounted again
+	opened  int32         // how often a program opened a file
+	all     []*program    // that have not closed their file
 	partial bool          // a walk cannot read every program
 	away    bool          // the volume is not mounted
 	takes   time.Duration // a walk takes so long
 	// stuck, when set, makes each walk wait until it is closed: the kernel stands still.
 	stuck chan struct{}
 	// before, when set, runs at the begin of each walk, after its picture is taken.
-	before        func(n int)
+	before func(n int)
+	// asked, when set, runs before the answer to each short question. An error is its answer.
+	asked         func() error
 	walks, shorts int
+}
+
+func (k *fakeKernel) Mount() [2]int32 {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	return [2]int32{7, k.mount}
+}
+
+// remount: the volume goes by force and is mounted again. That takes the file away from
+// every program. Each one opens it again after a while, unless it has closed it by then
+// (never: after 0).
+func (k *fakeKernel) remount(after func() time.Duration) {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	k.mount++
+	k.open = map[uint64][]openfiles.Holder{}
+	for _, p := range k.all {
+		if d := after(); d != 0 {
+			time.AfterFunc(d, func() {
+				k.mu.Lock()
+				defer k.mu.Unlock()
+				if slices.Contains(k.all, p) && !slices.Contains(k.open[p.h.File], p.h) {
+					k.open[p.h.File] = append(k.open[p.h.File], p.h)
+				}
+			})
+		}
+	}
 }
 
 func (k *fakeKernel) Writers() (openfiles.Look, error) {
@@ -64,8 +96,16 @@ func (k *fakeKernel) Writers() (openfiles.Look, error) {
 
 func (k *fakeKernel) Holds(h openfiles.Holder) (bool, error) {
 	k.mu.Lock()
-	defer k.mu.Unlock()
 	k.shorts++
+	asked := k.asked
+	k.mu.Unlock()
+	if asked != nil {
+		if err := asked(); err != nil {
+			return false, err
+		}
+	}
+	k.mu.Lock()
+	defer k.mu.Unlock()
 	if k.away {
 		return false, openfiles.ErrNoVolume
 	}
@@ -91,8 +131,10 @@ func (k *fakeKernel) opens(file uint64) *program {
 	if k.open == nil {
 		k.open = map[uint64][]openfiles.Holder{}
 	}
-	p := &program{k, openfiles.Holder{PID: int32(1000 + len(k.open)), FD: 3, File: file, Program: "export"}}
+	k.opened++
+	p := &program{k, openfiles.Holder{PID: 1000 + k.opened, FD: 3, File: file, Program: "export"}}
 	k.open[file] = append(k.open[file], p.h)
+	k.all = append(k.all, p)
 	return p
 }
 
@@ -100,18 +142,28 @@ func (k *fakeKernel) opens(file uint64) *program {
 func (p *program) closes() {
 	p.k.mu.Lock()
 	defer p.k.mu.Unlock()
+	p.k.all = slices.DeleteFunc(p.k.all, func(q *program) bool { return q == p })
 	p.k.open[p.h.File] = slices.DeleteFunc(p.k.open[p.h.File], func(h openfiles.Holder) bool { return h == p.h })
 }
 
 // withKernel gives the app a kernel that can be asked, and makes the looks read uid 0.
 func (a *offlineApp) withKernel() *fakeKernel {
 	a.t.Helper()
-	was := seesUser
+	was, wait := seesUser, whoCommitWait
 	seesUser = func(uid uint32) bool { return uid == 0 }
-	a.t.Cleanup(func() { seesUser = was })
+	whoCommitWait = 5 * time.Second // a slow machine must not turn a close into a flush
+	a.t.Cleanup(func() { seesUser, whoCommitWait = was, wait })
 	k := &fakeKernel{}
 	a.asksKernel(k)
 	return k
+}
+
+// quietFor: nothing came for d, and no program can have had the file open since then.
+func quietFor(e *SpoolEntry, d time.Duration) {
+	silentFor(e, d)
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.who.told, e.who.maybe, e.who.named = e.who.told.Add(-d), e.who.maybe.Add(-d), e.who.named.Add(-d)
 }
 
 // asksKernel: the app that runs now asks k. After a.run() it is another app.
@@ -262,14 +314,15 @@ func (a *offlineApp) endsBySilence(e *SpoolEntry, what string) {
 	if e.IsClosed() {
 		a.t.Fatalf("%s: the save ended at once", what)
 	}
-	silentFor(e, early)
+	quietFor(e, early)
 	a.spool.sweepOnce(usualIdle)
+	quietFor(e, notYet-early-2*time.Second)
 	silentFor(e, notYet)
 	a.spool.sweepOnce(usualIdle)
 	if e.IsClosed() {
 		a.t.Fatalf("%s: the save ended before 45 s of silence", what)
 	}
-	silentFor(e, nameTime)
+	quietFor(e, nameTime)
 	untilTrue(a.t, what+": the save ends after 45 s of silence", e.IsClosed)
 }
 
@@ -388,10 +441,10 @@ func TestALookBeforeTheLastWriteDoesNotCount(t *testing.T) {
 	})
 }
 
-// RULE 0, the wait after the look. macOS takes the file away from its program before it
-// sends the last WRITEs. A look in that moment sees nobody, and an older COMMIT covers all
-// bytes that the server has. The save waits half a second, the WRITEs come, and it ends
-// only after the COMMIT of the close, with a wait twice as long.
+// RULE 0, the COMMIT must be the one of the close. macOS takes the file away from its program
+// before it sends the last WRITEs. A look in that moment sees nobody, and an older COMMIT
+// covers all bytes that the server has. That is no close: the save waits for the COMMIT that
+// comes after the program let go of the file.
 func TestTheLastWritesOfACloseComeAfterTheLook(t *testing.T) {
 	eachPauseApp(t, func(t *testing.T, a *offlineApp) {
 		k := a.withKernel()
@@ -399,52 +452,41 @@ func TestTheLastWritesOfACloseComeAfterTheLook(t *testing.T) {
 		stop := a.teammateSees("x.mov", body)
 		fh, e, p := a.begun(k, "x.mov", body[:testHalf]) // with a COMMIT of macOS's own
 		p.closes()
-		a.spool.whoWake()
-		untilTrue(t, "a look sees nobody", func() bool { _, s := whoOf(e); return !s.nobody.IsZero() })
+		untilTrue(t, "a question finds it closed", func() bool { _, s := whoOf(e); return !s.left.IsZero() })
+		time.Sleep(2 * whoSettle)
+		if says, s := whoOf(e); says == whoClosed || s.ofClose || e.IsClosed() {
+			t.Fatalf("the save counts as closed (%d) before the last WRITEs: %+v", says, s)
+		}
 		a.put(fh, testHalf, body[testHalf:]) // the last WRITEs
-		if e.IsClosed() {
-			t.Fatal("the save ended between the look and the last WRITEs")
-		}
-		if _, s := whoOf(e); s.wrong != 1 || !s.nobody.IsZero() {
-			t.Fatalf("after a WRITE that followed the look: %+v", s)
-		}
 		if a.c.commit(fh) != stOK {
 			t.Fatal(a.c.log)
 		}
-		if took := endsSoon(t, e, "after the COMMIT of the close"); took < 2*whoSettle {
-			t.Errorf("the save ended %v after the COMMIT; after one look that was too early the wait is %v", took, 2*whoSettle)
+		if took := endsSoon(t, e, "after the COMMIT of the close"); took < whoSettle {
+			t.Errorf("the save ended %v after the COMMIT; the second look comes after %v", took, whoSettle)
 		}
 		a.allSent(map[string][]byte{"x.mov": body})
 		onlyWhole(t, stop(), len(body))
 	})
 }
 
-// RULE 3. A program that writes after nobody has the file open (a memory map, or a writer
-// that no look reads) is caught twice. Then no look is believed any more, and the save
-// ends by silence, as before.
-func TestTwoWrongLooksEndTheTrust(t *testing.T) {
+// RULE 3. A WRITE that follows the COMMIT of a close comes from no program that was seen (a
+// memory map, or a writer that no look reads). The save ends by silence, as before.
+func TestAWriteAfterTheCommitOfTheCloseEndsTheTrust(t *testing.T) {
 	eachPauseApp(t, func(t *testing.T, a *offlineApp) {
 		k := a.withKernel()
-		const step = 2 << 20
 		body := patternedPayload(testLarge, 1)
 		stop := a.teammateSees("x.mov", body)
 		fh, e, p := a.begun(k, "x.mov", body[:testHalf])
 		p.closes()
-		for n := 1; n <= whoWrongLooks; n++ {
-			a.spool.whoWake()
-			untilTrue(t, "a look sees nobody", func() bool { _, s := whoOf(e); return !s.nobody.IsZero() })
-			off := testHalf + (n-1)*step
-			a.committed(fh, off, body[off:off+step])
-			if e.IsClosed() {
-				t.Fatalf("the save ended before WRITE %d that followed a look", n)
-			}
+		if a.c.commit(fh) != stOK {
+			t.Fatal(a.c.log)
 		}
+		untilTrue(t, "a look sees nobody", func() bool { _, s := whoOf(e); return !s.nobody.IsZero() })
+		a.committed(fh, testHalf, body[testHalf:])
 		if says, s := whoOf(e); says != whoNotKnown || !s.seen.IsZero() {
-			t.Fatalf("after two looks that a WRITE followed the answer is %d, %+v", says, s)
+			t.Fatalf("after a WRITE that followed the close the answer is %d, %+v", says, s)
 		}
-		rest := testHalf + whoWrongLooks*step
-		a.committed(fh, rest, body[rest:])
-		a.notKnown(e, "after two wrong looks", body)
+		a.notKnown(e, "after a WRITE that followed the close", body)
 		stop()
 	})
 }
@@ -650,7 +692,7 @@ func TestLooksTakeOnePercentAtMost(t *testing.T) {
 		off, writes = testHalf+(off-testHalf+each)%(testLarge-testHalf), writes+1
 		time.Sleep(20 * time.Millisecond)
 		e.mu.Lock()
-		e.who.seen, e.who.wrong = time.Now(), 0 // keep it a save that asks, whatever the looks said
+		e.who.seen, e.who.ofClose = time.Now(), true // keep it a save that asks, whatever the looks said
 		e.mu.Unlock()
 	}
 	over := time.Since(began)
@@ -686,7 +728,7 @@ func TestOpenSaveStaysOpenWhileTheWalksWait(t *testing.T) {
 		off = testHalf + (off-testHalf+each)%(testLarge-testHalf)
 		time.Sleep(20 * time.Millisecond)
 		e.mu.Lock()
-		e.who.seen, e.who.wrong = time.Now(), 0 // keep it a save that asks, whatever the walks said
+		e.who.seen, e.who.ofClose = time.Now(), true // keep it a save that asks, whatever the walks said
 		e.mu.Unlock()
 		says, state := whoOf(held)
 		if says != whoOpen {
@@ -724,7 +766,7 @@ func TestKillLeavesNoCloseThatNobodySaw(t *testing.T) {
 				a.allUp(e)
 				if closed {
 					p.closes()
-					a.spool.whoWake()
+					a.c.commit(fh)
 					untilTrue(t, "a look sees nobody", func() bool { _, s := whoOf(e); return !s.nobody.IsZero() })
 				}
 				a.stopAndStart(everyStop["kill"])
@@ -797,7 +839,10 @@ type modelProgram struct {
 	wrote   int // what the program wrote
 	sent    int // what the server has
 	p       *program
-	open    atomic.Bool // the program has the file
+	open    atomic.Bool // the program has the file, or bytes of its close are on their way
+	far     atomic.Bool // it stayed away for so long that its file could count as closed
+	late    int         // WRITEs of a close that came late
+	again   int         // how often it opened the file again
 	removed bool
 	steps   []string
 	failed  string
@@ -829,6 +874,26 @@ func (m *modelProgram) nap(longest time.Duration) {
 	time.Sleep(time.Duration(m.rng.Int64N(int64(longest))))
 }
 
+// close: the kernel takes the file away, sends what it holds, and one COMMIT. A look can come
+// between any two of these, and the last WRITEs can stand still for up to four seconds.
+func (m *modelProgram) close() (shut time.Time) {
+	m.p.closes()
+	if m.sent < m.wrote && m.rng.IntN(2) == 0 {
+		m.late++
+		m.nap(4 * time.Second)
+	} else {
+		m.nap(100 * time.Millisecond)
+	}
+	m.send()
+	m.nap(100 * time.Millisecond)
+	shut = time.Now()
+	m.open.Store(false)
+	if m.c.commit(m.fh) != stOK {
+		m.fail("the COMMIT of the close: %v", m.c.log)
+	}
+	return shut
+}
+
 // run does a random order of steps, and closes the file at its end, or is killed before.
 func (m *modelProgram) run() {
 	rng := m.rng
@@ -849,6 +914,17 @@ func (m *modelProgram) run() {
 	m.send()
 	m.steps = append(m.steps, fmt.Sprintf("write to %d", m.wrote))
 	for m.wrote < len(m.body) && m.wrote < killAt && m.failed == "" {
+		if m.again < 2 && rng.IntN(10) == 0 { // it closes the file, and opens it again within half a second
+			shut := m.close()
+			m.nap(whoSettle)
+			m.p = m.k.opens(m.a.fileOf(m.fh))
+			m.c.size(m.fh) // macOS forgot the attributes at the close, so the open asks for them
+			if m.again++; time.Since(shut) > whoSettle {
+				m.far.Store(true) // the machine was slow: this was a real close
+			}
+			m.open.Store(true)
+			m.steps = append(m.steps, "close and open again")
+		}
 		switch step := rng.IntN(12); {
 		case step < 5: // it writes, and the kernel sends that at once, or keeps it
 			m.wrote = min(m.wrote+(1+rng.IntN(8))<<20, len(m.body), killAt)
@@ -867,10 +943,15 @@ func (m *modelProgram) run() {
 				// that a silence needs before it counts; this one is made up, so it
 				// waits for the answer of one question after the last WRITE instead.
 				time.Sleep(whoPoll + 50*time.Millisecond)
-				for end := time.Now().Add(early); time.Now().Before(end); time.Sleep(10 * time.Millisecond) {
-					if _, state := whoOf(e); state.hidden || state.told.After(state.wrote) {
-						break
-					}
+				known := false
+				for end := time.Now().Add(1500 * time.Millisecond); !known && time.Now().Before(end); time.Sleep(10 * time.Millisecond) {
+					_, state := whoOf(e)
+					known = state.hidden || state.told.After(state.wrote)
+				}
+				if !known { // its volume went away: it opened the file again, and writes on
+					m.wrote = min(m.wrote+1<<20, len(m.body), killAt)
+					m.send()
+					break
 				}
 				silentFor(e, pause)
 				m.a.spool.sweepOnce(usualIdle)
@@ -898,14 +979,7 @@ func (m *modelProgram) run() {
 	}
 	// The close, or the end of a program that was killed: the kernel takes the file away,
 	// sends what it holds, and one COMMIT. A look can come between any two of these.
-	m.open.Store(false)
-	m.p.closes()
-	m.nap(100 * time.Millisecond)
-	m.send()
-	m.nap(100 * time.Millisecond)
-	if m.c.commit(m.fh) != stOK {
-		m.fail("the COMMIT of the close: %v", m.c.log)
-	}
+	m.close()
 	if m.removed {
 		if st := m.c.remove("/" + m.name); st != stOK {
 			m.fail("REMOVE: %d", st)
@@ -916,7 +990,9 @@ func (m *modelProgram) run() {
 
 // The challenge of the work: 200 programs, each with its own random order of writes,
 // flushes, pauses up to nine minutes, a new name, a delete, a kill and a close, 20 at a
-// time, with the looks of the server falling where they fall. A teammate lists the folder
+// time, with the looks of the server falling where they fall. Some close the file and open it
+// again within half a second, the last WRITEs of some closes come up to four seconds late, and
+// three times the volume goes by force and is mounted again. A teammate lists the folder
 // all the time and never sees a file of a program that has it open. At the end the server
 // has every file whole, as its program left it.
 func TestRandomOrdersShowNoHalfFile(t *testing.T) {
@@ -967,7 +1043,7 @@ func TestRandomOrdersShowNoHalfFile(t *testing.T) {
 			for {
 				names, _ := a.server()
 				for _, name := range names {
-					if m := byName(name); m != nil && m.open.Load() {
+					if m := byName(name); m != nil && m.open.Load() && !m.far.Load() {
 						half.LoadOrStore(name, "the server shows it while its program has it open")
 					} else if m != nil && strings.HasPrefix(name, ".nfs.") {
 						half.LoadOrStore(name, "the server shows a file that its program deleted")
@@ -993,7 +1069,20 @@ func TestRandomOrdersShowNoHalfFile(t *testing.T) {
 				m.run()
 			}()
 		}
+		ran := make(chan struct{})
+		go func() {
+			for n := range uint64(3) {
+				rng := rand.New(rand.NewPCG(seed, 1000+n))
+				select {
+				case <-ran:
+					return
+				case <-time.After(3 * time.Second):
+					k.remount(func() time.Duration { return time.Duration(1 + rng.Int64N(int64(time.Second))) })
+				}
+			}
+		}()
 		wg.Wait()
+		close(ran)
 		// Every save ends by itself: its program was seen, and it closed the file. One that
 		// a look caught twice in the middle of its close ends by silence.
 		want := map[string][]byte{}
@@ -1012,7 +1101,7 @@ func TestRandomOrdersShowNoHalfFile(t *testing.T) {
 				if !e.IsClosed() {
 					if left++; time.Now().After(deadline) {
 						slow++
-						silentFor(e, nameTime)
+						quietFor(e, nameTime)
 					}
 				}
 			}
@@ -1037,6 +1126,14 @@ func TestRandomOrdersShowNoHalfFile(t *testing.T) {
 			return true
 		})
 		walks, shorts := k.counts()
-		t.Logf("%d orders, %d walks, %d short questions", orders, walks, shorts)
+		late, again, far := 0, 0, 0
+		for _, m := range programs {
+			late, again = late+m.late, again+m.again
+			if m.far.Load() {
+				far++
+			}
+		}
+		t.Logf("%d orders, %d closes with late WRITEs, %d opened again (%d after more than %v), %d remounts; %d walks, %d short questions",
+			orders, late, again, far, whoSettle, k.Mount()[1], walks, shorts)
 	})
 }

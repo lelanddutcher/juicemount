@@ -1,6 +1,8 @@
 package nfs
 
 import (
+	"errors"
+	"fmt"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -27,8 +29,8 @@ import (
 //	           as for every large save that waits for its name. After whoLongest of
 //	           silence it ends all the same, as it did by silence: a file that stays
 //	           open for hours must reach the server
-//	closed     a program was seen with the file open, and a later look saw nobody. The
-//	           save ends now
+//	closed     a program was seen with the file open, it closed the file before its last
+//	           COMMIT was answered, and two later looks saw nobody. The save ends now
 //	not known  everything else. The rules of front_early.go decide, as before
 //
 // "Closed" is never said because nobody was seen. It needs all of this:
@@ -40,16 +42,30 @@ import (
 //   - Every WRITE of the save came from a user whose programs the look reads (the uid of
 //     its credential). A WRITE that names no user counts as one of somebody else. So does
 //     every WRITE of a mount that was made with AUTH_NONE.
-//   - A later look read every program, saw nobody with the file, and began after the last
-//     WRITE and after the COMMIT that covers all bytes.
-//   - Nothing came for whoSettle after that look began. macOS takes the file away from
-//     its program first, and then sends the last WRITEs and one COMMIT (nfs_vnop_close,
-//     nfs_flush). A look in between sees nobody, and the bytes that an older COMMIT covers.
-//     A WRITE after the look makes it worthless, and the next one waits twice as long.
-//     After two such looks, or one WRITE after the save counted as closed, the save is
-//     "not known" until a program is seen again: its writer is not among the programs
-//     that the look reads (a memory map, another mount). So each change of a file needs
-//     its own program that was seen.
+//   - The last COMMIT is the one of the close. macOS takes the file away from its program
+//     first, and then sends the last WRITEs and one COMMIT (nfs_vnop_close, nfs_flush). A
+//     COMMIT that comes while a program has the file is a flush, and it says nothing about
+//     what follows: the last WRITEs of a close were seen to stand still on a Mac for up to
+//     30 s. So the server asks who has the file before it answers a COMMIT
+//     (askAtCommit): a program that waits for its flush cannot close the file meanwhile. Only
+//     when nobody has it then was that COMMIT the one of a close.
+//   - A look after that COMMIT read every program and saw nobody with the file, and so did a
+//     second one that began whoSettle later or more. A program that opened the file again
+//     in between is seen by the second one.
+//   - When somebody asked for the attributes of the file between the COMMIT and the second
+//     look, that look comes after whoTouched and not after whoSettle. A program can have
+//     opened the file, written its header and closed it again between two looks, with that
+//     last WRITE still on its way. macOS forgets the attributes when it has flushed a closed
+//     file (nfs_vnop_close), so the first one that opens it or looks at it asks for them.
+//   - No WRITE came since the COMMIT, and none waits in line for its turn (writeInLine). A
+//     WRITE after the COMMIT of a close is a new change, by a memory map or by a program
+//     that opened the file again. It needs a program that a new look sees.
+//   - All of it was heard about one mount. A volume that went away took the open files of
+//     its programs along, and nobody closed them. What was seen on another mount is
+//     forgotten (whoMount).
+//
+// Without the COMMIT of a close the save ends by silence, and that counts from the moment
+// at which a program can last have had the file (idleLocked), not from the last WRITE: a program can have paused for minutes before it closed the file.
 //
 // Only a save of whoFirstBytes or more asks. A smaller file that a program keeps open (a
 // lock, a marker) must get its name at once: teammates read it. So must the files that
@@ -61,7 +77,8 @@ import (
 // for it: a WRITE, the sweeper, an eject and a Quit read what it left, and an answer that
 // is older than whoFresh is "not known". A look can stand still in the kernel, at a file
 // of a network volume whose server is silent; then nothing more is asked, and every save
-// is "not known". It looks only while a save waits for an answer, and it pays for each look
+// is "not known". Only a COMMIT waits for its own question, for whoCommitWait at most.
+// It looks only while a save waits for an answer, and it pays for each look
 // before the next: a walk over all programs waits until the looks before it are down to
 // 1/whoShare of the time. The short question about a save that is open does not wait for
 // that, or the save would be "not known" in the meantime and could end by silence. It
@@ -80,13 +97,14 @@ const (
 	// looks have used up their share. It is well below whoFresh: a save whose program was
 	// seen stays "open" as long as the kernel says so, whatever a walk has to wait for.
 	whoPoor = time.Second
+	// whoSoon: the last WRITE of a close is still being answered when its COMMIT comes.
+	whoSoon = 20 * time.Millisecond
 	// whoFresh: "open" counts for so long after the kernel said it last.
 	whoFresh = 3 * time.Second
-	// whoSettle: nothing may come for so long after the look that saw nobody. It doubles
-	// with each such look that a WRITE followed, and two of them end the trust.
+	// whoSettle lies between the two looks that must both see nobody.
 	whoSettle      = 500 * time.Millisecond
-	whoWrongLooks  = 2
-	whoLongestWait = 10 * time.Minute // whoLongest, unless a test changes it
+	whoTouched     = smallSpoolFinalizeIdle // the usual silence after a COMMIT
+	whoLongestWait = 10 * time.Minute       // whoLongest, unless a test changes it
 	// whoShare and whoBank: looks take at most 1/whoShare of the time, and up to whoBank
 	// of look time can be saved for a moment in which several saves end.
 	whoShare = 100
@@ -94,6 +112,10 @@ const (
 	// whoLookLimit: a look that took longer saw the first program and the last one at
 	// moments too far apart to say "nobody".
 	whoLookLimit = 2 * time.Second
+	// whoCommitRest: after a COMMIT that waited for whoCommitWait in vain, no COMMIT asks
+	// for so long. whoCommitAsks is how many can ask at once.
+	whoCommitRest = 10 * time.Second
+	whoCommitAsks = 8
 	// whoAwakeStep is the longest that one tick of the sweeper adds to the awake clock.
 	whoAwakeStep = 2 * time.Second
 )
@@ -102,15 +124,26 @@ const (
 // silence: the time counts only while the Mac is awake (whoWatch.awake).
 var whoLongest = whoLongestWait
 
+// whoSlow: a question that takes longer is in the log.
+var whoSlow = 10 * time.Second
+
+// whoCommitWait is how long a COMMIT waits for the answer to its question. As a rule that
+// takes less than the write to the local disk, which goes on at the same time.
+var whoCommitWait = 100 * time.Millisecond
+
 // OpenFiles answers which programs have files of the volume open for writing. Both calls
 // can stand still in the kernel.
 type OpenFiles interface {
+	// Mount is the number of the mount that the answers are about. The next mount of the
+	// same volume has another one.
+	Mount() [2]int32
 	Writers() (openfiles.Look, error)
 	Holds(openfiles.Holder) (bool, error)
 }
 
 type volumeFiles struct{ v openfiles.Volume }
 
+func (f volumeFiles) Mount() [2]int32                        { return f.v.FSID }
 func (f volumeFiles) Writers() (openfiles.Look, error)       { return openfiles.Writers(f.v) }
 func (f volumeFiles) Holds(h openfiles.Holder) (bool, error) { return openfiles.Holds(f.v, h) }
 
@@ -137,6 +170,13 @@ type writeSender struct {
 	named bool
 }
 
+// whoMount names one mount of the volume: its number, and how often the volume was gone
+// before, because a number can come again.
+type whoMount struct {
+	number [2]int32
+	gone   int64
+}
+
 // whoState is what the looks left on one save. Guarded by SpoolEntry.mu. Memory only.
 type whoState struct {
 	file   uint64 // the number that its WRITEs came through; 0: none yet
@@ -144,15 +184,23 @@ type whoState struct {
 	// hiddenUID and hiddenNamed are what that WRITE said, for the log (hiddenSaid).
 	hiddenUID               uint32
 	hiddenNamed, hiddenSaid bool
-	watched                 bool               // the goroutine knows of it
-	looked                  time.Time          // the begin of the last look that had an answer about it
-	seen                    time.Time          // the begin of the last look that saw a program with it; zero: never, or not since two wrong looks
+	watched                 bool               // the goroutine has a question about it
+	mount                   whoMount           // where the program was seen
+	looked                  time.Time          // the begin of the last look that had an answer about it; zero: look now
+	seen                    time.Time          // the begin of the last look that saw a program with it; zero: never, or that says nothing now
 	told                    time.Time          // when the kernel last said that a program has it
-	holders                 []openfiles.Holder // who that was: the short question asks about them
-	nobody                  time.Time          // the begin of a look that saw nobody, after the last WRITE and COMMIT; zero: none
-	wrong                   int                // looks that saw nobody and a WRITE followed, since a program was seen
+	maybe                   time.Time          // the last moment at which a program can have had it: the silence begins there (idleLocked)
+	asked                   time.Time          // the last short question, with an answer or without
+	holders                 []openfiles.Holder // who has it: the short question asks about them
+	left                    time.Time          // the begin of the question that found it closed by all of them
+	ofClose                 bool               // its last COMMIT came after the program had closed it, and nothing came since
+	nobody                  time.Time          // the begin of the first look after that COMMIT which saw nobody; zero: none
+	sure                    time.Time          // the begin of a second one, whoSettle later or more
+	since                   time.Time          // when it was forgotten: a look that began before says nothing
+	again                   bool               // it was forgotten with its mount: the next WRITE wants a look
 	wrote                   time.Time          // the last WRITE
 	commit                  time.Time          // the last COMMIT
+	named                   time.Time          // the last new name
 	awake                   time.Duration      // the awake clock at the last WRITE
 	said                    whoSays            // what the log said last
 }
@@ -168,6 +216,19 @@ type whoWatch struct {
 
 	mu    sync.Mutex
 	saves map[*SpoolEntry]struct{} // those that wait for an answer
+
+	// inLine counts the WRITEs of each file that the server has read and not done yet.
+	lineMu sync.Mutex
+	inLine map[uint64]int
+	// settling has the files that wait for the second look, and whether somebody asked for
+	// their attributes since the COMMIT. settles is how many there are.
+	settling map[uint64]bool
+	settles  atomic.Int64
+
+	gone       atomic.Int64 // how often the volume was not there
+	atCommit   atomic.Int64 // questions of COMMITs that run
+	commitRest atomic.Int64 // UnixNano: no COMMIT asks before this
+	missedSaid atomic.Bool
 
 	// awake counts the time in which the sweeper ran: a Mac that sleeps in the middle
 	// of an export has not been silent for that long.
@@ -252,12 +313,93 @@ func (e *SpoolEntry) whoCountsLocked() bool {
 
 // coveredLocked: a COMMIT came after the last byte, and no WRITE waits. The caller holds e.mu.
 func (e *SpoolEntry) coveredLocked() bool {
-	return e.committed && !e.rec.open && len(e.rec.fresh) == 0 && e.parked == 0 && e.refcount == 0 && !e.awaitsWrite()
+	return e.committed && !e.rec.open && len(e.rec.fresh) == 0 && e.parked == 0 && e.refcount == 0 && !e.awaitsWrite() &&
+		!e.writeInLineLocked()
 }
 
-// whoSettleLocked is how long nothing may come after the look that saw nobody.
+// WriteArrived implements internal/nfs.WriteArriver. A WRITE can wait for a place and for its
+// turn long before its save hears of it, and the save must not count as closed meanwhile.
+func (h *JuiceMountHandler) WriteArrived(handle []byte) (done func()) {
+	s := h.spool.Load()
+	if s == nil || s.who.ask.Load() == nil {
+		return nil
+	}
+	file, err := h.export.inode(handle)
+	if err != nil || file == 0 {
+		return nil
+	}
+	w := &s.who
+	w.lineMu.Lock()
+	if w.inLine == nil {
+		w.inLine = make(map[uint64]int)
+	}
+	w.inLine[file]++
+	w.lineMu.Unlock()
+	return func() {
+		w.lineMu.Lock()
+		if w.inLine[file]--; w.inLine[file] <= 0 {
+			delete(w.inLine, file)
+		}
+		w.lineMu.Unlock()
+	}
+}
+
+// writeInLineLocked: the server has a WRITE of the save that is not done. The caller holds e.mu.
+func (e *SpoolEntry) writeInLineLocked() bool {
+	if e.store == nil || e.who.file == 0 {
+		return false
+	}
+	w := &e.store.who
+	w.lineMu.Lock()
+	defer w.lineMu.Unlock()
+	return w.inLine[e.who.file] > 0
+}
+
+// FileAsked implements internal/nfs.WriteArriver: a client wants the attributes of a file. It
+// costs nothing while no save waits for its second look.
+func (h *JuiceMountHandler) FileAsked(handle []byte) {
+	s := h.spool.Load()
+	if s == nil || s.who.settles.Load() == 0 {
+		return
+	}
+	file, err := h.export.inode(handle)
+	if err != nil {
+		return
+	}
+	w := &s.who
+	w.lineMu.Lock()
+	if _, settles := w.settling[file]; settles {
+		w.settling[file] = true
+	}
+	w.lineMu.Unlock()
+}
+
+// whoSettlesLocked notes whether the save waits for its second look. The caller holds e.mu.
+func (e *SpoolEntry) whoSettlesLocked(settles bool) {
+	w := &e.store.who
+	w.lineMu.Lock()
+	defer w.lineMu.Unlock()
+	if settles {
+		if w.settling == nil {
+			w.settling = make(map[uint64]bool)
+		}
+		w.settling[e.who.file] = false
+	} else {
+		delete(w.settling, e.who.file)
+	}
+	w.settles.Store(int64(len(w.settling)))
+}
+
+// whoSettleLocked is how long after the first look that saw nobody the second one begins.
+// The caller holds e.mu.
 func (e *SpoolEntry) whoSettleLocked() time.Duration {
-	return whoSettle << min(e.who.wrong, whoWrongLooks)
+	w := &e.store.who
+	w.lineMu.Lock()
+	defer w.lineMu.Unlock()
+	if w.settling[e.who.file] {
+		return whoTouched
+	}
+	return whoSettle
 }
 
 // whoLocked is the answer for the rule of the end. The caller holds e.mu.
@@ -266,11 +408,17 @@ func (e *SpoolEntry) whoLocked() whoSays {
 	if e.store == nil || e.store.who.ask.Load() == nil || w.file == 0 || w.hidden || w.seen.IsZero() || !e.whoCountsLocked() {
 		return whoNotKnown
 	}
+	if e.writeInLineLocked() {
+		return whoOpen // bytes of it are on their way
+	}
 	if !w.nobody.IsZero() {
-		if e.coveredLocked() && time.Since(w.nobody) >= e.whoSettleLocked() {
+		if !w.sure.IsZero() && e.coveredLocked() {
 			return whoClosed
 		}
-		return whoOpen // not yet: the last WRITEs of a close can be on their way
+		if time.Since(w.nobody) <= e.whoSettleLocked()+whoFresh {
+			return whoOpen // not yet: the second look has not come
+		}
+		return whoNotKnown
 	}
 	if time.Since(w.told) <= whoFresh {
 		return whoOpen
@@ -283,11 +431,28 @@ func (e *SpoolEntry) heldLongLocked() bool {
 	return time.Duration(e.store.who.awake.Load())-e.who.awake >= whoLongest
 }
 
+// whoForgetLocked: the mount on which the program was seen is gone, or a WRITE came after the
+// close. What was seen says nothing any more. The caller holds e.mu.
+func (e *SpoolEntry) whoForgetLocked() {
+	w := &e.who
+	if w.since = time.Now(); !w.seen.IsZero() {
+		w.maybe = w.since
+	}
+	if w.ofClose {
+		e.whoSettlesLocked(false)
+	}
+	w.seen, w.looked, w.left, w.nobody, w.sure = time.Time{}, time.Time{}, time.Time{}, time.Time{}, time.Time{}
+	w.holders, w.ofClose, w.again = nil, false, true
+}
+
 // writtenByLocked notes a WRITE of the save, before it changes anything. The caller holds e.mu.
 func (e *SpoolEntry) writtenByLocked(from writeSender) {
 	w := &e.who
 	if from.file != w.file && from.file != 0 {
 		// Another number is another open file for the kernel: what was seen is not of this one.
+		if w.ofClose {
+			e.whoSettlesLocked(false)
+		}
 		*w = whoState{file: from.file, hidden: w.hidden, hiddenUID: w.hiddenUID, hiddenNamed: w.hiddenNamed, hiddenSaid: w.hiddenSaid, watched: w.watched}
 	}
 	if !from.named || !seesUser(from.uid) {
@@ -295,15 +460,14 @@ func (e *SpoolEntry) writtenByLocked(from writeSender) {
 	} else if e.store != nil && e.store.who.ask.Load() != nil && !e.store.who.userSaid.Swap(true) {
 		jmlog.Info("spool: the WRITEs of this mount name their user, so a save can end when its program closes the file", "uid", from.uid)
 	}
-	if !w.nobody.IsZero() {
-		// The look that saw nobody was too early, or the writer is none that it reads.
-		if w.wrong++; w.wrong >= whoWrongLooks || time.Since(w.nobody) >= e.whoSettleLocked()>>1 {
-			// Twice, or the save counted as closed already: what was seen says nothing
-			// about this change. It needs a program that a new look sees.
-			w.wrong = whoWrongLooks
-			w.seen, w.looked, w.holders = time.Time{}, time.Time{}, nil
-		}
-		w.nobody = time.Time{}
+	switch {
+	case w.ofClose || !w.nobody.IsZero():
+		// It came after the COMMIT of the close: what was seen is not the program of this
+		// change. A new look finds that one, if it is one that a look can see.
+		e.whoForgetLocked()
+		w.again = false
+	case w.again:
+		w.again, w.looked, w.since = false, time.Time{}, time.Now() // on the mount that is there now, a program can have it
 	}
 	w.wrote = time.Now()
 	if e.store != nil {
@@ -311,8 +475,8 @@ func (e *SpoolEntry) writtenByLocked(from writeSender) {
 	}
 }
 
-// whoWatchLocked gives the save to the goroutine once it is large enough to be seen. The
-// caller holds e.mu, after a WRITE.
+// whoWatchLocked gives the save to the goroutine, if it is large enough and there is something
+// to ask. The caller holds e.mu, after a WRITE or a COMMIT.
 func (e *SpoolEntry) whoWatchLocked() {
 	w := &e.who
 	if w.watched || w.file == 0 || e.store == nil || e.store.who.ask.Load() == nil || !e.whoCountsLocked() {
@@ -326,6 +490,9 @@ func (e *SpoolEntry) whoWatchLocked() {
 		}
 		return
 	}
+	if ask, _ := e.whoNextLocked(time.Now(), whoPoll); ask == whoAskNothing {
+		return
+	}
 	w.watched = true
 	ww := &e.store.who
 	ww.mu.Lock()
@@ -337,12 +504,103 @@ func (e *SpoolEntry) whoWatchLocked() {
 	e.store.whoWake()
 }
 
-// whoCommittedLocked notes a COMMIT. A look before it does not count. The caller holds e.mu.
-func (e *SpoolEntry) whoCommittedLocked() {
-	e.who.commit, e.who.nobody = time.Now(), time.Time{}
-	if e.who.watched {
+// whoCommittedLocked notes a COMMIT that is answered next. A look before it does not count.
+// closed: its question found that the program had closed the file. The caller holds e.mu.
+func (e *SpoolEntry) whoCommittedLocked(closed bool) {
+	w := &e.who
+	w.commit, w.nobody, w.sure = time.Now(), time.Time{}, time.Time{}
+	if w.ofClose = !w.seen.IsZero() && (closed || len(w.holders) == 0); w.ofClose {
+		e.whoSettlesLocked(true)
+	}
+	e.whoWatchLocked()
+	if w.watched {
 		e.store.whoWake()
 	}
+}
+
+// commitAsk is the question of one COMMIT.
+type commitAsk struct {
+	began  time.Time
+	closed chan bool
+}
+
+// askAtCommit asks whether the programs that have the save open still have it, while a
+// COMMIT of it is on its way. The answer must come before that of the COMMIT (closedNow):
+// only then is it certain that a program which waits for its flush did not close the file
+// in between. It holds no lock of the save. nil: there is nothing to ask.
+func (e *SpoolEntry) askAtCommit() *commitAsk {
+	s := e.store
+	if s == nil {
+		return nil
+	}
+	w := &s.who
+	ask := w.ask.Load()
+	if ask == nil {
+		return nil
+	}
+	e.mu.RLock()
+	holders, mount := e.who.holders, e.who.mount
+	counts := len(holders) != 0 && !e.who.hidden && e.whoCountsLocked()
+	e.mu.RUnlock()
+	if !counts || time.Now().UnixNano() < w.commitRest.Load() {
+		return nil
+	}
+	if w.atCommit.Add(1) > whoCommitAsks {
+		w.atCommit.Add(-1)
+		return nil
+	}
+	q := &commitAsk{began: time.Now(), closed: make(chan bool, 1)}
+	go func() {
+		defer w.atCommit.Add(-1)
+		files := (*ask)()
+		if files == nil || s.mountOf(files) != mount {
+			q.closed <- false // the goroutine finds that out too, and forgets the program
+			return
+		}
+		holds := s.whoHolds(files, holders)
+		w.shorts.Add(1)
+		w.spent.Add(int64(time.Since(q.began)))
+		e.mu.Lock()
+		closed := e.whoToldLocked(holders, holds, q.began)
+		e.mu.Unlock()
+		q.closed <- closed
+	}()
+	return q
+}
+
+// closedNow waits for the answer, for whoCommitWait at most. No answer in that time: the
+// COMMIT counts as a flush, and for a while no other one waits.
+func (q *commitAsk) closedNow(s *SpoolStore) bool {
+	if q == nil {
+		return false
+	}
+	select {
+	case closed := <-q.closed:
+		return closed
+	default:
+	}
+	limit := time.NewTimer(whoCommitWait - time.Since(q.began))
+	defer limit.Stop()
+	select {
+	case closed := <-q.closed:
+		return closed
+	case <-limit.C:
+		s.who.commitRest.Store(time.Now().Add(whoCommitRest).UnixNano())
+		return false
+	}
+}
+
+func (s *SpoolStore) mountOf(files OpenFiles) whoMount {
+	return whoMount{number: files.Mount(), gone: s.who.gone.Load()}
+}
+
+// whoTimed writes to the log when a question takes longer than whoSlow. The result ends that.
+func whoTimed(question string) (done func() bool) {
+	return time.AfterFunc(whoSlow, func() {
+		jmlog.Warn("spool: the kernel does not answer who has a file open; until it does, large saves end by silence. "+
+			"A file on a network volume whose server is silent can do that",
+			"question", question, "waited_s", whoSlow.Seconds())
+	}).Stop
 }
 
 // whoLoop is the goroutine.
@@ -372,15 +630,62 @@ func (s *SpoolStore) whoLoop() {
 	}
 }
 
-// whoWant is what one save needs from the goroutine now.
+// whoAsk is what the goroutine must find out about one save.
+type whoAsk int
+
+const (
+	whoAskNothing whoAsk = iota // until a WRITE or a COMMIT comes
+	whoAskLater                 // after a while
+	whoAskHolders               // the short question about the programs that had it
+	whoAskAll                   // a walk over all programs
+)
+
+// whoNextLocked is what to ask about the save now, or in how long. poll lies between two
+// short questions about a save that is silent. The caller holds e.mu.
+func (e *SpoolEntry) whoNextLocked(now time.Time, poll time.Duration) (ask whoAsk, in time.Duration) {
+	w := &e.who
+	if e.closed || e.retired.Load() || w.hidden || w.file == 0 {
+		return whoAskNothing, 0
+	}
+	switch {
+	case w.looked.IsZero():
+		return whoAskAll, 0
+	case len(w.holders) != 0:
+		if now.Sub(w.wrote) < whoPoll && !e.coveredLocked() {
+			poll = whoPoor // it is written
+		}
+		last := w.told
+		if w.asked.After(last) {
+			last = w.asked
+		}
+		if since := now.Sub(last); since < poll {
+			return whoAskLater, poll - since
+		}
+		return whoAskHolders, 0
+	case !w.seen.IsZero() && w.ofClose && w.sure.IsZero():
+		if !e.coveredLocked() {
+			return whoAskLater, whoSoon
+		}
+		if since := now.Sub(w.nobody); !w.nobody.IsZero() && since < e.whoSettleLocked() {
+			if since < whoSettle {
+				return whoAskLater, whoSettle - since // somebody can still ask for its attributes
+			}
+			return whoAskLater, whoTouched - since
+		}
+		return whoAskAll, 0
+	}
+	return whoAskNothing, 0
+}
+
+// whoWant is a short question that is due.
 type whoWant struct {
 	e       *SpoolEntry
-	look    bool               // a walk over all programs
-	holders []openfiles.Holder // or the short question about these
+	holders []openfiles.Holder
 }
 
 // whoStep does what is due, and returns when it must be called again without a wake
-// (0: only a wake).
+// (0: only a wake). A save about which there is nothing to ask leaves the list: the next
+// WRITE or COMMIT brings it back.
 func (s *SpoolStore) whoStep(now time.Time) (next time.Duration) {
 	w := &s.who
 	ask := w.ask.Load()
@@ -411,33 +716,29 @@ func (s *SpoolStore) whoStep(now time.Time) (next time.Duration) {
 		}
 	}
 	var wants []whoWant
-	wantLook, left := false, len(saves)
+	wantLook, left := false, 0
 	for _, e := range saves {
-		e.mu.RLock()
-		ws := e.who
-		gone := e.closed || e.retired.Load() || ws.hidden || !ws.watched
-		silent := now.Sub(ws.wrote)
-		covered := e.coveredLocked()
-		e.mu.RUnlock()
-		switch {
-		case gone:
-			s.whoForget(e)
-			left--
-		case ws.looked.IsZero():
-			wants, wantLook = append(wants, whoWant{e: e, look: true}), true
-		case silent < whoPoll && !covered && (len(ws.holders) == 0 || now.Sub(ws.told) < whoPoor):
-			sooner(whoPoll - silent) // it is written: nothing to ask now
-		case len(ws.holders) != 0:
-			if since := now.Sub(ws.told); since >= poll {
-				wants = append(wants, whoWant{e: e, holders: ws.holders})
-			} else {
-				sooner(poll - since)
+		e.mu.Lock()
+		switch ask, in := e.whoNextLocked(now, poll); ask {
+		case whoAskNothing:
+			e.who.watched = false
+			if e.who.ofClose {
+				e.whoSettlesLocked(false)
 			}
-		case !ws.nobody.IsZero():
-			// It ends when nothing more comes: the sweeper is told at that moment.
-		case !ws.seen.IsZero() && covered && (!ws.looked.After(ws.wrote) || !ws.looked.After(ws.commit)):
-			wants, wantLook = append(wants, whoWant{e: e, look: true}), true
+			w.mu.Lock()
+			delete(w.saves, e)
+			w.mu.Unlock()
+			e.mu.Unlock()
+			continue
+		case whoAskLater:
+			sooner(in)
+		case whoAskHolders:
+			wants = append(wants, whoWant{e: e, holders: e.who.holders})
+		case whoAskAll:
+			wantLook = true
 		}
+		left++
+		e.mu.Unlock()
 	}
 	if left == 0 {
 		w.waited.Add(int64(time.Since(w.waitsSince)))
@@ -445,7 +746,7 @@ func (s *SpoolStore) whoStep(now time.Time) (next time.Duration) {
 		s.whoSayCost()
 		return 0
 	}
-	if len(wants) == 0 {
+	if len(wants) == 0 && !wantLook {
 		return next
 	}
 	if now.Before(w.until) {
@@ -454,17 +755,24 @@ func (s *SpoolStore) whoStep(now time.Time) (next time.Duration) {
 	}
 	files := (*ask)()
 	if files == nil {
-		s.whoNoAnswer(now)
-		sooner(w.pause)
+		s.whoNoVolume(saves)
+		sooner(s.whoNoAnswer(now))
 		return next
+	}
+	mount := s.mountOf(files)
+	for _, e := range saves {
+		e.mu.Lock()
+		if !e.who.seen.IsZero() && e.who.mount != mount {
+			e.whoForgetLocked()
+			wantLook = true
+		}
+		e.mu.Unlock()
 	}
 	if !wantLook || w.bank < 0 {
 		// The short questions do not wait for a walk that waits: without them a save
 		// that is open would be "not known" after whoFresh, and could end by silence.
 		for _, want := range wants {
-			if !want.look && !s.whoShort(files, want) {
-				sooner(time.Millisecond) // nobody of them has it: the walk comes next
-			}
+			s.whoShort(files, want)
 		}
 		if wantLook {
 			sooner(-w.bank * whoShare) // the looks before took their share already
@@ -472,95 +780,167 @@ func (s *SpoolStore) whoStep(now time.Time) (next time.Duration) {
 		sooner(whoPoll)
 		return next
 	}
+	done := whoTimed("a walk over all programs")
 	look, err := files.Writers()
+	done()
 	took := time.Since(look.Began)
 	w.bank -= took
 	w.looks.Add(1)
 	w.spent.Add(int64(took))
 	if err != nil {
-		s.whoNoAnswer(now)
-		sooner(w.pause)
+		if errors.Is(err, openfiles.ErrNoVolume) {
+			s.whoNoVolume(saves)
+		}
+		sooner(s.whoNoAnswer(now))
 		return next
 	}
 	w.pause = 0
-	s.whoHeard(saves, look, took)
-	sooner(whoPoll)
+	s.whoHeard(saves, look, took, mount)
+	sooner(time.Millisecond) // what the answers ask for next
 	return next
 }
 
-func (s *SpoolStore) whoForget(e *SpoolEntry) {
-	s.who.mu.Lock()
-	delete(s.who.saves, e)
-	s.who.mu.Unlock()
-	e.mu.Lock()
-	e.who.watched = false
-	e.mu.Unlock()
+// whoNoVolume: the volume is not there. It took the open files of its programs along, by
+// force or not, and that is no close.
+func (s *SpoolStore) whoNoVolume(saves []*SpoolEntry) {
+	s.who.gone.Add(1)
+	for _, e := range saves {
+		e.mu.Lock()
+		e.whoForgetLocked()
+		e.mu.Unlock()
+	}
 }
 
 // whoNoAnswer: the volume is not there, or the kernel does not say. The next question
 // waits, each time twice as long.
-func (s *SpoolStore) whoNoAnswer(now time.Time) {
+func (s *SpoolStore) whoNoAnswer(now time.Time) time.Duration {
 	w := &s.who
 	w.pause = min(max(2*w.pause, time.Second), 10*time.Second)
 	w.until = now.Add(w.pause)
+	return w.pause
 }
 
-// whoShort asks whether the programs that had the save open still have it.
-func (s *SpoolStore) whoShort(files OpenFiles, want whoWant) (still bool) {
-	began := time.Now()
-	for _, h := range want.holders {
-		if holds, err := files.Holds(h); err == nil && holds {
-			still = true
-			break
+// holds is the answer to a short question.
+type holds int
+
+const (
+	holdsUnknown  holds = iota // the kernel did not say
+	holdsOpen                  // one of the programs has it
+	holdsNone                  // none of them has it any more
+	holdsNoVolume              // the volume is not there
+)
+
+// whoHolds asks whether one of the programs still has the file.
+func (s *SpoolStore) whoHolds(files OpenFiles, holders []openfiles.Holder) holds {
+	defer whoTimed("does a program still have a file open: " + holders[0].Program)()
+	answer := holdsNone
+	for _, h := range holders {
+		switch still, err := files.Holds(h); {
+		case errors.Is(err, openfiles.ErrNoVolume):
+			return holdsNoVolume
+		case err != nil:
+			answer = holdsUnknown
+		case still:
+			return holdsOpen
 		}
 	}
+	return answer
+}
+
+// whoToldLocked puts the answer to a short question on the save, and reports whether the
+// programs closed it. The caller holds e.mu.
+func (e *SpoolEntry) whoToldLocked(asked []openfiles.Holder, answer holds, began time.Time) (closed bool) {
+	w := &e.who
+	w.asked = began
+	if len(w.holders) == 0 {
+		return !w.seen.IsZero() && !w.left.IsZero()
+	}
+	if w.holders[0] != asked[0] || len(w.holders) != len(asked) {
+		return false // a walk saw another program in between
+	}
+	switch answer {
+	case holdsOpen:
+		if began.After(w.told) {
+			w.told, w.maybe = began, began
+		}
+	case holdsNone:
+		// Only a walk can say whether another program has it. It comes after the COMMIT
+		// of the close.
+		w.holders, w.left, w.maybe = nil, began, time.Now()
+	}
+	e.whoSayLocked()
+	return answer == holdsNone
+}
+
+// whoShort is the short question of the goroutine.
+func (s *SpoolStore) whoShort(files OpenFiles, want whoWant) {
+	began := time.Now()
+	answer := s.whoHolds(files, want.holders)
 	took := time.Since(began)
 	s.who.bank -= took
 	s.who.shorts.Add(1)
 	s.who.spent.Add(int64(took))
-	e := want.e
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	if len(e.who.holders) == 0 || len(want.holders) == 0 || e.who.holders[0] != want.holders[0] {
-		return true // the save changed in between
+	if answer == holdsNoVolume {
+		s.whoNoVolume([]*SpoolEntry{want.e}) // the others differ from the count now (whoMount)
+		return
 	}
-	if still {
-		e.who.told = began
-		e.whoSayLocked()
-		return true
-	}
-	// None of them: only a walk can say whether another program has it. The step after
-	// this one asks for it when a COMMIT covers the bytes.
-	e.who.holders = nil
-	e.who.looked = time.Time{}.Add(1) // not zero: it was looked at; before every WRITE: look again
-	return false
+	want.e.mu.Lock()
+	want.e.whoToldLocked(want.holders, answer, began)
+	want.e.mu.Unlock()
 }
 
 // whoHeard puts the answer of a walk on every save.
-func (s *SpoolStore) whoHeard(saves []*SpoolEntry, look openfiles.Look, took time.Duration) {
+func (s *SpoolStore) whoHeard(saves []*SpoolEntry, look openfiles.Look, took time.Duration, mount whoMount) {
 	by := make(map[uint64][]openfiles.Holder, len(look.Writers))
 	for _, h := range look.Writers {
 		by[h.File] = append(by[h.File], h)
 	}
 	trusted := look.Whole && took <= whoLookLimit
+	if look.Whole {
+		s.who.missedSaid.Store(false)
+	} else if !s.who.missedSaid.Swap(true) {
+		jmlog.Info("spool: a look could not read every open file; while that is so, no save ends by the close of its program",
+			"programs_refused", look.Refused, "open_files_missed", look.Missed, "program", look.MissedBy, "error", look.MissedErr)
+	}
 	for _, e := range saves {
 		e.mu.Lock()
 		w := &e.who
 		holders := by[w.file]
 		switch {
-		case w.file == 0 || w.hidden || e.closed:
+		case w.file == 0 || w.hidden || e.closed || w.since.After(look.Began):
+		case len(holders) != 0 && w.left.After(look.Began):
+			w.looked = look.Began // a later question found it closed
 		case len(holders) != 0:
-			w.looked, w.seen, w.told, w.holders = look.Began, look.Began, look.Began, holders
-			w.nobody, w.wrong = time.Time{}, 0
-		case trusted:
-			w.looked, w.holders = look.Began, nil
-			if !w.seen.IsZero() && look.Began.After(w.wrote) && look.Began.After(w.commit) && e.coveredLocked() {
-				w.nobody = look.Began
-				settle := e.whoSettleLocked()
-				time.AfterFunc(settle+10*time.Millisecond, s.whoSweepNow)
+			w.looked, w.seen, w.holders, w.mount = look.Began, look.Began, holders, mount
+			if look.Began.After(w.told) {
+				w.told, w.maybe = look.Began, look.Began
 			}
-		default:
-			w.looked = look.Began // it could not say "nobody", and the next one cannot either
+			if w.ofClose {
+				e.whoSettlesLocked(false)
+			}
+			w.left, w.nobody, w.sure, w.ofClose = time.Time{}, time.Time{}, time.Time{}, false
+		case !trusted:
+			// It cannot say "nobody", and the next one cannot either.
+			if w.ofClose {
+				e.whoSettlesLocked(false)
+			}
+			w.looked, w.nobody, w.sure, w.ofClose = look.Began, time.Time{}, time.Time{}, false
+		case look.Began.After(w.wrote):
+			w.looked = look.Began
+			if len(w.holders) != 0 {
+				w.holders, w.left, w.maybe = nil, look.Began, time.Now()
+			}
+			if w.seen.IsZero() || !w.ofClose || !look.Began.After(w.commit) || !e.coveredLocked() {
+				break
+			}
+			if w.nobody.IsZero() {
+				w.nobody = look.Began
+			} else if look.Began.Sub(w.nobody) >= e.whoSettleLocked() {
+				w.sure = look.Began
+				s.whoSweepNow()
+			}
+		case w.looked.IsZero():
+			w.looked = look.Began // nobody had it when it began; a WRITE came since
 		}
 		e.whoSayLocked()
 		e.mu.Unlock()
@@ -583,7 +963,7 @@ func (e *SpoolEntry) whoSayLocked() {
 	w := &e.who
 	says := whoNotKnown
 	switch {
-	case !w.nobody.IsZero():
+	case !w.sure.IsZero():
 		says = whoClosed
 	case len(w.holders) != 0:
 		says = whoOpen
@@ -597,9 +977,8 @@ func (e *SpoolEntry) whoSayLocked() {
 		jmlog.Info("spool: a program has this save open for writing; it does not end while that is so",
 			"path", e.nfsPath, "program", w.holders[0].Program, "pid", w.holders[0].PID, "bytes", e.writtenEnd)
 	case whoClosed:
-		jmlog.Info("spool: the program of this save closed it; the save ends when nothing comes for a moment",
-			"path", e.nfsPath, "bytes", e.writtenEnd, "after_the_commit_ms", w.nobody.Sub(w.commit).Milliseconds(),
-			"wait_ms", e.whoSettleLocked().Milliseconds(), "wrong_looks", w.wrong)
+		jmlog.Info("spool: the program of this save closed it; the save ends",
+			"path", e.nfsPath, "bytes", e.writtenEnd, "after_the_commit_ms", w.sure.Sub(w.commit).Milliseconds())
 	}
 }
 
@@ -630,4 +1009,20 @@ func OpenFilesAt(path string) func() OpenFiles {
 		}
 		return OpenFilesOf(v)
 	}
+}
+
+// whyWaiting says, for the status, which program keeps the save from its end and until
+// when. "": none that is known.
+func (e *SpoolEntry) whyWaiting() string {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	if len(e.who.holders) == 0 || e.whoLocked() != whoOpen {
+		return ""
+	}
+	limit := "10 minutes"
+	if e.endSignLocked() {
+		limit = "45 seconds"
+	}
+	return fmt.Sprintf("%q has this file open. It goes to the server when that program closes it, or after %s without a change.",
+		e.who.holders[0].Program, limit)
 }

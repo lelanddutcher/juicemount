@@ -5319,11 +5319,12 @@ func (jfs *juiceFS) commitFile(path string, sync func(*SpoolEntry) error) error 
 	}
 	if e, ok := spool.Index().Lookup(path); ok {
 		start := time.Now()
+		asked := e.askAtCommit()
 		err := sync(e)
 		// #105: mark committed so the sweeper finalizes even a large entry on the
 		// short idle — a Premiere save/export close finalizes ~seconds after its
 		// COMMIT instead of waiting the full window (safe via the reopen-defer).
-		e.MarkCommitted()
+		e.markCommitted(asked.closedNow(spool))
 		// #105 COMMIT instrumentation: capture macOS's COMMIT cadence on a real
 		// export. written_end = how many bytes the client has asked to make
 		// durable; since_last_write_ms distinguishes a close-time COMMIT (large,

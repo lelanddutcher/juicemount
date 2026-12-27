@@ -24,7 +24,16 @@ type mounts struct {
 	ids map[int]struct{} // their numbers in /proc/PID/fdinfo ("mnt_id")
 	dev uint64           // the device of the volume, for a descriptor of another name space
 	all map[int]struct{} // every mount that this process sees
+	id  int              // the one that shows at the path
 }
+
+// fsid is the number of the mount for a Volume. Linux gives a number again after an unmount,
+// so a mount that was made anew at once can have the one of the last mount. macOS counts on.
+func (m mounts) fsid() [2]int32 { return [2]int32{int32(m.id), int32(unix.Minor(m.dev))} }
+
+// is reports whether v is this mount. A Volume that somebody made from a path alone names
+// the mount that is there.
+func (m mounts) is(v Volume) bool { return v.FSID == [2]int32{} || v.FSID == m.fsid() }
 
 // mountsAt reads /proc/self/mountinfo. A volume can be mounted more than once (a bind
 // mount, a second mount of the same export): every mount of the same device counts.
@@ -58,7 +67,7 @@ func mountsAt(path string) (mounts, error) {
 		m.all[id] = struct{}{}
 		rows = append(rows, row{id, f[2]})
 		if unescapeMount(f[4]) == path {
-			dev = f[2] // the last mount at a place is the one that shows
+			dev, m.id = f[2], id // the last mount at a place is the one that shows
 		}
 	}
 	if dev == "" {
@@ -141,17 +150,26 @@ func readDescriptor(pid, fd string) (descriptor, error) {
 // onVolume reports whether descriptor fd of pid is on the volume, and the number of its
 // file. A mount of this name space is told by its number, without a question to any file
 // system. For any other one the file is asked (a kernel before 5.14 does not say the
-// number of the file either).
-func (m mounts) onVolume(pid, fd string, d descriptor) (uint64, bool) {
+// number of the file either); err is set when it does not say what it is.
+func (m mounts) onVolume(pid, fd string, d descriptor) (ino uint64, on bool, err error) {
 	if _, known := m.all[d.mount]; known && d.hasIno {
 		_, on := m.ids[d.mount]
-		return d.ino, on
+		return d.ino, on, nil
 	}
 	var st unix.Stat_t
 	if err := unix.Stat(procRoot+"/"+pid+"/fd/"+fd, &st); err != nil {
-		return 0, false
+		if isGone(err) {
+			err = nil
+		}
+		return 0, false, err
 	}
-	return st.Ino, uint64(st.Dev) == m.dev //nolint:unconvert // the type differs between systems
+	return st.Ino, uint64(st.Dev) == m.dev, nil //nolint:unconvert // the type differs between systems
+}
+
+// isGone: the program has ended, or it has closed the descriptor. After any other error it
+// can still have its file open.
+func isGone(err error) bool {
+	return errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ESRCH) || errors.Is(err, syscall.EBADF)
 }
 
 // Writers walks over the programs once. See the note at the walk of macOS: a program that
@@ -161,6 +179,9 @@ func Writers(v Volume) (Look, error) {
 	m, err := mountsAt(v.Path)
 	if err != nil {
 		return look, err
+	}
+	if !m.is(v) {
+		return look, ErrNoVolume
 	}
 	walked := make(map[string]struct{})
 	whole := true
@@ -188,7 +209,7 @@ func Writers(v Volume) (Look, error) {
 			}
 			fds, err := os.ReadDir(procRoot + "/" + pid + "/fdinfo")
 			switch {
-			case errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ESRCH):
+			case err != nil && isGone(err):
 				continue
 			case err != nil:
 				look.Refused++
@@ -196,16 +217,28 @@ func Writers(v Volume) (Look, error) {
 				continue
 			}
 			look.Programs++
+			missed := func(err error) {
+				name, _ := os.ReadFile(procRoot + "/" + pid + "/comm")
+				look.Missed++
+				look.MissedBy, look.MissedErr = strings.TrimSpace(string(name)), err.Error()
+				whole = false
+			}
 			for _, f := range fds {
 				d, err := readDescriptor(pid, f.Name())
 				if err != nil {
-					continue // closed meanwhile
+					if !isGone(err) {
+						missed(err)
+					}
+					continue
 				}
 				look.Files++
 				if !d.write {
 					continue
 				}
-				ino, on := m.onVolume(pid, f.Name(), d)
+				ino, on, err := m.onVolume(pid, f.Name(), d)
+				if err != nil {
+					missed(err)
+				}
 				if !on {
 					continue
 				}
@@ -223,7 +256,7 @@ func Writers(v Volume) (Look, error) {
 	look.Took = time.Since(look.Began)
 	// A volume that went away in the middle took the open files of its programs along,
 	// by force or not. "Nobody" would then say nothing about a close.
-	if after, err := mountsAt(v.Path); err != nil || after.dev != m.dev {
+	if after, err := mountsAt(v.Path); err != nil || after.dev != m.dev || after.id != m.id {
 		return look, ErrNoVolume
 	}
 	return look, nil
@@ -231,10 +264,11 @@ func Writers(v Volume) (Look, error) {
 
 // MountedAt names the volume that is mounted at exactly path.
 func MountedAt(path string) (Volume, error) {
-	if _, err := mountsAt(path); err != nil {
+	m, err := mountsAt(path)
+	if err != nil {
 		return Volume{}, err
 	}
-	return Volume{Path: strings.TrimRight(path, "/")}, nil
+	return Volume{FSID: m.fsid(), Path: strings.TrimRight(path, "/")}, nil
 }
 
 // Holds reports whether the descriptor of h is still open for writing on its file.
@@ -243,16 +277,19 @@ func Holds(v Volume, h Holder) (bool, error) {
 	if err != nil {
 		return false, err
 	}
+	if !m.is(v) {
+		return false, ErrNoVolume
+	}
 	pid, fd := strconv.Itoa(int(h.PID)), strconv.Itoa(int(h.FD))
 	d, err := readDescriptor(pid, fd)
 	switch {
-	case errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ESRCH):
+	case err != nil && isGone(err):
 		return false, nil
 	case err != nil:
 		return false, err
 	}
-	ino, on := m.onVolume(pid, fd, d)
-	return d.write && on && ino == h.File, nil
+	ino, on, err := m.onVolume(pid, fd, d)
+	return d.write && on && ino == h.File, err
 }
 
 // VolumeAt names the volume that is mounted at path, or that holds it.

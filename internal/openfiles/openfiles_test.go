@@ -108,10 +108,11 @@ func fileNumber(t *testing.T, name string) uint64 {
 // root, so a developer's machine has some, and a lab, which runs as root, has none.
 func mustBeWhole(t *testing.T, l Look) {
 	t.Helper()
-	if l.Whole == (l.Refused == 0) && (l.Whole || runtime.GOOS == "linux" && os.Geteuid() != 0) {
+	if l.Whole == (l.Refused == 0 && l.Missed == 0) && (l.Whole || runtime.GOOS == "linux" && os.Geteuid() != 0) {
 		return
 	}
-	t.Fatalf("the walk did not read every program of this user: whole %v, %d read, %d refused", l.Whole, l.Programs, l.Refused)
+	t.Fatalf("the walk did not read every program of this user: whole %v, %d read, %d refused, %d open files missed (%s: %s)",
+		l.Whole, l.Programs, l.Refused, l.Missed, l.MissedBy, l.MissedErr)
 }
 
 func holdersOf(l Look, file uint64) (found []Holder) {
