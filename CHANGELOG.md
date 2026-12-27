@@ -760,6 +760,10 @@
   was lost, and more than 64 saves of the same file followed before the next upload. The
   server kept the older text under the name, and the newest was in the copy. Now only a text
   that an upload was about to send counts, and the record of it stays while the file is saved.
+- A save that waits for its upload gets another name, and a teammate has a new version under
+  that name. The save goes beside it, as it should. But the file under the former name went
+  from the server before the save was there, so for that time only this Mac had it. Now it
+  goes when the save is on the server, and stays when the save never gets there.
 
 ### Server
 

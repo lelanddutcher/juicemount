@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -908,5 +909,106 @@ func TestLookThatRunsOutOfTimeIsNoChange(t *testing.T) {
 		if !errors.Is(err, errCallEnded) {
 			t.Errorf("%s: %v", what, err)
 		}
+	}
+}
+
+// A save over x waits, and gets the name y, where a teammate has a newer version than this Mac
+// lists. The save goes beside it. Until it is on the server, the file under x stays there: the
+// version that the save replaces, or what an upload of it had sent. If this Mac is lost
+// meanwhile, one of the two is left. When the save was set aside, it stays for good.
+func TestTheFormerFileStaysUntilTheSaveIsThere(t *testing.T) {
+	for _, begun := range []bool{false, true} {
+		beside := func(t *testing.T) *offlineApp {
+			a := startSentApp(t, startOfflineApp)
+			a.asks()
+			for name, body := range map[string][]byte{"x": sentOld, "y": sentLast, "q": moveBackup} {
+				a.onServer("/"+name, body)
+				a.known(name)
+			}
+			if begun {
+				a.offline()
+				a.saveByRename("x", sentFirst)
+				a.begunUpload("x", nil)
+				a.uploads(false)
+				a.link(true)
+				pin.SetOffline(false)
+			} else {
+				a.uploads(false)
+				a.saveByRename("x", sentFirst)
+			}
+			a.teammate("y", sentTheir)
+			if !a.c.rename("/x", "/y") {
+				t.Fatal(a.c.log)
+			}
+			if row, err := a.spool.Meta().LookupByPath("y"); err != nil || row == nil {
+				t.Fatalf("the save does not wait under y: %v, %v", row, err)
+			}
+			return a
+		}
+		stays := func(a *offlineApp, when string) {
+			a.t.Helper()
+			for range 15 {
+				a.send()
+				time.Sleep(20 * time.Millisecond)
+			}
+			if names, _ := a.server(); !slices.Contains(names, "x") {
+				a.t.Fatalf("%s the server has only %q; %s", when, names, a.rows())
+			}
+		}
+		end := func(a *offlineApp) (names []string, read func(string) []byte) {
+			a.t.Helper()
+			a.uploads(true)
+			untilTrue(a.t, "the uploads end", func() bool { a.send(); return a.waiting() == 0 })
+			a.noneKept()
+			return a.server()
+		}
+		onlyX := func(admit func(string) *namespaceOperation, name string) *namespaceOperation {
+			if name == "x" {
+				return admit(name)
+			}
+			return nil
+		}
+		t.Run(fmt.Sprintf("begun %v, uploaded later", begun), func(t *testing.T) {
+			a := beside(t)
+			a.admission(onlyX)
+			stays(a, "while the save waits")
+			names, read := end(a)
+			names = slices.DeleteFunc(names, func(n string) bool { return n == "y" || n == "q" })
+			if len(names) != 1 || names[0] == "x" || !bytes.Equal(read("y"), sentTheir) || !bytes.Equal(read(names[0]), sentFirst) {
+				t.Errorf("beside y and q the server has %q", names)
+			}
+		})
+		t.Run(fmt.Sprintf("begun %v, set aside", begun), func(t *testing.T) {
+			a := beside(t)
+			if _, err := a.store.DB().Exec(`UPDATE spool_entries SET drain_state='failed', qualification_hold='test' WHERE nfs_path='y' AND drain_state<>'done'`); err != nil {
+				t.Fatal(err)
+			}
+			_, _ = end(a)
+			stays(a, "after the save was set aside")
+		})
+		// The save waits for a change that needs the name x: nothing may wait in a circle.
+		t.Run(fmt.Sprintf("begun %v, its next name needs x", begun), func(t *testing.T) {
+			a := beside(t)
+			a.offline()
+			a.move("q", "x")
+			a.move("y", "q")
+			a.link(true)
+			pin.SetOffline(false)
+			names, read := end(a)
+			saved := slices.ContainsFunc(names, func(n string) bool { return bytes.Equal(read(n), sentFirst) })
+			if !saved || !bytes.Equal(read("x"), moveBackup) || !bytes.Equal(read("y"), sentTheir) {
+				t.Errorf("the server has %q, the save too: %v", names, saved)
+			}
+		})
+		t.Run(fmt.Sprintf("begun %v, back to x", begun), func(t *testing.T) {
+			a := beside(t)
+			if !a.c.rename("/y", "/x") {
+				t.Fatal(a.c.log)
+			}
+			names, read := end(a)
+			if !slices.ContainsFunc(names, func(n string) bool { return bytes.Equal(read(n), sentFirst) }) || !bytes.Equal(read("y"), sentTheir) {
+				t.Errorf("the server has %q", names)
+			}
+		})
 	}
 }

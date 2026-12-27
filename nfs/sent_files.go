@@ -48,6 +48,9 @@ type sentFiles struct {
 // save gets another name now, and the server is not asked.
 func (s *SpoolStore) noteSent(name string, save localSave, moved bool) error {
 	f := metadata.SentFile{Name: name, Moved: moved, Claim: save.base}
+	if moved {
+		f.Save = save.file
+	}
 	if save.base.Kind == metadata.SpoolBaseReplace {
 		// Its upload can have ended without an answer. The file then has another
 		// number; its bytes say whose it is.
@@ -216,7 +219,8 @@ func (d *Drainer) sweepSentCopies() {
 var errSentBusy = errors.New("the name is in use")
 
 // settleSentFile moves the file f to the name of its save, row. Without a save that
-// goes on with it (nil), or when another file has that name, it removes the file.
+// goes on with it (nil), or when another file has that name, it removes the file. A save that
+// goes beside a teammate's version has to be on the server first (saveGoesFirst).
 func (d *Drainer) settleSentFile(rt drainRoute, f *metadata.SentFile, row *metadata.SpoolRow) error {
 	st, err := d.lookNow(rt, f.Name)
 	gone := errors.Is(err, os.ErrNotExist)
@@ -235,6 +239,10 @@ func (d *Drainer) settleSentFile(rt drainRoute, f *metadata.SentFile, row *metad
 		if err != nil || !taken {
 			return err
 		}
+	} else if first, err := d.saveGoesFirst(f); err != nil {
+		return err
+	} else if first {
+		return errSentBusy
 	}
 	// The read can be long, so the name is not reserved for it.
 	why, err := d.bytesNow(rt, &metadata.SpoolRow{NFSPath: f.Name}, f.Name, f.Claim.Ino)
@@ -261,9 +269,17 @@ func (d *Drainer) settleSentFile(rt drainRoute, f *metadata.SentFile, row *metad
 	}
 	// A save that was set aside is on this Mac only. Without this file the server
 	// would have no version at all.
-	if aside, err := d.spool.Meta().FailedSaveOfFile(f.Claim.Ino); err != nil {
+	aside, err := d.spool.Meta().FailedSaveOfFile(f.Claim.Ino)
+	if err == nil && aside == "" {
+		var save *metadata.SpoolRow
+		if save, err = d.spool.Meta().SaveWithCopy(f.Save); err == nil && save != nil && save.DrainState == metadata.DrainFailed {
+			aside = save.NFSPath
+		}
+	}
+	if err != nil {
 		return err
-	} else if aside != "" {
+	}
+	if aside != "" {
 		jmlog.Warn("drain: a file of an earlier upload stays under its former name, because its save is not on the server", "path", f.Name, "save", aside)
 		return d.spool.forgetSent(f)
 	}
@@ -272,6 +288,25 @@ func (d *Drainer) settleSentFile(rt drainRoute, f *metadata.SentFile, row *metad
 	}
 	jmlog.Info("drain: removed the file of an earlier upload under the former name of its save", "path", f.Name)
 	return d.spool.forgetSent(f)
+}
+
+// saveGoesFirst reports that the save which left the file f under its former name becomes a
+// conflict copy, and is not on the server yet. Without f the server would have neither the
+// version that it replaces nor the save, and this Mac the only copy.
+//
+// Uploads to the name of f wait for that. So it is false when the save itself waits for another
+// change on the server, which can need the name of f: two saves that swap their names.
+func (d *Drainer) saveGoesFirst(f *metadata.SentFile) (bool, error) {
+	save, err := d.spool.Meta().SaveWithCopy(f.Save)
+	if err != nil || save == nil || save.DrainState == metadata.DrainFailed {
+		return false, err
+	}
+	base, _, err := d.spool.Meta().DrainBase(save.ID)
+	if err != nil || base.Kind != metadata.SpoolBaseAtomicConflict || d.spool.waitsForServer(save.NFSPath) || d.spool.pendingAncestor(save.NFSPath) {
+		return false, err
+	}
+	files, err := d.spool.Meta().SentFiles()
+	return err == nil && !slices.ContainsFunc(files, func(o *metadata.SentFile) bool { return o.Moved && o.Name == save.NFSPath }), err
 }
 
 // moveSentFile renames f to the name of row, whose upload goes on with it. taken:

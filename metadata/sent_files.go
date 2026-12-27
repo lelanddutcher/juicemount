@@ -30,6 +30,9 @@ type SentFile struct {
 	// Copy is a local file with the bytes that were sent, "" if there is none. The
 	// server can have the beginning of them.
 	Copy string
+	// Save is the local copy of the save that got another name (Moved), "" when it is not
+	// known. A save keeps it under each of its names and row numbers.
+	Save string
 }
 
 const sentFilesSchema = `
@@ -161,22 +164,25 @@ func noteSentFile(db interface {
 		} else {
 			formerCopy = was.Copy
 		}
+		if f.Save == "" {
+			f.Save = was.Save
+		}
 	}
-	_, err := db.Exec(`INSERT OR REPLACE INTO spool_sent_files(inode, name, moved, mtime_ns, ctime_ns, size, earlier, copy)
-	 VALUES(?,?,?,?,?,?,?,?)`, int64(f.Claim.Ino), f.Name, f.Moved, f.Claim.MtimeNs, f.Claim.CtimeNs, f.Claim.Len, []byte(earlier), f.Copy)
+	_, err := db.Exec(`INSERT OR REPLACE INTO spool_sent_files(inode, name, moved, mtime_ns, ctime_ns, size, earlier, copy, save_file)
+	 VALUES(?,?,?,?,?,?,?,?,?)`, int64(f.Claim.Ino), f.Name, f.Moved, f.Claim.MtimeNs, f.Claim.CtimeNs, f.Claim.Len, []byte(earlier), f.Copy, f.Save)
 	if err != nil {
 		return "", fmt.Errorf("spool sent file %q: %w", f.Name, err)
 	}
 	return formerCopy, nil
 }
 
-const sentFileColumns = `SELECT inode, name, moved, mtime_ns, ctime_ns, size, earlier, copy FROM spool_sent_files`
+const sentFileColumns = `SELECT inode, name, moved, mtime_ns, ctime_ns, size, earlier, copy, save_file FROM spool_sent_files`
 
 func scanSentFile(scan func(...any) error) (*SentFile, error) {
 	f := &SentFile{Claim: SpoolBase{Kind: SpoolBaseClaimed}}
 	var ino int64
 	var earlier []byte
-	if err := scan(&ino, &f.Name, &f.Moved, &f.Claim.MtimeNs, &f.Claim.CtimeNs, &f.Claim.Len, &earlier, &f.Copy); err != nil {
+	if err := scan(&ino, &f.Name, &f.Moved, &f.Claim.MtimeNs, &f.Claim.CtimeNs, &f.Claim.Len, &earlier, &f.Copy, &f.Save); err != nil {
 		return nil, err
 	}
 	f.Claim.Ino, f.Claim.Earlier = uint64(ino), string(earlier)
@@ -239,6 +245,21 @@ func (s *SpoolStore) SaveOfFile(ino uint64) (*SpoolRow, error) {
 		`SELECT id, nfs_path, spool_file, size, sha256, drain_state, drain_attempts, last_error, suspect_zero_tail, punched_end, created_at, updated_at, pause_since_ns, retry_after_ns, qualification_hold, retired_by
 		 FROM spool_entries WHERE base_ino=? AND retired_by=0
 		 AND drain_state IN ('writing','ready','draining') ORDER BY id DESC LIMIT 1`, int64(ino)).Scan)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	return row, err
+}
+
+// SaveWithCopy returns the save that has the local copy file and is not on the server, or nil:
+// it waits for its upload, or no upload goes on with it (DrainFailed).
+func (s *SpoolStore) SaveWithCopy(file string) (*SpoolRow, error) {
+	if file == "" {
+		return nil, nil
+	}
+	row, err := scanSpoolRow(s.db.QueryRow(
+		`SELECT id, nfs_path, spool_file, size, sha256, drain_state, drain_attempts, last_error, suspect_zero_tail, punched_end, created_at, updated_at, pause_since_ns, retry_after_ns, qualification_hold, retired_by
+		 FROM spool_entries WHERE spool_file=? AND retired_by=0 AND drain_state<>'done' ORDER BY id DESC LIMIT 1`, file).Scan)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}

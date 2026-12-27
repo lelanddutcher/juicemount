@@ -426,6 +426,9 @@ END;
 	if _, err := db.Exec(sentFilesSchema); err != nil {
 		return fmt.Errorf("init spool schema (sent files): %w", err)
 	}
+	if _, err := db.Exec(`ALTER TABLE spool_sent_files ADD COLUMN save_file TEXT NOT NULL DEFAULT ''`); err != nil && !strings.Contains(err.Error(), "duplicate column") {
+		return fmt.Errorf("init spool schema (sent files migration): %w", err)
+	}
 	if _, err := db.Exec(fileConflictsSchema); err != nil {
 		return fmt.Errorf("init spool schema (file conflicts): %w", err)
 	}
