@@ -66,6 +66,18 @@
     operation also asked the server six times for the free space of the volume
     (twelve round trips); it asks once for each mount now.
 
+- `ls` and Finder answer at once beside a program that changes many bytes inside a
+  file of the server. macOS took each new date of that file for a change by another
+  computer, wrote out all that it held of the file before it answered (27 s on a link
+  with 10 Mbit/s and 200 ms), and forgot what it had read. The app now tells macOS
+  which changes are its own, as it does for new files. A database that commits many
+  times a second keeps its pages in the memory of the Mac. The app says "my own change"
+  only when nobody else can have changed the file in between: JuiceFS knows it, and the
+  app asks (patch 0056, `-jm40`). A teammate's change shows as soon as before.
+- The date of a file that a program changed on the server is final when the program
+  closes the file. It could move once more a second later, and some programs then say
+  "changed by another application".
+
 - A program that empties a file and writes it again (`cat > x`, `cp` over a file,
   many editors and exporters) no longer waits for the server. Such a save changed
   the server's file directly: on a slow link it took minutes or failed, and it

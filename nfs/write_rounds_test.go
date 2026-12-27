@@ -695,13 +695,38 @@ func TestADurableWriteThatWentAlongIsDone(t *testing.T) {
 		}
 	}
 	r.lineIsEmpty()
-	dates := &r.srv.Handler().inPlaceDates
-	dates.mu.Lock()
-	f := dates.files["x"]
-	waits := f != nil && !f.at.Equal(f.row.Mtime)
-	dates.mu.Unlock()
-	if waits {
+	h := r.srv.Handler()
+	if row := h.store.LookupByPath("x"); !h.shownDate(row).Equal(row.Mtime) {
 		t.Error("the date of the file is not shown after durable WRITEs: nobody did what a COMMIT does")
+	}
+	r.same()
+}
+
+// The answers to the last WRITEs of a turn bring the date of the file, so that the COMMIT
+// behind them moves nothing.
+func TestTheLastRoundBringsTheDate(t *testing.T) {
+	r := rounds(t)
+	h := r.srv.Handler()
+	// The date that JuiceFS gives the change. The disk below the test has a clock that
+	// ticks every few milliseconds.
+	var dated atomic.Int64
+	h.testAfterInPlaceMutation = func(string, string) { dated.Store(time.Now().UnixNano()) }
+	h.testOwnRun = func(uint64) ownRun {
+		return ownRun{process: 1, id: 1, born: true, end: fileState{dated.Load(), 1}}
+	}
+	free := r.holdLine("x")
+	answers := r.send(48, inFileOrder)
+	free()
+	r.done(answers, inFileOrder)
+	row := h.store.LookupByPath("x")
+	d := &h.inPlaceDates
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if f := d.files[row.Inode]; f == nil || f.waits() || f.before.IsZero() {
+		t.Errorf("no answer brought the date of the file: %+v", f)
+	}
+	if marks := r.helper().count("marksofar"); marks < 2 {
+		t.Errorf("%d rounds, want more than one", marks)
 	}
 	r.same()
 }

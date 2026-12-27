@@ -382,32 +382,49 @@ func (f *writeFile) verifyMutation(m metadata.OnlineMutation) error {
 // M2). Marked while the operation holds the path (metadata/own_marks.go): a
 // WRITE that JuiceFS commits in parts shows each part's date to the feed.
 func (f *writeFile) publishMutation(m metadata.OnlineMutation, from, to time.Time) error {
-	if !from.IsZero() && !to.Before(from) {
+	// juicefs knows which date it gave the last part of this operation, and whether another
+	// client changed the file since the one before (own_run.go).
+	var run ownRun
+	if f.identity != nil && !from.IsZero() {
+		if run = f.handler.askOwnRun(statInode(f.identity)); run.end.mtime < from.UnixNano() || run.end.mtime > to.UnixNano() {
+			run = ownRun{} // an answer about another process, or an older operation
+		}
+	}
+	if run.known() {
+		f.handler.store.NoteOwnState(f.name, m.TargetEOF, time.Unix(0, run.end.mtime), time.Unix(0, run.end.ctime))
+	} else if !from.IsZero() && !to.Before(from) {
 		f.handler.store.NoteOwnBytes(f.name, m.TargetEOF, from, to)
 		jmlog.Debug("own write marked", "path", f.name, "kind", m.Kind, "size", m.TargetEOF,
 			"from_ns", from.UnixNano(), "to_ns", to.UnixNano())
 	}
-	// The row gets the date JuiceFS gave this operation (inPlaceDates: or keeps
-	// the date it has for a moment). When that cannot be read, it gets the
+	// The row gets the date JuiceFS gave this operation; what clients hear can stand
+	// still for a moment (inPlaceDates). When it cannot be read, the row gets the
 	// operation's start in whole seconds, not its end: the true date is just
 	// after the start, and arrives later. A finish time abroad (1-16 s later)
 	// showed the Mac a later date that then stepped back.
-	at, exact := f.operationDate(from, to)
+	at, exact := time.Unix(0, run.end.mtime), run.known()
+	if !exact {
+		at, exact = f.operationDate(from, to)
+	}
 	if !exact {
 		if at = time.Now(); !from.IsZero() && from.Before(at) {
 			at = from
 		}
 		at = time.Unix(at.Unix(), 0)
 	}
-	shown := at
-	if exact {
-		shown = f.handler.inPlaceDates.shown(f.handler.store.LookupByPath(f.name), at, m.Kind == "truncate")
+	published := func(bool) {}
+	if row := f.handler.store.LookupByPath(f.name); row != nil && exact {
+		var theirs bool
+		if published, theirs = f.handler.inPlaceDates.changed(row, at, from, run, m.Kind == "truncate"); theirs {
+			// As for a teammate's change that the feed brings: before the date moves.
+			f.handler.store.NotifyContentChanged(f.name, row.Inode)
+		}
 	}
-	e, err := f.handler.store.CompleteOnlineMutationDated(m, shown, exact && shown.Equal(at))
+	e, err := f.handler.store.CompleteOnlineMutationDated(m, at, exact)
+	published(err == nil)
 	if err != nil {
 		return err
 	}
-	f.handler.inPlaceDates.wrote(e, at)
 	f.handler.setInPlaceSize(f.name, e.Size, e.Inode)
 	f.handler.invalidateReadCaches(f.name)
 	f.handler.publishEvent(metadata.MetadataEvent{Op: "create", Path: f.name, Size: e.Size, Mtime: at.Unix(), MtimeNsec: uint32(at.Nanosecond()), Inode: e.Inode})

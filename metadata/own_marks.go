@@ -63,6 +63,9 @@ type ownWrite struct {
 	// one: the first event under it brings the slices, and later only they are
 	// this change.
 	sig sliceSig
+	// ctimeNS, when it is not 0, is the date of the attributes that this change left.
+	// Another one: somebody changed the file since, whatever date they gave it.
+	ctimeNS int64
 }
 
 type ownMark struct {
@@ -159,27 +162,28 @@ func (o *ownMarks) noteEcho(inode uint64) {
 }
 
 func (o *ownMarks) noteContent(inode uint64, size int64, from, to time.Time) {
-	o.note(inode, size, from, to, false)
+	o.note(ownWrite{size: size, fromNS: from.UnixNano(), toNS: to.UnixNano()}, inode, false)
 }
 
 // noteDone is noteContent after the change: an event can have used the mark
 // that was set before it, and what it brought stays.
 func (o *ownMarks) noteDone(inode uint64, size int64, date time.Time) {
-	o.note(inode, size, date, date, true)
+	o.note(ownWrite{size: size, fromNS: date.UnixNano(), toNS: date.UnixNano()}, inode, true)
 }
 
-func (o *ownMarks) note(inode uint64, size int64, from, to time.Time, done bool) {
+func (o *ownMarks) note(w ownWrite, inode uint64, done bool) {
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	now := o.clock()
 	mk := o.touchLocked(inode, now)
 	mk.contentAt = now
-	w := ownWrite{size, from.UnixNano(), to.UnixNano(), unknownSig}
+	w.sig = unknownSig
 	for i := 0; i < mk.n; i++ {
 		if old := &mk.writes[i]; old.size == w.size && old.fromNS == w.fromNS && old.toNS == w.toNS {
 			if !done {
 				old.sig = unknownSig // other bytes under the same date
 			}
+			old.ctimeNS = w.ctimeNS
 			return
 		}
 	}
@@ -248,6 +252,11 @@ func (o *ownMarks) renewEcho(inode uint64) {
 // same size, the mtime inside the interval JuiceFS stamped it in, and under one
 // exact date the same slices, as far as they are known.
 func (o *ownMarks) exact(inode uint64, size int64, mtime time.Time, sig sliceSig) bool {
+	return o.exactAt(inode, size, mtime, time.Time{}, sig)
+}
+
+// exactAt is exact for a caller that has read the date of the attributes too.
+func (o *ownMarks) exactAt(inode uint64, size int64, mtime, ctime time.Time, sig sliceSig) bool {
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	mk := o.m[inode]
@@ -258,6 +267,12 @@ func (o *ownMarks) exact(inode uint64, size int64, mtime time.Time, sig sliceSig
 	for i := 0; i < mk.n; i++ {
 		w := &mk.writes[i]
 		if w.size != size || ns < w.fromNS || w.toNS < ns {
+			continue
+		}
+		if w.ctimeNS != 0 && !ctime.IsZero() {
+			if w.ctimeNS == ctime.UnixNano() {
+				return true
+			}
 			continue
 		}
 		if w.fromNS == w.toNS && sig.known() {
@@ -350,9 +365,23 @@ func (s *Store) ownEchoGen(inode uint64) uint64 { return s.own.echoGen(inode) }
 
 func (s *Store) renewOwnEcho(inode uint64) { s.own.renewEcho(inode) }
 
-// ownBytes: Redis's size, mtime and slices of inode are exactly the Mac's own.
-func (s *Store) ownBytes(inode uint64, size int64, mtime time.Time, sig sliceSig) bool {
-	return s.own.exact(inode, size, mtime, sig)
+// NoteOwnState is NoteOwnContent for a change whose state on the server is known: ctime is
+// the date of its attributes. So a change of a teammate who gives the file our date again
+// is not taken for ours.
+func (s *Store) NoteOwnState(path string, size int64, mtime, ctime time.Time) {
+	if s == nil {
+		return
+	}
+	if e := s.ownFile(path); e != nil {
+		s.own.note(ownWrite{size: size, fromNS: mtime.UnixNano(), toNS: mtime.UnixNano(), ctimeNS: ctime.UnixNano()}, e.Inode, false)
+		s.attrObs.put(e.Inode, attrObs{mtimeNS: mtime.UnixNano(), ctimeNS: ctime.UnixNano(), sig: unknownSig}, false)
+	}
+}
+
+// ownBytes: Redis's size, dates and slices of inode are exactly the Mac's own. ctime is
+// zero when it was not read.
+func (s *Store) ownBytes(inode uint64, size int64, mtime, ctime time.Time, sig sliceSig) bool {
+	return s.own.exactAt(inode, size, mtime, ctime, sig)
 }
 
 // settleOwnMarks runs once a push row e is published (not skipped as
@@ -370,5 +399,5 @@ func (s *Store) OwnBytesMarked(path string, size int64, mtime time.Time) bool {
 		return false
 	}
 	e := s.ownFile(path)
-	return e != nil && s.ownBytes(e.Inode, size, mtime, unknownSig)
+	return e != nil && s.ownBytes(e.Inode, size, mtime, time.Time{}, unknownSig)
 }

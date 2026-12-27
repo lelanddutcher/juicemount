@@ -680,16 +680,16 @@ func TestDirectEngineReadsPrefetchAndControl(t *testing.T) {
 	wantErr(t, "Prefetch EOF", e.Prefetch(ctx, NodeRef{Ino: 20}, 0, 4096), io.ErrUnexpectedEOF)
 	cl.prefetchErr = nil
 
-	// Control routing: 1105..1107 -> Control, 1101..1103 -> Control, 1104 -> ControlBulk.
+	// Control routing: 1105..1107, 1110 -> Control, 1101..1103 -> Control, 1104 -> ControlBulk.
 	mkMsg := func(cmd uint32, body []byte) []byte { return append(controlHeader(cmd, len(body)), body...) }
-	for _, cmd := range []uint32{jfsMsgPinCache, jfsMsgLinkPolicy, jfsMsgRefreshInode, jfsMsgReserveInodes, jfsMsgMkdirInode, jfsMsgReleaseInodes} {
+	for _, cmd := range []uint32{jfsMsgPinCache, jfsMsgLinkPolicy, jfsMsgRefreshInode, jfsMsgReserveInodes, jfsMsgMkdirInode, jfsMsgReleaseInodes, jfsMsgOwnChanges} {
 		rep, err := e.Control(ctx, ControlMeta, mkMsg(cmd, []byte{1, 2}), 8, nil)
 		if err != nil || len(rep) != 2 || rep[1] != byte(cmd&0xff) {
 			t.Fatalf("Control(%d) = %v, %v", cmd, rep, err)
 		}
 	}
-	if len(cl.controls) != 6 || len(cl.bulks) != 0 {
-		t.Fatalf("controls=%d bulks=%d, want 6, 0", len(cl.controls), len(cl.bulks))
+	if len(cl.controls) != 7 || len(cl.bulks) != 0 {
+		t.Fatalf("controls=%d bulks=%d, want 7, 0", len(cl.controls), len(cl.bulks))
 	}
 	big := make([]byte, wire.MaxRequestBody) // > 64 KiB, within bulk limit
 	rep, err := e.Control(ctx, ControlMeta, mkMsg(jfsMsgCreateFiles, big), 8, nil)
