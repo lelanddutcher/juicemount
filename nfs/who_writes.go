@@ -132,19 +132,22 @@ type writeSender struct {
 
 // whoState is what the looks left on one save. Guarded by SpoolEntry.mu. Memory only.
 type whoState struct {
-	file    uint64             // the number that its WRITEs came through; 0: none yet
-	hidden  bool               // a WRITE came from a user that no look reads, or named none
-	watched bool               // the goroutine knows of it
-	looked  time.Time          // the begin of the last look that had an answer about it
-	seen    time.Time          // the begin of the last look that saw a program with it; zero: never, or not since two wrong looks
-	told    time.Time          // when the kernel last said that a program has it
-	holders []openfiles.Holder // who that was: the short question asks about them
-	nobody  time.Time          // the begin of a look that saw nobody, after the last WRITE and COMMIT; zero: none
-	wrong   int                // looks that saw nobody and a WRITE followed, since a program was seen
-	wrote   time.Time          // the last WRITE
-	commit  time.Time          // the last COMMIT
-	awake   time.Duration      // the awake clock at the last WRITE
-	said    whoSays            // what the log said last
+	file   uint64 // the number that its WRITEs came through; 0: none yet
+	hidden bool   // a WRITE came from a user that no look reads, or named none
+	// hiddenUID and hiddenNamed are what that WRITE said, for the log (hiddenSaid).
+	hiddenUID               uint32
+	hiddenNamed, hiddenSaid bool
+	watched                 bool               // the goroutine knows of it
+	looked                  time.Time          // the begin of the last look that had an answer about it
+	seen                    time.Time          // the begin of the last look that saw a program with it; zero: never, or not since two wrong looks
+	told                    time.Time          // when the kernel last said that a program has it
+	holders                 []openfiles.Holder // who that was: the short question asks about them
+	nobody                  time.Time          // the begin of a look that saw nobody, after the last WRITE and COMMIT; zero: none
+	wrong                   int                // looks that saw nobody and a WRITE followed, since a program was seen
+	wrote                   time.Time          // the last WRITE
+	commit                  time.Time          // the last COMMIT
+	awake                   time.Duration      // the awake clock at the last WRITE
+	said                    whoSays            // what the log said last
 }
 
 // whoWatch is the goroutine's state, one for a store.
@@ -175,7 +178,7 @@ type whoWatch struct {
 	waited        atomic.Int64 // ns in which a save waited for an answer: the cost counts against that
 	waitsSince    time.Time    // zero: none waits now. Only the goroutine uses it, and costSaid
 	costSaid      int64
-	noUserSaid    atomic.Bool
+	userSaid      atomic.Bool
 }
 
 // SetOpenFiles names who knows which programs have files of the volume open. ask returns
@@ -278,14 +281,12 @@ func (e *SpoolEntry) writtenByLocked(from writeSender) {
 	w := &e.who
 	if from.file != w.file && from.file != 0 {
 		// Another number is another open file for the kernel: what was seen is not of this one.
-		*w = whoState{file: from.file, hidden: w.hidden, watched: w.watched}
+		*w = whoState{file: from.file, hidden: w.hidden, hiddenUID: w.hiddenUID, hiddenNamed: w.hiddenNamed, hiddenSaid: w.hiddenSaid, watched: w.watched}
 	}
 	if !from.named || !seesUser(from.uid) {
-		if !w.hidden && e.store != nil && e.store.who.ask.Load() != nil && !e.store.who.noUserSaid.Swap(true) {
-			jmlog.Info("spool: a WRITE came from a user whose programs cannot be asked; such a save ends by silence, as before",
-				"path", e.nfsPath, "names_a_user", from.named, "uid", from.uid)
-		}
-		w.hidden = true
+		w.hidden, w.hiddenUID, w.hiddenNamed = true, from.uid, from.named
+	} else if e.store != nil && e.store.who.ask.Load() != nil && !e.store.who.userSaid.Swap(true) {
+		jmlog.Info("spool: the WRITEs of this mount name their user, so a save can end when its program closes the file", "uid", from.uid)
 	}
 	if !w.nobody.IsZero() {
 		// The look that saw nobody was too early, or the writer is none that it reads.
@@ -307,7 +308,15 @@ func (e *SpoolEntry) writtenByLocked(from writeSender) {
 // caller holds e.mu, after a WRITE.
 func (e *SpoolEntry) whoWatchLocked() {
 	w := &e.who
-	if w.watched || w.hidden || w.file == 0 || e.store == nil || e.store.who.ask.Load() == nil || !e.whoCountsLocked() {
+	if w.watched || w.file == 0 || e.store == nil || e.store.who.ask.Load() == nil || !e.whoCountsLocked() {
+		return
+	}
+	if w.hidden {
+		if !w.hiddenSaid {
+			w.hiddenSaid = true
+			jmlog.Info("spool: a WRITE of this save came from a user whose programs cannot be asked; it ends by silence, as before",
+				"path", e.nfsPath, "names_a_user", w.hiddenNamed, "uid", w.hiddenUID)
+		}
 		return
 	}
 	w.watched = true
@@ -389,7 +398,7 @@ func (s *SpoolStore) whoStep(now time.Time) (next time.Duration) {
 		}
 	}
 	var wants []whoWant
-	wantLook := false
+	wantLook, left := false, len(saves)
 	for _, e := range saves {
 		e.mu.RLock()
 		ws := e.who
@@ -400,6 +409,7 @@ func (s *SpoolStore) whoStep(now time.Time) (next time.Duration) {
 		switch {
 		case gone:
 			s.whoForget(e)
+			left--
 		case ws.looked.IsZero():
 			wants, wantLook = append(wants, whoWant{e: e, look: true}), true
 		case silent < whoPoll && !covered:
@@ -415,6 +425,12 @@ func (s *SpoolStore) whoStep(now time.Time) (next time.Duration) {
 		case !ws.seen.IsZero() && covered && (!ws.looked.After(ws.wrote) || !ws.looked.After(ws.commit)):
 			wants, wantLook = append(wants, whoWant{e: e, look: true}), true
 		}
+	}
+	if left == 0 {
+		w.waited.Add(int64(time.Since(w.waitsSince)))
+		w.waitsSince = time.Time{}
+		s.whoSayCost()
+		return 0
 	}
 	if len(wants) == 0 {
 		return next
