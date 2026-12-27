@@ -61,7 +61,8 @@
   60 MB in requests of 128 KB take 0.7 s on a fast link (1.1 s with the mount).
   Nobody is answered before the server has the bytes. When an operation fails,
   each request is done again by itself, so each one hears the answer to its own
-  bytes. Bytes that overlap are written in the order in which the requests came.
+  bytes. Bytes that overlap are written in the order in which the requests came, when one has its
+  answer before the next one is sent, as macOS does it.
   One small change alone costs what it did.
   - With the helper (engine `direct`), and for a file that keeps its length, the
     next bytes go to the server while it commits the ones before: one operation

@@ -114,6 +114,11 @@ func (d *inPlaceDates) changed(row *metadata.Entry, at, from time.Time, run ownR
 			return
 		}
 		f.ended = time.Now()
+		if f.at.Equal(at) {
+			// The row has the new date. From here on the one before it can only be somebody
+			// else's: a tool of a teammate gives the file the date that it read before our write.
+			f.from = time.Time{}
+		}
 		switch {
 		case !ok:
 			delete(d.files, row.Inode)

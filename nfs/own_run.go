@@ -5,6 +5,8 @@ import (
 	"errors"
 	"syscall"
 	"time"
+
+	"github.com/lelanddutcher/juicemount/metadata"
 )
 
 // WHO CHANGED THE FILE.
@@ -40,6 +42,11 @@ type ownRun struct {
 func (r ownRun) known() bool { return r.id != 0 }
 
 func (r ownRun) sameAs(o ownRun) bool { return r.known() && r.process == o.process && r.id == o.id }
+
+func (r ownRun) forFeed() metadata.OwnRun {
+	return metadata.OwnRun{Process: r.process, ID: r.id, Start: metadata.FileDates{Mtime: r.start.mtime, Ctime: r.start.ctime},
+		End: metadata.FileDates{Mtime: r.end.mtime, Ctime: r.end.ctime}}
+}
 
 // askOwnRun is the last run of changes of the file inode.
 func (h *JuiceMountHandler) askOwnRun(inode uint64) ownRun {

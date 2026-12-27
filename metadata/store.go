@@ -316,7 +316,7 @@ type Store struct {
 	// Store locks; this hook must not call back into Store.
 	onScanContentInvalidated func(path string, oldInode uint64)
 	onFreshSize              func(path string, size int64, proven bool) (again bool)
-	ownState                 atomic.Pointer[func(inode uint64) (mtimeNS, ctimeNS int64)] // own_marks.go
+	ownState                 atomic.Pointer[func(inode uint64) OwnRun] // own_marks.go
 	onContentReset           func()
 	// onContentChanged fires only for a juicemount:metadata create/update that
 	// changes an existing file (not this client's own echo). Guarded by mu.

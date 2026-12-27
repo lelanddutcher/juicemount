@@ -1123,10 +1123,7 @@ func NewHandler(store *metadata.Store, fusePath string, opts ...HandlerOption) *
 		store.SetOnContentChanged(h.refreshContent)
 		store.SetOnScanContentInvalidated(h.onScanContentInvalidated)
 		store.SetOnFreshSize(h.onFreshSize)
-		store.SetOwnState(func(inode uint64) (int64, int64) {
-			run := h.askOwnRun(inode)
-			return run.end.mtime, run.end.ctime
-		})
+		store.SetOwnState(func(inode uint64) metadata.OwnRun { return h.askOwnRun(inode).forFeed() })
 		store.SetOnContentReset(h.onContentReset)
 		// Background feeds (keyspace push, SCAN, pub/sub echo) skip a path a
 		// foreground mutation owns until it has published (laptop B1:

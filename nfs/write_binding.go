@@ -391,7 +391,7 @@ func (f *writeFile) publishMutation(m metadata.OnlineMutation, from, to time.Tim
 		}
 	}
 	if run.known() {
-		f.handler.store.NoteOwnState(f.name, m.TargetEOF, time.Unix(0, run.end.mtime), time.Unix(0, run.end.ctime))
+		f.handler.store.NoteOwnState(f.name, m.TargetEOF, run.forFeed())
 	} else if !from.IsZero() && !to.Before(from) {
 		f.handler.store.NoteOwnBytes(f.name, m.TargetEOF, from, to)
 		jmlog.Debug("own write marked", "path", f.name, "kind", m.Kind, "size", m.TargetEOF,

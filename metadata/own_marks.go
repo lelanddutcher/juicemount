@@ -66,7 +66,19 @@ type ownWrite struct {
 	// ctimeNS, when it is not 0, is the date of the attributes that this change left.
 	// Another one: somebody changed the file since, whatever date they gave it.
 	ctimeNS int64
+	run     OwnRun // the run of changes that it belongs to; only with ctimeNS
 }
+
+// OwnRun is the changes of a file that one juicefs process made without a change of another
+// client in between. ID 0: not known.
+type OwnRun struct {
+	Process, ID uint64
+	Start, End  FileDates
+}
+
+// FileDates is a state of a file on the server: the date of its bytes and that of its
+// attributes, in nanoseconds. Each change sets the second one.
+type FileDates struct{ Mtime, Ctime int64 }
 
 type ownMark struct {
 	echoAt    time.Time
@@ -183,7 +195,7 @@ func (o *ownMarks) note(w ownWrite, inode uint64, done bool) {
 			if !done {
 				old.sig = unknownSig // other bytes under the same date
 			}
-			old.ctimeNS = w.ctimeNS
+			old.ctimeNS, old.run = w.ctimeNS, w.run
 			return
 		}
 	}
@@ -255,18 +267,18 @@ func (o *ownMarks) exact(inode uint64, size int64, mtime time.Time, sig sliceSig
 	return o.exactAt(inode, size, mtime, time.Time{}, sig)
 }
 
-// knowsState reports whether a change of ours left this size and date, and its mark has the
-// date of the attributes.
-func (o *ownMarks) knowsState(inode uint64, size int64, mtime time.Time) bool {
+// stateOf is our change that left this size and date, when its mark has the date of the
+// attributes too.
+func (o *ownMarks) stateOf(inode uint64, size int64, mtime time.Time) (ownWrite, bool) {
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	mk := o.m[inode]
 	for i := 0; mk != nil && i < mk.n; i++ {
-		if w := &mk.writes[i]; w.ctimeNS != 0 && w.size == size && w.fromNS == mtime.UnixNano() {
-			return true
+		if w := mk.writes[i]; w.ctimeNS != 0 && w.size == size && w.fromNS == mtime.UnixNano() {
+			return w, true
 		}
 	}
-	return false
+	return ownWrite{}, false
 }
 
 // exactAt is exact for a caller that has read the date of the attributes too.
@@ -379,36 +391,45 @@ func (s *Store) ownEchoGen(inode uint64) uint64 { return s.own.echoGen(inode) }
 
 func (s *Store) renewOwnEcho(inode uint64) { s.own.renewEcho(inode) }
 
-// NoteOwnState is NoteOwnContent for a change whose state on the server is known: ctime is
-// the date of its attributes. So a change of a teammate who gives the file our date again
-// is not taken for ours.
-func (s *Store) NoteOwnState(path string, size int64, mtime, ctime time.Time) {
+// NoteOwnState is NoteOwnContent for a change whose state on the server is known: it is the
+// end of run. So a change of a teammate who gives the file our date again is not taken for
+// ours.
+func (s *Store) NoteOwnState(path string, size int64, run OwnRun) {
 	if s == nil {
 		return
 	}
 	if e := s.ownFile(path); e != nil {
-		s.own.note(ownWrite{size: size, fromNS: mtime.UnixNano(), toNS: mtime.UnixNano(), ctimeNS: ctime.UnixNano()}, e.Inode, false)
-		s.attrObs.put(e.Inode, attrObs{mtimeNS: mtime.UnixNano(), ctimeNS: ctime.UnixNano(), sig: unknownSig}, false)
+		at := run.End
+		s.own.note(ownWrite{size: size, fromNS: at.Mtime, toNS: at.Mtime, ctimeNS: at.Ctime, run: run}, e.Inode, false)
+		s.attrObs.put(e.Inode, attrObs{mtimeNS: at.Mtime, ctimeNS: at.Ctime, sig: unknownSig}, false)
 	}
 }
 
-// SetOwnState sets the question what the last change of this process left of a file:
-// its date and that of its attributes, or zeros when that is not known.
-func (s *Store) SetOwnState(fn func(inode uint64) (mtimeNS, ctimeNS int64)) { s.ownState.Store(&fn) }
+// SetOwnState sets the question for the last run of changes that this Mac made to a file.
+func (s *Store) SetOwnState(fn func(inode uint64) OwnRun) { s.ownState.Store(&fn) }
 
 // ownChangeOf decides about an event of a file with the size and the date that we know,
 // and whose slices do not tell whose change it is. An echo mark is only a guess: the event
 // of a teammate who gives the file our date again can come first. So where we know the state
-// that our change left, the server's state must be the one of our last change of any kind.
+// that our change left, the server's state must be the one of our last change of any kind,
+// and nobody else may have changed the file between the two: it is the same run, or a
+// new one (another juicefs) that began at the state that we know.
 func (s *Store) ownChangeOf(inode uint64, size int64, mtime, ctime time.Time) bool {
-	if ask := s.ownState.Load(); ask != nil && s.own.knowsState(inode, size, mtime) {
-		if m, c := (*ask)(inode); m != mtime.UnixNano() || c != ctime.UnixNano() {
-			return false
-		}
-		s.takeOwnChange(inode)
-		return true
+	ask := s.ownState.Load()
+	if ask == nil {
+		return s.takeOwnChange(inode)
 	}
-	return s.takeOwnChange(inode)
+	ours, known := s.own.stateOf(inode, size, mtime)
+	if !known {
+		return s.takeOwnChange(inode)
+	}
+	now := (*ask)(inode)
+	if now.ID == 0 || now.End != (FileDates{mtime.UnixNano(), ctime.UnixNano()}) ||
+		(now.Process != ours.run.Process || now.ID != ours.run.ID) && now.Start != ours.run.End {
+		return false
+	}
+	s.takeOwnChange(inode)
+	return true
 }
 
 // ownBytes: Redis's size, dates and slices of inode are exactly the Mac's own. ctime is

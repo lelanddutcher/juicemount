@@ -2,6 +2,7 @@ package nfs
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"io"
 	"math/rand/v2"
@@ -251,6 +252,7 @@ func TestATeammatesChangeBesideAWriteInPlaceIsNeverHidden(t *testing.T) {
 			}
 			m := openOnMac(t, p, c, name)
 			var did []string
+			was := time.Unix(1, 0) // the date of the file before our last write
 			theirs := func() {
 				time.Sleep(6 * time.Millisecond) // a tick of the disk's clock
 				at := p.volume(name)
@@ -270,8 +272,11 @@ func TestATeammatesChangeBesideAWriteInPlaceIsNeverHidden(t *testing.T) {
 					t.Error(err)
 				}
 				date := time.Now()
-				if r.IntN(3) == 0 {
-					date = fi.ModTime() // a tool that keeps the date
+				switch r.IntN(4) { // a tool that keeps the date
+				case 0:
+					date = fi.ModTime()
+				case 1:
+					date = was // it has read the date before our write
 				}
 				if r.IntN(2) == 0 {
 					p.store.NoteOwnWrite(strings.TrimPrefix(name, "/")) // left by an upload or a rename
@@ -279,7 +284,7 @@ func TestATeammatesChangeBesideAWriteInPlaceIsNeverHidden(t *testing.T) {
 				if err := os.Chtimes(at, date, date); err != nil {
 					t.Error(err)
 				}
-				did = append(did, fmt.Sprintf("theirs %d (date kept: %v)", page, date.Equal(fi.ModTime())))
+				did = append(did, fmt.Sprintf("theirs %d (date kept: %v, the one before our write: %v)", page, date.Equal(fi.ModTime()), date.Equal(was)))
 				time.Sleep(6 * time.Millisecond)
 			}
 			for range steps {
@@ -291,6 +296,9 @@ func TestATeammatesChangeBesideAWriteInPlaceIsNeverHidden(t *testing.T) {
 						b.before = theirs
 					case 1:
 						b.between = theirs
+					}
+					if fi, err := os.Stat(p.volume(name)); err == nil {
+						was = fi.ModTime()
 					}
 					m.writeHow(page, randomPage(r), how)
 					did = append(did, fmt.Sprintf("WRITE %d how %d", page, how))
@@ -842,6 +850,145 @@ func TestATeammatesChangeWithOurDateIsNotOurEcho(t *testing.T) {
 		}
 		if m.drops == 0 {
 			t.Error("macOS keeps its bytes of the page that a teammate changed")
+		}
+	})
+}
+
+// theirPage puts other bytes into page 5 of the file, as a teammate whose tool gives the
+// file the date that it read before.
+func theirPage(t *testing.T, at string, date time.Time) {
+	t.Helper()
+	time.Sleep(6 * time.Millisecond) // a tick of the disk's clock
+	f, err := os.OpenFile(at, os.O_WRONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.WriteAt(bytes.Repeat([]byte("theirs"), 100), 5*macPage); err != nil {
+		t.Fatal(err)
+	}
+	if err := errors.Join(f.Close(), os.Chtimes(at, date, date)); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// oneFileOnMac is a file that this app has made, with page 5 in the memory of macOS.
+func oneFileOnMac(t *testing.T, run func(p *peerApp, b *juicefsBook, m *macFile, at string)) {
+	t.Setenv("JM_PEER_REFRESH_INTERVAL", "20ms")
+	overBothEngines(t, func(t *testing.T) {
+		p := startPeerApp(t)
+		defer p.stop()
+		p.redis.mu.Lock()
+		p.redis.slices = true
+		p.redis.mu.Unlock()
+		b, c := keepBook(t, p), p.dial()
+		uploadedPages(t, p, c, 6, "/f.mov")
+		m := openOnMac(t, p, c, "/f.mov")
+		m.read(5)
+		run(p, b, m, p.volume("/f.mov"))
+	})
+}
+
+func (m *macFile) forgets(t *testing.T, what string) {
+	t.Helper()
+	for end := time.Now().Add(5 * time.Second); m.drops == 0 && time.Now().Before(end); time.Sleep(20 * time.Millisecond) {
+		m.look(what)
+	}
+	if m.drops == 0 {
+		t.Errorf("%s: macOS keeps its bytes of the page that a teammate changed", what)
+	}
+}
+
+// While the date that macOS hears stands still, a teammate changes the file and gives it the
+// date that it had before our write: the very date that macOS knows.
+func TestATeammatesDateFromBeforeOurWrite(t *testing.T) {
+	oneFileOnMac(t, func(p *peerApp, _ *juicefsBook, m *macFile, at string) {
+		h := p.srv.Handler()
+		ask := h.testOwnRun
+		h.testOwnRun = func(inode uint64) ownRun { // nobody has changed the file for long
+			r := ask(inode)
+			if r.known() && !r.born {
+				r.start.ctime -= int64(11 * time.Minute)
+			}
+			return r
+		}
+		fi, err := os.Stat(at)
+		if err != nil {
+			t.Fatal(err)
+		}
+		date := m.date()
+		m.writeHow(4, make([]byte, macPage), 0)
+		if m.date() != date {
+			t.Fatal("setup: the date does not stand still")
+		}
+		theirPage(t, at, fi.ModTime())
+		p.redis.changed("i", "/f.mov")
+		m.forgets(t, "after their change")
+	})
+}
+
+// A teammate changes the file and gives it our date. Before the feed has read that, this Mac
+// changes the mode of the file, or its name. What the feed then reads is the end of our own
+// last change; but that change began at the teammate's.
+func TestATeammatesChangeBeforeOurNewMode(t *testing.T) {
+	for _, marked := range []bool{false, true} {
+		t.Run(fmt.Sprintf("marked as our own=%v", marked), func(t *testing.T) {
+			oneFileOnMac(t, func(p *peerApp, b *juicefsBook, m *macFile, at string) {
+				b.born("/f.mov")
+				m.writeHow(4, make([]byte, macPage), 0)
+				m.commitNow()
+				m.read(5)
+				m.drops = 0
+				fi, err := os.Stat(at)
+				if err != nil {
+					t.Fatal(err)
+				}
+				theirPage(t, at, fi.ModTime())
+				_, theirs := stateOnDisk(t, at)
+				time.Sleep(6 * time.Millisecond)
+				if err := os.Chmod(at, 0o600); err != nil {
+					t.Fatal(err)
+				}
+				ino, is := stateOnDisk(t, at)
+				b.mu.Lock()
+				b.last++
+				b.runs[ino] = &ownRun{process: 1, id: b.last, start: theirs, end: is}
+				b.mu.Unlock()
+				if marked {
+					p.store.NoteOwnWrite("f.mov")
+				}
+				p.redis.changed("i", "/f.mov")
+				m.forgets(t, "after their change and our new mode")
+			})
+		})
+	}
+}
+
+// juicefs was started again, and then this Mac changes the mode. The new run of changes
+// begins at the state that we know: nobody else was there, and macOS keeps the file.
+func TestOurNewModeAfterANewJuicefs(t *testing.T) {
+	oneFileOnMac(t, func(p *peerApp, b *juicefsBook, m *macFile, at string) {
+		b.born("/f.mov")
+		m.writeHow(4, make([]byte, macPage), 0)
+		m.commitNow()
+		m.read(5)
+		m.drops = 0
+		_, ours := stateOnDisk(t, at)
+		time.Sleep(6 * time.Millisecond)
+		if err := os.Chmod(at, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		ino, is := stateOnDisk(t, at)
+		b.mu.Lock()
+		b.last++
+		b.runs[ino] = &ownRun{process: 2, id: b.last, start: ours, end: is}
+		b.mu.Unlock()
+		p.redis.changed("i", "/f.mov")
+		for range 20 {
+			time.Sleep(20 * time.Millisecond)
+			m.look("after our new mode")
+		}
+		if m.drops != 0 {
+			t.Error("macOS forgets the file at our own new mode")
 		}
 	})
 }
