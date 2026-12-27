@@ -920,7 +920,12 @@ func (m *modelProgram) run() {
 // all the time and never sees a file of a program that has it open. At the end the server
 // has every file whole, as its program left it.
 func TestRandomOrdersShowNoHalfFile(t *testing.T) {
-	const orders, atOnce = 100, 20 // on each of the two engines
+	orders, atOnce := 100, 20 // on each of the two engines
+	if raceEnabled {
+		// The files of 100 programs are 2 GB. With the race detector the test then took
+		// 22 GB of memory, more than a test machine has.
+		orders, atOnce = 24, 8
+	}
 	eachPauseApp(t, func(t *testing.T, a *offlineApp) {
 		k := a.withKernel()
 		// Twenty programs at once fill the room for local copies faster than a slow machine
