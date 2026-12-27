@@ -340,6 +340,12 @@ func caseCloses(l *lab, r *result) {
 		pause = 5 * time.Minute
 	}
 	want := expected{}
+	if l.files > 0 {
+		l.manySmall(r, want)
+		watch.end()
+		l.compare(r, "equal SHA-256 on the server", want)
+		return
+	}
 
 	// pause: a program that is silent in the middle of its file, with the file open.
 	file := filepath.Join(vol, l.dir, "pause.bin")
@@ -431,6 +437,61 @@ func caseCloses(l *lab, r *result) {
 }
 
 // order is one program with a random order of steps, and what must come of it.
+// manySmall: what the question costs a copy of small files. A program has a file of 4 MiB
+// open the whole time, so the server asks about it four times a second, and -files files
+// of 10 KB are copied one after the other. Run it in pairs, against a build without the
+// question, or with `-env JM_VOLUME_PATH=`.
+func (l *lab) manySmall(r *result, want expected) {
+	held := startProgram(filepath.Join(vol, l.dir, "held.bin"), 41, "write=4", "flush", "pause=30m")
+	held.until("flushed")
+	time.Sleep(2 * time.Second) // the first look is over
+	dir := filepath.Join(vol, l.dir, "many")
+	must(os.MkdirAll(dir, 0o755), "the folder of the small files")
+	bodies := make([][]byte, 16)
+	for n := range bodies {
+		bodies[n] = content(uint64(100+n), 10000)
+	}
+	begin := time.Now()
+	var failed error
+	for n := range l.files {
+		name := fmt.Sprintf("f%05d.txt", n)
+		if err := os.WriteFile(filepath.Join(dir, name), bodies[n%len(bodies)], 0o644); err != nil && failed == nil {
+			failed = err
+		}
+		want.set(l.dir+"/many/"+name, sum(bodies[n%len(bodies)]))
+	}
+	copied := time.Now()
+	r.check("the copy of the small files ended without an error", failed == nil, "%s", errText(failed))
+	there := 0
+	for limit := time.Now().Add(10 * time.Minute); time.Now().Before(limit); time.Sleep(100 * time.Millisecond) {
+		there = 0
+		list, _ := os.ReadDir(filepath.Join(watchDir, l.dir, "many"))
+		for _, f := range list {
+			if fi, err := f.Info(); err == nil && fi.Size() == 10000 && !strings.HasPrefix(f.Name(), "._") {
+				there++
+			}
+		}
+		if there == l.files {
+			break
+		}
+	}
+	all := time.Now()
+	r.set("small_files", l.files)
+	r.set("small_files_copy_s", round(copied.Sub(begin).Seconds()))
+	r.set("small_files_seconds_until_the_server_has_all", round(all.Sub(begin).Seconds()))
+	r.check("the server has every small file", there == l.files, "%d of %d", there, l.files)
+	held.kill()
+	<-held.done
+	_ = os.Remove(filepath.Join(vol, l.dir, "held.bin"))
+	time.Sleep(2 * time.Second) // the log line of the cost comes when the last save has left
+	if n, shorts, spent, over, ok := lookCost(); ok {
+		r.set("walks_over_the_programs", n)
+		r.set("short_questions", shorts)
+		r.set("look_time_ms", spent)
+		r.set("look_time_percent_of_one_processor", round(spent/10/max(over, 1)))
+	}
+}
+
 type order struct {
 	n       int
 	name    string // the name at its end; "" when the program removed the file
