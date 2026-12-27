@@ -108,7 +108,8 @@ func (f *cachedFile) farRead(p []byte, off int64, notHere bool) (n int, took tim
 	// From here the READ waits for the far server, also when it joins the
 	// read of the READ before it.
 	arrived := f.farArrive()
-	silence := max(time.Until(arrived.Add(farSilence)), time.Millisecond)
+	whole := farSilence // read once: the call below may go on after this READ was answered
+	silence := max(time.Until(arrived.Add(whole)), time.Millisecond)
 	key := f.farKey(off, len(p))
 	if key != nil {
 		if n, err, ok := pendingFUSEReadResults.join(*key, p, silence); ok {
@@ -150,7 +151,7 @@ func (f *cachedFile) farRead(p []byte, off int64, notHere bool) (n int, took tim
 		ok, atServer := false, time.Duration(0)
 		defer func() {
 			var pass *pendingReadKey
-			if ok && key != nil && time.Since(arrived) >= farSilence {
+			if ok && key != nil && time.Since(arrived) >= whole {
 				pass = key // the READ was told to come again: it does not wait again
 			}
 			place.end(atServer, pass)
@@ -161,7 +162,7 @@ func (f *cachedFile) farRead(p []byte, off int64, notHere bool) (n int, took tim
 		}
 		read, unused := leasedRead(l)
 		if gated {
-			release, admitted := acquireFUSEDataWithin(time.Until(arrived.Add(2 * farSilence)))
+			release, admitted := acquireFUSEDataWithin(time.Until(arrived.Add(2 * whole)))
 			if !admitted {
 				unused()
 				noteFUSEDataRefused()
