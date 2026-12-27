@@ -714,6 +714,70 @@ func TestTheAppsOwnEjectOfAnOpenNewFile(t *testing.T) {
 	})
 }
 
+// The panel asks for its eject again, or takes it back. An app that died does neither, and
+// the helper would try the unmount every 30 s for ever.
+func TestAnEjectThatNobodyAsksForIsTakenBack(t *testing.T) {
+	f, o, w := ejectNowFloor, ejectNowOrdinaryWait, ejectNowWait
+	ejectNowFloor, ejectNowOrdinaryWait, ejectNowWait = 200*time.Millisecond, 200*time.Millisecond, 200*time.Millisecond
+	t.Cleanup(func() { ejectNowFloor, ejectNowOrdinaryWait, ejectNowWait = f, o, w })
+	for what, tc := range map[string]struct {
+		next func(*testing.T, *helperNFSCustody) // what comes after the first request, some moments later
+		back int                                 // how often the service itself takes the eject back
+	}{
+		"the app died": {next: func(*testing.T, *helperNFSCustody) {}, back: 1},
+		"the user cancels": {next: func(t *testing.T, _ *helperNFSCustody) {
+			if code, body := doEjectNow(t, http.MethodDelete, true); code != http.StatusOK {
+				t.Errorf("withdraw: %d %v", code, body)
+			}
+		}},
+		"the cancel did not get through": {next: func(t *testing.T, c *helperNFSCustody) {
+			c.withdrawErr = errors.New("no answer from the helper")
+			if code, body := doEjectNow(t, http.MethodDelete, true); code != http.StatusBadGateway {
+				t.Errorf("withdraw: %d %v", code, body)
+			}
+		}, back: 1},
+		"the programs close their files": {next: func(t *testing.T, c *helperNFSCustody) {
+			c.ordinaryErr = nil
+			if code, body := doEjectNowPhase(t, "escalate"); code != http.StatusOK {
+				t.Errorf("escalate: %d %v", code, body)
+			}
+		}},
+	} {
+		t.Run(what, func(t *testing.T) {
+			m := newSaveMacIdle(t, "30")
+			m.mounted = nfsController()
+			useFakeServiceHelper(t, &fakeServiceHelper{})
+			fakeEjectClock(t)
+			ctl := &helperNFSCustody{fakeNFSCustody: fakeNFSCustody{path: m.cfg.MountPoint}, ordinaryErr: client.ErrPending, out: client.Outcome{State: "BACKOFF"}}
+			publishNFSController(t, ctl)
+			begun := time.Now()
+			for range 2 { // the second request gives the eject its whole time again
+				if code, body := doEjectNowPhase(t, "start"); code != http.StatusAccepted {
+					t.Fatalf("start: %d %v", code, body)
+				}
+				time.Sleep(400 * time.Millisecond)
+			}
+			back := func() int { ctl.mu.Lock(); defer ctl.mu.Unlock(); return ctl.cancels }
+			if n, after := back(), time.Since(begun); n != 0 && after < 900*time.Millisecond {
+				t.Errorf("taken back %d times after %v, before its time", n, after)
+			}
+			tc.next(t, ctl)
+			time.Sleep(700 * time.Millisecond)
+			if n := back(); n != tc.back {
+				t.Errorf("the service took the eject back %d times, want %d", n, tc.back)
+			}
+			ejectNowLeft.mu.Lock()
+			if ejectNowLeft.timer != nil {
+				t.Error("the service still waits for the panel")
+			}
+			ejectNowLeft.mu.Unlock()
+			if tc.back > 0 && !m.spool.EjectUnderWay() {
+				t.Error("the last try was a moment ago, and its COMMITs count already")
+			}
+		})
+	}
+}
+
 // A Stop that the volume refuses.
 func TestARefusedStopLeavesNoHalfFile(t *testing.T) {
 	m := newSaveMac(t)

@@ -3250,8 +3250,10 @@ func (e *SpoolEntry) syncAs(byWrite bool) error {
 	}
 	e.noteReopenedBusy()
 	e.endDateLocked()
-	if !byWrite && e.store != nil && e.store.EjectUnderWay() {
-		e.openAtEject = true
+	if e.store != nil && e.store.EjectUnderWay() {
+		e.openAtEject = true // macOS can write the last part with either
+	} else if !byWrite {
+		e.openAtEject = false // no eject, so this one is its program's
 	}
 	return e.commitLocked(false)
 }
