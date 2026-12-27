@@ -3187,7 +3187,7 @@ func (e *SpoolEntry) adoptRename(newPath string, newID int64) {
 	// A sign of its end (endSignLocked): its own new name. Not the new name of a folder above
 	// it, which somebody else can give while the program pauses (as in endedBefore).
 	e.rec.renamed = e.rec.renamed || path.Base(e.nfsPath) != path.Base(newPath)
-	e.who.named = time.Now()
+	e.who.signed = time.Now()
 	e.nfsPath = newPath
 	e.id = newID
 	e.cohortID.Store(newID)
@@ -3964,7 +3964,7 @@ func (e *SpoolEntry) idleLocked(idle time.Duration) bool {
 			// It has its last name or its date, and the program keeps it open, as an
 			// editor does with its project. Teammates must not wait for the next close.
 			quiet := nameQuiet(idle)
-			return e.silentLocked(quiet) && time.Since(e.who.named) >= quiet
+			return e.silentLocked(quiet) && time.Since(e.who.signed) >= quiet
 		}
 		// A program has it open. It ends only as a file that stays open for hours must:
 		// after a silence that no pause of a program lasts (who_writes.go).

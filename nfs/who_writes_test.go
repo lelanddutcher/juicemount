@@ -178,7 +178,7 @@ func quietFor(e *SpoolEntry, d time.Duration) {
 	silentFor(e, d)
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	e.who.told, e.who.maybe, e.who.named = e.who.told.Add(-d), e.who.maybe.Add(-d), e.who.named.Add(-d)
+	e.who.told, e.who.maybe, e.who.signed = e.who.told.Add(-d), e.who.maybe.Add(-d), e.who.signed.Add(-d)
 }
 
 // asksKernel: the app that runs now asks k. After a.run() it is another app.

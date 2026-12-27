@@ -11,6 +11,8 @@ import (
 	"testing"
 	"time"
 
+	nfsc "github.com/willscott/go-nfs-client/nfs"
+
 	"github.com/lelanddutcher/juicemount/internal/jmlog"
 	"github.com/lelanddutcher/juicemount/internal/openfiles"
 )
@@ -310,7 +312,7 @@ func TestRenamedFileThatStaysOpenEndsAfter45Seconds(t *testing.T) {
 		// silent for 44 s since its new name
 		at := func(d time.Duration) {
 			e.mu.Lock()
-			e.who.named = time.Now().Add(-d)
+			e.who.signed = time.Now().Add(-d)
 			e.mu.Unlock()
 			silentFor(e, d)
 			a.spool.sweepOnce(usualIdle)
@@ -327,6 +329,34 @@ func TestRenamedFileThatStaysOpenEndsAfter45Seconds(t *testing.T) {
 		}
 		a.allSent(map[string][]byte{"project.prproj": body})
 	})
+}
+
+// The same for a date: the 45 s begin at the date, also when the last WRITE is long ago.
+func TestDatedFileThatStaysOpenEndsAfter45Seconds(t *testing.T) {
+	a := pauseApp(t, true)
+	k := a.withKernel()
+	fh, e, _ := a.begun(k, "x.mov", patternedPayload(4<<20, 1))
+	silentFor(e, 9*time.Minute)
+	if _, err := a.c.v.SetAttr(fh, nfsc.Sattr3{Mtime: nfsc.SetTime{SetIt: nfsc.SetToClientTime, Time: nfsc.NFS3Time{Seconds: 1700000000}}}); err != nil {
+		t.Fatal(err)
+	}
+	e.mu.Lock()
+	sign := e.endSignLocked()
+	e.mu.Unlock()
+	if !sign {
+		t.Fatal("a date is no sign of the end")
+	}
+	a.spool.sweepOnce(usualIdle)
+	if e.IsClosed() {
+		t.Fatal("the save ended at its date")
+	}
+	e.mu.Lock()
+	e.who.signed = time.Now().Add(-nameTime)
+	e.mu.Unlock()
+	a.spool.sweepOnce(usualIdle)
+	if !e.IsClosed() {
+		t.Error("the save did not end 45 s after its date")
+	}
 }
 
 // statusOf is what the status says about a save that waits. It is not stalled.

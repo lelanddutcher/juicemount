@@ -30,8 +30,8 @@ import (
 //	           as for every large save that waits for its name. After whoLongest of
 //	           silence it ends all the same, as it did by silence: a file that stays
 //	           open for hours must reach the server
-//	closed     a program was seen with the file open, it closed the file before its last
-//	           COMMIT was answered, and two later looks saw nobody. The save ends now
+//	closed     a program was seen with the file open, its close is over with every WRITE,
+//	           and two later looks saw nobody. The save ends now
 //	not known  everything else. The rules of front_early.go decide, as before
 //
 // "Closed" is never said because nobody was seen. It needs all of this:
@@ -44,8 +44,8 @@ import (
 //     its credential). A WRITE that names no user counts as one of somebody else. So does
 //     every WRITE of a mount that was made with AUTH_NONE.
 //   - Nothing of the close is on its way: the last COMMIT is the one of the close, or each
-//     program that was seen with the file has ended (see below). macOS takes the file away from its program
-//     first, and then sends the last WRITEs and one COMMIT (nfs_vnop_close, nfs_flush). A
+//     program that was seen with the file has ended. macOS takes the file away from its
+//     program first, and then sends the last WRITEs and one COMMIT (nfs_vnop_close, nfs_flush). A
 //     COMMIT that comes while a program has the file is a flush, and it says nothing about
 //     what follows: the last WRITEs of a close were seen to stand still on a Mac for up to
 //     30 s. So the server asks who has the file before it answers a COMMIT
@@ -71,7 +71,11 @@ import (
 //     forgotten (whoMount).
 //
 // Without either of the two the save ends by silence, and that counts from the moment
-// at which a program can last have had the file (idleLocked), not from the last WRITE: a program can have paused for minutes before it closed the file.
+// at which a program can last have had the file (idleLocked), not from the last WRITE: a
+// program can have paused for minutes before it closed the file.
+//
+// A file that got its last name or a date and stays open ends after nameQuiet of silence
+// (idleLocked): an editor keeps its project open for hours.
 //
 // Only a save of whoFirstBytes or more asks. A smaller file that a program keeps open (a
 // lock, a marker) must get its name at once: teammates read it. So must the files that
@@ -84,8 +88,8 @@ import (
 // is older than whoFresh is "not known". A look can stand still in the kernel, at a file
 // of a network volume whose server is silent; then nothing more is asked, and every save
 // is "not known". Only a COMMIT waits for its own question, for whoCommitWait at most.
-// It looks only while a save waits for an answer, and it pays for each look
-// before the next: a walk over all programs waits until the looks before it are down to
+// It looks only while a save waits for an answer, and it pays for each look before the next:
+// a walk over all programs waits until the looks before it are down to
 // 1/whoShare of the time. The short question about a save that is open does not wait for
 // that, or the save would be "not known" in the meantime and could end by silence. It
 // costs some microseconds, and comes once a second for each such save then (whoPoor).
@@ -213,7 +217,7 @@ type whoState struct {
 	again                   bool               // it was forgotten with its mount: the next WRITE wants a look
 	wrote                   time.Time          // the last WRITE
 	commit                  time.Time          // the last COMMIT
-	named                   time.Time          // the last new name
+	signed                  time.Time          // the last sign of its end: a new name or a date
 	awake                   time.Duration      // the awake clock at the last WRITE
 	said                    whoSays            // what the log said last
 }
