@@ -251,6 +251,9 @@ func (s *SpoolStore) volumeAnswered(state VolumeState, began time.Time) {
 		now := time.Now()
 		v.pause = min(max(2*v.pause, volumeAskPause), volumeAskLongest)
 		v.next = now.Add(v.pause)
+		if until := s.ejectUntil.Load(); until != nil && now.Before(*until) && v.next.After(*until) {
+			v.next = *until // the saves wait for the end of the eject only
+		}
 		if v.silent.IsZero() {
 			v.silent = now
 		} else if now.Sub(v.silent) >= volumeAskWarn {

@@ -66,6 +66,11 @@ func noteNFSGoodbye() {
 // here, for as long as the helper can go on with it (ejectNowTakes).
 const ejectTakes = 30 * time.Second
 
+// ejectSettles is how long the COMMITs of its last try can still come when an eject is over.
+// A program that closes its file in this time waits for its end, so it is short: after a
+// cancelled eject a finished file was 30 s late, and the next eject by force found it open.
+const ejectSettles = 10 * time.Second
+
 func ejectBegins(takes time.Duration) {
 	if s := savesOnThisMac(); s != nil {
 		s.EjectAsked(takes)
