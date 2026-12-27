@@ -292,6 +292,7 @@ func (r *Reader) askMappings(asked []*mappingQuestion) {
 			q.Err = fmt.Errorf("%w: %w", ErrCacheMiss, err)
 			continue
 		}
+		r.noteCtime(q.Key.inode, rows[0])
 		changed, err := r.publishAsked(q, list, decodeResidentAttr(rows[0]), at)
 		q.Err = err
 		persist = changed || persist

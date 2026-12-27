@@ -427,11 +427,13 @@ func (e fileEdit) replaceBy(tmp string, number *uint64, names []string, seen fil
 				return e.jfs.renameOnce(tmp, seen.name, op)
 			})
 		}
-		if !comeAgain(err) && !lookAgain(err) {
+		gone := errors.Is(err, os.ErrNotExist) && !errors.Is(err, errFolderMoved)
+		if !comeAgain(err) && !lookAgain(err) && !gone {
 			return err
 		}
 		// After "come again" the rename can go on without us. When the temporary file is
-		// gone, the file says if the edit is made: a program can have removed the other one.
+		// gone, the file says if the edit is made: a program can have removed the other one,
+		// also in the moment before the rename.
 		if _, err := e.stat(tmp); errors.Is(err, os.ErrNotExist) {
 			if e.folderMoved() {
 				return errFolderMoved

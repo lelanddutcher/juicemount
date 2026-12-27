@@ -466,6 +466,7 @@ func linkDiesDuringTheLook(t *testing.T, known bool) {
 			t.Fatal(err)
 		}
 		t.Cleanup(rc.Stop)
+		h.store.NoteHeard(time.Now()) // the app has had its link until now
 		h.SetRedisClient(rc)
 		t.Cleanup(func() { h.SetRedisClient(nil) })
 	}

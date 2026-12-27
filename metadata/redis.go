@@ -173,6 +173,7 @@ type RedisClient struct {
 	scanResumeRev    map[string][2]string
 	scanResumeCursor string
 	scanResumeAt     time.Time
+	scanBegan        time.Time // when the first piece of the last SCAN was read
 	scanResumeToken  scanBaselineToken
 
 	lifecycleMu sync.Mutex
@@ -371,6 +372,7 @@ type RedisClient struct {
 	unsentRows     unsentRows  // files a list from the server left alone
 	settled        settledFolders
 	scansDone      atomic.Int64 // SCANs that made the feed trusted
+	scanOwed       atomic.Bool  // the start went without one: it comes with the first change
 	scanReadTook   atomic.Int64 // ns that the last whole read of a far server took; 0: used
 	noAttrFeed     atomic.Bool  // a session is up that does not report file changes
 	// peerGate holds another client's later content changes of a file
@@ -942,6 +944,9 @@ func NewRedisClient(redisURL string, store *Store) (*RedisClient, error) {
 	// #10 (task #73): resume the durable prune ladder BEFORE any goroutine or
 	// SyncOnce can run a cycle — see the safety analysis on the method.
 	rc.loadDurablePruneLadder()
+	if store != nil {
+		store.followServer()
+	}
 	return rc, nil
 }
 
@@ -990,6 +995,9 @@ func NewRedisClientDeferred(redisURL string, store *Store) (*RedisClient, error)
 	// safety analysis on the method; offline cycles are RecentlyDegraded, so
 	// resumed counts sit inert until the first stable SCAN).
 	rc.loadDurablePruneLadder()
+	if store != nil {
+		store.followServer()
+	}
 	return rc, nil
 }
 
@@ -1749,6 +1757,9 @@ func (rc *RedisClient) Stop() {
 	rc.attrRetryWG.Wait()
 	rc.background.Wait()
 	rc.sealStoppedPushSession()
+	if rc.store != nil {
+		rc.store.SaveHeard()
+	}
 }
 
 // waitSubscribeReady waits for Redis to acknowledge the self-write metadata
@@ -1848,7 +1859,7 @@ func (rc *RedisClient) runSubscribe() {
 		}
 		rc.applyEventFromSubscription(evt, generation)
 		return true
-	})
+	}, nil)
 	if ctx.Err() == nil {
 		jmlog.Warn("metadata feed: the event channel was cut", "cause", describeFeedEnd(err))
 	}
@@ -3152,6 +3163,12 @@ func (rc *RedisClient) syncMetadataLocked() (err error) {
 		token.store = storeEpoch
 	}
 	resumed, readFrom, far := cursor != "0", time.Now(), onFarLink()
+	rc.mu.Lock()
+	if !resumed {
+		rc.scanBegan = start
+	}
+	began := rc.scanBegan
+	rc.mu.Unlock()
 	for {
 		var res []string
 		var err error
@@ -3716,6 +3733,7 @@ func (rc *RedisClient) syncMetadataLocked() (err error) {
 		return rc.settleByFolders(token, toUpsert, redisPaths)
 	}
 	completed = true
+	rc.noteHeard(began)
 	rc.readAbsentLater(existingPaths, redisPaths, toDelete)
 	rc.mu.Lock()
 	rc.lastSyncDuration = duration

@@ -63,6 +63,23 @@ func (a *offlineApp) keptIs(when string, want ...string) {
 	}
 }
 
+// showsSoon is shows, once the list of this Mac has followed: the record of a move ends a
+// moment before that.
+func (a *offlineApp) showsSoon(when string, want map[string][]byte) {
+	a.t.Helper()
+	untilTrue(a.t, when+": the list follows the server", func() bool {
+		infos, err := (&juiceFS{handler: a.srv.Handler()}).ReadDir("")
+		if err != nil || len(infos) != len(want) {
+			return false
+		}
+		return !slices.ContainsFunc(infos, func(fi os.FileInfo) bool {
+			body, ok := want[fi.Name()]
+			return !ok || fi.Size() != int64(len(body))
+		})
+	})
+	a.shows(when, want)
+}
+
 // spoolHas: the folder of the local copies has n files, and used bytes count as room.
 func (a *offlineApp) spoolHas(when string, n int, used int64) {
 	a.t.Helper()
@@ -70,7 +87,12 @@ func (a *offlineApp) spoolHas(when string, n int, used int64) {
 	if err != nil || len(files) != n {
 		a.t.Errorf("%s: %d local copies (%v), want %d; %s", when, len(files), err, n, a.rows())
 	}
-	if got := a.spool.used.Load(); got != used {
+	// The room is free a moment after the record has ended.
+	got := a.spool.used.Load()
+	for end := time.Now().Add(5 * time.Second); got != used && time.Now().Before(end); got = a.spool.used.Load() {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if got != used {
 		a.t.Errorf("%s: %d bytes of the room are taken, want %d", when, got, used)
 	}
 }
@@ -178,7 +200,7 @@ func TestOfflineMoveOverASaveThatWaits(t *testing.T) {
 							want["x.json"] = teamOld
 						}
 						a.ends(want)
-						a.shows("at the end", want)
+						a.showsSoon("at the end", want)
 						a.keptIs("at the end", end.kept...)
 						a.spoolHas("at the end", len(end.kept)/2, 0)
 						a.kill()
@@ -224,7 +246,7 @@ func TestLinkDiesInAMoveOverASaveThatWaits(t *testing.T) {
 					then()
 				}
 				a.ends(want)
-				a.shows("at the end", want)
+				a.showsSoon("at the end", want)
 				a.keptIs("at the end", kept...)
 				a.spoolHas("at the end", len(kept)/2, 0)
 			})
@@ -321,7 +343,7 @@ func TestStepsAfterAMoveOverASaveThatWaits(t *testing.T) {
 						} else {
 							then()
 							a.ends(want)
-							a.shows("at the end", want)
+							a.showsSoon("at the end", want)
 						}
 						a.keptIs("at the end", kept...)
 						a.spoolHas("at the end", len(kept)/2, 0)
@@ -672,9 +694,7 @@ func TestMoveOverALargeSaveThatWaits(t *testing.T) {
 					a.removedThere("theirs.mov")
 					a.online()
 					untilTrue(t, "the move ends", func() bool { a.send(); return a.spool.movesWaiting() == 0 })
-					if used := a.spool.used.Load(); used != 0 {
-						t.Errorf("%d bytes of the room are still taken", used)
-					}
+					a.spoolHas("then", 1, 0)
 					res, err := a.spool.TakeOutKept(t.TempDir(), "Studio", keptAt)
 					if err != nil || len(res.Saved) != 1 {
 						t.Fatalf("save to this Mac: %+v, %v", res, err)

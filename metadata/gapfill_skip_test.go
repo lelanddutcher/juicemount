@@ -6,7 +6,7 @@ import (
 	"time"
 )
 
-// TestShouldSkipBootGapFill pins the #6/C1 boot gap-fill skip: fresh push
+// TestShouldSkipBootGapFill pins the #6/C1 boot gap-fill skip, for a far link only: fresh push
 // heartbeat → skip; stale/absent → SCAN; kill-switch → SCAN; and strictly
 // boot-once (a second evaluation — a reconnect — never skips).
 func TestShouldSkipBootGapFill(t *testing.T) {
@@ -17,6 +17,19 @@ func TestShouldSkipBootGapFill(t *testing.T) {
 		}
 	}
 	reset := func() { bootGapFillEvaluated.Store(false) }
+
+	t.Run("a near link scans", func(t *testing.T) {
+		reset()
+		settleNetprofileLAN(t)
+		s := openTestStore(t)
+		stamp(s, 2*time.Minute)
+		rc := &RedisClient{store: s}
+		if rc.shouldSkipBootGapFill() {
+			t.Fatal("a SCAN costs some seconds there, and the app must know what it missed")
+		}
+	})
+
+	driveNetprofileHighLatency(t)
 
 	t.Run("fresh heartbeat skips", func(t *testing.T) {
 		reset()

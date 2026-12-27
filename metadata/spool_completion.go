@@ -247,5 +247,6 @@ func (s *Store) ApplyLegacyDrainEffects(item DrainCommitItem, result DrainCommit
 		return ErrMirrorConflict
 	}
 	fn(result)
+	s.NoteUploaded(backingInode(item.BackingIdentity)) // again: setting its rights moved its change time
 	return nil
 }
