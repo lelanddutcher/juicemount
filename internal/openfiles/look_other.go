@@ -12,3 +12,6 @@ func Holds(Volume, Holder) (bool, error) { return false, ErrNotSupported }
 
 // VolumeAt has no answer on this system.
 func VolumeAt(string) (Volume, error) { return Volume{}, ErrNotSupported }
+
+// MountedAt has no answer on this system.
+func MountedAt(string) (Volume, error) { return Volume{}, ErrNotSupported }

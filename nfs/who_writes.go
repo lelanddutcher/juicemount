@@ -574,3 +574,14 @@ func (s *SpoolStore) WhoCost() (looks, shorts int64, spent, over time.Duration) 
 	}
 	return w.looks.Load(), w.shorts.Load(), time.Duration(w.spent.Load()), over
 }
+
+// OpenFilesAt asks about the volume that this machine has mounted at path, when it has.
+func OpenFilesAt(path string) func() OpenFiles {
+	return func() OpenFiles {
+		v, err := openfiles.MountedAt(path)
+		if err != nil {
+			return nil
+		}
+		return OpenFilesOf(v)
+	}
+}

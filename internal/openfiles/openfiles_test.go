@@ -224,11 +224,19 @@ func TestAProgramThatEndedHoldsNothing(t *testing.T) {
 	}
 }
 
-// A volume that is not there has no answer, and never "nobody".
+// A volume that is not there has no answer, and never "nobody": a volume that went away
+// took the open files of its programs along.
 func TestNoVolumeIsNoAnswer(t *testing.T) {
-	look, err := Writers(Volume{Path: "/no/such/place/for/a/volume"})
-	if err == nil || look.Whole {
-		t.Fatalf("a volume that is not mounted gave an answer: %+v, %v", look, err)
+	for what, vol := range map[string]Volume{
+		"no volume at all":          {},
+		"a place that has no mount": {Path: "/no/such/place/for/a/volume", FSID: [2]int32{0x7fffffff, 0x7ffffffe}},
+	} {
+		if look, err := Writers(vol); err == nil || look.Whole {
+			t.Errorf("%s gave an answer: %+v, %v", what, look, err)
+		}
+	}
+	if _, err := MountedAt(filepath.Join(t.TempDir(), "sub")); err == nil {
+		t.Error("a folder inside a volume counts as the place of a mount")
 	}
 }
 

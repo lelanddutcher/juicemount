@@ -122,7 +122,7 @@ func listPIDs() ([]C.int, error) {
 // through a socket can still be missed.
 func Writers(v Volume) (Look, error) {
 	look := Look{Began: time.Now()}
-	if v.FSID == [2]int32{} {
+	if !mounted(v.FSID) {
 		return look, ErrNoVolume
 	}
 	me, all := uint32(os.Geteuid()), os.Geteuid() == 0
@@ -176,7 +176,45 @@ func Writers(v Volume) (Look, error) {
 		}
 	}
 	look.Took = time.Since(look.Began)
+	// A volume that went away in the middle took the open files of its programs along,
+	// by force or not. "Nobody" would then say nothing about a close.
+	if !mounted(v.FSID) {
+		return look, ErrNoVolume
+	}
 	return look, nil
+}
+
+// mounted reports whether the kernel's list of mounts has the volume.
+func mounted(fsid [2]int32) bool {
+	if fsid == [2]int32{} {
+		return false
+	}
+	n, err := unix.Getfsstat(nil, unix.MNT_NOWAIT)
+	if err != nil || n <= 0 {
+		return false
+	}
+	rows := make([]unix.Statfs_t, n+16)
+	if n, err = unix.Getfsstat(rows, unix.MNT_NOWAIT); err != nil {
+		return false
+	}
+	for _, row := range rows[:min(n, len(rows))] {
+		if row.Fsid.Val == fsid {
+			return true
+		}
+	}
+	return false
+}
+
+// MountedAt names the volume that is mounted at exactly path.
+func MountedAt(path string) (Volume, error) {
+	var st unix.Statfs_t
+	if err := unix.Statfs(path, &st); err != nil {
+		return Volume{}, err
+	}
+	if at := unix.ByteSliceToString(st.Mntonname[:]); at != path {
+		return Volume{}, ErrNoVolume
+	}
+	return Volume{FSID: st.Fsid.Val, Path: path}, nil
 }
 
 // Holds reports whether the descriptor of h is still open for writing on its file.

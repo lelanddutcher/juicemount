@@ -34,8 +34,10 @@ func mountsAt(path string) (mounts, error) {
 	if err != nil {
 		return m, err
 	}
-	path = strings.TrimRight(path, "/")
 	if path == "" {
+		return m, ErrNoVolume
+	}
+	if path = strings.TrimRight(path, "/"); path == "" {
 		path = "/"
 	}
 	type row struct {
@@ -219,7 +221,20 @@ func Writers(v Volume) (Look, error) {
 		}
 	}
 	look.Took = time.Since(look.Began)
+	// A volume that went away in the middle took the open files of its programs along,
+	// by force or not. "Nobody" would then say nothing about a close.
+	if after, err := mountsAt(v.Path); err != nil || after.dev != m.dev {
+		return look, ErrNoVolume
+	}
 	return look, nil
+}
+
+// MountedAt names the volume that is mounted at exactly path.
+func MountedAt(path string) (Volume, error) {
+	if _, err := mountsAt(path); err != nil {
+		return Volume{}, err
+	}
+	return Volume{Path: strings.TrimRight(path, "/")}, nil
 }
 
 // Holds reports whether the descriptor of h is still open for writing on its file.
