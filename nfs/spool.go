@@ -3065,6 +3065,7 @@ type SpoolEntry struct {
 	front     *front
 	freed     []spoolExtent
 	staysHere string
+	moveAfter time.Time // no piece goes up before: the last one failed (moveOne)
 
 	// writtenExtents tracks already-written regions that lie ABOVE
 	// contiguousEnd — the out-of-order writes macOS's parallel WRITE dispatch
@@ -3156,7 +3157,9 @@ func (e *SpoolEntry) NFSPath() string {
 // can observe a half-migrated entry.
 func (e *SpoolEntry) adoptRename(newPath string, newID int64) {
 	e.mu.Lock()
-	e.rec.renamed = e.rec.renamed || e.nfsPath != newPath // a sign of its end (endSignLocked)
+	// A sign of its end (endSignLocked): its own new name. Not the new name of a folder above
+	// it, which somebody else can give while the program pauses (as in endedBefore).
+	e.rec.renamed = e.rec.renamed || path.Base(e.nfsPath) != path.Base(newPath)
 	e.nfsPath = newPath
 	e.id = newID
 	e.cohortID.Store(newID)

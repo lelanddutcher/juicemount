@@ -87,6 +87,7 @@ var (
 const (
 	savedFrontGone = "A part of this save was on the server already, in a hidden file, and that file is not there any more. The rest is on this Mac. Save the file again."
 	savedHalfUp    = "This save was not finished when the app stopped. A part of it is on the server, in a hidden file, and the rest is on this Mac. \"Save to this Mac\" puts the two together."
+	savedNoName    = "The app stopped before this file had its name on the server, and nothing shows whether the program had written all of it. \"Save to this Mac\" gives you the file. Check it, and copy it to the volume again."
 )
 
 // front is the hidden file of one save. What has no other word is guarded by
