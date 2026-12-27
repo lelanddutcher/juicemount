@@ -204,12 +204,17 @@ func editList(list []byte, lead string, in SidecarAssertion) (text []byte, winne
 	if err != nil {
 		return nil, "", fmt.Errorf(`"assertions" is not a list: %w`, err)
 	}
-	for _, it := range items {
-		triple := list[it.value:it.end]
-		have := tripleOf(triple)
-		if have == nil || have.Namespace != in.Namespace || have.Key != in.Key {
-			continue
+	// A list with two triples for one key is not ours, but it can be there. The newest counts.
+	var it jsonItem
+	var have *SidecarAssertion
+	for _, x := range items {
+		if t := tripleOf(list[x.value:x.end]); t != nil && t.Namespace == in.Namespace && t.Key == in.Key &&
+			(have == nil || t.AssertedAt > have.AssertedAt) {
+			it, have = x, t
 		}
+	}
+	if have != nil {
+		triple := list[it.value:it.end]
 		if in.AssertedAt < have.AssertedAt {
 			return nil, have.AssertedAt, nil
 		}

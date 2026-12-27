@@ -2362,9 +2362,18 @@ func (s *SpoolStore) cancelForDelete(nfsPath string) (bool, error) {
 		}
 		return true, err
 	}
+	e, _ := s.index.Lookup(nfsPath)
+	had, remove := s.canceled(nfsPath, e, rows)
+	return had, remove()
+}
+
+// canceled takes the save of nfsPath out of memory, after its rows are deleted. e is its
+// open save, or nil. had: there was a save. remove then removes the local copies. The
+// caller holds the shard.
+func (s *SpoolStore) canceled(nfsPath string, e *SpoolEntry, rows []*metadata.SpoolRow) (had bool, remove func() error) {
 	// Evict the index entry first so concurrent reads/opens miss the spool
 	// and fall through to FUSE.
-	e, indexed := s.index.Lookup(nfsPath)
+	indexed := e != nil
 	if indexed {
 		e.retired.Store(true)
 		s.index.DeleteIfMatches(nfsPath, e)
@@ -2374,32 +2383,29 @@ func (s *SpoolStore) cancelForDelete(nfsPath string) (bool, error) {
 		// writing into an unlinked fd, which would silently discard the bytes.
 		e.cancelClose()
 	}
-
-	var cleanupErr error
-	for _, r := range rows {
-		sz := r.Size
-		if indexed && e.ID() == r.ID && e.WrittenEnd() > sz {
-			// `writing`-state rows persist size=0 until finalize; the live
-			// entry knows the bytes actually reserved against capacity.
-			sz = e.WrittenEnd()
-		}
-		s.releaseLocal(r.SpoolFile, sz)
-		if rmErr := os.Remove(r.SpoolFile); rmErr != nil && !os.IsNotExist(rmErr) {
-			log.Printf("spool: cancel-for-delete remove %s: %v", r.SpoolFile, rmErr)
-			cleanupErr = rmErr
-		}
-		s.frontEnded(r.SpoolFile)
-	}
 	var canceledMax int64
 	for _, r := range rows {
-		if r.ID > canceledMax {
-			canceledMax = r.ID
+		if indexed && e.ID() == r.ID && e.WrittenEnd() > r.Size {
+			// `writing`-state rows persist size=0 until finalize; the live
+			// entry knows the bytes actually reserved against capacity.
+			r.Size = e.WrittenEnd()
 		}
+		canceledMax = max(canceledMax, r.ID)
 	}
 	if canceledMax != 0 {
 		s.clearReadFault(nfsPath, canceledMax)
 	}
-	return indexed || len(rows) > 0, cleanupErr
+	return indexed || len(rows) > 0, func() (err error) {
+		for _, r := range rows {
+			s.releaseLocal(r.SpoolFile, r.Size)
+			if rmErr := os.Remove(r.SpoolFile); rmErr != nil && !os.IsNotExist(rmErr) {
+				log.Printf("spool: cancel-for-delete remove %s: %v", r.SpoolFile, rmErr)
+				err = rmErr
+			}
+			s.frontEnded(r.SpoolFile)
+		}
+		return err
+	}
 }
 
 // MigrateForRename re-keys every active spool entry under oldPath (the
@@ -2435,6 +2441,18 @@ func (s *SpoolStore) MigrateForRename(oldPath, newPath string) (int, bool, error
 // migrateForRename is MigrateForRename over a file that this Mac knows (known; nil:
 // none). It counts when the server does not say what the file is.
 func (s *SpoolStore) migrateForRename(oldPath, newPath string, known *knownFile) (int, bool, error) {
+	n, requeued, _, remove, err := s.renameOver(oldPath, newPath, known)
+	if err == nil {
+		_ = remove()
+	}
+	return n, requeued, err
+}
+
+// renameOver is migrateForRename, and the save that waits at newPath ends in the same step:
+// both happen, or none. had: there was such a save. remove removes its local copy; that is
+// for the time when the new name is on the disk, because a power cut before brings the
+// waiting save back.
+func (s *SpoolStore) renameOver(oldPath, newPath string, known *knownFile) (moved int, requeued, had bool, remove func() error, err error) {
 	// H-8B: re-derive each moved row's base for its new name. Probe BEFORE
 	// taking every shard: the probe may make one bounded backend lookup. Only
 	// a pending FILE at oldPath uses the destination's base, so a rename with
@@ -2484,28 +2502,31 @@ func (s *SpoolStore) migrateForRename(oldPath, newPath string, known *knownFile)
 	s.lockAllShards()
 	defer s.unlockAllShards()
 	if s.hasPendingBoundContinuationUnder(oldPath, newPath) {
-		return 0, false, &metadata.PendingSpoolContinuation{Cause: metadata.ErrSpoolContinuationConflict}
+		return 0, false, false, nil, &metadata.PendingSpoolContinuation{Cause: metadata.ErrSpoolContinuationConflict}
 	}
 	// Pending folders move in the same SQLite transaction as the rows; hold
 	// the in-memory set across it so no reader sees one without the other.
 	s.dirs.mu.Lock()
 	defer s.dirs.mu.Unlock()
 	if _, err := s.pendingDirsLocked(); err != nil {
-		return 0, false, err
+		return 0, false, false, nil, err
 	}
 
-	migs, err := s.meta.MigrateActivePathsWithBase(oldPath, newPath, resolve)
+	migs, rows, err := s.meta.RenameOver(oldPath, newPath, resolve)
 	if err != nil {
-		return 0, false, err
+		return 0, false, false, nil, err
 	}
+	replaced, _ := s.index.Lookup(newPath)
 	s.movePendingDirsInMemoryLocked(oldPath, newPath)
-	requeued := false
 	for _, m := range migs {
 		if m.Requeued {
 			requeued = true
 		}
 		s.followMigration(m)
 	}
+	// The new save has the name already. In the other order, a program that opens the
+	// file meanwhile finds no save, and the volume has no such file yet.
+	had, remove = s.canceled(newPath, replaced, rows)
 	// NOTE (2026-08-03): we deliberately do NOT wake the drainer here, and
 	// return the need-to-signal to the caller instead.
 	//
@@ -2523,7 +2544,7 @@ func (s *SpoolStore) migrateForRename(oldPath, newPath string, known *knownFile)
 	// nothing was in the spool to migrate or drain. See JuiceMount task #2.
 	//
 	// The caller signals after its rename completes — see juiceFS.Rename.
-	return len(migs), requeued, nil
+	return len(migs), requeued, had, remove, nil
 }
 
 // followMigration gives the open save of a moved row its new name, and returns it.

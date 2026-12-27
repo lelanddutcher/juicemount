@@ -240,3 +240,28 @@ func TestTheSameRatingAgain(t *testing.T) {
 		}
 	}
 }
+
+// Another program can leave two triples for one key. The newest one counts, and it is the
+// one that changes.
+func TestTwoTriplesForOneKey(t *testing.T) {
+	const old = `{"assertions":[{"namespace":"rating","key":"value","value":1,"asserted_by":"a","asserted_at":"2026-06-27T18:00:00Z"},` +
+		`{"namespace":"rating","key":"value","value":2,"asserted_by":"a","asserted_at":"2026-06-27T19:00:00Z"}]}`
+	for at, want := range map[string]struct {
+		value    string
+		accepted bool
+		winner   string
+	}{
+		"2026-06-27T18:00:00Z": {"1", false, "2026-06-27T19:00:00Z"}, // the very same as the older one
+		"2026-06-27T19:00:00Z": {"2", true, "2026-06-27T19:00:00Z"},
+		"2026-06-27T20:00:00Z": {"3", true, "2026-06-27T20:00:00Z"},
+	} {
+		text, res, err := EditAssertionSidecar([]byte(old), "", "clip.mov",
+			SidecarAssertion{Namespace: "rating", Key: "value", Value: json.RawMessage(want.value), AssertedBy: "a", AssertedAt: at})
+		if err != nil || res.Accepted != want.accepted || res.WinningAssertedAt != want.winner {
+			t.Errorf("%s: %+v, %v", at, res, err)
+		}
+		if want.value == "3" && string(text) != strings.Replace(strings.Replace(old, `"value":2`, `"value":3`, 1), "19:00", "20:00", 1) {
+			t.Errorf("the text is now %s", text)
+		}
+	}
+}

@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
-	"database/sql"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -362,7 +361,7 @@ func (e fileEdit) replace(names []string, seen fileSeen, text []byte) error {
 		return err
 	}
 	name := ".jm-" + hex.EncodeToString(id[:]) + ".tmp"
-	if err := h.markEdit(name, seen.name, seen.is.save != 0); err != nil {
+	if err := h.markEdit(name); err != nil {
 		return err
 	}
 	number := uint64(0)
@@ -400,6 +399,11 @@ func (e fileEdit) replaceBy(tmp string, number *uint64, names []string, seen fil
 		return err
 	}
 	if err := e.again(func() error { return h.Change(e.jfs).Chmod(tmp, seen.mode) }); err != nil {
+		return err
+	}
+	// The mark is on the disk before this file: else a power cut leaves the file alone, and
+	// the next start takes it for a save.
+	if err := testFlushLog(h.store); err != nil {
 		return err
 	}
 	if err := e.again(func() error { return e.jfs.CommitFile(tmp) }); err != nil {
@@ -476,27 +480,16 @@ func (e fileEdit) drop(tmp string, number uint64) bool {
 
 // The temporary file of an edit is no save of a program, and is not uploaded. A mark in
 // the database says that it is one: a program can have a file with such a name too. The
-// mark is there before the file. It names the file that is edited, and says if this text
-// can be the only one: the rename deletes a save that waits here for its upload, and
-// gives the temporary file its name in a second step.
+// mark is there before the file.
 const editMark = "edit:"
 
-const (
-	editOnlyHere = "only here "
-	editOnServer = "on the server "
-)
-
-func (h *JuiceMountHandler) markEdit(tmpName, of string, onlyHere bool) error {
+func (h *JuiceMountHandler) markEdit(tmpName string) error {
 	spool := h.spool.Load()
 	if spool == nil {
 		return nil // the file is made on the volume itself
 	}
-	kind := editOnServer
-	if onlyHere {
-		kind = editOnlyHere
-	}
 	spool.editTemps.Store(tmpName, true)
-	return h.store.SetMeta(editMark+tmpName, kind+path.Base(of))
+	return h.store.SetMeta(editMark+tmpName, "1")
 }
 
 func (h *JuiceMountHandler) unmarkEdit(tmpName string) {
@@ -510,11 +503,9 @@ func (h *JuiceMountHandler) unmarkEdit(tmpName string) {
 	spool.editTemps.Delete(tmpName)
 }
 
-// endCutEdits ends the edits that a crash cut off, before anything is uploaded. The
-// temporary file goes away, and the file has its text from before the edit. But when that
-// was a save which only this Mac had, and it is gone, the crash came inside the rename:
-// then the temporary file gets its name, as the rename does it. Such a save goes up beside
-// a version of the server (Absent): nothing says any more which one it replaced.
+// endCutEdits ends the edits that a crash cut off, before anything is uploaded: their
+// temporary files go away. The rename is one step in the database (renameOver), so the
+// file has its text from before the edit, or the new one and no temporary file.
 func (s *SpoolStore) endCutEdits() {
 	store := s.meta.Owner()
 	if store == nil {
@@ -530,16 +521,16 @@ func (s *SpoolStore) endCutEdits() {
 	rows, err := s.meta.ListAll()
 	for _, r := range rows {
 		key := editMark + path.Base(r.NFSPath)
-		mark, ok := marks[key]
-		if !ok || r.DrainState == metadata.DrainDone {
+		if _, ok := marks[key]; !ok || r.DrainState == metadata.DrainDone {
 			continue
 		}
-		e := s.endCutEdit(r, mark)
-		if e != nil {
-			jmlog.Warn("the edit that the crash cut off is not ended; the next start tries again", "path", r.NFSPath, "error", e.Error())
+		if _, err := s.cancelForDelete(r.NFSPath); err != nil {
+			jmlog.Warn("the temporary file of an edit that a crash cut off stays; the next start tries again", "path", r.NFSPath, "error", err.Error())
 			s.editTemps.Store(path.Base(r.NFSPath), true) // no upload meanwhile
 			delete(marks, key)
+			continue
 		}
+		s.editLeft = append(s.editLeft, r.NFSPath)
 	}
 	if err != nil {
 		jmlog.Warn("the edits that the crash cut off are not ended", "error", err.Error())
@@ -550,24 +541,4 @@ func (s *SpoolStore) endCutEdits() {
 			jmlog.Warn("the mark of an edit stays until the next start", "mark", key, "error", err.Error())
 		}
 	}
-}
-
-func (s *SpoolStore) endCutEdit(r *metadata.SpoolRow, mark string) error {
-	if name, only := strings.CutPrefix(mark, editOnlyHere); only {
-		of := path.Join(folderOf(r.NFSPath), name)
-		if _, err := s.meta.LookupByPath(of); errors.Is(err, sql.ErrNoRows) {
-			jmlog.Info("a crash came inside the rename of an edit; the rename is ended", "path", of, "temporary_file", r.NFSPath)
-			_, err := s.meta.MigrateActivePathsWithBase(r.NFSPath, of, func(_ string, _ metadata.SpoolBase, epoch uint64) (metadata.SpoolBase, uint64) {
-				return metadata.SpoolBase{Kind: metadata.SpoolBaseAbsent}, epoch
-			})
-			return err
-		} else if err != nil {
-			return err
-		}
-	}
-	if _, err := s.cancelForDelete(r.NFSPath); err != nil {
-		return err
-	}
-	s.editLeft = append(s.editLeft, r.NFSPath)
-	return nil
 }

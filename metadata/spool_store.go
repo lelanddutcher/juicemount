@@ -436,7 +436,36 @@ func (s *SpoolStore) DeleteActiveByPath(nfsPath string) ([]*SpoolRow, error) {
 	if err := rejectCompletionPath(s.db, nfsPath, false); err != nil {
 		return nil, err
 	}
-	rows, err := s.db.Query(
+	out, err := activeRows(s.db, nfsPath)
+	if err != nil || len(out) == 0 {
+		return nil, err
+	}
+	// Test-only sync point between the SELECT (decision-to-delete) and the
+	// DELETE, used by the QA-37 concurrent-interleaving regression test to force
+	// the exact bug window. nil in production (zero cost). Fires only when the
+	// SELECT actually collected rows — i.e. the cancel has decided to delete.
+	if hook := deleteActiveByPathSelectHook; hook != nil {
+		hook(nfsPath)
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+	if err := deleteActiveRows(tx, nfsPath); err != nil {
+		return out, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// activeRows returns the saves of nfsPath that are not uploaded.
+func activeRows(q interface {
+	Query(string, ...any) (*sql.Rows, error)
+}, nfsPath string) ([]*SpoolRow, error) {
+	rows, err := q.Query(
 		`SELECT id, nfs_path, spool_file, size, sha256, drain_state, drain_attempts, last_error, suspect_zero_tail, punched_end, created_at, updated_at, pause_since_ns, retry_after_ns, qualification_hold, retired_by
 		 FROM spool_entries WHERE nfs_path=? AND drain_state IN ('writing','ready','draining')`,
 		nfsPath,
@@ -458,38 +487,25 @@ func (s *SpoolStore) DeleteActiveByPath(nfsPath string) ([]*SpoolRow, error) {
 	if errRows != nil {
 		return nil, errRows
 	}
-	if len(out) == 0 {
-		return nil, nil
-	}
-	// Test-only sync point between the SELECT (decision-to-delete) and the
-	// DELETE, used by the QA-37 concurrent-interleaving regression test to force
-	// the exact bug window. nil in production (zero cost). Fires only when the
-	// SELECT actually collected rows — i.e. the cancel has decided to delete.
-	if hook := deleteActiveByPathSelectHook; hook != nil {
-		hook(nfsPath)
-	}
-	tx, err := s.db.Begin()
-	if err != nil {
-		return nil, err
-	}
-	defer tx.Rollback()
+	return out, nil
+}
+
+// deleteActiveRows deletes them.
+func deleteActiveRows(tx *sql.Tx, nfsPath string) error {
 	// A canceled accepted save cannot make an older failed image current.
 	if _, err := tx.Exec(`UPDATE spool_entries SET retired_by=(SELECT MAX(id) FROM spool_entries
 	 WHERE nfs_path=? AND drain_state IN ('writing','ready','draining'))
 	 WHERE nfs_path=? AND retired_by=0 AND id<(SELECT MAX(id) FROM spool_entries
 	 WHERE nfs_path=? AND drain_state IN ('writing','ready','draining'))`, nfsPath, nfsPath, nfsPath); err != nil {
-		return nil, fmt.Errorf("spool delete-active retire history %q: %w", nfsPath, err)
+		return fmt.Errorf("spool delete-active retire history %q: %w", nfsPath, err)
 	}
 	if _, err := tx.Exec(
 		`DELETE FROM spool_entries WHERE nfs_path=? AND drain_state IN ('writing','ready','draining')`,
 		nfsPath,
 	); err != nil {
-		return out, fmt.Errorf("spool delete-active-by-path delete %q: %w", nfsPath, err)
+		return fmt.Errorf("spool delete-active-by-path delete %q: %w", nfsPath, err)
 	}
-	if err := tx.Commit(); err != nil {
-		return nil, err
-	}
-	return out, nil
+	return nil
 }
 
 // SpoolPathMigration describes one row moved by MigrateActivePaths.
@@ -535,13 +551,31 @@ func (s *SpoolStore) MigrateActivePaths(oldPath, newPath string) ([]SpoolPathMig
 // Every migrated row also leaves any project wait: its project may have
 // changed with its path.
 func (s *SpoolStore) MigrateActivePathsWithBase(oldPath, newPath string, resolve func(newRowPath string, old SpoolBase, oldEpoch uint64) (SpoolBase, uint64)) ([]SpoolPathMigration, error) {
-	return s.migrateActive(oldPath, newPath, 0, resolve, nil)
+	return s.migrateActive(oldPath, newPath, 0, resolve, nil, nil)
+}
+
+// RenameOver is MigrateActivePathsWithBase for a rename that replaces newPath. The save
+// that waits there for its upload is deleted in the same transaction, as DeleteActiveByPath
+// does it, and returned. So after an error or a crash both saves are as they were: the
+// moved one can be the only one with the text of the other.
+func (s *SpoolStore) RenameOver(oldPath, newPath string, resolve func(newRowPath string, old SpoolBase, oldEpoch uint64) (SpoolBase, uint64)) (moved []SpoolPathMigration, replaced []*SpoolRow, err error) {
+	moved, err = s.migrateActive(oldPath, newPath, 0, resolve, func(tx *sql.Tx) (err error) {
+		if replaced, err = activeRows(tx, newPath); err != nil || len(replaced) == 0 {
+			return err
+		}
+		return deleteActiveRows(tx, newPath)
+	}, nil)
+	if err != nil {
+		return nil, nil, err
+	}
+	return moved, replaced, nil
 }
 
 // migrateActive is MigrateActivePathsWithBase. With only (not 0) it moves that row
-// and no other one. also runs in the same transaction, for each moved row.
+// and no other one. before and also run in the same transaction: before the first step,
+// and for each moved row.
 func (s *SpoolStore) migrateActive(oldPath, newPath string, only int64, resolve func(newRowPath string, old SpoolBase, oldEpoch uint64) (SpoolBase, uint64),
-	also func(*sql.Tx, SpoolPathMigration) error) ([]SpoolPathMigration, error) {
+	before func(*sql.Tx) error, also func(*sql.Tx, SpoolPathMigration) error) ([]SpoolPathMigration, error) {
 	if oldPath == "" || oldPath == newPath {
 		return nil, nil
 	}
@@ -571,6 +605,11 @@ func (s *SpoolStore) migrateActive(oldPath, newPath string, only int64, resolve 
 		return nil, fmt.Errorf("spool migrate-paths begin: %w", err)
 	}
 	defer func() { _ = tx.Rollback() }() // no-op after Commit
+	if before != nil {
+		if err := before(tx); err != nil {
+			return nil, err
+		}
+	}
 
 	rows, err := tx.Query(
 		`SELECT id, nfs_path, spool_file, size, sha256, drain_state, drain_attempts, last_error, suspect_zero_tail, punched_end, created_at, updated_at, pause_since_ns, retry_after_ns, qualification_hold, retired_by
@@ -607,7 +646,7 @@ func (s *SpoolStore) migrateActive(oldPath, newPath string, only int64, resolve 
 		if err != nil {
 			return nil, err
 		}
-		if n > 0 {
+		if n > 0 || before != nil {
 			if err := tx.Commit(); err != nil {
 				return nil, fmt.Errorf("spool migrate-paths commit: %w", err)
 			}
