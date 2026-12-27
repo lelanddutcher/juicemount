@@ -6186,6 +6186,10 @@ func (jfs *juiceFS) rename(oldpath, newpath string, op *namespaceOperation) erro
 		if alone != nil || beside {
 			return nil // it has not happened for anybody else yet
 		}
+		if migrated > 0 && uploaded == nil && here && jfs.handler.rowOfAnother(newpath, oldEntry, save) {
+			op.settle = func() error { return jfs.handler.settleName(newpath) }
+			return op.settle()
+		}
 		jfs.handler.publishEvent(metadata.MetadataEvent{
 			Op: "rename", Path: newpath, OldPath: oldpath,
 			Size: oldEntry.Size, Mtime: oldEntry.Mtime.Unix(), MtimeNsec: uint32(oldEntry.Mtime.Nanosecond()),
