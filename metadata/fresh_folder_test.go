@@ -1,6 +1,9 @@
 package metadata
 
 import (
+	"maps"
+	"slices"
+	"sync"
 	"testing"
 	"time"
 )
@@ -28,6 +31,7 @@ func newFreshRig(t *testing.T) *freshRig {
 		r.reads <- batch
 		<-r.hold
 	}
+	r.rc.folderWaits.one, r.rc.folderWaits.all = 10*time.Second, 10*time.Second // folder_waits_test.go has the limits
 	r.rc.dirFeed.Store(r.co)
 	t.Cleanup(func() {
 		r.rc.dirFeed.Store(nil)
@@ -166,8 +170,8 @@ func TestASlowFolderIsReadLessOften(t *testing.T) {
 	r.co.event(7)
 	r.rc.HurryFolder(7, 5*time.Second)
 	<-r.reads
+	r.rc.folderWaits.read(7, time.Hour, nil)
 	r.co.mu.Lock()
-	r.co.took = map[uint64]time.Duration{7: time.Hour}
 	long := time.Now().Add(-2 * freshFolderBurst * urgentRepeat) // urgentRepeat alone would allow it
 	r.co.hurried[7] = [freshFolderBurst]time.Time{long, long}
 	r.co.mu.Unlock()
@@ -204,8 +208,8 @@ func TestARequestWaitsForTheReadThatRuns(t *testing.T) {
 	}
 }
 
-// A request waits no longer than its limit, and after one such wait no
-// request waits for that folder for freshFolderQuiet.
+// A request waits no longer than its limit, and after one such wait no request
+// waits for any folder: Redis does not answer. The end of a read ends that.
 func TestTheWaitHasALimit(t *testing.T) {
 	r := newFreshRig(t)
 	hold := make(chan struct{})
@@ -220,11 +224,14 @@ func TestTheWaitHasALimit(t *testing.T) {
 		t.Fatalf("waited %v, want the limit of 100 ms", took)
 	}
 	began = time.Now()
-	if r.rc.HurryFolder(7, 5*time.Second) {
-		t.Fatal("read")
+	r.co.event(8)
+	for _, inode := range []uint64{7, 8} {
+		if r.rc.HurryFolder(inode, 5*time.Second) {
+			t.Fatal("read")
+		}
 	}
 	if took := time.Since(began); took > time.Second {
-		t.Fatalf("the next request waited %v for the same folder", took)
+		t.Fatalf("the next requests waited %v", took)
 	}
 }
 
@@ -246,12 +253,8 @@ func TestAfterTheLateReadRequestsWaitAgain(t *testing.T) {
 		}
 	}
 	r.co.mu.Lock()
-	_, late := r.co.late[7]
 	delete(r.co.hurried, 7) // not read a moment ago
 	r.co.mu.Unlock()
-	if late {
-		t.Fatal("the folder was read, and still nobody may wait for it")
-	}
 	r.co.event(7)
 	if !r.rc.HurryFolder(7, 5*time.Second) {
 		t.Fatal("after the late read a request did not wait for the next change")
@@ -267,60 +270,152 @@ func TestNoFeedNoWait(t *testing.T) {
 	}
 }
 
-// The folder that a request waits for is read first of its batch.
-func TestTheAskedFolderIsReadFirst(t *testing.T) {
-	r := newFreshRig(t)
-	r.co.apply = nil // the order is that of the folder feed
-	for inode := uint64(100); inode < 140; inode++ {
-		r.co.event(inode)
-	}
-	r.co.mu.Lock()
-	r.co.asked = map[uint64]time.Time{117: time.Now()}
-	batch := r.co.dirty
-	order := r.co.wantedFirstLocked(batch)
-	r.co.dirty = map[uint64]struct{}{}
-	r.co.countLocked()
-	r.co.mu.Unlock()
-	if len(order) != 40 || order[0] != 117 {
-		t.Fatalf("order begins with %d of %d folders, want 117 of 40", order[0], len(order))
-	}
-}
-
-// A flush reads five folders, one after the other. A request asks for a sixth
-// one meanwhile. That folder is read next, not after the five.
+// A flush reads folders 2 to 5, one after the other. A request asks for folder
+// 4, and for folder 9, which changed since the flush began. Both are read next.
+// Folder 8 changed too, nobody asks for it, and it waits for the pause.
 func TestTheAskedFolderJumpsTheQueue(t *testing.T) {
 	r := newFreshRig(t)
 	r.co.mu.Lock()
-	r.co.running = map[uint64]struct{}{1: {}, 2: {}, 3: {}}
+	r.co.running = map[uint64]struct{}{1: {}, 2: {}, 3: {}, 4: {}, 5: {}}
+	r.co.toldRunning = maps.Clone(r.co.running)
 	r.co.mu.Unlock()
-	queue := []uint64{2, 3} // folder 1 is being read
-	if got := r.co.jumpTheQueue(queue); len(got) != 2 {
-		t.Fatalf("nobody asked, and the queue is %v", got)
+	r.co.beginRead(1)
+	queue := []uint64{2, 3, 4, 5}
+	if got, asked := r.co.jumpTheQueue(queue); len(got) != 4 || asked != 0 {
+		t.Fatalf("nobody asked, and the queue is %v, %d asked", got, asked)
 	}
-	r.co.event(8) // changed, and nobody asks
+	r.co.event(4) // changed again: its read is still to begin and has that too
+	r.co.event(8)
 	r.co.event(9)
-	if r.co.hurry(9, new(uint64)) == nil {
-		t.Fatal("the request cannot wait for folder 9")
+	for _, inode := range []uint64{4, 9} {
+		if r.co.hurry(inode, new(uint64)) == nil {
+			t.Fatalf("the request cannot wait for folder %d", inode)
+		}
 	}
-	got := r.co.jumpTheQueue(queue)
-	if len(got) != 3 || got[0] != 9 || got[1] != 2 || got[2] != 3 {
-		t.Fatalf("the queue is %v, want 9 before 2 and 3, and 8 left for the debounce", got)
+	got, asked := r.co.jumpTheQueue(queue)
+	if !slices.Equal(got, []uint64{4, 9, 2, 3, 5}) || asked != 2 {
+		t.Fatalf("the queue is %v, %d asked, want 4 and 9 before the others", got, asked)
 	}
 	if r.co.hurry(9, new(uint64)) == nil {
 		t.Fatal("in the queue of the flush, folder 9 no longer counts as a teammate's change")
 	}
 	r.co.mu.Lock()
-	_, waits := r.co.dirty[8]
+	dirty := slices.Collect(maps.Keys(r.co.dirty))
 	_, taken := r.co.running[9]
-	_, twice := r.co.dirty[9]
 	r.co.mu.Unlock()
-	if !waits || !taken || twice {
-		t.Fatalf("folder 8 waits: %v, folder 9 taken: %v, still in the next batch: %v", waits, taken, twice)
+	if !slices.Equal(dirty, []uint64{8}) || !taken {
+		t.Fatalf("folders %v wait for the next flush, want 8; folder 9 taken: %v", dirty, taken)
 	}
-	if !r.rc.AnyFolderUnread() {
-		t.Fatal("folders are queued, and none counts as not read")
+	r.co.beginRead(4, 9)
+	if _, asked := r.co.jumpTheQueue([]uint64{2, 3, 5}); asked != 0 {
+		t.Fatal("a folder whose read began still counts as asked for")
 	}
 	r.co.allRead()
+}
+
+// slowFeed is the folder feed itself with a read that the test sees: it takes
+// the time that took says, and is written down.
+func slowFeed(t *testing.T, tuning coalescerTuning, took func(inode uint64) time.Duration) (rc *RedisClient, co *inodeCoalescer, reads func() []uint64) {
+	t.Helper()
+	rc = &RedisClient{stopCh: make(chan struct{})}
+	rc.folderWaits.one, rc.folderWaits.all = 10*time.Second, 10*time.Second
+	var mu sync.Mutex
+	var order []uint64
+	rc.testReconcileDir = func(inode uint64) error {
+		mu.Lock()
+		order = append(order, inode)
+		mu.Unlock()
+		time.Sleep(took(inode))
+		return nil
+	}
+	co = newInodeCoalescer(rc)
+	co.tuningFn = func() coalescerTuning { return tuning }
+	rc.dirFeed.Store(co)
+	t.Cleanup(func() {
+		rc.dirFeed.Store(nil)
+		close(rc.stopCh)
+		co.stop()
+	})
+	return rc, co, func() []uint64 {
+		mu.Lock()
+		defer mu.Unlock()
+		return slices.Clone(order)
+	}
+}
+
+func eventually(t *testing.T, what string, is func() bool) {
+	t.Helper()
+	for end := time.Now().Add(10 * time.Second); !is(); time.Sleep(time.Millisecond) {
+		if time.Now().After(end) {
+			t.Fatal(what)
+		}
+	}
+}
+
+// A request for a small folder has that folder read, and not the large one that
+// changes the whole time beside it. The large one is read when its pause ends.
+func TestARequestHasOnlyItsOwnFolderRead(t *testing.T) {
+	rc, co, reads := slowFeed(t, coalescerTuning{debounce: 400 * time.Millisecond, maxWait: 400 * time.Millisecond, burstCeiling: 200},
+		func(uint64) time.Duration { return 0 })
+	co.event(100)
+	co.event(1)
+	if !rc.HurryFolder(1, 5*time.Second) {
+		t.Fatal("the small folder was not read")
+	}
+	if got := reads(); !slices.Equal(got, []uint64{1}) {
+		t.Fatalf("read %v for a request about folder 1", got)
+	}
+	eventually(t, "the large folder is never read", func() bool { return len(reads()) == 2 })
+	if got := reads(); got[1] != 100 {
+		t.Fatalf("read %v, want 1 and then 100", got)
+	}
+}
+
+// A flush reads 30 folders one after the other. The folder that a request asks
+// for is the next one, wherever it was in the queue.
+func TestAQueuedFolderIsReadNext(t *testing.T) {
+	rc, co, reads := slowFeed(t, coalescerTuning{debounce: time.Millisecond, maxWait: time.Millisecond, burstCeiling: 200},
+		func(uint64) time.Duration { return 20 * time.Millisecond })
+	co.runMu.Lock() // all 30 in one flush
+	for inode := uint64(1); inode <= 30; inode++ {
+		co.event(inode)
+	}
+	co.runMu.Unlock()
+	eventually(t, "the flush does not begin", func() bool { return len(reads()) > 0 })
+	seen := reads()
+	for inode := uint64(1); inode <= 30; inode++ {
+		if slices.Contains(seen, inode) {
+			continue
+		}
+		before := len(reads())
+		if !rc.HurryFolder(inode, 5*time.Second) {
+			t.Fatalf("folder %d was not read", inode)
+		}
+		if at := slices.Index(reads(), inode); at > before+1 {
+			t.Fatalf("%d folders were read before the one that a request waits for", at-before)
+		}
+		break
+	}
+}
+
+// Folders that requests ask for the whole time do not keep the others of a
+// flush from being read.
+func TestTheOtherFoldersGetTheirTurn(t *testing.T) {
+	_, co, reads := slowFeed(t, coalescerTuning{debounce: time.Hour, maxWait: time.Hour, burstCeiling: 200},
+		func(uint64) time.Duration { return 0 })
+	for inode := uint64(1); inode <= 20; inode++ {
+		co.event(inode)
+	}
+	co.mu.Lock()
+	for inode := uint64(1); inode <= 18; inode++ {
+		co.wantLocked(inode) // 19 and 20: nobody asks
+	}
+	co.quietAt = time.Now()
+	co.mu.Unlock()
+	co.flush()
+	if at := slices.IndexFunc(reads(), func(inode uint64) bool { return inode > 18 }); at != freshFolderRow {
+		t.Fatalf("the first folder that nobody asked for is read after %d others, want %d", at, freshFolderRow)
+	}
 }
 
 // A save changes its folder several times. A request is owed one read that

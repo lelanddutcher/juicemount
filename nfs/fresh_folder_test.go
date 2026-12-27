@@ -69,9 +69,7 @@ func TestLookupOfANewNameWaitsForTheFolder(t *testing.T) {
 		t.Fatal("the mirror has the file before the folder was read")
 	}
 	f.change(50)
-	if !f.jfs.FolderChanged("proj") {
-		t.Fatal("the folder has a change, and the LOOKUP did not get its read")
-	}
+	f.jfs.FolderChanged("proj")
 	if !f.has("proj/new.mov") {
 		t.Fatal("after the wait the mirror still lacks the teammate's file")
 	}
@@ -155,14 +153,14 @@ func TestOwnWorkSwitchesTheWaitOff(t *testing.T) {
 	}
 	f.change(50)
 	began := time.Now()
-	if f.jfs.FolderChanged("proj") {
+	if f.jfs.handler.freshFolder("proj", true) {
 		t.Fatal("a LOOKUP waited for the folder during this Mac's own change")
 	}
 	op.finish(nil)
 	if h.own.running.Load() != 0 {
 		t.Fatalf("%d operations count as under way after the end", h.own.running.Load())
 	}
-	if f.jfs.FolderChanged("proj") { // its echo comes a moment later
+	if f.jfs.handler.freshFolder("proj", true) { // its echo comes a moment later
 		t.Fatal("a LOOKUP waited for the folder just after this Mac's own change")
 	}
 	if took := time.Since(began); took > time.Second {
@@ -172,7 +170,7 @@ func TestOwnWorkSwitchesTheWaitOff(t *testing.T) {
 		t.Fatal("the folder was read for a request during own work")
 	}
 	h.own.ended.Store(time.Now().Add(-2 * ownEcho).UnixNano())
-	if !f.jfs.FolderChanged("proj") {
+	if !f.jfs.handler.freshFolder("proj", true) {
 		t.Fatal("after the echo time the wait is still off")
 	}
 }
@@ -205,7 +203,7 @@ func TestOfflineNothingWaits(t *testing.T) {
 	f.change(50)
 	pin.SetOffline(true)
 	began := time.Now()
-	if f.jfs.FolderChanged("proj") {
+	if f.jfs.handler.freshFolder("proj", true) {
 		t.Fatal("a LOOKUP waited offline")
 	}
 	if _, err := f.jfs.Lstat("proj"); err != nil {
@@ -220,7 +218,7 @@ func TestOfflineNothingWaits(t *testing.T) {
 func TestAQuietFolderIsNotRead(t *testing.T) {
 	f := newFreshFixture(t)
 	began := time.Now()
-	if f.jfs.FolderChanged("proj") {
+	if f.jfs.handler.freshFolder("proj", true) {
 		t.Fatal("read")
 	}
 	if _, err := f.jfs.Lstat("proj"); err != nil {
@@ -244,7 +242,7 @@ func TestTheLookupWaitEnds(t *testing.T) {
 	defer close(hold)
 	f.change(50)
 	began := time.Now()
-	if f.jfs.FolderChanged("proj") {
+	if f.jfs.handler.freshFolder("proj", true) {
 		t.Fatal("a read that did not end counts as read")
 	}
 	if took := time.Since(began); took > 3*time.Second {

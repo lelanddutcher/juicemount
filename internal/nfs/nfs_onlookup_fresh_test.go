@@ -30,17 +30,17 @@ func (f *freshLookupFS) StatCacheOnly(name string) (os.FileInfo, bool) {
 	return nil, f.read > 0
 }
 
-func (f *freshLookupFS) FolderChanged(dir string) bool {
+func (f *freshLookupFS) FolderChanged(dir string) {
 	f.asked = append(f.asked, dir)
-	if !f.changed {
-		return false
+	if f.changed {
+		f.read++
 	}
-	f.read++
-	return true
 }
 
 // A name that the list does not have, in a folder with a change that is not
 // read: the LOOKUP has the folder read and looks again, before it says NOENT.
+// It looks again after every wait: another program of this Mac can have made
+// the file meanwhile, and then no read of the folder is told of.
 func TestLookupMissReadsAChangedFolderFirst(t *testing.T) {
 	for _, changed := range []bool{true, false} {
 		fs := &freshLookupFS{mockFS: &mockFS{}, changed: changed}

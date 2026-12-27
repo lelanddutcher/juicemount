@@ -363,7 +363,8 @@ type RedisClient struct {
 
 	// dirFeed is the live session's coalescer of changed folders, whose reads
 	// a request can wait for (fresh_folder.go); nil without a session.
-	dirFeed atomic.Pointer[inodeCoalescer]
+	dirFeed     atomic.Pointer[inodeCoalescer]
+	folderWaits folderWaits // how long requests may wait for it (folder_waits.go)
 
 	// attrRequeue re-enqueues a file inode into the live attr coalescer; nil
 	// while no session runs or the attr push is off. ownedDeferrals waits

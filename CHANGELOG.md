@@ -14,8 +14,11 @@
   file" for one to two seconds more. Now a question about a folder that is known
   to have changed has that folder read at once. A question for a name that the
   list lacks, for the folder itself and for its list waits for that read, for at
-  most 2.5 seconds. Nothing more is asked of the server for a folder that nobody
-  changed. Nothing waits while this Mac saves or uploads itself, and nothing
+  most 1.5 seconds. While a teammate copies into a folder, programs stand still for
+  at most 1.5 seconds in 20 for that folder, and for at most 4 seconds in 20 for
+  all folders together. Nobody waits for a folder that takes longer than that to
+  read, or when the server does not answer. Nothing more is asked of the server for a
+  folder that nobody changed. Nothing waits while this Mac saves or uploads itself, and nothing
   changes offline.
 - A program that opens a project gets hundreds of cached files at once. Before the
   first read of a cached file the app asks the server whether the path still leads to

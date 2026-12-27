@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/lelanddutcher/juicemount/internal/cache/pin"
+	"github.com/lelanddutcher/juicemount/metadata"
 )
 
 // A TEAMMATE'S FRESH FILE.
@@ -23,9 +24,11 @@ import (
 //     names are still good;
 //   - the folder's list.
 //
-// A request about a file in the folder (its attributes, a READ) does not wait:
-// the old file is a right answer until the folder is read, and a thousand
-// files that a teammate copies in must not each cost a wait.
+// A program that opens a file asks for the attributes of its folder first, so
+// the open of a file that the mirror has waits too. That is what shows a file
+// that a teammate replaced at once. A request about the file itself (its
+// attributes, a READ) does not wait: the old file is a right answer until the
+// folder is read.
 //
 // None of this happens while this Mac changes names itself (ownWork): then
 // the change that the feed knows of is nearly always its own, which the
@@ -35,7 +38,9 @@ import (
 // round trips for a folder of up to a thousand files, and on a far link another
 // folder's read can be under way before it. After the limit the request is
 // answered from the list as it is, which is what every request got before.
-var freshFolderWait = 2500 * time.Millisecond
+// The waits also have a limit in sum, for each folder and for all of them
+// (metadata/folder_waits.go).
+var freshFolderWait = metadata.FolderWaitOne
 
 // ownEcho is how long after this Mac's own change of a name the feed's news
 // of a folder still counts as its own.
@@ -107,7 +112,7 @@ func (h *JuiceMountHandler) freshAbout(name string) {
 }
 
 // FolderChanged implements internal/nfs.FolderRefresher: a LOOKUP did not find
-// a name in dir. It reports whether the folder was read since.
-func (jfs *juiceFS) FolderChanged(dir string) bool {
-	return jfs.handler.freshFolder(dir, true)
+// a name in dir.
+func (jfs *juiceFS) FolderChanged(dir string) {
+	jfs.handler.freshFolder(dir, true)
 }

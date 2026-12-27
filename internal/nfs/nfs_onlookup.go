@@ -43,9 +43,9 @@ type lookupAliasResolver interface {
 
 // FolderRefresher is implemented by a filesystem whose list of a folder can be
 // behind a change that it knows of. FolderChanged has the folder dir read, and
-// reports whether it was read since the call.
+// can wait for that.
 type FolderRefresher interface {
-	FolderChanged(dir string) bool
+	FolderChanged(dir string)
 }
 
 // nameHolder is optionally implemented by a filesystem whose files can be out of
@@ -214,7 +214,10 @@ func lookupIn(w *response, userHandle Handler, obj DirOpArg, in *[]string) error
 		if !found {
 			// The folder can have a change that is known and not read yet. NOENT
 			// stays in the client for as long as the folder looks unchanged.
-			if fr, ok := fs.(FolderRefresher); ok && fr.FolderChanged(fs.Join(p...)) {
+			// Look again in every case: during the wait another program of this
+			// Mac can have made the file, also when the folder was not read.
+			if fr, ok := fs.(FolderRefresher); ok {
+				fr.FolderChanged(fs.Join(p...))
 				_, found = cs.StatCacheOnly(fs.Join(reqPath...))
 			}
 		}
