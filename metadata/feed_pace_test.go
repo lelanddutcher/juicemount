@@ -853,7 +853,7 @@ func TestProcessThatStoodStillKeepsItsFeed(t *testing.T) {
 		err := readFeed(ctx, sub, 0, func(m *redis.Message) bool {
 			fmt.Println("CHILD event")
 			return !strings.HasSuffix(m.Channel, "d2")
-		})
+		}, nil)
 		fmt.Println("CHILD end", err)
 		return
 	}
@@ -928,7 +928,7 @@ func TestStopEndsAFeedReadThatWaits(t *testing.T) {
 		t.Fatal(err)
 	}
 	done := make(chan error, 1)
-	go func() { done <- readFeed(ctx, sub, 0, func(*redis.Message) bool { return true }) }()
+	go func() { done <- readFeed(ctx, sub, 0, func(*redis.Message) bool { return true }, nil) }()
 	s.set(func(s *feedServer) { s.mute = true }) // no answer to a ping ends it either
 	time.Sleep(50 * time.Millisecond)
 	cancel()

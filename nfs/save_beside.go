@@ -370,6 +370,13 @@ func (h *JuiceMountHandler) showServersFile(d *Drainer, rt drainRoute, name, des
 	e.Mode = os.FileMode(st.Mode & 0o777)   //nolint:unconvert // int types differ on Darwin
 	h.store.YieldInode(e, uint64(st.Nlink)) //nolint:unconvert // int types differ on Darwin
 	h.store.NotifyContentInvalidated(name, false)
+	// The file can have the length and the date of the one that was shown here. Nothing
+	// else then says that the bytes kept of it are old. The mount can keep them from a
+	// run of the app before this one, so it is told also when nothing was opened here.
+	h.onScanContentInvalidated(name, uint64(st.Ino)) //nolint:unconvert // int types differ on Darwin
+	if h.contentRefresh != nil {
+		h.contentRefresh.begin(name, uint64(st.Ino), path.Join(h.fusePath, name)) //nolint:unconvert // int types differ on Darwin
+	}
 	if err := h.settledRow(e); err != nil {
 		return err
 	}
