@@ -80,6 +80,7 @@ const (
 	recordGoesOn   = 32  // the save went on after a COMMIT that recordAsked was for
 	recordKeep     = 64  // SpoolBase.Keep: the save emptied the server's file and writes it again
 	recordFront    = 128 // Moved and Front follow (front.go): an older version cannot read it, and sets the save aside
+	recordAllHere  = 256 // of Moved: no block of it was ever freed. Without it all of Moved comes from the front (partsOf)
 
 	// A client sends a COMMIT without being asked when it holds many bytes that
 	// no COMMIT covers. macOS counts blocks: 256 of them (NFS_A_LOT_OF_NEEDCOMMITS
@@ -479,7 +480,7 @@ func (e *SpoolEntry) recordLocked(flags uint64) (*spoolRecord, error) {
 	r := &spoolRecord{RowID: e.id, Seq: e.rec.seq + 1, Flags: flags, Size: e.writtenEnd, PrevSize: e.rec.size,
 		Inode: e.inode.Load(), Boot: bootID(), Path: e.nfsPath, Base: e.base, Epoch: e.epoch, Store: e.store.databaseID(), Durable: joinExtents(clipExtents(append([]spoolExtent(nil), e.rec.durable...), e.writtenEnd))}
 	if e.front != nil {
-		r.Moved, r.Front = e.front.moved, e.front.ino.Load()
+		e.movedIntoLocked(r)
 	}
 	for i := range e.rec.fresh {
 		x := &e.rec.fresh[i]

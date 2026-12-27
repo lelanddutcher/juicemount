@@ -96,6 +96,7 @@ type front struct {
 	ino    atomic.Uint64 // 0: not made yet. It is set once, with step held
 	moved  []spoolExtent
 	away   []spoolExtent // of moved: the blocks here are freed, or a start found them so
+	freed  bool          // blocks of moved are freed, or can be: the record says so first
 	placed bool          // it has the name of the save, or gets it now
 	ahead  bool          // a piece went up because the save seemed to have ended (front_early.go)
 	again  int64         // bytes that were moved, and then written again
@@ -117,7 +118,7 @@ type front struct {
 // newFront is the front that a record names. Only the front is proven to have what it
 // moved (loadFront), so all of that is away.
 func newFront(ino uint64, moved []spoolExtent, placed bool) *front {
-	f := &front{moved: moved, away: moved, placed: placed}
+	f := &front{moved: moved, away: moved, freed: len(moved) != 0, placed: placed}
 	f.ino.Store(ino)
 	return f
 }
