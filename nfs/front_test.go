@@ -694,9 +694,11 @@ func TestLargeSaveMovesToThisMac(t *testing.T) {
 		// The app stops when a part is back already: the record names less than before.
 		f, _ := a.spool.FailedSaves()
 		rec := recordOf(t, f[0].file)
+		sameParts(t, "as set aside", f[0].file, body[:size], rec.Moved)
 		if err := a.spool.bringBack(f[0].file, "x.mov"); err != nil {
 			t.Fatal(err)
 		}
+		sameParts(t, "back once", f[0].file, body[:size], nil)
 		rw, err := os.OpenFile(f[0].file, os.O_RDWR, 0)
 		if err != nil {
 			t.Fatal(err)
@@ -709,7 +711,9 @@ func TestLargeSaveMovesToThisMac(t *testing.T) {
 			t.Fatal(err)
 		}
 		_ = rw.Close()
+		sameParts(t, "freed again", f[0].file, body[:size], rec.Moved)
 		a.stopAndStart(everyStop["power cut"])
+		sameParts(t, "after the start", f[0].file, body[:size], rec.Moved)
 
 		res := take()
 		if len(res.Saved) != 1 || len(res.Left) != 0 || res.Saved[0].MaybeIncomplete {
@@ -717,9 +721,43 @@ func TestLargeSaveMovesToThisMac(t *testing.T) {
 		}
 		if got, err := os.ReadFile(res.Saved[0].File); err != nil || !bytes.Equal(got, body[:size]) {
 			t.Errorf("the file on this Mac has %d bytes, %v", len(got), err)
+			sameParts(t, "at the end", res.Saved[0].File, body[:size], nil)
 		}
 		a.allSent(nil)
 	})
+}
+
+// sameParts says which bytes of file are wrong. A range of moved may be a hole, and then the
+// file system must say so: "Save to this Mac" takes only holes from the server.
+func sameParts(t *testing.T, when, file string, want []byte, moved []spoolExtent) {
+	t.Helper()
+	fh, err := os.Open(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer fh.Close()
+	holes := holesOf(fh, int64(len(want)))
+	got, err := os.ReadFile(file)
+	if err != nil || len(got) != len(want) {
+		t.Errorf("%s: %d bytes, %v", when, len(got), err)
+		return
+	}
+	var wrong []spoolExtent
+	for off := int64(0); off < int64(len(want)); off += 4096 {
+		if end := off + 4096; !bytes.Equal(got[off:end], want[off:end]) {
+			wrong = addExtent(wrong, off, end)
+		}
+	}
+	wrongText := fmt.Sprintf("%s: moved %v, holes %v, wrong bytes %v", when, moved, holes, wrong)
+	if left := cutExtents(wrong, cutExtents(moved, cutExtents(moved, holes))); len(left) != 0 {
+		zeros := true
+		for _, x := range left {
+			zeros = zeros && len(bytes.Trim(got[x.start:x.end], "\x00")) == 0
+		}
+		t.Errorf("LOST %v (zeros: %v): %s", left, zeros, wrongText)
+	} else {
+		t.Log(wrongText)
+	}
 }
 
 // A person who deletes the failed save also gets rid of its part on the server.
