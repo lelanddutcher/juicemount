@@ -9,6 +9,8 @@
 #   FL_SAVES=rename,twice,direct,offline  how this Mac saves (see README.md)
 #   FL_CHANGES=inplace,rename,samedate  how the teammate changes the file
 #   FL_LEASES=passthrough|enforce     two Macs behind the server's proxy, which gives one Mac at a time a project
+#   FL_RUN=offline                    saves without a link over files that this Mac had read
+#                                     (README.md, "Offline saves"); FL_RESTART=stop|kill, FL_NEXT=/path/to/jm5
 #   FL_JM5=/path/to/jm5               another build of the server (a before/after)
 #   FL_ROOT=/path/to/checkout         build the server from another checkout
 #   FL_BUILD=/path/to/jm5             only build the server, to this file
@@ -56,7 +58,12 @@ build() {
 if [ -n "${FL_BUILD:-}" ]; then build "$FL_BUILD"; rm -rf "$WORK"; exit; fi
 trap cleanup EXIT
 
-[ -z "${FL_LEASES:-}" ] || FL_WHO=mac
+if [ "${FL_RUN:-}" = offline ]; then
+  : "${FL_LEASES:=passthrough}"
+  [ -z "${FL_NEXT:-}" ] || : "${FL_RESTART:=stop}"
+else
+  [ -z "${FL_LEASES:-}" ] || FL_WHO=mac
+fi
 mkdir -p "$WORK/bin" "$OUT"
 chmod 755 "$WORK" "$WORK/bin"
 if [ -n "${FL_JM5:-}" ]; then cp "$FL_JM5" "$WORK/bin/jm5"; else build "$WORK/bin/jm5"; fi
@@ -114,10 +121,20 @@ mount t "$META" --attr-cache 0 --entry-cache 0 --dir-entry-cache 0 --negative-en
 client mkdir -p "/mnt/t/$DIR"
 docker exec -d "$NAME" /bin2/fresh-look feed -listen 127.0.0.1:6380 -to "$TO" -ctl 127.0.0.1:6381
 
+# The app reads through its own cache reader only when it knows the program of the mount.
+# Without that it never learns which blocks a file has.
+BIN=/bin2/jm5 OWN=""
+if [ "${FL_RUN:-}" = offline ]; then
+  BIN=/var/jm/jm5 JM5+=(--external-juicefs-is-bundled)
+  # shellcheck disable=SC2016
+  client sh -c 'cp /bin2/jm5 /var/jm/jm5; cp "$(command -v juicefs)" /var/jm/juicefs'
+  OWN="JM_CACHE_DIR=/var/jm/a/cache/$(client juicefs status "$META" 2>/dev/null | sed -n 's/.*"UUID": "\(.*\)".*/\1/p')"
+fi
+
 start() { # start CLIENT PORT REDIS ENV: jm5 over the client's mount; prints its export path
-  client sh -c "cd /var/jm/$1 && : > jm5.log && HOME=/var/jm/$1 $4 ${FL_ENV:-} JM_NET_FORCE_CLASS=${FL_CLASS:-fast} \
+  client sh -c "cd /var/jm/$1 && : > jm5.log && HOME=/var/jm/$1 $4 $OWN ${FL_ENV:-} JM_NET_FORCE_CLASS=${FL_CLASS:-fast} \
     JM_DRAIN_WORKERS=32 JM_DRAIN_SMALL_WORKERS=64 JM_SPOOL_ENABLE=1 JM_SPOOL_DIR=/var/jm/$1/spool JM_SPOOL_SIZE_GB=4 \
-    nohup /bin2/jm5 ${JM5[*]} --redis $3 --fuse-path /mnt/$1 --no-fuse --no-mount --log-level ${FL_LOG:-info} \
+    nohup $BIN ${JM5[*]} --redis $3 --fuse-path /mnt/$1 --no-fuse --no-mount --log-level ${FL_LOG:-info} \
     --listen 127.0.0.1:$2 --metrics-addr 127.0.0.1:$(($2 + 1)) --db /var/jm/$1/metadata.db >> jm5.log 2>&1 &"
   local x
   for _ in $(seq 240); do
@@ -129,6 +146,32 @@ start() { # start CLIENT PORT REDIS ENV: jm5 over the client's mount; prints its
   client tail -n 30 "/var/jm/$1/jm5.log" >&2
   die "server $1 did not start"
 }
+
+if [ "${FL_RUN:-}" = offline ]; then
+  A=""
+  part() { # shellcheck disable=SC2046
+    client /bin2/fresh-look offline-saves -part "$1" -a-export "$A" -dir "$DIR" -redis "$META" -wait "${FL_WAIT:-15s}" \
+      $([ -z "${FL_NEXT:-}" ] || echo -phases) $([ -z "${FL_RESTART:-}" ] || echo -restart); }
+  part files
+  A="$(start a 21049 "$URL_A" JM_LAB_LISTEN=127.0.0.1:21051)"
+  log "the saves"
+  part save
+  if [ -n "${FL_RESTART:-}" ]; then
+    log "the app stops ($FL_RESTART), and starts without a link"
+    client pkill "$([ "$FL_RESTART" = kill ] && echo -KILL || echo -TERM)" jm5
+    for _ in $(seq 120); do client pgrep jm5 >/dev/null || break; sleep 0.25; done
+    client cat /var/jm/a/jm5.log > "$OUT/jm5-first.log"
+    if [ -n "${FL_NEXT:-}" ]; then
+      part phases
+      docker cp -q "$FL_NEXT" "$NAME:/var/jm-next" && client sh -c 'cat /var/jm-next > /var/jm/jm5'
+    fi
+    A="$(start a 21049 "$URL_A" "JM_LAB_OFFLINE=1 JM_LAB_LISTEN=127.0.0.1:21051")"
+    [ -n "${FL_NEXT:-}" ] || { log "the saves after the start"; part save2; }
+  fi
+  log "the link is back"
+  part online | tee "$OUT/table.md"
+  exit "${PIPESTATUS[0]}"
+fi
 
 A="$(start a 21049 "$URL_A" "JM_LAB_LOOK=http://127.0.0.1:21060 JM_LAB_LISTEN=127.0.0.1:21051")"
 B=""
