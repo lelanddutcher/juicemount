@@ -93,6 +93,7 @@ const (
 	OpWrite    Op = 23 // step 5, ClassWrite
 	OpFsync    Op = 24 // step 5, ClassWrite
 	OpResolve  Op = 25 // patch 0046, ClassMeta: a whole path in one metadata round trip
+	OpSyncNow  Op = 26 // patch 0055, ClassWrite: an OpFsync of what is written so far, in two steps, that holds no later OpWrite
 )
 
 // String names an operation for logs and the hello's list.
@@ -148,6 +149,8 @@ func (o Op) String() string {
 		return "fsync"
 	case OpResolve:
 		return "resolve"
+	case OpSyncNow:
+		return "syncnow"
 	}
 	return fmt.Sprintf("op%d", uint16(o))
 }
@@ -712,6 +715,29 @@ type CreateRequest struct {
 type CreateReply struct {
 	FH   uint64 `json:"fh"`
 	Attr Attr   `json:"attr"`
+}
+
+// SyncNowRequest is the body of OpSyncNow (patch 0055). Without Wait the helper
+// closes what was written through FH up to now, starts its upload and answers at
+// once with a mark. With SyncNowSent it answers when the object store has the
+// blocks of all up to Mark, with SyncNowKept when the volume has all of it.
+type SyncNowRequest struct {
+	FH   uint64 `json:"fh"`
+	Ino  uint64 `json:"ino"`
+	Wait uint8  `json:"wait,omitempty"`
+	Mark uint64 `json:"mark,omitempty"`
+}
+
+// The values of SyncNowRequest.Wait.
+const (
+	SyncNowMark uint8 = iota
+	SyncNowSent
+	SyncNowKept
+)
+
+// SyncNowReply is the answer to OpSyncNow.
+type SyncNowReply struct {
+	Mark uint64 `json:"mark"`
 }
 
 // FsyncRequest is the body of OpFsync.

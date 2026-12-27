@@ -438,3 +438,13 @@ In the pinned `github.com/juicedata/go-fuse/v2` fork, `Server.Shutdown` does not
 
 `patches/0054-checksum-test-by-chance.patch` changes a test only. `TestChecksumRead` damages random bytes by writing an `a` over the first one. One time in 256 that byte is an `a`, nothing is damaged, and the test fails. Now one bit of that byte changes.
 - **Version.** The build suffix does not move: the program is the same.
+
+## Patch 0055
+
+`patches/0055-flush-of-what-is-written-so-far.patch` lets the app send what it has written to an open file and go on with the next writes meanwhile. Upstream has one way to send: a flush of the whole file. A flush holds every later write of the file until the server has all bytes. A program that changes many megabytes inside a file then used the link in turns: write, wait, write, wait.
+- **The cure** (`pkg/vfs/jm_so_far.go`, `pkg/vfs/writer.go`). Each slice of a writer gets a number in the order of its start. `JMMarkSoFar` closes the open slices and gives the number of the last one: the mark. `JMSentSoFar(mark)` waits until the blocks of all slices up to the mark are in the object store. `JMKeptSoFar(mark)` waits until the metadata server has them too, in their order, and gives the first error of the writer. None of the three holds a later write. While somebody waits for a mark, the background flush does not close an idle slice after one second: the app decides where the next upload begins.
+- **The helper** (`pkg/jmengine`, `cmd/jm_engine_door.go`). The new call `syncnow` (number 26) carries the three questions. The helper lists it in its hello only when its file system has them.
+- **What does not change.** A flush, a close and `fsync` work as before. A file that nobody asks about with a mark is written as before. The limits of a flush apply to a wait for a mark: an upload that moves does not end (patch 0053), a server that is gone ends it (patch 0051).
+- **Gates.** `pkg/vfs/jm_so_far_test.go`: `TestJMFlushSoFarHoldsNoWrite`, `TestJMFlushSoFarSent`, `TestJMFlushSoFarLeavesTheNextSliceClosedToItsWriter`, `TestJMFlushSoFarTwoAtOnce`, `TestJMFlushSoFarTellsTheError`. `pkg/jmengine/server_sofar_test.go`: `TestJMSyncNowOnlyWithABackend`, `TestJMSyncNow`. `cmd/jm_engine_door_sofar_test.go`: `TestJMDoorSyncNow`.
+- **A test repaired.** `TestJMPinRefusesBelowFreeSpaceFloor` (`pkg/chunk/jm_pin_test.go`) failed by chance: the background check of free space clears the "full" state that the test sets. The test now sets it again and tries again, up to 20 times.
+- **Version.** The build suffix moved to `-jm39`. The app asks for the helper of its own build. An app with an older helper does not use the call.
