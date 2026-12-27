@@ -61,6 +61,14 @@ import (
 // An engine that takes no more at once than the line starts with (macFUSE: 8)
 // gets that many, always: there is nothing to learn under its limit.
 //
+// All of this compares with best, and best can be from another link: a laptop
+// leaves the office, and each trip takes 15 times as long. To the line that
+// looks like a crowd. It gets as narrow as it can, and the files stay as slow,
+// because it never was the crowd (macOS: 500 files in 108 s, and 57 s for the
+// next 500 two minutes later). So when the line is at its narrowest and files
+// still look slow, it measures the link again: farProbeWidth files at a time.
+// With so few there is no crowd of its own, and what they cost is best.
+//
 // A turn is the whole of one READ at the far server: the open and the bytes.
 const (
 	// farSmallMax: a READ from the start of a file and at most this long is a
@@ -107,9 +115,26 @@ const (
 	// learned. The link may be another one.
 	farIdleReset = 60 * time.Second
 
+	// farPause: after this long without a turn the line begins with farWidthStart
+	// again, as TCP does, and keeps what it learned. A line that was 64 wide on
+	// a fast link sent 64 requests at the same moment into one that had become slow:
+	// some of them hung for seconds, and 400 READs behind them (macOS, 12.7 s).
+	farPause = 5 * time.Second
+
 	// farBestAge: best may be from a moment of a faster link. After this long
 	// it moves up, at most by a quarter in one look.
 	farBestAge = 30 * time.Second
+
+	// While the line measures the link again, farProbeWidth files are under way,
+	// and farProbeTrips are enough. Two and not one: a file that hangs must not
+	// hold all the others.
+	farProbeWidth = 2
+	farProbeTrips = 4
+
+	// It does not measure again for this long: farProbeSame when the link was
+	// the one that it knew (then others fill it), farProbeOther when it was not.
+	farProbeSame  = 60 * time.Second
+	farProbeOther = 10 * time.Second
 )
 
 // farSilence is farSilenceDefault. Tests make it short.
@@ -136,6 +161,9 @@ type farLine struct {
 	askBase   time.Duration   // the lowest middle of a look of late: a small question on a link with room
 	askBaseAt time.Time
 
+	probing   bool      // the line measures the link again
+	probeNext time.Time // it does not do so before
+
 	passes map[pendingReadKey]time.Time // READs whose turn has been, and until when
 
 	maxWidth func() int
@@ -152,6 +180,7 @@ type farTurn struct {
 	ready   chan struct{} // closed when the turn begins
 	bytes   int
 	began   time.Time
+	probe   bool // it began while the line measured the link
 	granted bool
 	ended   bool
 }
@@ -162,9 +191,13 @@ func (l *farLine) enter(key *pendingReadKey, n int) (*farTurn, error) {
 	now := l.now()
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	if l.running == 0 && len(l.queue) == 0 && !l.lastEnd.IsZero() && now.Sub(l.lastEnd) > farPause {
+		l.width = min(l.width, farWidthStart)
+	}
 	if l.running == 0 && len(l.queue) == 0 && !l.lastEnd.IsZero() && now.Sub(l.lastEnd) > farIdleReset {
 		l.width, l.best, l.turns, l.hadLine = farWidthStart, 0, l.turns[:0], false
 		l.asks, l.askBase = l.asks[:0], 0
+		l.probing, l.probeNext = false, time.Time{}
 	}
 	l.width = min(l.width, float64(l.max()))
 	t := &farTurn{line: l, ready: make(chan struct{}), bytes: n}
@@ -196,7 +229,7 @@ func (l *farLine) max() int { return max(farWidthMin, l.maxWidth()) }
 
 func (l *farLine) begin(t *farTurn, now time.Time) {
 	l.running++
-	t.granted, t.began = true, now
+	t.granted, t.began, t.probe = true, now, l.probing
 	close(t.ready)
 }
 
@@ -236,7 +269,12 @@ func (t *farTurn) end(atServer time.Duration, pass *pendingReadKey) {
 	t.ended = true
 	l.running--
 	l.lastEnd = now
-	l.learn(atServer, now)
+	switch {
+	case !l.probing:
+		l.learn(atServer, now)
+	case t.probe:
+		l.probed(atServer, now)
+	}
 	if pass != nil {
 		l.pass(*pass, now)
 	}
@@ -315,6 +353,10 @@ func (l *farLine) learn(took time.Duration, now time.Time) {
 	}
 	switch {
 	case middle > farOverTimes*l.best || middle > farNarrowOver || ask > farAskFull:
+		if int(l.width) <= farWidthMin && !now.Before(l.probeNext) {
+			l.probing, l.width, l.asks = true, farProbeWidth, l.asks[:0]
+			return
+		}
 		l.width = max(farWidthMin, l.width*0.7)
 	case !waited || middle > farWidenUnder || ask > farAskCrowded:
 		// Nobody waited: the width was not what kept the files. Or the link
@@ -323,6 +365,32 @@ func (l *farLine) learn(took time.Duration, now time.Time) {
 		l.width = min(limit, l.width*2)
 	case middle <= farFullTimes*l.best:
 		l.width = min(limit, l.width*1.25)
+	}
+}
+
+// probed takes the time of one trip while the line measures the link again.
+func (l *farLine) probed(took time.Duration, now time.Time) {
+	if took <= 0 {
+		return
+	}
+	l.turns = append(l.turns, took)
+	if len(l.turns) < farProbeTrips {
+		return
+	}
+	slices.Sort(l.turns)
+	best, ask := l.turns[len(l.turns)/2], time.Duration(0) // without questions: the next look takes them as they come
+	l.turns = l.turns[:0]
+	if len(l.asks) > 0 {
+		slices.Sort(l.asks)
+		ask = l.asks[len(l.asks)/2]
+		l.asks = l.asks[:0]
+	}
+	other := best > 2*l.best || best < l.best/2 || l.askBase > 0 && ask > 2*l.askBase
+	l.best, l.bestAt, l.askBase, l.askBaseAt = best, now, ask, now
+	l.probing, l.hadLine = false, len(l.queue) > 0
+	l.width, l.probeNext = farWidthMin, now.Add(farProbeSame)
+	if other {
+		l.width, l.probeNext = farWidthStart, now.Add(farProbeOther)
 	}
 }
 
