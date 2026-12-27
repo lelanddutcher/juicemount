@@ -679,8 +679,20 @@ func TestMoveOverALargeSaveThatWaits(t *testing.T) {
 					if stop {
 						a.kill()
 						a.smallRoom()
-						if now := a.spool.used.Load(); now != used {
-							t.Errorf("after the start %d bytes of the room are taken, before it %d", now, used)
+						// The start counts what the disk has. macOS can have written the last freed
+						// part back to it, so that can be more than before.
+						var real int64
+						a.spool.eachMove(func(m metadata.WaitingMove) bool {
+							f, err := os.Open(m.Kept[0])
+							if err != nil {
+								t.Fatal(err)
+							}
+							defer f.Close()
+							real = testHalf - extentBytes(holesOf(f, testHalf))
+							return true
+						})
+						if now := a.spool.used.Load(); now != real || now < used || now >= testHalf {
+							t.Errorf("after the start %d bytes of the room are taken, the disk has %d, before it were %d", now, real, used)
 						}
 						a.keptIs("after the start")
 					}
