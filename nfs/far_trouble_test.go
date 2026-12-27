@@ -103,6 +103,26 @@ func TestAnOpenThatFailsInItsTurnKeepsItsMeaning(t *testing.T) {
 	})
 }
 
+// For some seconds after the server was away, an open that fails with an error of the
+// connection means "come again", as it does outside a turn. "Input/output error" would end
+// the program's work.
+func TestAnOpenThatFailsInAShortOutageComesAgain(t *testing.T) {
+	onBothFarEngines(t, func(t *testing.T, usesFUSE bool) {
+		for part, off := range map[string]int64{"small": 0, "long": 8192} {
+			for _, away := range []bool{true, false} {
+				t.Run(fmt.Sprintf("%s, outage %v", part, away), func(t *testing.T) {
+					h, e := farFixture(t, 1, usesFUSE)
+					h.blipHook = func() bool { return away }
+					e.failOpens(syscall.ENOTCONN)
+					if a := farReadAt(t, h, farName(0), off, 4096); a.n != 0 || errors.Is(a.err, errBackendBlip) != away {
+						t.Fatalf("%d bytes, %v; come again: want %v", a.n, a.err, away)
+					}
+				})
+			}
+		}
+	})
+}
+
 // The open fails after its READ was told to come again. The READ that comes again joins
 // that turn, and the error means the same to it.
 func TestTheReadThatComesAgainGetsTheErrorOfTheOpen(t *testing.T) {
@@ -140,6 +160,28 @@ func TestTheReadThatJoinedAFailedReadOpensTheFile(t *testing.T) {
 	h.reads.invalidateInode(1000) // the pool forgets the broken file: the helper is a new one
 	if a := farRead(t, h, 0); !a.good(0) {
 		t.Fatalf("the READ that came again: %d bytes, %v", a.n, a.err)
+	}
+}
+
+// The same, and the helper is still away when that READ opens the file: it comes again.
+func TestTheReadThatJoinedAFailedReadComesAgainInAnOutage(t *testing.T) {
+	h, e := farFixture(t, 1, false)
+	h.blipHook = func() bool { return true }
+	farSilence = 60 * time.Millisecond
+	var opens atomic.Int64
+	e.openFn = func(_ context.Context, ref NodeRef, _ int) (ReadHandle, EngineAttr, error) {
+		if opens.Add(1) == 1 {
+			return &brokenHandle{poolMockHandle{ino: ref.Ino}}, EngineAttr{Ino: ref.Ino, Size: farFileSize}, nil
+		}
+		return nil, EngineAttr{}, syscall.ENOTCONN
+	}
+	if a := farRead(t, h, 0); !errors.Is(a.err, errFUSETimeout) {
+		t.Fatalf("the first READ: %v", a.err)
+	}
+	farSilence = 5 * time.Second
+	h.reads.invalidateInode(1000)
+	if a := farRead(t, h, 0); a.n != 0 || !errors.Is(a.err, errBackendBlip) || opens.Load() != 2 {
+		t.Fatalf("the READ that came again: %d bytes, %v after %d opens; want \"come again\" after 2", a.n, a.err, opens.Load())
 	}
 }
 
@@ -426,6 +468,47 @@ func TestATurnForNobodyLeavesTheLine(t *testing.T) {
 				t.Errorf("the file was read %d times for nobody", got)
 			}
 		})
+	}
+}
+
+// The same at the very moment when the turn begins: it cannot leave the line any more, but
+// it fetches nothing.
+func TestATurnForNobodyThatBeginsFetchesNothing(t *testing.T) {
+	h, e := farFixture(t, farWidthStart+1, false)
+	letGo := waitingFar(t, h, e, 0)
+	l := h.farLine
+	l.mu.Lock() // the turn cannot leave before it begins
+	pendingFUSEReadResults.forgetIno(1000)
+	l.width++
+	l.next(l.now())
+	l.mu.Unlock()
+	letGo()
+	farWaitFor(t, "all turns ended", func() bool { _, running, waiting, _ := l.state(); return running+waiting == 0 })
+	if got := e.reads(1000); got != 0 {
+		t.Errorf("the file was read %d times for nobody", got)
+	}
+}
+
+// A read that takes longer than pendingReadJoinMaxAge is taken for one that hangs, and the
+// READ that comes again starts its own. The wait in the line is no part of that time: a READ
+// that came again after 150 s went to the end of a long line, and its file was read twice.
+func TestAReadThatWaitsLongKeepsItsTurn(t *testing.T) {
+	h, e := farFixture(t, farWidthStart+1, false)
+	letGo := waitingFar(t, h, e, 0)
+	defer letGo()
+	setFor(t, &pendingReadJoinMaxAge, 100*time.Millisecond) // 150 s in the app
+	farSilence = 20 * time.Millisecond
+	time.Sleep(150 * time.Millisecond)
+	if a := farRead(t, h, 0); !errors.Is(a.err, errFUSETimeout) || h.farWaiting() != 1 {
+		t.Fatalf("the READ came again while its turn waits: %v, %d turns in the line, want 1", a.err, h.farWaiting())
+	}
+	if a := farRead(t, h, 1); !errors.Is(a.err, errFUSETimeout) || h.farWaiting() != 2 {
+		t.Fatalf("the READ came again and its read hangs: %v, %d turns in the line, want 2", a.err, h.farWaiting())
+	}
+	letGo()
+	farWaitFor(t, "an empty line", func() bool { _, running, waiting, _ := h.farLine.state(); return running+waiting == 0 })
+	if got := e.reads(1000); got != 1 {
+		t.Errorf("the file was read %d times, want once", got)
 	}
 }
 

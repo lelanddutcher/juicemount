@@ -145,6 +145,11 @@ const (
 	// a minute when it had found the link that it knew was too long: one slow moment in
 	// the office, and then the laptop left (lab: 500 files in 48 s).
 	farProbeAgain = 10 * time.Second
+
+	// A measurement ends after this long without its farProbeTrips. The line learns only
+	// from a read whose block is known to be absent, and on a busy link the app may get no
+	// such answer in time: then no read counts, and the line stayed farProbeWidth wide.
+	farProbeMost = 20 * time.Second
 )
 
 // farSilence is farSilenceDefault. Tests make it short.
@@ -182,9 +187,10 @@ type farLine struct {
 	askBase   time.Duration   // the lowest middle of a look of late: a small question on a link with room
 	askBaseAt time.Time
 
-	probing   bool      // the line measures the link again
-	after     float64   // its width after that, when the link is the one it knew
-	probeNext time.Time // it does not do so before
+	probing    bool      // the line measures the link again
+	probeSince time.Time // since when
+	after      float64   // its width after that, when the link is the one it knew
+	probeNext  time.Time // it does not do so before
 
 	passes map[pendingReadKey]time.Time // READs whose turn has been, and until when
 
@@ -355,6 +361,10 @@ func (l *farLine) leave(t *farTurn, atServer time.Duration, now time.Time) {
 
 // next begins the turns that have room now.
 func (l *farLine) next(now time.Time) {
+	if l.probing && now.Sub(l.probeSince) > farProbeMost {
+		l.probing, l.turns, l.asks = false, l.turns[:0], l.asks[:0]
+		l.width, l.probeNext = l.after, now.Add(farProbeAgain)
+	}
 	for len(l.queue) > 0 && l.room() {
 		next := l.queue[0]
 		l.queue = l.queue[1:]
@@ -435,7 +445,7 @@ func (l *farLine) learn(took time.Duration, now time.Time) {
 		if narrower {
 			l.after = max(farWidthMin, l.width*0.7)
 		}
-		l.probing, l.width, l.asks = true, farProbeWidth, l.asks[:0]
+		l.probing, l.probeSince, l.width, l.asks = true, now, farProbeWidth, l.asks[:0]
 		return
 	}
 	switch {
@@ -536,7 +546,8 @@ const (
 // once took every place of the helper, and the reads were told to come again.
 // For a folder of files the questions for a size (farAsksMax) are that open.
 // 64 of the line, 24 questions, 4 of these and 4 long reads are the 96 of the
-// helper.
+// helper. Reads that hang can make it 108 (farOverdueRoom, farLongOverdueMax):
+// a call that finds no place for 2 s is told to come again (engine_places.go).
 const farOpensAheadMax = 4
 
 var farOpensAhead atomic.Int64

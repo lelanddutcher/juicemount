@@ -245,14 +245,35 @@ type pendingFUSERead struct {
 	err   error
 	start time.Time
 	stale atomic.Bool
-	leave func() // not nil: the read has not begun, perhaps, and need not (far_read.go)
+	turn  *pendingTurn // not nil: the read waits for its turn, perhaps (far_read.go)
+}
+
+// pendingTurn is the turn of a read in the line for the far server.
+type pendingTurn struct {
+	began atomic.Pointer[time.Time] // nil: it still waits
+	leave func()                    // the read need not begin any more. It must not wait for anything.
+}
+
+// wedged: this pread takes so long that it is presumed to hang. A read that waits for its
+// turn does not hang, however long the line is: a retry that began anew would go to the end
+// of the line, and the file would be read twice.
+func (pr *pendingFUSERead) wedged() bool {
+	start := pr.start
+	if pr.turn != nil {
+		began := pr.turn.began.Load()
+		if began == nil {
+			return false
+		}
+		start = *began
+	}
+	return time.Since(start) > pendingReadJoinMaxAge
 }
 
 // void: the bytes of this pread answer nobody.
 func (pr *pendingFUSERead) void() {
 	pr.stale.Store(true)
-	if pr.leave != nil {
-		pr.leave()
+	if pr.turn != nil {
+		pr.turn.leave()
 	}
 }
 
@@ -311,6 +332,7 @@ var pendingFUSEReadResults = newPendingFUSEReads(farWaitingMax + farLongWaitingM
 
 // pendingReadJoinMaxAge: a retry joins a pread only while it is younger
 // than this. An older pread is presumed wedged, and the retry starts its own.
+// Its wait in the line for the far server does not count (wedged).
 //
 // It covers a legitimately slow read: the juicefs object GET timeout on a
 // slow link is 2 minutes. At 3 FUSE bounds (24 s) a retry of a read that was
@@ -338,16 +360,16 @@ func (r *pendingFUSEReads) adopt(key pendingReadKey, buf []byte, late <-chan rea
 	return r.adoptUntil(key, buf, late, epoch, nil)
 }
 
-// adoptUntil is adopt for a read that may still wait for its turn. leave is called when
-// its bytes can answer nobody any more. It must not wait for anything.
-func (r *pendingFUSEReads) adoptUntil(key pendingReadKey, buf []byte, late <-chan readResult, epoch uint64, leave func()) bool {
+// adoptUntil is adopt for a read that may still wait for its turn. turn.leave is called when
+// its bytes can answer nobody any more.
+func (r *pendingFUSEReads) adoptUntil(key pendingReadKey, buf []byte, late <-chan readResult, epoch uint64, turn *pendingTurn) bool {
 	id := key.id()
 	r.mu.Lock()
 	if _, ok := r.m[id]; ok || len(r.m) >= r.max || r.epochLocked(key.ino, key.name) != epoch {
 		r.mu.Unlock()
 		return false
 	}
-	pr := &pendingFUSERead{name: key.name, done: make(chan struct{}), buf: buf, start: time.Now(), leave: leave}
+	pr := &pendingFUSERead{name: key.name, done: make(chan struct{}), buf: buf, start: time.Now(), turn: turn}
 	r.m[id] = pr
 	r.mu.Unlock()
 	go func() {
@@ -449,7 +471,7 @@ func (r *pendingFUSEReads) join(key pendingReadKey, p []byte, bound time.Duratio
 	id := key.id()
 	r.mu.Lock()
 	pr := r.m[id]
-	if pr != nil && time.Since(pr.start) > pendingReadJoinMaxAge {
+	if pr != nil && pr.wedged() {
 		delete(r.m, id) // presumed wedged; the retry reads on its own
 		pr = nil
 	}

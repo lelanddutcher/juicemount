@@ -222,7 +222,7 @@ func (f *cachedFile) farRead(p []byte, off int64, notHere bool) (n int, took tim
 	// the READ was told to come again.
 	tmp := make([]byte, len(p))
 	gone := make(chan struct{}) // nobody can take the bytes
-	leave := sync.OnceFunc(func() { close(gone) })
+	turn := &pendingTurn{leave: sync.OnceFunc(func() { close(gone) })}
 	var readNS atomic.Int64
 	var reading atomic.Bool // the trip for the bytes has begun
 	reads, ref, fusePath, gated := f.reads, f.readRef(), f.fusePath, h.engine.Caps().UsesFUSE
@@ -230,6 +230,8 @@ func (f *cachedFile) farRead(p []byte, off int64, notHere bool) (n int, took tim
 		if !place.wait(gone, h.farStop) {
 			return 0, errFUSETimeout
 		}
+		began := time.Now()
+		turn.began.Store(&began)
 		ok, atServer := false, time.Duration(0)
 		defer func() {
 			var pass *pendingReadKey
@@ -283,8 +285,8 @@ func (f *cachedFile) farRead(p []byte, off int64, notHere bool) (n int, took tim
 	}
 	n, err, done, late := readAtCallBoundedLate(call, tmp, off, silence, nil)
 	if !done {
-		if key == nil || !pendingFUSEReadResults.adoptUntil(*key, tmp, late, epoch, leave) {
-			leave() // nobody can take its bytes: it leaves the line
+		if key == nil || !pendingFUSEReadResults.adoptUntil(*key, tmp, late, epoch, turn) {
+			turn.leave() // nobody can take its bytes: it leaves the line
 		}
 		if reading.Load() {
 			noteDemandJukebox() // the read itself was too slow, not the line: rule 4
