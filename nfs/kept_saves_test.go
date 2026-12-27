@@ -839,7 +839,7 @@ func TestAnyStepsWithMovesOverSaves(t *testing.T) {
 	}
 	first := number("JM_KEPT_SEED", 1)
 	var sum keptCount
-	for seed := first; seed < first+number("JM_KEPT_ROUNDS", 12) && !t.Failed(); seed++ {
+	for seed := first; seed < first+number("JM_KEPT_ROUNDS", 12); seed++ {
 		t.Run(fmt.Sprintf("seed %d", seed), func(t *testing.T) { sum.add(keptRound(t, int64(seed))) })
 	}
 	t.Logf("%+v", sum)
