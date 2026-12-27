@@ -372,6 +372,7 @@ type RedisClient struct {
 	unsentRows     unsentRows  // files a list from the server left alone
 	settled        settledFolders
 	scansDone      atomic.Int64 // SCANs that made the feed trusted
+	scanOwed       atomic.Bool  // the start went without one: it comes with the first change
 	scanReadTook   atomic.Int64 // ns that the last whole read of a far server took; 0: used
 	noAttrFeed     atomic.Bool  // a session is up that does not report file changes
 	// peerGate holds another client's later content changes of a file

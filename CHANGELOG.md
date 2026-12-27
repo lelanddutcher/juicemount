@@ -49,9 +49,8 @@
   they must be right.
 - After a day on which nobody changed anything, the next start of the app did not read
   the list of files again, and what teammates had changed while the app was not running
-  could stay unseen for up to a day. Now each start reads the list, beside your work. Only
-  on a slow link the app still skips it after a stop of less than 15 minutes or a list
-  that is less than a day old.
+  could stay unseen for up to a day. Now each start reads the list, beside your work. On a
+  slow link it may wait with that until somebody changes something.
 - A program that opens a project gets hundreds of cached files at once. Before the
   first read of a cached file the app asks the server whether the path still leads to
   it. Four such questions ran at the same moment, the others were refused, and each

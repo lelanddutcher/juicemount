@@ -31,6 +31,11 @@ func TestLastHeardOfTheRunBefore(t *testing.T) {
 			}
 		}, time.Unix(heard.Unix(), 0).Add(-scanLongest)},
 		"the clock was set back": {func(_ *testing.T, s *Store) { s.NoteHeard(time.Now().Add(time.Hour)) }, never},
+		"a file on the disk is damaged": {func(t *testing.T, s *Store) {
+			if err := s.SetMeta(metaKeyLastHeard, strconv.FormatInt(heard.UnixNano(), 10)+" 7= x=3 8"); err != nil {
+				t.Fatal(err)
+			}
+		}, heard},
 		"it is damaged": {func(t *testing.T, s *Store) {
 			if err := s.SetMeta(metaKeyLastHeard, "yesterday"); err != nil {
 				t.Fatal(err)
@@ -86,7 +91,8 @@ func (l *feedLab) lastHeard() time.Time {
 
 func (l *feedLab) lastHeardOnDisk() time.Time {
 	l.t.Helper()
-	return time.Unix(0, l.rc.store.heardBefore(time.Now()))
+	at, _ := l.rc.store.heardBefore(time.Now())
+	return time.Unix(0, at)
 }
 
 // The time goes on with each answer of a feed that is trusted, also of a busy one. It
@@ -222,10 +228,16 @@ func TestAStartWithoutAScanHasNotHeard(t *testing.T) {
 	if h := l.lastHeardOnDisk(); h.After(began) {
 		t.Errorf("and the next run goes by %v after the start of this one", h.Sub(began))
 	}
-	if err := l.rc.SyncOnce(); err != nil {
-		t.Fatal(err)
-	}
+	// Somebody changes something: now the SCAN comes, and then the answers count.
+	l.srv.event("i11")
+	l.wait("the SCAN that the start went without", func() bool { return l.scans.Load() > 0 && l.state() == keyspaceEnabled })
 	l.wait("after the SCAN the answers count", func() bool { return l.rc.store.HeardUntil(11, later).After(began) })
+	n := l.scans.Load()
+	l.srv.event("i11")
+	time.Sleep(8 * testFeedPing)
+	if again := l.scans.Load(); again != n {
+		t.Errorf("the next change brought %d more SCANs", again-n)
+	}
 }
 
 // The link cuts a SCAN, and it goes on later from where it was. What its first piece read
@@ -307,7 +319,82 @@ func TestHeardIsTheLastAnswerNotTheNotice(t *testing.T) {
 		t.Errorf("an older answer sets the file that was sent back to %v", got)
 	}
 	s.NoteHeard(sent.Add(time.Second))
-	if len(s.heard.uploaded) != 0 {
+	if len(s.heard.own) != 0 {
 		t.Error("the upload is still remembered after a newer answer")
 	}
+	s.NoteHeard(answer) // a SCAN that began long ago ends beside the feed
+	if got := s.HeardUntil(7, notice); got.Before(sent) {
+		t.Errorf("a SCAN sets the last answer back to %v", got)
+	}
+}
+
+// This Mac gives a file another name, rights or a date. While the feed answers, the file is
+// known as of then. While it does not, a teammate's change of hours ago could be under it.
+func TestAnOwnChangeCountsWhileTheFeedAnswers(t *testing.T) {
+	notice := time.Now().Add(time.Hour)
+	for name, tc := range map[string]struct {
+		before func(s *Store)
+		counts bool
+	}{
+		"the feed answers":             {func(s *Store) { s.NoteHeard(time.Now().Add(-3 * time.Second)) }, true},
+		"the feed is cut":              {func(s *Store) { s.NoteHeard(time.Now().Add(-time.Minute)) }, false},
+		"this run has not caught up":   {func(*Store) {}, false},
+		"the file has no known number": {func(s *Store) { s.NoteHeard(time.Now()) }, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			s := openTestStore(t)
+			s.followServer()
+			tc.before(s)
+			inode := uint64(7)
+			if name == "the file has no known number" {
+				inode = 0
+			}
+			began := time.Now()
+			s.NoteOwnChange(inode)
+			if got := !s.HeardUntil(inode, notice).Before(began); got != tc.counts {
+				t.Errorf("it counts: %v, want %v", got, tc.counts)
+			}
+		})
+	}
+}
+
+// Save, and quit at once: the stop comes before the next answer of the feed. The next run
+// knows that this Mac sent the file, and when.
+func TestTheNextRunKnowsTheLastUploads(t *testing.T) {
+	db := filepath.Join(t.TempDir(), "m.db")
+	open := func() *Store {
+		s, err := Open(db)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return s
+	}
+	heard, notice := time.Now().Add(-time.Second), time.Now().Add(time.Hour)
+	s := open()
+	s.followServer()
+	s.NoteHeard(heard) // on the disk now
+	sent := time.Now()
+	s.NoteUploaded(7)
+	s.SaveHeard()
+	for run := range 3 { // the runs after it hear nothing; the second one sends a file too
+		if err := s.Close(); err != nil {
+			t.Fatal(err)
+		}
+		s = open()
+		s.followServer()
+		if got := s.HeardUntil(7, notice); got.Before(sent) || got.After(time.Now()) {
+			t.Errorf("run %d: the file that was sent is known until %v, want %v", run, got, sent)
+		}
+		if got := s.HeardUntil(9, notice); !got.Equal(heard) {
+			t.Errorf("run %d: another file is known until %v, want the last answer %v", run, got, heard)
+		}
+		if run == 1 {
+			s.NoteUploaded(8)
+		}
+		if got := s.HeardUntil(8, notice); (run >= 1) != got.After(sent) {
+			t.Errorf("run %d: the file of the second run is known until %v", run, got)
+		}
+		s.SaveHeard()
+	}
+	_ = s.Close()
 }
