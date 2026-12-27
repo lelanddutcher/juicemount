@@ -76,7 +76,6 @@ func (a *offlineApp) watched(name string, versions ...[]byte) (stop func()) {
 	go func() {
 		defer close(done)
 		for {
-			most = max(most, spool.used.Load())
 			names, read := a.server()
 			if slices.Contains(names, name) {
 				got := read(name)
@@ -88,10 +87,13 @@ func (a *offlineApp) watched(name string, versions ...[]byte) (stop func()) {
 					}
 				}
 			}
-			select {
-			case <-end:
-				return
-			case <-time.After(50 * time.Millisecond):
+			for range 25 { // a whole save can be over in 25 ms
+				most = max(most, spool.used.Load())
+				select {
+				case <-end:
+					return
+				case <-time.After(2 * time.Millisecond):
+				}
 			}
 		}
 	}()

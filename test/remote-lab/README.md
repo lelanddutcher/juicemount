@@ -139,7 +139,8 @@ JuiceFS fetches whole 4 MiB blocks, and the run waits for that block.
 
 Each run writes `results/<run id>/`:
 
-- `<profile>.json`: everything, including the link check and, for every
+- `<profile>.json`: everything, including the link check (up to three tries; the
+  refused ones are in `refused_before`) and, for every
   probe, the change in the JuiceFS client's own counters (`/jfs/.stats`:
   metadata operations, FUSE operations, block cache hits and misses).
 - `run.json`: the commit, the JuiceFS version, the fixture, and an error if
