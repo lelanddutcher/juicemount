@@ -730,6 +730,12 @@
 - A file on the volume is moved over a file whose last save is not uploaded yet, and the
   server refuses the move. That save was gone, though the move did not happen. Now it stays
   until the server has said yes.
+- The same without a link: the app makes such a move alone, and the server hears of it when
+  the link is back. If the server then refuses, or somebody has removed the moved file
+  meanwhile, the save was in no file any more. Now its copy stays on this Mac until the
+  server has made the move. If the move does not happen, the save is in the list of failed
+  saves, and "Save to this Mac" gives you the file. Until the link is back, the copy takes
+  room among the files that wait for their upload.
 
 ### Server
 
