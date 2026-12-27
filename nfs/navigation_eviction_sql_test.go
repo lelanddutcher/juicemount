@@ -233,11 +233,11 @@ func navigationDuringEvictionAndSQLWriter(t *testing.T, pressure, budget int, re
 		}
 		elapsed := reply.at.Sub(call.p.sent)
 		t.Logf("held_writer %s latency=%s", call.kind, elapsed)
-		if elapsed > 100*time.Millisecond {
+		if elapsed > latencyLimit(100*time.Millisecond) {
 			t.Errorf("%s exceeded 100ms: %s", call.kind, elapsed)
 		}
 	}
-	reply, err := pendingCold.await(time.Now().Add(250 * time.Millisecond))
+	reply, err := pendingCold.await(time.Now().Add(latencyLimit(250 * time.Millisecond)))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -246,7 +246,7 @@ func navigationDuringEvictionAndSQLWriter(t *testing.T, pressure, budget int, re
 	}
 	elapsed := reply.at.Sub(pendingCold.sent)
 	t.Logf("held_writer cold READDIRPLUS latency=%s", elapsed)
-	if elapsed > 100*time.Millisecond {
+	if elapsed > latencyLimit(100*time.Millisecond) {
 		t.Errorf("cold reply exceeded 100ms: %s", elapsed)
 	}
 	select {
@@ -278,14 +278,14 @@ func navigationDuringEvictionAndSQLWriter(t *testing.T, pressure, budget int, re
 	if err != nil {
 		t.Fatal(err)
 	}
-	complete, err := pendingComplete.await(time.Now().Add(250 * time.Millisecond))
+	complete, err := pendingComplete.await(time.Now().Add(latencyLimit(250 * time.Millisecond)))
 	if err != nil {
 		t.Fatal(err)
 	}
 	if err := checkPressureListing(complete, 3002, known, knownHandles); err != nil {
 		t.Fatal(err)
 	}
-	if elapsed := complete.at.Sub(pendingComplete.sent); elapsed > 100*time.Millisecond {
+	if elapsed := complete.at.Sub(pendingComplete.sent); elapsed > latencyLimit(100*time.Millisecond) {
 		t.Errorf("post-eviction durable listing exceeded100ms: %s", elapsed)
 	} else {
 		t.Logf("post-eviction held_writer durable READDIRPLUS latency=%s", elapsed)

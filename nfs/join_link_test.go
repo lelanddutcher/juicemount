@@ -786,3 +786,81 @@ func TestASecondTryRenamesOnlyTheSameFile(t *testing.T) {
 		}
 	})
 }
+
+// The same, and the upload of x.tmp ends after the app has looked at what that upload made
+// and before the second rename reaches the server. The teammate has the name, so the save
+// goes beside it, and what the upload left under x.tmp goes away.
+func TestAnUploadEndsWhileItsRenameIsRefused(t *testing.T) {
+	askingApps(t, func(t *testing.T, a *offlineApp) {
+		a.onServer("/x", teamOld)
+		a.known("x")
+		if !a.c.save("/x.tmp", teamMine) {
+			t.Fatal(a.c.log)
+		}
+		busy := make(chan struct{})
+		free := sync.OnceFunc(func() { close(busy) })
+		a.admission(func(admit func(string) *namespaceOperation, name string) *namespaceOperation {
+			if name == "x.tmp" && strings.Contains(a.rows(), "x.tmp draining claimed") {
+				<-busy
+			}
+			return admit(name)
+		})
+		defer a.atAdmission.Store(nil)
+		defer free()
+		known := a.slowFlap(true, true, func() { a.teammate("x", teamTheirs) })
+		if !a.c.rename("/x", "/x.sb-1a2b") {
+			t.Fatal("the first rename of the save\n" + strings.Join(a.c.log, "\n"))
+		}
+		<-known
+		a.srv.Handler().testUploadedLook = func() { free(); time.Sleep(200 * time.Millisecond) }
+		if !a.c.rename("/x.tmp", "/x") {
+			t.Error("the second rename of the save")
+		}
+		untilTrue(t, "the uploads end", func() bool { a.send(); return a.waiting() == 0 })
+		var names []string
+		untilTrue(t, "three files are left", func() bool { a.send(); names, _ = a.server(); return len(names) == 3 })
+		_, read := a.server()
+		if !bytes.Equal(read("x"), teamTheirs) || !bytes.Equal(read("x.sb-1a2b"), teamOld) ||
+			!slices.ContainsFunc(names, func(n string) bool { return strings.Contains(n, "(conflict ") && bytes.Equal(read(n), teamMine) }) {
+			t.Errorf("the server has %q", names)
+		}
+	})
+}
+
+// A save by rename waits over x, and its upload has not begun. The program gives it the
+// name y, which a teammate has taken meanwhile. The file x is the version that the save
+// was to replace, and not one that an upload of it left: it stays until the save is there.
+func TestAWaitingSaveRenamedOntoATeammatesNameKeepsTheOldVersion(t *testing.T) {
+	askingApps(t, func(t *testing.T, a *offlineApp) {
+		a.onServer("/x", teamOld)
+		a.known("x")
+		a.admission(func(admit func(string) *namespaceOperation, name string) *namespaceOperation {
+			if name == "x" { // what is to be done at the former name may go on, and no upload
+				return admit(name)
+			}
+			return nil
+		})
+		defer a.atAdmission.Store(nil)
+		if !a.c.save("/x.tmp", teamMine) || !a.c.rename("/x.tmp", "/x") {
+			t.Fatal(strings.Join(a.c.log, "\n"))
+		}
+		a.teammate("y", teamTheirs) // this Mac does not list it
+		a.c.rename("/x", "/y")
+		has := func(body []byte) bool {
+			names, read := a.server()
+			return slices.ContainsFunc(names, func(n string) bool { return bytes.Equal(read(n), body) })
+		}
+		for range 10 {
+			a.send()
+			time.Sleep(50 * time.Millisecond)
+			if !has(teamOld) && !has(teamMine) {
+				t.Fatalf("the server has neither the version that the save replaces nor the save; %s", a.rows())
+			}
+		}
+		a.atAdmission.Store(nil)
+		untilTrue(t, "the uploads end", func() bool { a.send(); return a.waiting() == 0 })
+		if !has(teamMine) || !has(teamTheirs) {
+			t.Errorf("a version is gone; %s", a.rows())
+		}
+	})
+}

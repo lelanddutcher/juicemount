@@ -52,14 +52,15 @@ func (s *SpoolStore) isTakenBack(row int64) bool {
 	return taken
 }
 
-// comingWrites counts the WRITEs that wait for a closed save, by its name.
-type comingWrites struct {
+// nameCounts counts something by name: the WRITEs that wait for a closed save, or the
+// uploads that read a local copy.
+type nameCounts struct {
 	mu    sync.Mutex
 	names map[string]int
 }
 
-// add says that a WRITE waits for name, until gone is called.
-func (c *comingWrites) add(name string) (gone func()) {
+// add counts one more for name, until gone is called.
+func (c *nameCounts) add(name string) (gone func()) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.names == nil {
@@ -78,11 +79,15 @@ func (c *comingWrites) add(name string) (gone func()) {
 	}
 }
 
+func (c *nameCounts) any(name string) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.names[name] != 0
+}
+
 // writeComes reports that a WRITE waits for the closed save at name.
 func (s *SpoolStore) writeComes(name string) bool {
-	s.coming.mu.Lock()
-	defer s.coming.mu.Unlock()
-	return s.coming.names[cleanNamespaceName(name)] != 0
+	return s.coming.any(cleanNamespaceName(name))
 }
 
 // admit gives an upload its name for one step. nil: something else uses it, or a WRITE
@@ -101,8 +106,8 @@ type endRun struct{ off atomic.Bool }
 // not now. The caller owns the name and holds the name's shard and e.mu. The save has no
 // binding (metadata.SpoolContinuationSnapshot.Legacy).
 func (s *SpoolStore) goesOnLocked(e *SpoolEntry) (bool, error) {
-	if e.shutdownSealed || e.punchedEnd != 0 || e.streamDest != "" {
-		return false, nil // the local copy does not have every byte, or must not change
+	if e.shutdownSealed || e.front != nil && e.front.placed {
+		return false, nil // the local copy must not change, or its other part has the name already
 	}
 	f, err := os.OpenFile(e.spoolFile, os.O_RDWR, 0)
 	if err != nil {

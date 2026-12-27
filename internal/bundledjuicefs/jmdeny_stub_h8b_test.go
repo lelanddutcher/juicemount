@@ -37,12 +37,12 @@ type denyStub struct {
 	// engine's compaction double-check makes after a failed EXEC. A refused
 	// read keeps that result EROFS instead of turning it into EINVAL.
 	denySliceRefRead atomic.Bool
-	refused  atomic.Int64
-	denied   atomic.Int64
-	execs    atomic.Int64
-	wg       sync.WaitGroup
-	mu       sync.Mutex
-	conns    []net.Conn
+	refused          atomic.Int64
+	denied           atomic.Int64
+	execs            atomic.Int64
+	wg               sync.WaitGroup
+	mu               sync.Mutex
+	conns            []net.Conn
 }
 
 func startDenyStub(t *testing.T, upstream string) *denyStub {

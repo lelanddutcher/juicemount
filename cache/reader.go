@@ -26,6 +26,7 @@ import (
 	"golang.org/x/sys/unix"
 
 	"github.com/lelanddutcher/juicemount/internal/appisolation"
+	"github.com/lelanddutcher/juicemount/internal/gather"
 	"github.com/lelanddutcher/juicemount/internal/juicefsbin"
 )
 
@@ -83,15 +84,17 @@ type Reader struct {
 	// Legacy snapshots have no witness and can serve bytes, never terminal EOF.
 	attrWitness     map[string]ResidentAttr
 	inodeAttr       map[uint64]ResidentAttr // O(1) cross-chunk coherence guard
+	inodeCtime      map[uint64]seenCtime    // known_version.go
 	resetEpoch      uint64
 	remoteSuspended bool
 	remoteEpoch     uint64
 	inodeEpoch      map[uint64]uint64
-	usedMu          sync.Mutex           // taken after sliceMu, never before it
-	used            map[uint64]time.Time // last read or publication of a file's lists; see trimMappings
-	renewSlot       chan struct{}        // one question of RenewMappings at a time
-	compareEpoch    uint64               // with compareFrom: see revalidateMappingsForSession
-	compareFrom     time.Time            // zero: compare every mapping
+	usedMu          sync.Mutex                              // taken after sliceMu, never before it
+	used            map[uint64]time.Time                    // last read or publication of a file's lists; see trimMappings
+	mappingAsker    *gather.Asker[mappingKey, mappingAsked] // the questions of RenewMappings and NeedMappings
+	mappingTrips    sync.WaitGroup                          // their round trips
+	compareEpoch    uint64                                  // with compareFrom: see revalidateMappingsForSession
+	compareFrom     time.Time                               // zero: compare every mapping
 
 	// Only one Redis fetch per chunk may be in flight. Without this, the first
 	// concurrent NFS reads after an invalidation stampede the remote metadata
@@ -312,6 +315,7 @@ func (r *Reader) compareMappings(ctx context.Context, rdb *redis.Client, batch [
 				return ErrSliceMapping
 			}
 			m.observed = decodeResidentAttr(items[0])
+			r.noteCtime(m.inode, items[0])
 			items = items[1:]
 		}
 		remote, decodeErr := decodeSliceRecords(items)
@@ -438,10 +442,11 @@ func NewReader(cacheDir string, blockSize int64, rdb *redis.Client) *Reader {
 		sliceFetched: make(map[string]time.Time),
 		attrWitness:  make(map[string]ResidentAttr),
 		inodeAttr:    make(map[uint64]ResidentAttr),
+		inodeCtime:   make(map[uint64]seenCtime),
 		inodeEpoch:   make(map[uint64]uint64),
 		flights:      make(map[string]*sliceFlight),
-		renewSlot:    make(chan struct{}, 1),
 	}
+	r.mappingAsker = r.newMappingAsker()
 	r.mappingMaxAge.Store(int64(DefaultMappingMaxAge))
 	r.rdb.Store(rdb)
 	return r
@@ -574,6 +579,7 @@ func (r *Reader) loadMappingSnapshot() (int, error) {
 	clear(r.sliceFetched) // restored mappings are due for a remote re-read
 	clear(r.attrWitness)
 	clear(r.inodeAttr)
+	clear(r.inodeCtime)
 	conflicting := make(map[uint64]struct{})
 	for key, slices := range validated {
 		r.sliceCache[key] = slices
@@ -1321,6 +1327,7 @@ func (r *Reader) InvalidateSliceCache(inode uint64) {
 	r.sliceMu.Lock()
 	r.inodeEpoch[inode]++
 	delete(r.inodeAttr, inode)
+	delete(r.inodeCtime, inode)
 	r.usedMu.Lock()
 	delete(r.used, inode)
 	r.usedMu.Unlock()
@@ -1362,6 +1369,7 @@ func (r *Reader) InvalidateAll() {
 	clear(r.sliceFetched)
 	clear(r.attrWitness)
 	clear(r.inodeAttr)
+	clear(r.inodeCtime)
 	r.sliceMu.Unlock()
 	r.scheduleMappingPersist()
 }
@@ -1539,13 +1547,15 @@ func (r *Reader) ResetRedisConnections() bool {
 }
 
 // Stop closes the active Redis client. Reads themselves use fresh cache-file
-// descriptors and have no background goroutine to stop.
+// descriptors. A question for block lists that is on the way ends with the client.
 func (r *Reader) Stop() {
 	if r == nil {
 		return
 	}
 	r.stopOnce.Do(func() {
+		r.sliceMu.Lock() // see beginMappingTrip
 		r.stopped.Store(true)
+		r.sliceMu.Unlock()
 		if r.mappingStop != nil {
 			close(r.mappingStop)
 			r.mappingWG.Wait()
@@ -1553,6 +1563,7 @@ func (r *Reader) Stop() {
 		if client := r.rdb.Swap(nil); client != nil {
 			_ = client.Close()
 		}
+		r.mappingTrips.Wait()
 	})
 }
 

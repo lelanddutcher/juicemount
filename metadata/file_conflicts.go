@@ -181,8 +181,8 @@ func (s *SpoolStore) fileConflicts(where string, args ...any) (out []FileConflic
 // SetWaitingBase gives a save that is not being sent another base.
 func (s *SpoolStore) SetWaitingBase(id int64, base SpoolBase) error {
 	bIno, bMt, bCt, bLen := base.columns()
-	return s.execConflict(`UPDATE spool_entries SET base_ino=?, base_mtime_ns=?, base_ctime_ns=?, base_len=?, claim_ctime_ns=?
-	 WHERE id=? AND drain_state IN ('writing','ready') AND retired_by=0`, bIno, bMt, bCt, bLen, base.CtimeNs, id)
+	return s.execConflict(`UPDATE spool_entries SET base_ino=?, base_mtime_ns=?, base_ctime_ns=?, base_len=?, claim_ctime_ns=?, base_blocks=?
+	 WHERE id=? AND drain_state IN ('writing','ready') AND retired_by=0`, bIno, bMt, bCt, bLen, base.CtimeNs, base.blocksColumn(), id)
 }
 
 // RetireConflictCopies ends the rows of older versions whose save was published as

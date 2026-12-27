@@ -221,7 +221,11 @@ func (s *SpoolStore) settleUnread(id int64) error {
 		s.unread.Delete(id)
 		return nil
 	}
-	sum, size, err := s.hashFileOnRecovery(r.SpoolFile)
+	parted, err := s.frontProof(r)
+	sum, size := r.SHA256, r.Size
+	if parted == nil && err == nil {
+		sum, size, err = s.hashFileOnRecovery(r.SpoolFile)
+	}
 	if errors.Is(err, errSpoolNotRead) {
 		return err // the app stops
 	}
@@ -240,7 +244,7 @@ func (s *SpoolStore) settleUnread(id int64) error {
 		s.unread.Delete(id)
 		return nil
 	}
-	if err != nil || r.PunchedEnd != 0 || size != r.Size || !bytes.Equal(sum, r.SHA256) {
+	if err != nil || size != r.Size || !bytes.Equal(sum, r.SHA256) {
 		return hold(savedButDifferent, fmt.Errorf("size %d, want %d: %w", size, r.Size, err))
 	}
 	if isConflictCopyFailure(r.LastError) {
@@ -268,11 +272,11 @@ func (s *SpoolStore) settleUnread(id int64) error {
 	}
 	// Reserve before the change of state, as retryFailed does, and publish the
 	// entry before an upload can finish and look for it.
-	s.used.Add(r.Size)
+	s.countLocal(r.SpoolFile, r.Size)
 	s.index.Insert(r.NFSPath, entry)
 	if ok, err := reset(r.ID); err != nil || !ok {
 		s.index.DeleteIfMatches(r.NFSPath, entry)
-		s.releaseCapacity(r.Size)
+		s.releaseLocal(r.SpoolFile, r.Size)
 		if err == nil {
 			err = errors.New("the row changed meanwhile")
 		}
@@ -313,8 +317,14 @@ func (s *SpoolStore) waitingEntry(r *metadata.SpoolRow) (_ *SpoolEntry, reason s
 	if err != nil {
 		return nil, savedButUnproved, err
 	}
-	e := &SpoolEntry{id: r.ID, nfsPath: r.NFSPath, spoolFile: r.SpoolFile,
-		contiguousEnd: r.Size, closed: true, store: s, replacement: witness}
+	e, err := s.frontProof(r)
+	if err != nil {
+		return nil, savedFrontGone, err
+	}
+	if e == nil {
+		e = &SpoolEntry{id: r.ID, nfsPath: r.NFSPath, spoolFile: r.SpoolFile, contiguousEnd: r.Size, closed: true, store: s}
+	}
+	e.replacement = witness
 	e.setEndLocked(r.Size)
 	e.cohortID.Store(r.ID)
 	e.SetInode(mirror.Inode)

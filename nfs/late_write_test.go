@@ -82,6 +82,12 @@ func startLateApp(t *testing.T, dir string) *lateApp {
 
 func startLateAppWith(t *testing.T, dir string, cfg Config, opts ...HandlerOption) *lateApp {
 	t.Helper()
+	return startLateAppAs(t, dir, cfg, func(*Drainer) {}, opts...)
+}
+
+// startLateAppAs calls prepare before the uploads begin: they read what it sets.
+func startLateAppAs(t *testing.T, dir string, cfg Config, prepare func(*Drainer), opts ...HandlerOption) *lateApp {
+	t.Helper()
 	a := &lateApp{nas: filepath.Join(dir, "nas")}
 	err := os.MkdirAll(a.nas, 0o755)
 	if err == nil {
@@ -105,6 +111,7 @@ func startLateAppWith(t *testing.T, dir string, cfg Config, opts ...HandlerOptio
 		t.Fatal(err)
 	}
 	a.srv.Handler().SetSpool(a.spool, a.drainer)
+	prepare(a.drainer)
 	a.drainer.Start()
 	if err := a.srv.Start(); err != nil {
 		t.Fatal(err)
@@ -274,9 +281,10 @@ func lateWrites(t *testing.T, restart bool) {
 	t.Setenv("JM_SPOOL_SWEEP_IDLE_SEC", "1")
 	files, writers := lateSetting("JM_LATE_FILES", 2*len(lateOrders)), lateSetting("JM_LATE_WRITERS", 12)
 	// The stand-in for the volume is fast; make each upload take up to 1.4 s.
+	opening, naming := drainPreOpenHook, drainPreInstallHook // atStep can have set them for good
 	drainPreOpenHook = func(*metadata.SpoolRow) { time.Sleep(rand.N(700 * time.Millisecond)) }
 	drainPreInstallHook = func(*metadata.SpoolRow) { time.Sleep(rand.N(700 * time.Millisecond)) }
-	defer func() { drainPreOpenHook, drainPreInstallHook = nil, nil }()
+	defer func() { drainPreOpenHook, drainPreInstallHook = opening, naming }()
 	dir := t.TempDir()
 	a := startLateApp(t, dir)
 	name := func(n int) string { return fmt.Sprintf("copy%03d.mov", n) }

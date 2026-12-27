@@ -86,6 +86,7 @@ PATCH_FILES = {
     "patches/0053-slow-link-is-no-error.patch": [
         "pkg/chunk/cached_store.go", "pkg/object/encrypt.go", "pkg/vfs/writer.go"],
     "patches/0054-checksum-test-by-chance.patch": ["pkg/object/checksum_test.go"],
+    "patches/0055-flush-of-what-is-written-so-far.patch": ["pkg/vfs/writer.go"],
 }
 VERSION_PACKAGE = "github.com/juicedata/juicefs/pkg/version"
 

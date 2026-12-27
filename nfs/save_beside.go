@@ -8,6 +8,7 @@ import (
 	"path"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 
@@ -369,6 +370,13 @@ func (h *JuiceMountHandler) showServersFile(d *Drainer, rt drainRoute, name, des
 	e.Mode = os.FileMode(st.Mode & 0o777)   //nolint:unconvert // int types differ on Darwin
 	h.store.YieldInode(e, uint64(st.Nlink)) //nolint:unconvert // int types differ on Darwin
 	h.store.NotifyContentInvalidated(name, false)
+	// The file can have the length and the date of the one that was shown here. Nothing
+	// else then says that the bytes kept of it are old. The mount can keep them from a
+	// run of the app before this one, so it is told also when nothing was opened here.
+	h.onScanContentInvalidated(name, uint64(st.Ino)) //nolint:unconvert // int types differ on Darwin
+	if h.contentRefresh != nil {
+		h.contentRefresh.begin(name, uint64(st.Ino), path.Join(h.fusePath, name)) //nolint:unconvert // int types differ on Darwin
+	}
 	if err := h.settledRow(e); err != nil {
 		return err
 	}
@@ -419,11 +427,24 @@ func (d *Drainer) noteConflictCopySent(p *pendingDrain) {
 		return
 	}
 	st, err := d.lookNow(d.nsRoute(), p.dest)
+	if ino, ok := serverFileOf(p.backingIdentity); ok && err != nil && !errors.Is(err, os.ErrNotExist) {
+		// The link went in this moment. The next save compares the copy with what we sent
+		// before it takes its place (besideName), so a change by somebody else stays safe.
+		c.sent(p.row.ID, ino, p.mtime.UnixNano(), p.row.Size)
+		return
+	}
 	if err != nil || st.Size != p.row.Size || time.Unix(0, st.Mtim.Nano()).Sub(p.mtime).Abs() > time.Millisecond ||
 		!strings.HasSuffix(p.backingIdentity, fmt.Sprintf(":%d", uint64(st.Ino))) { //nolint:unconvert // int types differ on Darwin
 		return // somebody changed it already
 	}
 	c.sent(p.row.ID, uint64(st.Ino), st.Mtim.Nano(), st.Size) //nolint:unconvert // int types differ on Darwin
+}
+
+// serverFileOf takes the number of the server's file from a backing identity, "device:number".
+func serverFileOf(identity string) (ino uint64, ok bool) {
+	_, number, _ := strings.Cut(identity, ":")
+	ino, err := strconv.ParseUint(number, 10, 64)
+	return ino, err == nil && ino != 0
 }
 
 // isUnder reports that name is dir or below it.

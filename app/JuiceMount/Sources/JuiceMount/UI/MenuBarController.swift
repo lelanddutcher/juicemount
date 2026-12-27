@@ -78,7 +78,10 @@ final class MenuBarController: NSObject {
             onPreferences: { [weak self] in self?.openPreferencesWindow() },
             onSetupAssistant: { [weak self] in self?.openOnboardingWindow() },
             onCheckForUpdates: { [weak self] in self?.checkForUpdates() },
-            onQuit: { NSApplication.shared.terminate(nil) }
+            onQuit: { [weak self] in
+                self?.popover.performClose(nil)
+                QuitStart.afterTheClick()
+            }
         )
         popover.contentViewController = NSHostingController(rootView: view)
         popover.contentSize = NSSize(width: 320, height: 360)

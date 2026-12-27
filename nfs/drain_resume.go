@@ -45,6 +45,7 @@ type ownBytes struct {
 	sent   bool   // the file is an earlier save of this Mac, which an atomic save replaces
 	keep   int64  // the server's bytes [0,keep) are this row's
 	whole  bool   // the file is a whole version that an upload of this row sent
+	shown  bool   // the file is the version that this Mac showed (shown_version.go)
 	why    string // not this row's bytes: the reason for the conflict copy
 	// changing: no comparison ended before the file changed again. Then why
 	// holds for the file as it is at any time.
@@ -82,6 +83,11 @@ func claimedOriginal(base metadata.SpoolBase, st *unix.Stat_t) bool {
 // long read would block every operation on the name.
 func (d *Drainer) proveOwnBytes(rt drainRoute, row *metadata.SpoolRow, base metadata.SpoolBase, dest string, st unix.Stat_t) (ownBytes, error) {
 	own := ownBytes{st: st, valid: true}
+	if d.blocksDecide(base, &st) {
+		var err error
+		own.shown, err = d.isShownVersion(row, base, &st)
+		return own, err
+	}
 	why, err := d.bytesNow(rt, row, dest, uint64(st.Ino)) //nolint:unconvert // int types differ on Darwin
 	if err != nil {
 		return ownBytes{}, err

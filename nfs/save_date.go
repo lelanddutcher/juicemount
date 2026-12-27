@@ -41,6 +41,68 @@ func (e *SpoolEntry) ModTime() time.Time {
 	return e.LastWrite()
 }
 
+// What a client hears about the date of a save (ShownDate) is ModTime, but it moves in the
+// answer to a WRITE only.
+//
+// macOS takes a date that it did not expect for a change by somebody else: before it
+// answers `ls` it writes out all that it holds of the file, and it forgets what it has read.
+// While the WRITEs wait for room, that takes as long as the uploads: each look at the
+// folder waited 10 s. A new date is expected only in the answer to a WRITE that names the
+// one before (nfslib.DatedWriter). A COMMIT cannot bring one.
+//
+// The date stands still in a pause of the program too, however long: with the bytes that
+// macOS writes out at an unexpected date comes a COMMIT, and that looks like the close of
+// the file. A program that only looked at the file put half of it on the server.
+
+// dateEvery: the date of a large save moves once in this time. A look at the file beside
+// each move is a chance that macOS hears of it in the wrong order.
+const dateEvery = time.Second
+
+func (e *SpoolEntry) ShownDate() time.Time {
+	at := e.still.Load()
+	if at == nil {
+		return e.ModTime()
+	}
+	if e.writing.Load() {
+		return *at
+	}
+	e.still.CompareAndSwap(at, nil)
+	return e.ModTime()
+}
+
+// tellDateLocked decides whether the answer to this WRITE brings the new date, after which
+// the save is size long. Until then clients hear still. The caller holds e.mu.
+func (e *SpoolEntry) tellDateLocked(size int64, newest func() bool) {
+	told := e.still.Load()
+	if told == nil || size > largeSaveBytes && !e.dateNow && !e.dateOwed && e.ModTime().Sub(*told).Abs() < dateEvery {
+		return
+	}
+	if e.dateOwed = !newest(); !e.dateOwed {
+		e.dateNow = false
+		e.still.Store(nil)
+	}
+}
+
+// endDateLocked: a COMMIT can be the end of the save, and the program remembers the date
+// that it sees then. So the save keeps the one that clients heard last, if that is as good
+// as the real one, and else shows the real one now, not some seconds later. While WRITEs
+// wait for room, a COMMIT is in the middle. The caller holds e.mu.
+func (e *SpoolEntry) endDateLocked() {
+	if e.moreWaitsLocked() {
+		return
+	}
+	if told := e.still.Load(); told != nil && !e.dateOwed {
+		e.noteDate(*told)
+		e.keepDateLocked()
+	}
+	e.dateNow, e.dateOwed = true, false
+	e.still.Store(nil)
+}
+
+// moreWaitsLocked: a WRITE waits for room, or was told to come later. A COMMIT is not the
+// end of the save then. The caller holds e.mu.
+func (e *SpoolEntry) moreWaitsLocked() bool { return e.parked > 0 || e.store.clock.sleeps(e.id) }
+
 // readDateLocked takes the date from the local copy, which was just written or
 // cut. The caller holds e.mu, or e is not published yet.
 func (e *SpoolEntry) readDateLocked() {
@@ -100,6 +162,7 @@ func (e *SpoolEntry) setDate(t time.Time, writingOnly bool) (done bool, err erro
 		// the server's file gets the wanted one at the end (settledDate). A stop
 		// of the app before that loses it.
 		e.wanted.Store(&t)
+		e.still.Store(nil)
 		return true, nil
 	}
 	if e.file != nil {
@@ -109,6 +172,7 @@ func (e *SpoolEntry) setDate(t time.Time, writingOnly bool) (done bool, err erro
 	}
 	if err == nil {
 		e.noteDate(t)
+		e.still.Store(nil)
 		e.noteDateLocked(t)
 	}
 	return true, err
@@ -147,8 +211,17 @@ func (jc *juiceChange) Chtimes(name string, _, mtime time.Time) error {
 	}
 	jfs := &juiceFS{handler: h, file: jc.file}
 	if row := h.store.LookupByPath(rel); row != nil && row.IsDir && (jc.file == 0 || h.store.SameFile(jc.file, row.Inode)) {
-		h.dateLater(rel, laterDate{at: mtime, file: row.Inode, dir: true})
-		return nil
+		if h.drainer.Load() != nil {
+			return h.dateLater(row, mtime, rowMtimeNs(row))
+		}
+		if pin.IsOffline() {
+			return nil
+		}
+		err := h.dateFolder(rel, row.Inode, mtime)
+		if gone := (*attrsGone)(nil); errors.As(err, &gone) {
+			return nil
+		}
+		return err
 	}
 	var waiting *SpoolEntry
 	if spool := h.spool.Load(); spool != nil {
@@ -160,7 +233,7 @@ func (jc *juiceChange) Chtimes(name string, _, mtime time.Time) error {
 				}
 			}
 			if done, err := save.setDate(mtime, true); done {
-				h.laterDates.drop(rel, nil)
+				h.dropDate(rel)
 				return err
 			}
 		}
@@ -173,20 +246,21 @@ func (jc *juiceChange) Chtimes(name string, _, mtime time.Time) error {
 		if err := jfs.checkHandleName(rel); err != nil {
 			return struct{}{}, err
 		}
-		h.laterDates.drop(rel, nil)
+		if !pin.IsOffline() {
+			h.dropDate(rel)
+		}
 		return struct{}{}, h.setDate(op, rel, mtime, jc.file)
 	}, nil)
 	if waiting != nil && errors.Is(err, errFUSETimeout) {
 		// The upload holds the name. The save shows the date, and the server's
 		// file gets it from the end of the upload (settleDate) or after it.
-		later := laterDate{at: mtime, was: waiting.ModTime(), file: jc.file}
-		if later.file == 0 {
-			later.file = waiting.Inode()
-		}
+		was := waiting.ModTime().UnixNano()
 		if _, err := waiting.setDate(mtime, false); err != nil {
 			jmlog.Debug("the copy of a save that just ended took no date", "path", rel, "error", err.Error())
 		}
-		h.dateLater(rel, later)
+		if row := h.store.LookupByPath(rel); row != nil && h.drainer.Load() != nil {
+			return h.dateLater(row, mtime, was)
+		}
 		return nil
 	}
 	return err
@@ -200,6 +274,11 @@ func (h *JuiceMountHandler) setDate(op *namespaceOperation, rel string, mtime ti
 		if save, ok := spool.LookupActive(rel); ok {
 			_, err := save.setDate(mtime, false)
 			return err
+		}
+		if row := h.store.LookupByPath(rel); row != nil && !row.IsDir && spool.heldName(rel) && h.drainer.Load() != nil {
+			// A restart set the save aside, and the name does not show the server's file
+			// yet. The date is for that one.
+			return h.dateLater(row, mtime, rowMtimeNs(row))
 		}
 		if spool.HasPending(rel) || spool.ReadFault(rel) {
 			return nil // a save that this Mac cannot read now
@@ -217,12 +296,17 @@ func (h *JuiceMountHandler) setDate(op *namespaceOperation, rel string, mtime ti
 // through what was opened.
 func (h *JuiceMountHandler) setServerDate(op *namespaceOperation, rel string, mtime time.Time, file uint64) error {
 	row := h.store.LookupByPath(rel)
-	if row == nil || row.IsDir || !row.Mode.IsRegular() || row.MtimeNsecKnown && row.NFSMtime().Equal(mtime) {
+	if row == nil || row.IsDir || !row.Mode.IsRegular() {
 		return nil
 	}
+	if pin.IsOffline() {
+		if h.drainer.Load() == nil {
+			return nil
+		}
+		return h.dateLater(row, mtime, rowMtimeNs(row)) // the server gets it when the link is back
+	}
 	me, we := h.writeRoute()
-	if pin.IsOffline() || h.fusePath == "" && we == nil {
-		jmlog.Info("offline: the date of an uploaded file stays as it is", "path", rel)
+	if row.MtimeNsecKnown && row.NFSMtime().Equal(mtime) || h.fusePath == "" && we == nil {
 		return nil
 	}
 	if file == 0 {
@@ -262,6 +346,7 @@ func (h *JuiceMountHandler) setServerDate(op *namespaceOperation, rel string, mt
 		return nil
 	}
 	op.mutated = true
+	h.store.NoteOwnChange(h.numberOnServer(row)) // the date moved its change time
 	if !listed {
 		return nil // the feed brings the row of this file
 	}

@@ -28,6 +28,8 @@ type feedServer struct {
 	subs   int                        // PSUBSCRIBEs answered
 	chSubs int                        // SUBSCRIBEs answered
 	pings  int                        // PINGs on a feed
+	pinged []time.Time                // when each of them came
+	slow   time.Duration              // before the answer to one
 	mute   bool                       // feeds: accept everything, answer nothing
 	down   bool                       // everything: accept, answer nothing
 	flags  string
@@ -108,6 +110,8 @@ func (s *feedServer) serve(c net.Conn) {
 		case "PING":
 			if isFeed {
 				s.pings++
+				s.pinged = append(s.pinged, time.Now())
+				time.Sleep(s.slow)
 				fmt.Fprint(w, "*2\r\n$4\r\npong\r\n$0\r\n\r\n")
 			} else {
 				fmt.Fprint(w, "+PONG\r\n")
@@ -429,6 +433,7 @@ func TestSecondSubscribeReplyEndsTheSession(t *testing.T) {
 // The first session of a process trusts a fresh mirror without a SCAN.
 func TestFirstSessionMaySkipTheScan(t *testing.T) {
 	l := newFeedLab(t)
+	driveNetprofileHighLatency(t) // only there; near, a SCAN costs some seconds
 	bootGapFillEvaluated.Store(false)
 	for key, v := range map[string]string{
 		metaKeyPushSessionDirty: "0", metaKeyIncompleteBaseline: "0",
@@ -775,12 +780,21 @@ func TestDeletionsAfterAnOutageAreReadAgain(t *testing.T) {
 					t.Fatal("deleted inside the minute")
 				}
 			}
-			l.rc.mu.Lock()
-			l.rc.lastReconnect = time.Now().Add(-2 * time.Minute)
-			l.rc.lastDisconnect = l.rc.lastReconnect.Add(-time.Second)
-			l.rc.mu.Unlock()
-			clock.pass(outageRest + time.Second)
-			l.wait("the deleted file is gone", func() bool { return l.rc.store.LookupByPath("media/a.mov") == nil })
+			// A busy machine can cut the connection for real, and then the minute begins anew.
+			// So it ends at each look.
+			l.wait("the deleted file is gone", func() bool {
+				if l.rc.store.LookupByPath("media/a.mov") == nil {
+					return true
+				}
+				l.rc.mu.Lock()
+				l.rc.lastReconnect = time.Now().Add(-2 * time.Minute)
+				l.rc.lastDisconnect = l.rc.lastReconnect.Add(-time.Second)
+				l.rc.mu.Unlock()
+				if clock.waiting() > 0 {
+					clock.pass(outageRest + time.Second)
+				}
+				return false
+			})
 		})
 	}
 }

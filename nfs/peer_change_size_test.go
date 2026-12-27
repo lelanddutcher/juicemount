@@ -18,6 +18,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -46,6 +47,8 @@ type volumeRedis struct {
 	noEcho bool
 	// slices: a change of a file's bytes changes its slices, as in JuiceFS.
 	slices bool
+	// lists are the block lists of every file, nil: no answer about them.
+	lists []string
 }
 
 func startVolumeRedis(t *testing.T, root string) *volumeRedis {
@@ -117,6 +120,13 @@ func (m *volumeRedis) serve(c net.Conn) {
 				m.send(false, bulks("message", args[1], args[2]))
 			}
 			reply = ":1\r\n"
+		case "LRANGE":
+			m.mu.Lock()
+			lists := m.lists
+			m.mu.Unlock()
+			if reply = "-LOADING no answer\r\n"; lists != nil {
+				reply = bulks(lists...)
+			}
 		case "LLEN":
 			reply = ":0\r\n"
 		case "LINDEX":
@@ -649,6 +659,86 @@ func TestLateRowOfOurOwnWriteDoesNotShrinkTheFile(t *testing.T) {
 			}
 			p.redis.changed("i", name)
 			p.expect(t, c, name, body)
+		})
+	}
+}
+
+// A feed reads a file, a program of this Mac dates it (cp -p, touch), and only then
+// the feed's answer arrives. The program must never see the former date again.
+func TestLateRowDoesNotUndoADate(t *testing.T) {
+	t.Setenv("JM_PEER_REFRESH_INTERVAL", "0") // no change of a teammate is held back
+	for _, feed := range []struct{ name, cmd string }{{"attribute push", "MGET"}, {"folder", "MGET"}, {"full scan", "EVAL"}} {
+		t.Run(feed.name, func(t *testing.T) {
+			p := startPeerApp(t)
+			defer p.stop()
+			c := p.dial()
+			const name = "/copy.mov"
+			(&oldHandleCase{T: t, p: p, c: c, name: "/other.mov"}).uploadedFile()
+			(&oldHandleCase{T: t, p: p, c: c, name: name}).uploadedFile()
+			time.Sleep(1500 * time.Millisecond) // the feeds have caught up
+			info, err := os.Stat(p.volume(name))
+			if err != nil {
+				t.Fatal(err)
+			}
+			held, release := make(chan struct{}), make(chan struct{})
+			var once sync.Once
+			var reads atomic.Int64
+			p.redis.mu.Lock()
+			p.redis.late = func(cmd, keys string) {
+				if cmd == feed.cmd && (cmd == "EVAL" || strings.Contains(keys, fmt.Sprintf("i%d ", inodeOf(info)))) {
+					// In a busy folder each read finds that the folder changed. The
+					// last one lands all the same.
+					if n := reads.Add(1); feed.name == "folder" && n <= 3 {
+						if err := p.dial().setAttr(c.handleOf(t, "/other.mov"), dateAttr(n*1e9)); err != nil {
+							t.Error(err)
+						}
+						return
+					}
+					once.Do(func() { close(held); <-release })
+				}
+			}
+			p.redis.mu.Unlock()
+			// Something the feed wants to report, so that it does not skip the row.
+			at := info.ModTime().Add(time.Millisecond)
+			if err := os.Chtimes(p.volume(name), at, at); err != nil {
+				t.Fatal(err)
+			}
+			switch feed.name {
+			case "attribute push":
+				p.redis.changed("i", name)
+			case "folder":
+				p.redis.changed("d", "/")
+			case "full scan":
+				go func() { _ = p.rc.SyncOnce() }()
+			}
+			select {
+			case <-held:
+			case <-time.After(20 * time.Second):
+				t.Fatal("the feed did not read the file")
+			}
+			want := time.Date(2019, 3, 4, 5, 6, 7, 89012345, time.UTC).UnixNano()
+			if err := c.setAttr(c.handleOf(t, name), dateAttr(want)); err != nil {
+				t.Fatal(err)
+			}
+			close(release)
+			for end := time.Now().Add(1500 * time.Millisecond); time.Now().Before(end); time.Sleep(2 * time.Millisecond) {
+				if got, err := c.date(name); err != nil || got != want {
+					t.Fatalf("the date stepped back to %v, %v", time.Unix(0, got), err)
+				}
+			}
+			// A teammate's date still arrives.
+			later := time.Now().Truncate(time.Second)
+			if err := os.Chtimes(p.volume(name), later, later); err != nil {
+				t.Fatal(err)
+			}
+			p.redis.changed("i", name)
+			for end := time.Now().Add(10 * time.Second); ; time.Sleep(20 * time.Millisecond) {
+				if got, err := c.date(name); err == nil && got/1e9 == later.Unix() {
+					break
+				} else if time.Now().After(end) {
+					t.Fatalf("a teammate's date did not arrive: %v, %v", time.Unix(0, got), err)
+				}
+			}
 		})
 	}
 }

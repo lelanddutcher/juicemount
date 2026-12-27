@@ -119,8 +119,10 @@ func TestRenewMappingsWithoutAnAnswer(t *testing.T) {
 	if err := r.RenewMappings(100, 0, 0, time.Second); err == nil || r.sliceCache["100_0"][0].SliceID != 9 {
 		t.Fatalf("an answer from before the link was lost: %v", err)
 	}
-	r, _, _ = dueReader(t, 1)
-	r.renewSlot <- struct{}{} // another question hangs
+	r, h, _ = dueReader(t, 1)
+	hang := make(chan struct{})
+	defer close(hang)
+	h.answer = func(string, int) (string, string) { <-hang; return "", listOf(9) }
 	if err := r.RenewMappings(100, 0, 0, 20*time.Millisecond); err == nil {
 		t.Fatal("waited for ever, or used the old list")
 	}

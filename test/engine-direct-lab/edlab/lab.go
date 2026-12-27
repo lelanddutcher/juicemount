@@ -119,6 +119,8 @@ func (l *lab) launch(o serverOpts) {
 	bin := binDir
 	if o.binDir != "" {
 		bin = o.binDir
+	} else if l.bin != "" {
+		bin = binDir + "/" + l.bin
 	}
 	login := os.Getenv("ED_PRINCIPAL")
 	if !takesPasswordFromEnv(bin + "/jm5") {
@@ -127,6 +129,9 @@ func (l *lab) launch(o serverOpts) {
 	args := []string{"--redis", "redis://" + login + "@" + proxyAddr(),
 		"--no-mount", "--listen", fmt.Sprintf("127.0.0.1:%d", nfsPort), "--metrics-addr", httpAddr,
 		"--db", state + "/metadata.db", "--fuse-path", state + "/fuse", "--manager-minio-url", "http://" + os.Getenv("ED_SILO") + ":9000"}
+	if contains(l.env, "ED_LOG=debug") { // -env ED_LOG=debug: the server's log with its debug lines
+		args = append(args, "--log-level", "debug")
+	}
 	env := []string{"META_PASSWORD=" + secret("mac.pass"), "JM_ENGINE=" + o.engine, "JM_NET_FORCE_CLASS=" + o.class,
 		"JM_SPOOL_ENABLE=1", "JM_SPOOL_DIR=" + state + "/spool"}
 	if o.spoolGB > 0 {
@@ -137,10 +142,20 @@ func (l *lab) launch(o serverOpts) {
 
 // takesPasswordFromEnv: a build from before 2026-12-24 needs the password in its URL,
 // where everybody on the machine can read it. Such builds are used to compare.
+//
+// It asks a program once, before its first start. At a start after a kill this program has
+// files of the volume open, and a new process then waits for ever (starter): that hung
+// every ps on the machine.
 func takesPasswordFromEnv(jm5 string) bool {
+	if known, ok := passwordFromEnv[jm5]; ok {
+		return known
+	}
 	help, _ := exec.Command(jm5, "-h").CombinedOutput()
-	return bytes.Contains(help, []byte("META_PASSWORD"))
+	passwordFromEnv[jm5] = bytes.Contains(help, []byte("META_PASSWORD"))
+	return passwordFromEnv[jm5]
 }
+
+var passwordFromEnv = map[string]bool{}
 
 func (l *lab) run(bin string, args, env []string) {
 	// JuiceFS keeps its cache in /var/jfsCache for root on Linux, and in

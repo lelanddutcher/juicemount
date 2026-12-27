@@ -98,8 +98,9 @@ type SpoolStatusResponse struct {
 	// and the spool is full with writes waiting, the app should surface
 	// "Offline buffer full — N copies paused, reconnect to drain" instead of
 	// letting the bare NFS NOSPC read as "your disk is full". (With the graceful
-	// stall the copy no longer FAILS — it pauses — so this is the signal that
-	// tells the user WHY it paused and what to do.)
+	// stall the copy pauses first, and fails only when nothing goes up for minutes
+	// (capacityWaitDeadline), so this is the signal that tells the user WHY it
+	// paused and what to do.)
 	StallWaiters      int              `json:"stall_waiters"`
 	Offline           bool             `json:"offline"`
 	OfflineBufferFull bool             `json:"offline_buffer_full"`
@@ -110,6 +111,7 @@ type SpoolStatusResponse struct {
 type SpoolEntryView struct {
 	Path             string `json:"path"`
 	Size             int64  `json:"size"`
+	OnServer         int64  `json:"on_server,omitempty"` // of a large save: in its hidden file already (front.go)
 	DrainState       string `json:"drain_state"`
 	DrainAttempts    int    `json:"drain_attempts"`
 	LastError        string `json:"last_error,omitempty"`
@@ -292,6 +294,9 @@ func BuildSpoolStatus(spool *SpoolStore, drainer *Drainer) (SpoolStatusResponse,
 			// #104 zero-tail suspect marker, persisted at finalize.
 			SuspectZeroTail:       r.SuspectZeroTail != "",
 			SuspectZeroTailDetail: r.SuspectZeroTail,
+		}
+		if e, ok := spool.LookupActive(r.NFSPath); ok && e.ID() == r.ID {
+			v.OnServer = e.MovedBytes()
 		}
 		if disposition := dispositions[r.ID]; disposition != nil {
 			v.ReplacementState = disposition.State

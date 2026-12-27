@@ -69,6 +69,8 @@ type drainStage struct {
 	// file (base "replace"): the identity that file must still have.
 	replace *replaceExpect
 	waits   int // before another last look (waitToLookAgain)
+	// parts is the save whose front this file is (front.go). Only its own rules remove it.
+	parts *SpoolEntry
 	// mtime is the date that the finished stage has, zero when it was not set.
 	mtime time.Time
 }
@@ -99,8 +101,11 @@ var drainStageSeq struct {
 	n uint64
 }
 
-// drainStagePrefix is the drainer's stage name prefix: the stream partial
-// prefix, which the mirror, farm and readdir filters hide, behind "._".
+// streamTempPrefix begins the name of a file that is not complete yet. The mirror, the
+// farm and the listings hide it (metadata.StreamPartialName).
+const streamTempPrefix = ".juicemount-streaming-"
+
+// drainStagePrefix is the drainer's stage name prefix: streamTempPrefix behind "._".
 //
 // The "._" is for macOS. Its vn_rename (xnu bsd/vfs/kpi_vfs.c) treats "._name"
 // as a part of "name" on a mount without native extended attributes: renaming a
@@ -265,7 +270,7 @@ func (d *Drainer) ResolveCopiedSpoolRows(upload bool) (int, error) {
 		}
 		switch r.DrainState {
 		case metadata.DrainWriting, metadata.DrainReady, metadata.DrainDraining:
-			d.spool.releaseCapacity(r.Size) // failed rows were released already
+			d.spool.releaseLocal(r.SpoolFile, r.Size) // failed rows were released already
 		}
 	}
 	jmlog.Warn("drain: discarded spool rows copied from another Mac", "rows", len(rows))
@@ -354,10 +359,19 @@ func (d *Drainer) createDrainStageRoute(rt drainRoute, dest, instance string, ro
 	return &drainStage{path: path, f: f, d: d, rt: rt, dev: attr.Dev, ino: attr.Ino}, nil
 }
 
+// toMoveBeside is the stage that saveBeside can give the other name. The front of a save
+// gets it like its first one, in the next upload.
+func (s *drainStage) toMoveBeside() *drainStage {
+	if s.parts != nil {
+		return nil
+	}
+	return s
+}
+
 // discard removes the stage only if the pathname still names the inode this
 // drain created. It never touches the destination pathname.
 func (s *drainStage) discard() {
-	if s == nil || s.path == "" {
+	if s == nil || s.path == "" || s.parts != nil {
 		return
 	}
 	fi, err := s.d.nsStat(s.rt, s.path, false)
@@ -540,6 +554,14 @@ func (d *Drainer) openDrainTarget(row *metadata.SpoolRow, dest string, lease lea
 }
 
 func (d *Drainer) openDrainTargetRoute(rt drainRoute, row *metadata.SpoolRow, dest string, lease leaseDecision, mtime time.Time) (*drainTarget, bool) {
+	if e, err := d.spool.withFront(row); errors.Is(err, errSaveChanged) {
+		return nil, false
+	} else if err != nil {
+		d.failTransient(row, fmt.Errorf("the two parts of the save: %w", err))
+		return nil, false
+	} else if e != nil {
+		return d.openFrontTarget(rt, row, e, dest, lease, mtime)
+	}
 	var own ownBytes
 	var seen *unix.Stat_t // the server's file at the last look, which a decision was not made for yet
 	inPlace := ""         // why a save in place is written into the old file (keepWhatItHad)
@@ -620,7 +642,7 @@ func (d *Drainer) openDrainTargetOnce(rt drainRoute, row *metadata.SpoolRow, des
 	if seen != nil {
 		st = *seen
 	} else if st, lerr = d.nsLstatUnix(rt, dest); lerr == nil && st.Mode&unix.S_IFMT == unix.S_IFREG &&
-		base.Kind != metadata.SpoolBaseUnknown && !rt.active() && (base.Keep || !lookFollows(base, &st, tainted)) {
+		base.Kind != metadata.SpoolBaseUnknown && !rt.active() && (base.Keep || d.blocksDecide(base, &st) || !lookFollows(base, &st, tainted)) {
 		// The kernel's answer can be old (fresh_look.go). It is good enough
 		// only for a decision that a later look checks. It never says whose
 		// the file is, and a save in place needs that (ordinaryFile).
@@ -632,6 +654,17 @@ func (d *Drainer) openDrainTargetOnce(rt drainRoute, row *metadata.SpoolRow, des
 		}
 		d.waitForOtherWriter(row)
 		return nil, nil, nil, false
+	}
+	if lerr == nil && !tainted && d.blocksDecide(base, &st) {
+		if !own.covers(&st) {
+			if op != nil {
+				op.finish(nil)
+			}
+			return nil, &st, nil, false
+		}
+		if base.CtimeNs = 1; own.shown { // 1: another version
+			base.CtimeNs = st.Ctim.Nano()
+		}
 	}
 	if base.Keep && lerr == nil && !tainted && expectOf(base).matches(&st) && (inPlace != "" || !ordinaryFile(&st)) {
 		// A new file cannot take the place of this one without a loss.
@@ -1125,6 +1158,19 @@ func (d *Drainer) installNewName(rt drainRoute, row *metadata.SpoolRow, stage *d
 		}
 		return false
 	}
+	installed := false
+	if stage.parts != nil {
+		if err := d.spool.placeFront(stage.parts, true); err != nil {
+			finish()
+			d.failTransient(row, err)
+			return false
+		}
+		defer func() {
+			if !installed {
+				d.notPlaced(rt, stage.parts, stage)
+			}
+		}()
+	}
 	var preClaim metadata.SpoolBase
 	staged := false
 	var over uint64 // the file this install takes the name from
@@ -1167,7 +1213,7 @@ func (d *Drainer) installNewName(rt drainRoute, row *metadata.SpoolRow, stage *d
 			return false
 		case lerr == nil:
 			finish()
-			d.saveBeside(rt, row, stage, dest, "the file this save replaces changed while it uploaded")
+			d.saveBeside(rt, row, stage.toMoveBeside(), dest, "the file this save replaces changed while it uploaded")
 			return false
 		case errors.Is(lerr, unix.ENOENT) || os.IsNotExist(lerr):
 			err = d.nsRename(rt, stage.path, dest, wire.RenameFlagNoReplace)
@@ -1207,6 +1253,7 @@ func (d *Drainer) installNewName(rt drainRoute, row *metadata.SpoolRow, stage *d
 		} else if cerr := d.spool.Meta().ClaimDrainBaseStaged(row.ID, stage.ino); cerr != nil {
 			log.Printf("drainer: row %d claim installed inode: %v", row.ID, cerr)
 		}
+		installed = true
 		finish()
 		return true
 	}
@@ -1243,7 +1290,7 @@ func (d *Drainer) installNewName(rt drainRoute, row *metadata.SpoolRow, stage *d
 		}
 	}
 	finish()
-	d.saveBeside(rt, row, stage, dest, "the name was created elsewhere while this new file drained")
+	d.saveBeside(rt, row, stage.toMoveBeside(), dest, "the name was created elsewhere while this new file drained")
 	return false
 }
 

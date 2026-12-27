@@ -330,6 +330,8 @@ func (e *HybridEngine) Close() error {
 
 // hybridErr maps a helper answer to an errno; posix reports that the helper
 // answered (no FUSE fallback). ENOSYS (a peer without reads) does not count.
+// ETIMEDOUT is the helper's word for the end of the caller's time. Its clock can be a
+// moment before the caller's, so the end of ctx does not have to show yet.
 func hybridErr(err error) (out error, posix bool) {
 	var se *enginehost.StatusError
 	en, ok := err.(syscall.Errno) // only a bare one: a wrapped errno is a socket error
@@ -338,6 +340,9 @@ func hybridErr(err error) (out error, posix bool) {
 			return err, false
 		}
 		en, ok = se.Status, true
+	}
+	if ok && en == syscall.ETIMEDOUT {
+		return context.DeadlineExceeded, true
 	}
 	if ok {
 		return en, en != syscall.ENOSYS
@@ -498,7 +503,7 @@ func (h *doorReadHandle) ReadAt(ctx context.Context, p []byte, off int64) (int, 
 			return total, err
 		}
 		chunk := p[total : total+min(len(p)-total, wire.MaxReadLength)]
-		n, err := h.cl.ReadInto(ctx, h.ino, h.fh, uint64(off)+uint64(total), chunk)
+		n, err := readWhenFree(ctx, func() (int, error) { return h.cl.ReadInto(ctx, h.ino, h.fh, uint64(off)+uint64(total), chunk) })
 		if err != nil {
 			if cerr := ctx.Err(); cerr != nil {
 				err = cerr
@@ -547,7 +552,7 @@ func (h *doorReadHandle) Stat(ctx context.Context) (EngineAttr, error) {
 	if err := h.live(ctx); err != nil {
 		return EngineAttr{}, err
 	}
-	attr, err := attrCtx(ctx, h.cl, h.ino)
+	attr, err := readWhenFree(ctx, func() (wire.Attr, error) { return attrCtx(ctx, h.cl, h.ino) })
 	if err != nil {
 		return EngineAttr{}, mapErr(err)
 	}

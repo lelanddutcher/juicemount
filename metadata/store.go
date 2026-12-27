@@ -227,6 +227,7 @@ type PinChecker interface {
 // Store is a SQLite-backed metadata store with in-memory caches.
 type Store struct {
 	db                 *sql.DB
+	kept               keptRows
 	fileLock           *storeFileLock
 	pruneLadderOwnerID string
 	writeMu            sync.Mutex // serializes all SQLite write operations (eliminates SQLITE_BUSY)
@@ -242,8 +243,9 @@ type Store struct {
 	// attrObs: what the Redis publications last saw of each file
 	// (mtime_span.go).
 	attrObs                     attrObservations
-	folderRights                folderRights // folder_rights.go
+	waitingAttrs                waitingAttrs // waiting_attrs.go
 	own                         ownMarks     // this process's own changes (own_marks.go)
+	heard                       lastHeard    // last_heard.go
 	evictionMu                  sync.Mutex   // serializes bounded pressure passes; never acquired under mu/publication
 	nextCacheIdentity           uint64       // fresh RAM publication identity, guarded by mu
 	readDirAfterCacheCheckHook  func()       // deterministic completeness-race tests; nil in production
@@ -1248,9 +1250,9 @@ func OpenWithMaxCacheSize(dbPath string, maxCacheSize int) (*Store, error) {
 		s.subtreeFiles = make(map[string]int64)
 	}
 	s.own.init()
-	if err := s.loadFolderRights(); err != nil {
+	if err := s.loadWaitingAttrs(); err != nil {
 		db.Close()
-		return nil, fmt.Errorf("load the rights that wait for folders: %w", err)
+		return nil, fmt.Errorf("load the rights and dates that wait: %w", err)
 	}
 	if err := s.loadNFSOverlays(); err != nil {
 		db.Close()
@@ -2427,7 +2429,7 @@ func (s *Store) bulkInsertBatchWithEpoch(batch []*Entry, incremental bool, expec
 					return StoreEpoch{}, err
 				}
 			}
-			if !held && (gone || old.present && e.overtaken(old.version, old.inode, old.span.size)) {
+			if !held && (gone || old.present && (e.overtaken(old.version, old.inode, old.span.size) || s.undoesOwnDate(e, old.version, old.span))) {
 				held, e.span.again = true, true // the caller has the same span
 			}
 			if held {

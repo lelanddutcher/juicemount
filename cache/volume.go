@@ -358,6 +358,7 @@ func (r *Reader) fetchMappingWithAttrBounded(ctx context.Context, client *redis.
 	if len(items) == 0 || len(items) > prepareMappingMaxRecords+1 {
 		return nil, ResidentAttr{}, ErrSliceMapping
 	}
+	r.noteCtime(inode, items[0])
 	return items[1:], decodeResidentAttr(items[0]), nil
 }
 
@@ -375,6 +376,7 @@ func (r *Reader) fetchMappingWithAttr(ctx context.Context, client *redis.Client,
 	if len(items) == 0 {
 		return nil, ResidentAttr{}, ErrSliceMapping
 	}
+	r.noteCtime(inode, items[0])
 	return items[1:], decodeResidentAttr(items[0]), nil
 }
 

@@ -136,7 +136,7 @@ func (h *JuiceMountHandler) removeOffline(name string, save localSave) (local bo
 	if spool == nil {
 		return false, undo, h.refuseOffline("remove", name)
 	}
-	if _, ok := spool.pendingDir(name); ok {
+	if row, ok := spool.pendingDir(name); ok && !row.Tried {
 		return false, undo, nil // remove has the rule for it
 	}
 	if err := spool.meta.CheckReplacementUnder(name); err != nil {
@@ -157,7 +157,7 @@ func (h *JuiceMountHandler) renameOffline(oldpath, newpath string, save localSav
 	source := h.store.LookupByPath(oldpath)
 	spool := h.spool.Load()
 	if spool != nil && !save.waits {
-		if _, ok := spool.pendingDir(oldpath); ok {
+		if row, ok := spool.pendingDir(oldpath); ok && !row.Tried {
 			return nil, nil
 		}
 		if source == nil || source.IsDir {
@@ -221,11 +221,11 @@ func (k *knownFile) over(now metadata.SpoolBase, epoch uint64) (metadata.SpoolBa
 // mirror has no change time. A teammate's change that keeps the length and the date
 // is found by its change time, which is after this Mac last heard of the file.
 func (h *JuiceMountHandler) knownBase(e *metadata.Entry, save localSave) metadata.SpoolBase {
-	heard := time.Now()
+	heard, ino := time.Now(), h.numberOnServer(e)
 	if since := pin.OfflineSince(); !since.IsZero() {
-		heard = since
+		heard = h.store.HeardUntil(ino, since) // an app that started without a link heard nothing since
 	}
-	fromRow := metadata.SpoolBase{Kind: metadata.SpoolBaseReplace, Ino: h.numberOnServer(e), MtimeNs: rowMtimeNs(e), Len: e.Size, CtimeNs: -heard.UnixNano()}
+	fromRow := metadata.SpoolBase{Kind: metadata.SpoolBaseReplace, Ino: ino, MtimeNs: rowMtimeNs(e), Len: e.Size, CtimeNs: -heard.UnixNano()}
 	if save.waits {
 		switch save.base.Kind {
 		case metadata.SpoolBaseAbsent, metadata.SpoolBasePresent, metadata.SpoolBaseReplace, metadata.SpoolBaseAtomicConflict:
@@ -245,6 +245,9 @@ func (h *JuiceMountHandler) knownBase(e *metadata.Entry, save localSave) metadat
 	}
 	if fromRow.Ino == 0 {
 		return metadata.SpoolBase{}
+	}
+	if !save.waits {
+		h.addShownBlocks(&fromRow, e)
 	}
 	return fromRow
 }
