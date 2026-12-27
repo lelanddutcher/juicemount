@@ -557,14 +557,10 @@ func (s *SpoolStore) MigrateActivePathsWithBase(oldPath, newPath string, resolve
 // RenameOver is MigrateActivePathsWithBase for a rename that replaces newPath. The save
 // that waits there for its upload is deleted in the same transaction, as DeleteActiveByPath
 // does it, and returned. So after an error or a crash both saves are as they were: the
-// moved one can be the only one with the text of the other.
+// moved one can be the only one with the text of the other. When no row moves, that save
+// stays: the file that replaces it is on the server, which can still refuse.
 func (s *SpoolStore) RenameOver(oldPath, newPath string, resolve func(newRowPath string, old SpoolBase, oldEpoch uint64) (SpoolBase, uint64)) (moved []SpoolPathMigration, replaced []*SpoolRow, err error) {
-	moved, err = s.migrateActive(oldPath, newPath, 0, resolve, func(tx *sql.Tx) (err error) {
-		if replaced, err = activeRows(tx, newPath); err != nil || len(replaced) == 0 {
-			return err
-		}
-		return deleteActiveRows(tx, newPath)
-	}, nil)
+	moved, err = s.migrateActive(oldPath, newPath, 0, resolve, &replaced, nil)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -572,10 +568,10 @@ func (s *SpoolStore) RenameOver(oldPath, newPath string, resolve func(newRowPath
 }
 
 // migrateActive is MigrateActivePathsWithBase. With only (not 0) it moves that row
-// and no other one. before and also run in the same transaction: before the first step,
-// and for each moved row.
+// and no other one. With replaced (not nil) it deletes the saves at newPath first, when a
+// row moves, and puts them there. also runs in the same transaction, for each moved row.
 func (s *SpoolStore) migrateActive(oldPath, newPath string, only int64, resolve func(newRowPath string, old SpoolBase, oldEpoch uint64) (SpoolBase, uint64),
-	before func(*sql.Tx) error, also func(*sql.Tx, SpoolPathMigration) error) ([]SpoolPathMigration, error) {
+	replaced *[]*SpoolRow, also func(*sql.Tx, SpoolPathMigration) error) ([]SpoolPathMigration, error) {
 	if oldPath == "" || oldPath == newPath {
 		return nil, nil
 	}
@@ -605,11 +601,6 @@ func (s *SpoolStore) migrateActive(oldPath, newPath string, only int64, resolve 
 		return nil, fmt.Errorf("spool migrate-paths begin: %w", err)
 	}
 	defer func() { _ = tx.Rollback() }() // no-op after Commit
-	if before != nil {
-		if err := before(tx); err != nil {
-			return nil, err
-		}
-	}
 
 	rows, err := tx.Query(
 		`SELECT id, nfs_path, spool_file, size, sha256, drain_state, drain_attempts, last_error, suspect_zero_tail, punched_end, created_at, updated_at, pause_since_ns, retry_after_ns, qualification_hold, retired_by
@@ -646,12 +637,22 @@ func (s *SpoolStore) migrateActive(oldPath, newPath string, only int64, resolve 
 		if err != nil {
 			return nil, err
 		}
-		if n > 0 || before != nil {
+		if n > 0 {
 			if err := tx.Commit(); err != nil {
 				return nil, fmt.Errorf("spool migrate-paths commit: %w", err)
 			}
 		}
 		return nil, nil
+	}
+	if replaced != nil {
+		if *replaced, err = activeRows(tx, newPath); err != nil {
+			return nil, err
+		}
+		if len(*replaced) > 0 {
+			if err := deleteActiveRows(tx, newPath); err != nil {
+				return nil, err
+			}
+		}
 	}
 	// Birth paths and files are immutable custody. A rename of any member of
 	// this cohort would either detach the row from its birth tuple or requeue

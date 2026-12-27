@@ -2342,14 +2342,23 @@ func (s *SpoolStore) waitsForUpload(nfsPath string) bool {
 // coordinator. Merely having a spool attached does not make a failed backing
 // syscall an unresolved mutation.
 func (s *SpoolStore) cancelForDelete(nfsPath string) (bool, error) {
+	had, remove, err := s.cancelSave(nfsPath)
+	if err != nil {
+		return had, err
+	}
+	return had, remove()
+}
+
+// cancelSave is cancelForDelete without its last step: remove takes the local copies away.
+func (s *SpoolStore) cancelSave(nfsPath string) (had bool, remove func() error, err error) {
 	shard := s.pathShard(nfsPath)
 	shard.Lock()
 	defer shard.Unlock()
 	if s.hasPendingBoundContinuationPath(nfsPath) {
-		return false, &metadata.PendingSpoolContinuation{Cause: metadata.ErrSpoolContinuationConflict}
+		return false, nil, &metadata.PendingSpoolContinuation{Cause: metadata.ErrSpoolContinuationConflict}
 	}
 	if err := s.meta.CheckReplacementUnder(nfsPath); err != nil {
-		return false, err
+		return false, nil, err
 	}
 	rows, err := s.meta.DeleteActiveByPath(nfsPath)
 	if err != nil {
@@ -2358,13 +2367,13 @@ func (s *SpoolStore) cancelForDelete(nfsPath string) (bool, error) {
 		// durable cancellation; preserve them for recovery.
 		var held *metadata.PendingDrainCompletion
 		if errors.As(err, &held) {
-			return false, err
+			return false, nil, err
 		}
-		return true, err
+		return true, nil, err
 	}
 	e, _ := s.index.Lookup(nfsPath)
-	had, remove := s.canceled(nfsPath, e, rows)
-	return had, remove()
+	had, remove = s.canceled(nfsPath, e, rows)
+	return had, remove, nil
 }
 
 // canceled takes the save of nfsPath out of memory, after its rows are deleted. e is its
@@ -2449,7 +2458,7 @@ func (s *SpoolStore) migrateForRename(oldPath, newPath string, known *knownFile)
 }
 
 // renameOver is migrateForRename, and the save that waits at newPath ends in the same step:
-// both happen, or none. had: there was such a save. remove removes its local copy; that is
+// both happen, or none. When nothing moves, that save stays (endReplaced). had: it ended. remove removes its local copy; that is
 // for the time when the new name is on the disk, because a power cut before brings the
 // waiting save back.
 func (s *SpoolStore) renameOver(oldPath, newPath string, known *knownFile) (moved int, requeued, had bool, remove func() error, err error) {
@@ -2518,6 +2527,9 @@ func (s *SpoolStore) renameOver(oldPath, newPath string, known *knownFile) (move
 	}
 	replaced, _ := s.index.Lookup(newPath)
 	s.movePendingDirsInMemoryLocked(oldPath, newPath)
+	if len(migs) == 0 {
+		return 0, false, false, func() error { return nil }, nil
+	}
 	for _, m := range migs {
 		if m.Requeued {
 			requeued = true

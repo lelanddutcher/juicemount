@@ -5851,9 +5851,12 @@ func (jfs *juiceFS) rename(oldpath, newpath string, op *namespaceOperation) erro
 		rowMoved()
 		if err != nil {
 			stays()
+			if pendingSource {
+				op.poison = true // moveFolder has changed the names that the server will hear
+			}
 			jmlog.Warn("rename: spool migration failed — failing RPC",
 				"old", oldpath, "new", newpath, "error", err.Error())
-			return err // nothing has changed yet
+			return err // else nothing has changed yet
 		}
 		migrated = n
 		op.mutated = replaced || n > 0
@@ -6034,6 +6037,11 @@ func (jfs *juiceFS) rename(oldpath, newpath string, op *namespaceOperation) erro
 		}
 	}
 	op.mutated = true
+	if migrated == 0 {
+		if err := jfs.handler.endReplaced(newpath); err != nil {
+			return err
+		}
+	}
 	if oldEntry == nil || (destEntry != nil && !jfs.handler.store.SameFile(oldEntry.Inode, destEntry.Inode)) {
 		jfs.handler.noteEnded(destEntry)
 		jfs.handler.dropAttrs(destEntry) // the file that is there now came with its own
