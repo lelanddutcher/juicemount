@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"slices"
 	"strings"
 )
 
@@ -80,27 +81,39 @@ func splice(text []byte, from, to int, with []byte) []byte {
 // likeNeighbour writes v in the style of an item that has this white space before
 // it: over several lines when the items are on their own lines, else on one line.
 func likeNeighbour(v any, lead string) ([]byte, error) {
+	var b bytes.Buffer
+	enc := json.NewEncoder(&b)
+	enc.SetEscapeHTML(false) // "a<b" stays as it was sent
 	if nl := strings.LastIndexByte(lead, '\n'); nl >= 0 {
-		return json.MarshalIndent(v, lead[nl+1:], "  ")
+		enc.SetIndent(lead[nl+1:], "  ")
 	}
-	return json.Marshal(v)
+	if err := enc.Encode(v); err != nil {
+		return nil, err
+	}
+	return bytes.TrimSuffix(b.Bytes(), []byte("\n")), nil
 }
 
 // setMember gives the object in text the member name. A member that is there gets
-// the new value in its place; a new one goes to the end.
+// the new value in its place, each one when the name is there more than once; a new
+// one goes to the end.
 func setMember(text []byte, name string, v any) ([]byte, error) {
 	items, closeAt, err := jsonItems(text, '{')
 	if err != nil {
 		return nil, err
 	}
-	for _, it := range items {
-		if it.name == name {
-			b, err := likeNeighbour(v, it.lead)
-			if err != nil {
-				return nil, err
-			}
-			return splice(text, it.value, it.end, b), nil
+	found := false
+	for _, it := range slices.Backward(items) { // from the end: the offsets before it stay true
+		if it.name != name {
+			continue
 		}
+		b, err := likeNeighbour(v, it.lead)
+		if err != nil {
+			return nil, err
+		}
+		text, found = splice(text, it.value, it.end, b), true
+	}
+	if found {
+		return text, nil
 	}
 	at, lead, comma := closeAt, "", ""
 	if n := len(items); n > 0 {
@@ -119,41 +132,30 @@ func setMember(text []byte, name string, v any) ([]byte, error) {
 
 // editAssertion returns the document old with the triple in applied. A nil text
 // means that the stored triple is as new or newer; winner is its asserted_at.
-// Only the text of that one triple changes. A document that is JuiceMount's own
-// also gets the identity fields that it lacks.
+// Only the text of that one triple changes. A document with JuiceMount's own tag also
+// gets the identity that it lacks; any other document belongs to another program.
 func editAssertion(old []byte, assetKey, mediaFilename string, in SidecarAssertion) (text []byte, winner string, err error) {
 	members, _, err := jsonItems(old, '{')
 	if err != nil {
 		return nil, "", err
 	}
 	var list *jsonItem
-	fields := map[string]string{} // the text members that we know; "" when absent
-	ours := true
+	ours := false
+	has := map[string]bool{}
 	for i, m := range members {
+		value := string(old[m.value:m.end])
 		switch m.name {
 		case "assertions":
 			if list != nil {
 				return nil, "", errors.New(`the document has "assertions" two times`)
 			}
 			list = &members[i]
-		case "schema", "asset_key", "media_filename":
-			var s string
-			if json.Unmarshal(old[m.value:m.end], &s) != nil {
-				ours = false
-			}
-			fields[m.name] = s
-		default:
-			ours = false
+		case "schema":
+			ours = value == `"`+AssertionSidecarSchema+`"` || value == `"`+AssertionSidecarSchemaLegacy+`"`
 		}
-	}
-	// The tag says that the document is ours, also when it has keys that a later
-	// version added.
-	switch fields["schema"] {
-	case AssertionSidecarSchema, AssertionSidecarSchemaLegacy:
-		ours = true
-	case "":
-	default:
-		ours = false
+		if value != `""` && value != "null" {
+			has[m.name] = true
+		}
 	}
 
 	if list == nil || string(old[list.value:list.end]) == "null" {
@@ -170,16 +172,14 @@ func editAssertion(old []byte, assetKey, mediaFilename string, in SidecarAsserti
 		return nil, "", err
 	}
 	if ours {
-		// Fill ONLY when absent. This is load-bearing since the tag was unified
-		// (2026-08-03): an existing sidecar carrying the legacy
-		// "loupe.assertions/1" keeps it, because rewriting the tag inside a file a
-		// shipped reader already parses is a silent break, not a migration.
+		// The tag itself stays as it is, also the legacy "loupe.assertions/1":
+		// rewriting the tag inside a file a shipped reader already parses is a silent
+		// break, not a migration (2026-08-03).
 		for _, f := range []struct{ name, value string }{
-			{"schema", AssertionSidecarSchema},
 			{"asset_key", assetKey}, // path fallback → content hash
 			{"media_filename", mediaFilename},
 		} {
-			if fields[f.name] == "" {
+			if !has[f.name] && f.value != "" {
 				if text, err = setMember(text, f.name, f.value); err != nil {
 					return nil, "", err
 				}
@@ -201,23 +201,24 @@ func editList(list []byte, lead string, in SidecarAssertion) (text []byte, winne
 		return nil, "", fmt.Errorf(`"assertions" is not a list: %w`, err)
 	}
 	for _, it := range items {
-		var have struct {
-			Namespace  string `json:"namespace"`
-			Key        string `json:"key"`
-			AssertedAt string `json:"asserted_at"`
-		}
-		if json.Unmarshal(list[it.value:it.end], &have) != nil ||
-			have.Namespace != in.Namespace || have.Key != in.Key {
+		triple := list[it.value:it.end]
+		have := tripleOf(triple)
+		if have == nil || have.Namespace != in.Namespace || have.Key != in.Key {
 			continue
 		}
 		if in.AssertedAt <= have.AssertedAt {
 			return nil, have.AssertedAt, nil
 		}
-		b, err := likeNeighbour(in, it.lead)
-		if err != nil {
-			return nil, "", err
+		// A retract stays as value:null. What else the triple has stays too.
+		for _, m := range []struct {
+			name  string
+			value any
+		}{{"value", in.Value}, {"asserted_by", in.AssertedBy}, {"asserted_at", in.AssertedAt}} {
+			if triple, err = setMember(triple, m.name, m.value); err != nil {
+				return nil, "", err
+			}
 		}
-		return splice(list, it.value, it.end, b), in.AssertedAt, nil // a retract stays as value:null
+		return splice(list, it.value, it.end, triple), in.AssertedAt, nil
 	}
 	if len(items) == 0 {
 		b, err := likeNeighbour([]SidecarAssertion{in}, lead)
@@ -229,4 +230,21 @@ func editList(list []byte, lead string, in SidecarAssertion) (text []byte, winne
 		return nil, "", err
 	}
 	return splice(list, last.end, last.end, []byte(","+last.lead+string(b))), in.AssertedAt, nil
+}
+
+// tripleOf reads the members of a triple that we compare, by their exact names. nil:
+// it is not a triple.
+func tripleOf(text []byte) *SidecarAssertion {
+	members, _, err := jsonItems(text, '{')
+	if err != nil {
+		return nil
+	}
+	var a SidecarAssertion
+	for _, m := range members {
+		to := map[string]*string{"namespace": &a.Namespace, "key": &a.Key, "asserted_at": &a.AssertedAt}[m.name]
+		if to != nil && json.Unmarshal(text[m.value:m.end], to) != nil {
+			return nil
+		}
+	}
+	return &a
 }

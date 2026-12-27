@@ -1633,6 +1633,11 @@ func (h *JuiceMountHandler) SetSpool(spool *SpoolStore, drainer *Drainer) {
 	h.spool.Store(spool)
 	h.store.SetMovedHere(spool.onlyMoved)
 	if spool != nil {
+		for _, name := range spool.editTemps {
+			if err := h.store.Delete(name); err != nil {
+				jmlog.Warn("the temporary file of an edit stays in the list", "path", name, "error", err.Error())
+			}
+		}
 		if saves := spool.takeRenamedSaves(); len(saves) > 0 {
 			go h.settleRenamedSaves(spool, saves)
 		}
@@ -2459,6 +2464,11 @@ func (h *JuiceMountHandler) stopHandlerWithDeadline(deadline time.Duration) bool
 	refreshDone := h.beginDirRefreshStop()
 	h.continuations.beginStop()
 	h.writeTurns.beginStop()
+	select {
+	case <-h.edits.stop(): // each edit takes its temporary file away, which is a change of names
+	case <-time.After(deadline):
+		return false
+	}
 	if !h.namespace.stop(deadline) {
 		return false
 	}

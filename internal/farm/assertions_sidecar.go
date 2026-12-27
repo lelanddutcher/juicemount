@@ -24,6 +24,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"regexp"
 	"strings"
@@ -103,17 +104,24 @@ type ApplyAssertionResult struct {
 // ErrNotASidecar: the text is not one that can take an assertion.
 var ErrNotASidecar = errors.New("not a JSON document that can hold assertions")
 
+// ErrSidecarCutOff: the text is empty or ends too early. Most often a program is writing
+// it at this moment, so a later try can work.
+var ErrSidecarCutOff = errors.New("the document is not whole")
+
 // EditAssertionSidecar applies one incoming triple to old, the text of a sidecar
 // (nil: there is no file yet), under last-writer-wins, and gives the new text.
 // Everything else in the text stays as it is, byte for byte, also what JuiceMount
 // does not know. assetKey + mediaFilename seed a new sidecar. On a reject-stale
 // (incoming asserted_at <= the stored winner for the same namespace,key) the new
 // text is nil and Accepted=false is returned with the stored winner's asserted_at. A
-// text that is not a sidecar is ErrNotASidecar: the caller leaves the file as it is.
+// text that is not a sidecar is ErrNotASidecar or ErrSidecarCutOff: the caller leaves the
+// file as it is.
 func EditAssertionSidecar(old []byte, assetKey, mediaFilename string, incoming SidecarAssertion) ([]byte, ApplyAssertionResult, error) {
 	if old != nil {
 		text, winner, err := editAssertion(old, assetKey, mediaFilename, incoming)
-		if err != nil {
+		if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+			return nil, ApplyAssertionResult{}, ErrSidecarCutOff
+		} else if err != nil {
 			return nil, ApplyAssertionResult{}, fmt.Errorf("%w: %w", ErrNotASidecar, err)
 		}
 		return text, ApplyAssertionResult{Accepted: text != nil, WinningAssertedAt: winner}, nil

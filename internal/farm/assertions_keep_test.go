@@ -141,16 +141,16 @@ func TestARatingChangesNoOtherByte(t *testing.T) {
 func TestARatingKeepsTheOtherTriples(t *testing.T) {
 	person := `{"namespace":"person", "key":"c_3f", "value":9007199254740993, "asserted_by":"b", "asserted_at":"2026-06-27T18:41:12Z", "sure": 0.10}`
 	old := `{"schema":"loupe.assertions/1","asset_key":"xxh3:1111111111111111","media_filename":"clip.mov","assertions":[` +
-		person + `, "a text", {"namespace":"rating","key":"value","value":1,"asserted_by":"b","asserted_at":"2026-06-27T10:00:00Z"}]}`
+		person + `, "a text", {"Namespace":"rating","Key":"value"}, {"note": "by hand", "namespace":"rating", "key":"value", "value": 1, "asserted_by":"b", "asserted_at":"2026-06-27T10:00:00Z","sure":0.50}]}`
 	p := put(t, old)
 	apply(t, p, rating(json.RawMessage("12345678901234567890"), "2026-06-27T18:40:00Z"))
-	want := strings.Replace(old, `{"namespace":"rating","key":"value","value":1,"asserted_by":"b","asserted_at":"2026-06-27T10:00:00Z"}`,
-		`{"namespace":"rating","key":"value","value":12345678901234567890,"asserted_by":"a:one","asserted_at":"2026-06-27T18:40:00Z"}`, 1)
+	want := strings.Replace(old, `"value": 1, "asserted_by":"b", "asserted_at":"2026-06-27T10:00:00Z"`,
+		`"value": 12345678901234567890, "asserted_by":"a:one", "asserted_at":"2026-06-27T18:40:00Z"`, 1)
 	if got := read(t, p); got != want {
 		t.Errorf("got\n%s\nwant\n%s", got, want)
 	}
-	apply(t, p, SidecarAssertion{Namespace: "pick", Key: "value", Value: nil, AssertedBy: "a", AssertedAt: "2026-06-27T18:42:00Z"})
-	want = strings.TrimSuffix(want, "]}") + `, {"namespace":"pick","key":"value","value":null,"asserted_by":"a","asserted_at":"2026-06-27T18:42:00Z"}]}`
+	apply(t, p, SidecarAssertion{Namespace: "pick", Key: "value", Value: "a<b>&c", AssertedBy: "a", AssertedAt: "2026-06-27T18:42:00Z"})
+	want = strings.TrimSuffix(want, "]}") + `, {"namespace":"pick","key":"value","value":"a<b>&c","asserted_by":"a","asserted_at":"2026-06-27T18:42:00Z"}]}`
 	if got := read(t, p); got != want {
 		t.Errorf("after a new triple\n%s\nwant\n%s", got, want)
 	}
@@ -159,8 +159,9 @@ func TestARatingKeepsTheOtherTriples(t *testing.T) {
 // JuiceMount's own document gets the identity that it lacks and keeps its tag.
 func TestOwnSidecarGetsItsIdentity(t *testing.T) {
 	for name, c := range map[string]struct{ old, schema, asset, media string }{
-		"nothing in it":        {`{}`, AssertionSidecarSchema, "xxh3:2e9cf3ae98300fda", "clip.mov"},
-		"only a list":          {`{"assertions":[]}`, AssertionSidecarSchema, "xxh3:2e9cf3ae98300fda", "clip.mov"},
+		"null for a key":       {`{"schema":"logger.assertions/1","asset_key":null,"assertions":[]}`, AssertionSidecarSchema, "xxh3:2e9cf3ae98300fda", "clip.mov"},
+		"no tag":               {`{"assertions":[]}`, "", "", ""},
+		"an empty object":      {`{}`, "", "", ""},
 		"legacy without a key": {`{"schema":"loupe.assertions/1","asset_key":"","media_filename":"old.mov","assertions":[],"later":1}`, AssertionSidecarSchemaLegacy, "xxh3:2e9cf3ae98300fda", "old.mov"},
 		"complete":             {`{"schema":"logger.assertions/1","asset_key":"xxh3:1111111111111111","media_filename":"old.mov","assertions":[]}`, AssertionSidecarSchema, "xxh3:1111111111111111", "old.mov"},
 	} {

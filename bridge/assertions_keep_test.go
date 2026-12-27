@@ -1,16 +1,17 @@
 package main
 
 import (
-	"bytes"
 	"encoding/json"
 	"fmt"
 	"maps"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/lelanddutcher/juicemount/metadata"
 	jmnfs "github.com/lelanddutcher/juicemount/nfs"
@@ -71,7 +72,7 @@ func TestContractAssertionsKeepUnknown(t *testing.T) {
 		{"person", "c_3f", `"Bob <b> & co"`},
 		{"rating", "value", "null"}, // a retraction stays in the list
 	}
-	want := map[string]string{}
+	key, want := "", map[string]string{}
 	for i, k := range kinds {
 		at := fmt.Sprintf("2026-06-27T18:4%d:00Z", i)
 		out := postAssertion(t, fmt.Sprintf(`{"inode":1180621,"namespace":%q,"key":%q,"value":%s,"asserted_by":"a","asserted_at":%q}`,
@@ -79,6 +80,7 @@ func TestContractAssertionsKeepUnknown(t *testing.T) {
 		if out["accepted"] != true {
 			t.Errorf("%s: answer %v", k.namespace, out)
 		}
+		key, _ = out["asset_key"].(string)
 		want[k.namespace] = k.value
 		raw, err := os.ReadFile(p)
 		if err != nil {
@@ -98,34 +100,38 @@ func TestContractAssertionsKeepUnknown(t *testing.T) {
 		}
 		got := map[string]string{}
 		for _, a := range list {
-			var v bytes.Buffer // the text of the file can write < as \u003c
-			if err := json.Compact(&v, a.Value); err != nil {
-				t.Fatal(err)
-			}
-			got[a.Namespace] = strings.NewReplacer(`\u003c`, "<", `\u003e`, ">", `\u0026`, "&").Replace(v.String())
+			got[a.Namespace] = string(a.Value)
 		}
 		if len(list) != len(want) || !maps.Equal(got, want) {
 			t.Errorf("after %s the file has %v, want %v", k.namespace, got, want)
 		}
 	}
 
-	// A file that does not parse stays as it is, and the client hears it: neither the
-	// file nor the index has the value.
-	broken := fullSidecar[:200]
-	if err := os.WriteFile(p, []byte(broken), 0o644); err != nil {
-		t.Fatal(err)
+	// A file that cannot take the value stays as it is, and the client hears it: neither
+	// the file nor the index has the value. It can try again when a program is only at
+	// work on the file (503), else the file must change first (409).
+	for text, status := range map[string]int{
+		fullSidecar[:200]:        http.StatusServiceUnavailable,
+		"":                       http.StatusServiceUnavailable,
+		`["not an object"]`:      http.StatusConflict,
+		`{"assertions": "text"}`: http.StatusConflict,
+		`{"pad":"` + strings.Repeat("x", maxSidecarBytes) + `"}`: http.StatusConflict,
+	} {
+		if err := os.WriteFile(p, []byte(text), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		rr := httptest.NewRecorder()
+		handleAssertionsHTTP(rr, httptest.NewRequest("POST", "/assertions", strings.NewReader(
+			`{"inode":1180621,"namespace":"later","key":"value","value":false,"asserted_by":"a","asserted_at":"2026-06-27T19:00:00Z"}`)))
+		if rr.Code != status {
+			t.Errorf("%.30q: status %d, want %d: %s", text, rr.Code, status, rr.Body)
+		}
+		if raw, err := os.ReadFile(p); err != nil || string(raw) != text {
+			t.Errorf("%.30q is now %.30q (%v)", text, raw, err)
+		}
 	}
 	rr = httptest.NewRecorder()
-	handleAssertionsHTTP(rr, httptest.NewRequest("POST", "/assertions", strings.NewReader(
-		`{"inode":1180621,"namespace":"later","key":"value","value":false,"asserted_by":"a","asserted_at":"2026-06-27T19:00:00Z"}`)))
-	if rr.Code != http.StatusConflict {
-		t.Errorf("status %d: %s", rr.Code, rr.Body)
-	}
-	if raw, err := os.ReadFile(p); err != nil || string(raw) != broken {
-		t.Errorf("a file that does not parse is now %s (%v)", raw, err)
-	}
-	rr = httptest.NewRecorder()
-	handleAssertionsHTTP(rr, httptest.NewRequest("GET", "/assertions?inode=1180621", nil))
+	handleAssertionsHTTP(rr, httptest.NewRequest("GET", "/assertions?asset_key="+url.QueryEscape(key), nil))
 	if !strings.Contains(rr.Body.String(), `"person"`) || strings.Contains(rr.Body.String(), `"later"`) {
 		t.Errorf("the index has %s", rr.Body)
 	}
@@ -166,5 +172,101 @@ func TestAssertionPostGoesIntoASaveThatWaits(t *testing.T) {
 	}
 	if !strings.HasPrefix(now, strings.TrimSuffix(fullSidecar, "\n}\n")+",\n  \"assertions\": ") || !strings.Contains(now, `"value": 4`) {
 		t.Errorf("the save is now\n%s", now)
+	}
+}
+
+func postStatus(body string) int {
+	rr := httptest.NewRecorder()
+	handleAssertionsHTTP(rr, httptest.NewRequest("POST", "/assertions", strings.NewReader(body)))
+	return rr.Code
+}
+
+// Two cards have a clip with one name. Each keeps its own rating, also when nothing
+// can read the clips and the key comes from their place.
+func TestAssertionsOfEqualNames(t *testing.T) {
+	mount, restore := seedAdditive(t)
+	defer restore()
+	globalMu.Lock()
+	store := globalStore
+	globalFUSEPath = "" // as with JM_ENGINE=direct: the handler must not need it
+	globalMu.Unlock()
+	for i, dir := range []string{"Card_A", "Card_B"} {
+		if err := os.MkdirAll(filepath.Join(mount, dir), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(mount, dir, "C0001.MP4"), []byte("bytes of "+dir), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		listFolder(t, store, mount, dir)
+		size := int64(len("bytes of " + dir))
+		if dir == "Card_B" {
+			size = 5 // the list is behind: the clip cannot be hashed as it is listed
+		}
+		store.InsertToCache(&metadata.Entry{Path: dir + "/C0001.MP4", Name: "C0001.MP4", ParentPath: dir, Size: size, Inode: uint64(700 + i), Mtime: time.Unix(1, 0)})
+	}
+	keys := map[any]bool{}
+	for i, value := range []string{"5", "1"} {
+		out := postAssertion(t, fmt.Sprintf(`{"inode":%d,"namespace":"rating","key":"value","value":%s,"asserted_by":"a","asserted_at":"2026-06-27T18:40:00Z"}`, 700+i, value))
+		if out["accepted"] != true {
+			t.Errorf("clip %d: %v", i, out)
+		}
+		keys[out["asset_key"]] = true
+	}
+	if len(keys) != 2 {
+		t.Errorf("the two clips have the keys %v", keys)
+	}
+	for i, want := range []string{`"value":5`, `"value":1`} {
+		rr := httptest.NewRecorder()
+		handleAssertionsHTTP(rr, httptest.NewRequest("GET", fmt.Sprintf("/assertions?inode=%d", 700+i), nil))
+		if !strings.Contains(rr.Body.String(), want) {
+			t.Errorf("clip %d has %s", i, rr.Body)
+		}
+	}
+	for _, dir := range []string{"Card_A", "Card_B"} {
+		if _, err := os.Stat(filepath.Join(mount, dir, "C0001.MP4.logger.json")); err != nil {
+			t.Error(err)
+		}
+		if left, _ := filepath.Glob(filepath.Join(mount, dir, ".jm-*")); len(left) != 0 {
+			t.Errorf("temporary files stay: %q", left)
+		}
+	}
+}
+
+// Only a file on the volume gets a sidecar.
+func TestAssertionPathsOutsideTheVolume(t *testing.T) {
+	mount, restore := seedAdditive(t)
+	defer restore()
+	outside := t.TempDir()
+	if err := os.WriteFile(filepath.Join(outside, "clip.mov"), []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	up, err := filepath.Rel(mount, outside)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for asked, want := range map[string]int{
+		filepath.Join(outside, "clip.mov"):                 http.StatusBadRequest,
+		mount + "/" + up + "/clip.mov":                     http.StatusBadRequest,
+		up + "/clip.mov":                                   http.StatusBadRequest,
+		mount:                                              http.StatusBadRequest,
+		mount + "/Project_Foo/not-here.mov":                http.StatusNotFound,
+		"no-such-folder/clip.mov":                          http.StatusNotFound,
+		mount + "/Project_Foo/../Project_Foo/clip_205.mov": http.StatusOK,
+		"Project_Foo/clip_205.mov":                         http.StatusOK,
+	} {
+		if got := postStatus(fmt.Sprintf(`{"path":%q,"namespace":"rating","key":"value","value":4,"asserted_by":"a","asserted_at":"2026-06-27T18:40:00Z"}`, asked)); got != want {
+			t.Errorf("%s: status %d, want %d", asked, got, want)
+		}
+	}
+	for _, dir := range []string{outside, filepath.Join(mount, "Project_Foo")} {
+		list, err := os.ReadDir(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, f := range list {
+			if f.Name() != "clip.mov" && !strings.HasPrefix(f.Name(), "clip_205.mov") {
+				t.Errorf("%s was made in %s", f.Name(), dir)
+			}
+		}
 	}
 }
