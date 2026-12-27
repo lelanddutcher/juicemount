@@ -9,20 +9,26 @@ package farm
 // `assertions` table is a REBUILDABLE INDEX over these sidecars, never the silo.
 //
 // The writer here is LWW + merge-not-clobber: it reads the existing sidecar,
-// applies one incoming triple under last-writer-wins per (namespace,key), leaves
-// every sibling namespace untouched, and writes the result atomically (temp +
-// fsync + rename) so a concurrent reader never sees a torn file. A retract
+// applies one incoming triple under last-writer-wins per (namespace,key), and
+// writes the result atomically (temp + fsync + rename) so a concurrent reader
+// never sees a torn file. JuiceMount is not the only writer of this file: other
+// programs keep their own keys in it. So the writer changes the text of the one
+// triple and copies every other byte (assertions_edit.go). A retract
 // (value:null) is recorded (the triple is kept with value null + the newer
 // asserted_at) rather than deleting the line, so the un-assert is itself durable.
 // An asset whose only assertion is retracted still has a sidecar (the contract's
 // retract fixture); an asset with NO assertions ever has NO sidecar.
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"hash/fnv"
 	"os"
 	"regexp"
 	"strings"
+	"sync"
 )
 
 // The versioned shape tag inside every assertion sidecar. Mirrors the `schema`
@@ -50,7 +56,9 @@ const (
 
 // SidecarAssertion is one triple in the sidecar — the verbatim JM-ASSERT wire
 // shape (assertions-sidecar.schema.json#/$defs/assertion). Value is `any` so it
-// round-trips string|number|bool|null (null == retract).
+// round-trips string|number|bool|null (null == retract). A caller that has the
+// value as JSON text passes json.RawMessage: a number of more than 15 digits does
+// not survive a trip through float64.
 type SidecarAssertion struct {
 	Namespace  string `json:"namespace"`
 	Key        string `json:"key"`
@@ -59,10 +67,9 @@ type SidecarAssertion struct {
 	AssertedAt string `json:"asserted_at"`
 }
 
-// AssertionSidecar is the on-disk `<media>.loupe.json` document. additionalProps
-// are allowed by the schema (forward-compat); we model the known fields and would
-// preserve unknown ones via Extra if needed — for now the writer fully owns the
-// file shape, so the round-trip is lossless for the modeled fields.
+// AssertionSidecar is what JuiceMount knows of the on-disk document. The file can
+// hold more (the schema allows other keys), so this struct is for a READER and for
+// a new file. Never write it over an existing file: that drops every other key.
 type AssertionSidecar struct {
 	Schema        string             `json:"schema"`
 	AssetKey      string             `json:"asset_key"`
@@ -95,65 +102,97 @@ type ApplyAssertionResult struct {
 	WinningAssertedAt string // asserted_at of whoever now holds the (namespace,key) slot
 }
 
+// errSidecarChanged: another program wrote the sidecar between our look and our
+// rename.
+var errSidecarChanged = errors.New("the sidecar changed while it was updated")
+
+// sidecarLocks lets one change of a sidecar finish before the next one looks at
+// the same file. Without it two requests at one moment both start from the old
+// text, and the second rename removes the first change.
+var sidecarLocks [64]sync.Mutex
+
+func sidecarLock(path string) *sync.Mutex {
+	h := fnv.New32a()
+	_, _ = h.Write([]byte(path))
+	return &sidecarLocks[h.Sum32()%uint32(len(sidecarLocks))]
+}
+
+// beforeSidecarCommit is a test hook: it runs when the new text is on disk and the
+// last look has not happened yet.
+var beforeSidecarCommit = func(path string) {}
+
 // ApplyAssertion applies one incoming triple to the sidecar at sidecarPath under
-// last-writer-wins (merge-not-clobber), writing the result atomically on accept.
+// last-writer-wins, writing the result atomically on accept. Everything else in
+// the file stays as it is, byte for byte, also what JuiceMount does not know.
 // assetKey + mediaFilename seed a freshly-created sidecar. On a reject-stale
 // (incoming asserted_at <= the stored winner for the same namespace,key) the file
 // is left byte-unchanged and Accepted=false is returned with the stored winner's
-// asserted_at.
+// asserted_at. A file that this code cannot read as a sidecar is an error and
+// stays as it is.
 func ApplyAssertion(sidecarPath, assetKey, mediaFilename string, incoming SidecarAssertion) (ApplyAssertionResult, error) {
-	sc, exists, err := ReadAssertionSidecar(sidecarPath)
-	if err != nil {
-		return ApplyAssertionResult{}, err
-	}
-	if !exists {
-		sc = &AssertionSidecar{
-			Schema:        AssertionSidecarSchema,
-			AssetKey:      assetKey,
-			MediaFilename: mediaFilename,
-			Assertions:    []SidecarAssertion{},
-		}
-	}
-	// Fill ONLY when absent. This is load-bearing since the tag was unified
-	// (2026-08-03): an existing sidecar carrying the legacy
-	// "loupe.assertions/1" keeps it, because rewriting the tag inside a file a
-	// shipped reader already parses is a silent break, not a migration. New
-	// sidecars get the new tag from the literal above.
-	if sc.Schema == "" {
-		sc.Schema = AssertionSidecarSchema
-	}
-	// Seed identity fields if the existing sidecar lacked them (path-fallback → hash).
-	if sc.AssetKey == "" {
-		sc.AssetKey = assetKey
-	}
-	if sc.MediaFilename == "" {
-		sc.MediaFilename = mediaFilename
-	}
-
-	// Find the existing triple for the same (namespace,key).
-	idx := -1
-	for i := range sc.Assertions {
-		if sc.Assertions[i].Namespace == incoming.Namespace && sc.Assertions[i].Key == incoming.Key {
-			idx = i
+	lock := sidecarLock(sidecarPath)
+	lock.Lock()
+	defer lock.Unlock()
+	var res ApplyAssertionResult
+	var err error
+	for try := 0; try < 5; try++ {
+		res, err = applyAssertionOnce(sidecarPath, assetKey, mediaFilename, incoming)
+		if !errors.Is(err, errSidecarChanged) {
 			break
 		}
 	}
-	if idx >= 0 && incoming.AssertedAt <= sc.Assertions[idx].AssertedAt {
-		// Reject-stale: leave the file untouched.
-		return ApplyAssertionResult{Accepted: false, WinningAssertedAt: sc.Assertions[idx].AssertedAt}, nil
-	}
-	if idx >= 0 {
-		sc.Assertions[idx] = incoming // LWW replace (retract = value:null kept)
-	} else {
-		sc.Assertions = append(sc.Assertions, incoming) // new (namespace,key) — merge, don't clobber
-	}
+	return res, err
+}
 
-	b, err := json.MarshalIndent(sc, "", "  ")
-	if err != nil {
+func applyAssertionOnce(sidecarPath, assetKey, mediaFilename string, incoming SidecarAssertion) (ApplyAssertionResult, error) {
+	perm := os.FileMode(0o644)
+	old, err := os.ReadFile(sidecarPath)
+	exists := err == nil
+	var text []byte
+	switch {
+	case exists:
+		fi, serr := os.Stat(sidecarPath)
+		if serr != nil {
+			return ApplyAssertionResult{}, serr
+		}
+		perm = fi.Mode().Perm()
+		var winner string
+		text, winner, err = editAssertion(old, assetKey, mediaFilename, incoming)
+		if err != nil {
+			return ApplyAssertionResult{}, fmt.Errorf("%s stays as it is: %w", sidecarPath, err)
+		}
+		if text == nil {
+			return ApplyAssertionResult{Accepted: false, WinningAssertedAt: winner}, nil
+		}
+	case errors.Is(err, os.ErrNotExist):
+		text, err = json.MarshalIndent(AssertionSidecar{
+			Schema:        AssertionSidecarSchema,
+			AssetKey:      assetKey,
+			MediaFilename: mediaFilename,
+			Assertions:    []SidecarAssertion{incoming},
+		}, "", "  ")
+		if err != nil {
+			return ApplyAssertionResult{}, err
+		}
+		text = append(text, '\n')
+	default:
 		return ApplyAssertionResult{}, err
 	}
-	b = append(b, '\n')
-	if err := atomicWriteFile(sidecarPath, b, 0o644); err != nil {
+
+	// The write to a NAS takes many milliseconds. Another program can save the
+	// same file in that time, so look again just before the rename.
+	unchanged := func() error {
+		beforeSidecarCommit(sidecarPath)
+		now, err := os.ReadFile(sidecarPath)
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+		if (err == nil) != exists || !bytes.Equal(now, old) {
+			return errSidecarChanged
+		}
+		return nil
+	}
+	if err := atomicWriteFileIf(sidecarPath, text, perm, unchanged); err != nil {
 		return ApplyAssertionResult{}, err
 	}
 	return ApplyAssertionResult{Accepted: true, WinningAssertedAt: incoming.AssertedAt}, nil

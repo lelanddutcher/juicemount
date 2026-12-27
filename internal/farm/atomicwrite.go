@@ -34,7 +34,14 @@ func nextTempSeq() uint64 { return tempSeq.Add(1) }
 // ffmpeg generators that called it: the sibling was not created by us, so it
 // could already BE a planted symlink, and rename/open/syncDir all resolve by
 // name — a root-privileged write out of the volume on the farm host.
-func atomicWriteFile(path string, data []byte, perm os.FileMode) (err error) {
+func atomicWriteFile(path string, data []byte, perm os.FileMode) error {
+	return atomicWriteFileIf(path, data, perm, func() error { return nil })
+}
+
+// atomicWriteFileIf is atomicWriteFile with a last question: ready runs when the
+// new bytes are on disk, just before the rename. An error from it leaves path as
+// it is.
+func atomicWriteFileIf(path string, data []byte, perm os.FileMode, ready func() error) (err error) {
 	dir := filepath.Dir(path)
 	tmp, terr := os.CreateTemp(dir, "."+filepath.Base(path)+".tmp-*")
 	if terr != nil {
@@ -59,6 +66,9 @@ func atomicWriteFile(path string, data []byte, perm os.FileMode) (err error) {
 		return err
 	}
 	if err = tmp.Close(); err != nil {
+		return err
+	}
+	if err = ready(); err != nil {
 		return err
 	}
 	if err = os.Rename(tmpName, path); err != nil {

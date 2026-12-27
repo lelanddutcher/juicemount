@@ -7441,6 +7441,7 @@ func handleAssertionsPost(w http.ResponseWriter, r *http.Request) {
 	globalMu.Lock()
 	ds := globalDerivStore
 	store := globalStore
+	spool := globalSpool
 	fusePath := globalFUSEPath
 	mp := globalMountPath
 	if mp == "" {
@@ -7477,16 +7478,18 @@ func handleAssertionsPost(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
-	var mediaPath, mediaName string
+	var mediaPath, mediaName, mediaRel string
 	resolvedInode := req.Inode
 	if entry != nil {
 		resolvedInode = entry.Inode
 		mediaName = entry.Name
+		mediaRel = entry.Path
 		if fusePath != "" {
 			mediaPath = filepath.Join(fusePath, entry.Path)
 		}
 	} else if req.Path != "" {
 		mediaName = filepath.Base(req.Path)
+		mediaRel = metaRelPath(req.Path, mp)
 		mediaPath = req.Path
 	}
 	// Hash the live source for the portable asset_key when we have no explicit key.
@@ -7508,15 +7511,19 @@ func handleAssertionsPost(w http.ResponseWriter, r *http.Request) {
 
 	// 1) Write the sidecar (the SOURCE OF TRUTH) when we know where the media is.
 	//    The sidecar's LWW result is authoritative; the index mirrors it.
-	var value any
-	_ = json.Unmarshal([]byte(valueJSON), &value) // null → nil; preserves type
 	incoming := farm.SidecarAssertion{
-		Namespace: req.Namespace, Key: req.Key, Value: value,
+		Namespace: req.Namespace, Key: req.Key, Value: json.RawMessage(valueJSON),
 		AssertedBy: req.AssertedBy, AssertedAt: req.AssertedAt,
 	}
 	var sidecarRes farm.ApplyAssertionResult
 	sidecarWritten := false
-	if mediaPath != "" {
+	if spool != nil && mediaRel != "" &&
+		(spool.KeepsName(mediaRel+farm.AssertionSidecarSuffix) || spool.KeepsName(mediaRel+farm.AssertionSidecarSuffixLegacy)) {
+		// Another program saved the sidecar and this Mac has not uploaded it yet.
+		// The server has the text before that save, or no file. A write there would
+		// start from the old text and stand in the way of the upload.
+		jmlog.Info("assertion kept in the index only: the sidecar has a save that is not uploaded", "media", mediaRel)
+	} else if mediaPath != "" {
 		if res, err := farm.ApplyAssertion(farm.AssertionSidecarPath(mediaPath), assetKey, mediaName, incoming); err != nil {
 			jmlog.Warn("assertion sidecar write failed", "media", mediaPath, "error", err.Error())
 		} else {
