@@ -30,6 +30,7 @@ type fakeKernel struct {
 	mount   int32         // how often the volume was mounted again
 	opened  int32         // how often a program opened a file
 	all     []*program    // that have not closed their file
+	ended   []int32       // programs that are not there any more
 	partial bool          // a walk cannot read every program
 	away    bool          // the volume is not mounted
 	takes   time.Duration // a walk takes so long
@@ -110,6 +111,20 @@ func (k *fakeKernel) Holds(h openfiles.Holder) (bool, error) {
 		return false, openfiles.ErrNoVolume
 	}
 	return slices.Contains(k.open[h.File], h), nil
+}
+
+func (k *fakeKernel) Ended(pids []int32) (bool, error) {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	return !slices.ContainsFunc(pids, func(pid int32) bool { return !slices.Contains(k.ended, pid) }), nil
+}
+
+// ends: the program is not there any more. Its files are closed, with all their WRITEs.
+func (p *program) ends() {
+	p.closes()
+	p.k.mu.Lock()
+	defer p.k.mu.Unlock()
+	p.k.ended = append(p.k.ended, p.h.PID)
 }
 
 func (k *fakeKernel) counts() (walks, shorts int) {
@@ -980,6 +995,9 @@ func (m *modelProgram) run() {
 	// The close, or the end of a program that was killed: the kernel takes the file away,
 	// sends what it holds, and one COMMIT. A look can come between any two of these.
 	m.close()
+	if m.rng.IntN(2) == 0 {
+		m.p.ends()
+	}
 	if m.removed {
 		if st := m.c.remove("/" + m.name); st != stOK {
 			m.fail("REMOVE: %d", st)

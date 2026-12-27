@@ -10,6 +10,8 @@ func Writers(Volume) (Look, error) { return Look{Began: time.Now()}, ErrNotSuppo
 // Holds has no answer on this system.
 func Holds(Volume, Holder) (bool, error) { return false, ErrNotSupported }
 
+func running() (map[int32]struct{}, error) { return nil, ErrNotSupported }
+
 // VolumeAt has no answer on this system.
 func VolumeAt(string) (Volume, error) { return Volume{}, ErrNotSupported }
 

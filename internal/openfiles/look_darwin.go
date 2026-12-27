@@ -20,8 +20,7 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// listPIDs returns the programs that run now.
-// all is false when there can be more of them than the kernel had room for.
+// listPIDs returns the programs that run now. all is false when there can be more of them than the kernel had room for.
 func listPIDs() (pids []C.int, all bool, err error) {
 	n := int(C.jm_list_pids(nil, 0))
 	if n <= 0 {
@@ -39,6 +38,23 @@ func listPIDs() (pids []C.int, all bool, err error) {
 		pids, n = buf, 2*len(buf)
 	}
 	return pids, false, nil
+}
+
+// running lists every program, also those that are closing their files at their end, and those
+// whose parent has not taken note of it (proc_listpids: allproc, then zombproc).
+func running() (map[int32]struct{}, error) {
+	pids, all, err := listPIDs()
+	if err != nil {
+		return nil, err
+	}
+	if !all {
+		return nil, errors.New("openfiles: the list of programs was cut off")
+	}
+	there := make(map[int32]struct{}, len(pids))
+	for _, pid := range pids {
+		there[int32(pid)] = struct{}{}
+	}
+	return there, nil
 }
 
 // Writers walks over the programs once.

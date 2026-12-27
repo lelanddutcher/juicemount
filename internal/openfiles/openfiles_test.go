@@ -212,10 +212,21 @@ func TestAProgramThatEndedHoldsNothing(t *testing.T) {
 	if holds, err := Holds(vol, h); err != nil || !holds {
 		t.Fatalf("before the end: %v, %v", holds, err)
 	}
+	mustHaveEnded := func(want bool, what string, pids ...int32) {
+		t.Helper()
+		if ended, err := Ended(pids); err != nil || ended != want {
+			t.Errorf("%s: ended is %v, %v", what, ended, err)
+		}
+	}
+	mustHaveEnded(false, "a program that runs", h.PID)
 	if err := writer.cmd.Process.Kill(); err != nil {
 		t.Fatal(err)
 	}
+	time.Sleep(50 * time.Millisecond)
+	mustHaveEnded(false, "a program whose parent has not taken note of its end", h.PID)
 	_ = writer.cmd.Wait()
+	mustHaveEnded(true, "a program that ended", h.PID)
+	mustHaveEnded(false, "two programs, and one runs", h.PID, int32(os.Getpid()))
 	if holds, err := Holds(vol, h); err != nil || holds {
 		t.Fatalf("after the end of the program: %v, %v", holds, err)
 	}

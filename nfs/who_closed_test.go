@@ -130,6 +130,39 @@ func TestFlushJustBeforeTheCloseIsNotTheClose(t *testing.T) {
 	endsSoon(t, e, "after the COMMIT of the close")
 }
 
+// A program flushes the whole file and closes it without a change: no COMMIT follows the close.
+// While the program runs, the save ends by silence. When it has ended, all of its closes are
+// over, and the save ends at once.
+func TestProgramThatEndedHasClosedItsFile(t *testing.T) {
+	eachPauseApp(t, func(t *testing.T, a *offlineApp) {
+		k := a.withKernel()
+		body := patternedPayload(testLarge, 1)
+		_, e, p := a.begun(k, "x.mov", body)
+		p.closes()
+		a.noHalfFile(e, 2*time.Second, "while the program runs") // it is whole, but nobody knows that
+		p.ends()
+		if took := endsSoon(t, e, "after the end of the program"); took < whoSettle {
+			t.Errorf("the save ended %v after its program, before the second look", took)
+		}
+		a.allSent(map[string][]byte{"x.mov": body})
+	})
+}
+
+// Two programs had the file. One of them has ended. The other one runs, and its last WRITEs can
+// still be on their way.
+func TestOneOfTwoProgramsEnded(t *testing.T) {
+	a := pauseApp(t, true)
+	k := a.withKernel()
+	fh, e, first := a.begun(k, "x.mov", patternedPayload(testLarge, 1)[:testHalf])
+	second := k.opens(a.fileOf(fh))
+	first.closes()
+	untilTrue(t, "a look sees the second program", func() bool { _, s := whoOf(e); return len(s.pids) == 2 })
+	second.ends()
+	a.noHalfFile(e, 3*time.Second, "while the first program runs")
+	first.ends()
+	endsSoon(t, e, "after the end of both")
+}
+
 // A program closes the file and opens it again 200 ms after the look that saw nobody, to
 // write its header, and computes. The second look sees it.
 func TestOpenedAgainWithinTheWait(t *testing.T) {

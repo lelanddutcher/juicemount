@@ -75,6 +75,23 @@ func (l Look) Has(file uint64) bool {
 	return false
 }
 
+// Ended reports whether none of the programs is there any more. A program is there until it
+// has closed its files and its parent has taken note of its end. "No such program" from a
+// question about its files comes before that, while the last bytes of a file can still be on
+// their way (proc_exit of macOS: proc_refdrain, then fdt_invalidate).
+func Ended(pids []int32) (bool, error) {
+	there, err := running()
+	if err != nil {
+		return false, err
+	}
+	for _, pid := range pids {
+		if _, is := there[pid]; is {
+			return false, nil
+		}
+	}
+	return true, nil
+}
+
 // Sees reports whether a walk of this process reads the programs of uid.
 func Sees(uid uint32) bool {
 	me := os.Geteuid()

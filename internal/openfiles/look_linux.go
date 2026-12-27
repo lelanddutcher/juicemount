@@ -166,6 +166,22 @@ func (m mounts) onVolume(pid, fd string, d descriptor) (ino uint64, on bool, err
 	return st.Ino, uint64(st.Dev) == m.dev, nil //nolint:unconvert // the type differs between systems
 }
 
+// running lists every program that has an entry in /proc: also one whose parent has not taken
+// note of its end.
+func running() (map[int32]struct{}, error) {
+	dirs, err := os.ReadDir(procRoot)
+	if err != nil {
+		return nil, err
+	}
+	there := make(map[int32]struct{}, len(dirs))
+	for _, dir := range dirs {
+		if pid, err := strconv.ParseInt(dir.Name(), 10, 32); err == nil {
+			there[int32(pid)] = struct{}{}
+		}
+	}
+	return there, nil
+}
+
 // isGone: the program has ended, or it has closed the descriptor. After any other error it
 // can still have its file open.
 func isGone(err error) bool {

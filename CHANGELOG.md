@@ -55,12 +55,18 @@
   of the volume open for writing. While one has, a new file gets no name on the server
   and an old file is not replaced, however long the program is silent; the bytes go
   up meanwhile into a hidden file. When the program has closed it, the file gets its
-  name about a second later. This holds for a file from 1 MiB on whose program the
+  name about a second later, or after five seconds when somebody looks at the file in
+  that second. A program that flushes its file, closes it later without a change and
+  runs on gives no sign of that close, and a drive that was mounted again tells
+  nothing about the old one: those saves end by silence, counted from the close. This
+  holds for a file from 1 MiB on whose program the
   app can see; every other save ends by silence as before: a smaller file, a lock or
   log file, a copy by the Finder (its helper belongs to another user), and a program
   that was gone before the app could look. A file that stays open and silent for ten
   minutes goes up as it is, so that a render or a recording that runs for hours is
-  on the server. For this the drive is mounted with the kind of login that names the
+  on the server; one that got its last name or its date, as a project that an editor
+  keeps open, goes up after 45 s. The status names the program that a save waits
+  for. For this the drive is mounted with the kind of login that names the
   user of each call (AUTH_SYS); a mount that the app kept over an update has the old
   kind, and ends its saves by silence until the next mount. `JM_NFS_AUTH=null` in the
   app's environment goes back to the old kind for every mount.
