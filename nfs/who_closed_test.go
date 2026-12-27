@@ -229,21 +229,21 @@ func TestFileThatSomebodyLooksAtEndsAfterFiveSeconds(t *testing.T) {
 }
 
 // The kernel does not say whether the program still has the file (an error of the volume, for
-// one). That is no close, for the question at a COMMIT and for that of the goroutine.
+// one). That is no close, for the question at a COMMIT and for that of the goroutine: here
+// the program has the file at the COMMIT, and closes it after that with its last WRITEs late.
 func TestNoAnswerIsNotAClose(t *testing.T) {
 	a := pauseApp(t, true)
 	k := a.withKernel()
 	fh, e, p := a.begun(k, "x.mov", patternedPayload(testLarge, 1)[:testHalf])
 	k.mu.Lock()
 	k.asked = func() error { return syscall.EIO }
-	k.partial = true
 	k.mu.Unlock()
-	p.closes()
 	a.c.commit(fh)
-	time.Sleep(2 * whoSettle)
-	if says, s := whoOf(e); says == whoClosed || s.ofClose || !s.left.IsZero() {
+	if says, s := whoOf(e); s.ofClose || !s.left.IsZero() {
 		t.Errorf("an error counts as a close: %d, %+v", says, s)
 	}
+	p.closes()
+	a.noHalfFile(e, 3*time.Second, "after a question without an answer")
 }
 
 // The question at a COMMIT stands still in the kernel. The COMMIT gets its answer after
