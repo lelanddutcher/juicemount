@@ -173,7 +173,7 @@ one() {
 }
 
 shape() {
-  case "$1" in lan|abroad|thin-far|far-20) ;; *) die "the link is lan, abroad, thin-far or far-20" ;; esac
+  case "$1" in lan|abroad|thin-far|far-20|mid) ;; *) die "the link is lan, mid, abroad, thin-far or far-20" ;; esac
   "$LAB" shape "$1" >/dev/null
 }
 

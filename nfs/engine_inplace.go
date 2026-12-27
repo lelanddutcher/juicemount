@@ -9,6 +9,7 @@ import (
 	"os"
 	"path"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -68,8 +69,9 @@ var inPlaceTimeout = 2 * time.Minute
 type inPlaceFile struct {
 	eng    *DirectEngine
 	lanes  chan struct{}
-	parent NodeRef // the folder where the file was found
-	name   string  // its name there
+	waits  *atomic.Int32 // the changes that wait for a lane
+	parent NodeRef       // the folder where the file was found
+	name   string        // its name there
 	ino    uint64
 	h      WriteHandle // nil after a failure: the next try opens the file again
 	seen   *engineFileInfo
@@ -80,7 +82,7 @@ type inPlaceFile struct {
 // openInPlace opens the file that filename leads to on the server.
 func (jfs *juiceFS) openInPlace(filename string) (*inPlaceFile, error) {
 	h := jfs.handler
-	f := &inPlaceFile{eng: h.engine.(*DirectEngine), lanes: h.inPlaceLanes}
+	f := &inPlaceFile{eng: h.engine.(*DirectEngine), lanes: h.inPlaceLanes, waits: &h.inPlaceWaits}
 	ctx, cancel := foregroundCtx() // the caller answers before that (turnOpenWait)
 	defer cancel()
 	err := f.steady(ctx, func() error {
@@ -298,17 +300,39 @@ func (f *inPlaceFile) Stat() (info os.FileInfo, err error) {
 	return info, err
 }
 
+// hold takes a lane to the server for one change, for inPlaceTimeout at most.
+func (f *inPlaceFile) hold() (ctx context.Context, release func(), err error) {
+	ctx, cancel := context.WithTimeout(context.Background(), inPlaceTimeout)
+	release = func() { <-f.lanes; cancel() }
+	select {
+	case f.lanes <- struct{}{}:
+		return ctx, release, nil
+	default:
+	}
+	f.waits.Add(1) // an operation of several rounds ends for it (write_rounds.go)
+	defer f.waits.Add(-1)
+	select {
+	case f.lanes <- struct{}{}:
+		return ctx, release, nil
+	case <-ctx.Done():
+		cancel()
+		return nil, nil, errFUSETimeout
+	}
+}
+
 // change runs one change until the server has it. After a helper was lost, the file is
 // looked up and opened again first: a teammate can have put another one at the name.
 func (f *inPlaceFile) change(step func(ctx context.Context) error) error {
-	ctx, cancel := context.WithTimeout(context.Background(), inPlaceTimeout)
-	defer cancel()
-	select {
-	case f.lanes <- struct{}{}:
-		defer func() { <-f.lanes }()
-	case <-ctx.Done():
-		return errFUSETimeout
+	ctx, release, err := f.hold()
+	if err != nil {
+		return err
 	}
+	defer release()
+	return f.changeOn(ctx, step)
+}
+
+// changeOn is change for a caller that has a lane.
+func (f *inPlaceFile) changeOn(ctx context.Context, step func(ctx context.Context) error) error {
 	err := f.steady(ctx, func() error {
 		if f.h == nil {
 			if _, err := f.look(ctx); err != nil {
@@ -333,14 +357,128 @@ func (f *inPlaceFile) change(step func(ctx context.Context) error) error {
 
 // WriteAt writes p at off, and returns when the server has it.
 func (f *inPlaceFile) WriteAt(p []byte, off int64) (n int, err error) {
+	wrote, err := f.WriteAll([]*gatherPart{{off: off, data: p}})
+	return wrote[0], err
+}
+
+// WriteAll writes the parts in the order of the list, and returns when the server has
+// all of them: one flush for all. It reports how many bytes of each the helper took.
+// After a helper was lost all of them go to the next one again.
+func (f *inPlaceFile) WriteAll(parts []*gatherPart) (wrote []int, err error) {
+	wrote = make([]int, len(parts))
 	err = f.change(func(ctx context.Context) error {
-		if n, err = onLane(ctx, func() (int, error) { return f.h.WriteAt(ctx, p, off) }); err != nil {
+		if err := putOn(ctx, f.h, parts, wrote); err != nil {
 			return err
 		}
-		_, err = onLane(ctx, func() (struct{}, error) { return struct{}{}, f.h.Sync(ctx, true) })
+		_, err := onLane(ctx, func() (struct{}, error) { return struct{}{}, f.h.Sync(ctx, true) })
 		return err
 	})
-	return n, err
+	return wrote, err
+}
+
+// putOn gives the helper the parts, in the order of the list, through h. It reports in
+// wrote how many bytes of each the helper took. The server does not have them yet.
+func putOn(ctx context.Context, h WriteHandle, parts []*gatherPart, wrote []int) error {
+	for i, part := range parts {
+		n, err := onLane(ctx, func() (int, error) { return h.WriteAt(ctx, part.data, part.off) })
+		if wrote[i] = n; err != nil {
+			return err
+		}
+		if n != len(part.data) && len(parts) > 1 {
+			return io.ErrShortWrite // the flush is of all or of none
+		}
+	}
+	return nil
+}
+
+// THE STEPS OF AN OPERATION OF SEVERAL ROUNDS (write_rounds.go). The first round is
+// written as WriteAll writes, with a mark for the flush (putFirst). Later rounds go
+// through the same handle and are not tried again: their WRITEs still wait in the line
+// (putMore). A mark starts the upload of what the helper has; sent waits until the
+// blocks up to a mark are uploaded, and kept until the server has all of it.
+
+// marks is the handle that f has open, when its helper can flush what is written so far
+// while more is written (juicefs patch 0055).
+func (f *inPlaceFile) marks() (soFarHandle, bool) {
+	h, ok := f.h.(soFarHandle)
+	return h, ok && h.CanMark()
+}
+
+// putFirst writes the parts of the first round and marks them. After a helper was lost
+// all of them go to the next one again, as in WriteAll. flushed: this helper has no
+// marks, and the server has the bytes already.
+func (f *inPlaceFile) putFirst(ctx context.Context, parts []*gatherPart) (wrote []int, h soFarHandle, mark uint64, flushed bool, err error) {
+	wrote = make([]int, len(parts))
+	err = f.changeOn(ctx, func(ctx context.Context) error {
+		if err := putOn(ctx, f.h, parts, wrote); err != nil {
+			return err
+		}
+		var can bool
+		if h, can = f.marks(); can {
+			mark, err = onLane(ctx, func() (uint64, error) { return h.MarkSoFar(ctx) })
+			return err
+		}
+		flushed = true
+		_, err := onLane(ctx, func() (struct{}, error) { return struct{}{}, f.h.Sync(ctx, true) })
+		return err
+	})
+	return wrote, h, mark, flushed, err
+}
+
+// putMore gives the helper the parts of a later round through h. Their upload does not
+// begin before mark.
+func (f *inPlaceFile) putMore(ctx context.Context, h soFarHandle, parts []*gatherPart) (wrote []int, err error) {
+	wrote = make([]int, len(parts))
+	return wrote, f.once(ctx, putOn(ctx, h, parts, wrote))
+}
+
+// mark starts the upload of what the helper got through h so far.
+func (f *inPlaceFile) mark(ctx context.Context, h soFarHandle) (uint64, error) {
+	mark, err := onLane(ctx, func() (uint64, error) { return h.MarkSoFar(ctx) })
+	return mark, f.once(ctx, err)
+}
+
+// sent waits until the blocks of what went through h up to mark are uploaded. An error
+// of the bytes is for kept to tell.
+func (f *inPlaceFile) sent(ctx context.Context, h soFarHandle, mark uint64) error {
+	_, err := onLane(ctx, func() (struct{}, error) { return struct{}{}, h.SentSoFar(ctx, mark) })
+	return f.once(ctx, err)
+}
+
+// kept waits until the server has what went through h up to mark, and then looks at the
+// name: the file must still have it, with the length size. Nothing in f changes, so the
+// rounds can wait side by side.
+func (f *inPlaceFile) kept(ctx context.Context, h soFarHandle, mark uint64, size int64) (EngineMetaAttr, error) {
+	if _, err := onLane(ctx, func() (struct{}, error) { return struct{}{}, h.KeptSoFar(ctx, mark) }); err != nil {
+		return EngineMetaAttr{}, f.once(ctx, err)
+	}
+	a, err := onLane(ctx, func() (EngineMetaAttr, error) { return f.eng.Lookup(ctx, f.parent, f.name) })
+	switch {
+	case errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) || errors.Is(err, syscall.ESTALE):
+		return a, fmt.Errorf("%w: the open file is gone: %v", metadata.ErrMirrorConflict, err)
+	case err != nil:
+		return a, f.once(ctx, err)
+	case a.Ino != f.ino:
+		return a, fmt.Errorf("%w: the name has another file", metadata.ErrMirrorConflict)
+	case a.Size != size:
+		return a, fmt.Errorf("%w: the file has another length", metadata.ErrMirrorConflict)
+	}
+	return a, nil
+}
+
+// once is the answer of a step that is not tried again, as steady and change name it.
+func (f *inPlaceFile) once(ctx context.Context, err error) error {
+	switch {
+	case err == nil:
+		return nil
+	case ctxEnd(ctx) == nil && f.eng.lost(err):
+		return fmt.Errorf("%w: the engine helper is not there: %v", errFUSETimeout, err)
+	case ctxEnd(ctx) != nil || errors.Is(err, syscall.ETIMEDOUT) || errors.Is(err, context.DeadlineExceeded):
+		return fmt.Errorf("%w: %v", errFUSETimeout, err)
+	case errors.Is(err, syscall.ENOENT) || errors.Is(err, syscall.EBADF) || errors.Is(err, syscall.ESTALE):
+		return fmt.Errorf("%w: the open file is gone: %v", metadata.ErrMirrorConflict, err)
+	}
+	return err
 }
 
 // Truncate gives the file a new length.
