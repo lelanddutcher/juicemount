@@ -37,7 +37,7 @@ same in the end.
 | `users` | One changes everything in folders that belong to the user of the other Mac, or to user 0 of the server, with the usual rights (755, 644) and with private ones (700, 600). Then both try to write into read-only files and folders. |
 | `open` | One has a file open. The other replaces, moves or deletes it. |
 | `folder` | One copies 200 files into a folder that the other renames or deletes meanwhile, or whose parent the other renames. After a rename every file is in the renamed folder, once, and nothing has the old name. |
-| `folder_far` | The same while the Mac that copies is 200 ms away. |
+| `folder_far` | The same while the Mac that copies is 200 ms away. `--copied 50` makes it shorter. |
 | `folder_offline` | The Mac that copies has no link during the rename and for `--outage` seconds. |
 | `offline` | One loses its link. Both go on with the same files. The link returns. |
 | `far` | One Mac is 200 ms away, and one folder has 5,000 files. |

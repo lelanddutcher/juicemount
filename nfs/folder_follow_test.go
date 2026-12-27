@@ -773,3 +773,17 @@ func TestAFolderIsRenamedBeforeASmallFileIsSent(t *testing.T) {
 		}
 	}
 }
+
+// A copy into a folder that nobody renames asks the server nothing more than before.
+func TestACopyIntoAFolderThatStaysAsksNothing(t *testing.T) {
+	r := newFollowRig(t, "in")
+	for i := range 20 {
+		r.save(fmt.Sprintf("in/small%d", i), patternedPayload(smallFile, byte(i)))
+	}
+	r.save("in/large", patternedPayload(largeFile, 1))
+	r.upload()
+	r.has("in/large", patternedPayload(largeFile, 1))
+	if n := len(r.d.places.last); n != 0 {
+		t.Errorf("the server was asked where %d folders are", n)
+	}
+}

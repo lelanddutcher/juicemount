@@ -491,7 +491,7 @@ class Run:
         self.server.run(*[{"op": "mkdir", "path": p} for p in dict.fromkeys((old, sub))])
         before = self.base(sub, 3, prefix="old")
         sid = self.sid(copier.name)
-        filling = copier.start({"op": "fill", "path": sub, "id": sid, "files": 200, "gap": 0.02}, worker="fill")
+        filling = copier.start({"op": "fill", "path": sub, "id": sid, "files": self.o.copied, "gap": 0.02}, worker="fill")
         other.run({"op": "watch", "path": sub + "/f0020", "want": sid + ".20", "timeout": 60})
         op = {"op": "rmtree", "path": old} if what == "deleted" else {"op": "rename", "path": old, "to": new}
         if outage:
@@ -827,6 +827,7 @@ def main():
     a.add_argument("--not-inside", default="", metavar="MACS", help="Macs (a, b or ab) that cannot write inside a file: they save in the other ways only")
     a.add_argument("--only", default="", help="only these ways to save")
     a.add_argument("--rounds", type=int, default=6)
+    a.add_argument("--copied", type=int, default=200, help="folder: how many files are copied, at least 40")
     a.add_argument("--files", type=int, default=20)
     a.add_argument("--minutes", type=float, default=10)
     a.add_argument("--settle", type=float, default=240, help="most seconds until all show the same")
