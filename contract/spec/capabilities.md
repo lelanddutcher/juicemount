@@ -95,6 +95,10 @@ fail-open: a consumer that doesn't see it keeps its AI local, as today. The serv
 > `capabilities` = the **intersection** of the routes *this binary actually serves* with the vocabulary
 > above.
 
+- A route can stand for a second word that says HOW it works. Today that is the case for `/derivatives/register`
+  (`contribute`, `contribute-derivatives`) and `/assertions` (`assertions`, `assertions-keep-unknown`). Such a word is a
+  promise about behaviour, so the provider has a conformance test for it; a build in which that test fails is not released.
+
 - Operational / UI routes are **never** capabilities and are excluded even though the binary serves them:
   `reclaim`, `cache-clear`, `force-eject`, `stop`, `mount-now`, `spool-recover`, `debug/pprof/*` (GUI),
   `manager`, `migrator` (jm5).
