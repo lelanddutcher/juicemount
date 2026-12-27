@@ -787,3 +787,39 @@ func TestACopyIntoAFolderThatStaysAsksNothing(t *testing.T) {
 		t.Errorf("the server was asked where %d folders are", n)
 	}
 }
+
+// The teammate made a new folder with the old name and a file with the name of the save in
+// it, and this Mac lists all of that before the upload. Afterwards it shows both files,
+// without any further news.
+func TestTheListAfterASwappedFolder(t *testing.T) {
+	for _, size := range []int{smallFile, largeFile} {
+		t.Run(fmt.Sprint(size), func(t *testing.T) {
+			onFollowApps(t, func(t *testing.T, a *followApp) {
+				mine, theirs := patternedPayload(size, 1), patternedPayload(size, 2)
+				a.folders("in")
+				pin.SetOffline(true)
+				a.put("in/f", mine)
+				a.rename("in", "out")
+				a.news("in", "out")
+				if err := os.Mkdir(a.volume("in"), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(a.volume("in/f"), theirs, 0o644); err != nil {
+					t.Fatal(err)
+				}
+				a.heard("create", "", "in")
+				a.redis.changed("d", "in")
+				time.Sleep(time.Second)
+				a.goesOn()
+				a.serverIs(map[string][]byte{"out/": nil, "out/f": mine, "in/": nil, "in/f": theirs})
+				a.listsSame()
+				for _, name := range []string{"in/f", "out/f"} {
+					on, err := os.Stat(a.volume(name))
+					if e := a.store.LookupByPath(name); err != nil || e == nil || e.Inode != inodeOf(on) {
+						t.Errorf("%s: this Mac has the row %+v, the server the number %d", name, e, inodeOf(on))
+					}
+				}
+			})
+		})
+	}
+}
