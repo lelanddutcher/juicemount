@@ -689,6 +689,59 @@ func TestMoveOverALargeSaveThatWaits(t *testing.T) {
 	}
 }
 
+// The app sends a second part of the save at the moment of the move. It still knows then how
+// much of the local copy it has freed, and gives back that much room, and no more.
+func TestMoveOverALargeSaveWhileAPartGoesUp(t *testing.T) {
+	eachSmallRoom(t, func(t *testing.T, a *offlineApp) {
+		a.onServer("/theirs.mov", teamTheirs)
+		a.known("theirs.mov")
+		sent, there, goOn := atomic.Int32{}, make(chan struct{}), make(chan struct{})
+		at := func(step string, _ *SpoolEntry) {
+			if step == "sent" && sent.Add(1) == 2 {
+				close(there)
+				select {
+				case <-goOn:
+				case <-time.After(20 * time.Second):
+				}
+			}
+		}
+		testFrontStep.Store(&at)
+		fh, body := a.created("x.mov"), patternedPayload(testLarge, 1)
+		written := make(chan struct{})
+		go func() { // it needs more room than there is, and hears of the move
+			defer close(written)
+			for off := 0; off < len(body); off += 1 << 20 {
+				if _, _, ok := a.c.writeAt(fh, off, body[off:off+1<<20]); !ok {
+					return
+				}
+			}
+		}()
+		<-there
+		other := a.dial()
+		a.offline()
+		if st := other.renameStatus("/theirs.mov", "/x.mov"); st != stOK {
+			t.Fatal(st, other.log)
+		}
+		used := a.spool.used.Load()
+		close(goOn)
+		<-written
+		var busy bool
+		untilTrue(t, "the part is over", func() bool {
+			busy = false
+			a.spool.fronts.busy.Range(func(any, any) bool { busy = true; return false })
+			return !busy
+		})
+		a.spool.eachMove(func(m metadata.WaitingMove) bool {
+			if fi, err := os.Stat(m.Kept[0]); err != nil || a.spool.localBytes(m.Kept[0], fi.Size()) != used {
+				t.Errorf("the copy counts as %d bytes, and it took %d; %v", a.spool.localBytes(m.Kept[0], fi.Size()), used, err)
+			}
+			return true
+		})
+		a.online()
+		a.allSent(map[string][]byte{"x.mov": teamTheirs})
+	})
+}
+
 // The upload of the save has begun when the link dies, so the server can have its bytes
 // under the name. They leave it for the moved file, which then does not come.
 func TestMoveOverASaveWhoseUploadHasBegun(t *testing.T) {
