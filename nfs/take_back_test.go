@@ -576,11 +576,13 @@ func TestHowLongASaveHasToBeQuiet(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	quiet := func(d time.Duration) bool {
+	// A large save without a sign of its end does two things (front_early.go): after this
+	// silence its bytes go up, and only after 45 s it ends.
+	quiet := func(d time.Duration) (up, ended bool) {
 		e.lastWrite.Store(time.Now().Add(-d))
 		e.mu.Lock()
 		defer e.mu.Unlock()
-		return e.idleLocked(all)
+		return e.goesAheadLocked(all), e.idleLocked(all)
 	}
 	big := make([]byte, 1<<20)
 	for off := int64(0); off <= smallSpoolFinalizeBytes; off += int64(len(big)) {
@@ -589,19 +591,53 @@ func TestHowLongASaveHasToBeQuiet(t *testing.T) {
 		}
 	}
 	e.ReleaseHandle()
-	if e.MarkCommitted(); !quiet(6 * time.Second) {
-		t.Error("6 s after a COMMIT the save has not ended")
+	e.MarkCommitted()
+	if up, ended := quiet(6 * time.Second); !up || ended {
+		t.Errorf("6 s after a COMMIT: its bytes go up %v, it has ended %v", up, ended)
+	}
+	if _, ended := quiet(44 * time.Second); ended {
+		t.Error("a large save without a sign of its end ended after 44 s")
+	}
+	if _, ended := quiet(46 * time.Second); !ended {
+		t.Error("46 s after its last WRITE the save has not ended")
 	}
 	if _, err := e.WriteAt([]byte("more"), 0); err != nil {
 		t.Fatal(err)
 	}
-	if quiet(6 * time.Second) {
-		t.Error("the COMMIT before the last WRITE ended the save")
+	if up, _ := quiet(6 * time.Second); up {
+		t.Error("the COMMIT before the last WRITE counted as the end of the save")
 	}
 	e.MarkCommitted()
 	e.wrongEnds = 1
-	if six, eleven := quiet(6*time.Second), quiet(11*time.Second); six || !eleven {
-		t.Errorf("after a wrong guess the save has to be quiet for 10 s: ended after 6 s %v, after 11 s %v", six, eleven)
+	if six, _ := quiet(6 * time.Second); six {
+		t.Error("after a wrong guess the save has to be quiet for 10 s, and its bytes went up after 6 s")
+	}
+	if eleven, _ := quiet(11 * time.Second); !eleven {
+		t.Error("after a wrong guess the bytes of the save did not go up after 11 s")
+	}
+
+	// A small one ends after that silence, as before.
+	small, err := s.OpenWrite("/small.mov")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := small.WriteAt(big, 0); err != nil {
+		t.Fatal(err)
+	}
+	small.ReleaseHandle()
+	small.MarkCommitted()
+	ended := func(d time.Duration) bool {
+		small.lastWrite.Store(time.Now().Add(-d))
+		small.mu.Lock()
+		defer small.mu.Unlock()
+		return small.idleLocked(all)
+	}
+	if four, six := ended(4*time.Second), ended(6*time.Second); four || !six {
+		t.Errorf("a small save: ended after 4 s %v, after 6 s %v", four, six)
+	}
+	small.wrongEnds = 1
+	if six, eleven := ended(6*time.Second), ended(11*time.Second); six || !eleven {
+		t.Errorf("a small save after a wrong guess: ended after 6 s %v, after 11 s %v", six, eleven)
 	}
 }
 
@@ -627,7 +663,8 @@ func TestAMuchShorterSaveOverAFileWaitsLonger(t *testing.T) {
 			}
 		}, short},
 		"a fifth, and an unmount":     {whole(20 << 20), 4 << 20, func(e *SpoolEntry) { e.mu.Lock(); e.programDone = true; e.mu.Unlock() }, short},
-		"nearly all":                  {whole(20 << 20), 18<<20 + 1, commit, short},
+		"nearly all":                  {whole(10 << 20), 9<<20 + 1, commit, short},
+		"nearly all of a large one":   {whole(20 << 20), 18<<20 + 1, commit, 45 * time.Second}, // no sign of its end: front_early.go
 		"longer":                      {whole(3 << 20), 4 << 20, nil, short},
 		"a project, a little shorter": {whole(1 << 20), 1000, nil, short},
 		"a new file":                  {metadata.SpoolBase{}, 4 << 20, nil, short},

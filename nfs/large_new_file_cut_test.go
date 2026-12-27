@@ -31,7 +31,7 @@ func TestHalfOfALargeNewFileNeedsASignOfItsEnd(t *testing.T) {
 		"force":                           {size: large, state: VolumeCut, reason: cutNotFinished},
 		"force after a COMMIT":            {size: large, commit: true, state: VolumeCut, reason: cutMaybeHalf},
 		"force after its date":            {size: large, commit: true, then: dated, state: VolumeCut},
-		"force after the end of a block":  {size: large + 100, commit: true, state: VolumeCut},
+		"force after the end of a block":  {size: large + 100, commit: true, state: VolumeCut, reason: cutMaybeHalf}, // no sign for a large save: front_early.go
 		"force, a small file":             {size: small, state: VolumeCut, reason: cutNotFinished},
 		"force, a small file, closed":     {size: small, commit: true, state: VolumeCut},
 		"force, 16 MiB, closed":           {size: smallSpoolFinalizeBytes, commit: true, state: VolumeCut},

@@ -70,6 +70,19 @@
 - "Cancel Quit" works again when you quit from JuiceMount's menu while a program has a
   file open. The button did not react, and the countdown went on until the volume was
   ejected by force.
+- A program that pauses in the middle of a large new file no longer shows teammates
+  half of it. NFS has no "close": a flush and five seconds of silence counted as the
+  end of a save, so the half file got its name on the server, and teammates watched it
+  grow for a minute. Now a file of more than 16 MiB that shows no sign of its end goes
+  up after the same silence as before, but into a hidden file, and gets its name after
+  45 s of silence. A program that goes on in that time loses nothing: only what it
+  changes goes up again. Signs of an end are a date that the program sets (Finder,
+  `cp -p`, rsync), a new name, and an ordinary unmount; a file with one of them gets
+  its name as fast as before. A large file from a program that gives no sign, such as a
+  plain `cp`, is seen by teammates up to 40 s later than before on a fast link. The Mac
+  itself shows the file all the time and reads it from its own disk. Smaller files are
+  saved as before. When the app crashes or the Mac loses power in such a wait, the
+  file is in the list of failed saves, and "Save to this Mac" puts it together.
 - `ls` and Finder answer at once beside a program that writes a large file. macOS took
   each new date of that file for a change by another computer: it wrote out all that it
   held of the file before it answered, up to 18 s on a slow link. JuiceMount now tells it

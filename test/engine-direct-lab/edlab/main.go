@@ -84,6 +84,7 @@ type options struct {
 	way          string // insidespeed: prepare, mac, dd or small
 	atOnce       int    // insidespeed: how many WRITEs wait for an answer at most
 	bin          string // the folder under /lab/bin with another build of jm5 and juicefs
+	dated        bool   // longcopy: the writer sets a date at its end
 }
 
 type caseFunc func(*lab, *result)
@@ -246,6 +247,7 @@ func runCase(args []string) int {
 	fs.StringVar(&o.way, "way", "mac", "insidespeed: prepare (make -files files), mac (send the WRITEs as macOS does), dd (through the kernel's mount) or small (-rounds small writes)")
 	fs.StringVar(&o.bin, "bin", "", "run the jm5 and juicefs of this folder under /lab/bin, for example a build of before a change")
 	fs.IntVar(&o.atOnce, "at-once", 128, "insidespeed: how many WRITEs wait for an answer at most")
+	fs.BoolVar(&o.dated, "dated", false, "longcopy: set a date after the last COMMIT, as cp -p and Finder do")
 	fs.Func("env", "NAME=VALUE for the server (repeatable), for example JM_NFS_TRACE=1", func(v string) error {
 		o.env = append(o.env, v)
 		return nil

@@ -138,6 +138,7 @@ func TestTheMacKnowsTheDatesOfItsOwnWrites(t *testing.T) {
 			if end == first {
 				t.Error("the date never moved")
 			}
+			a.spool.sweepOnce(0) // the silence after which a large save gets its name
 			if left := a.uploaded(20 * time.Second); left != 0 {
 				t.Fatalf("%d saves left", left)
 			}

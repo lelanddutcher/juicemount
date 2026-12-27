@@ -58,6 +58,11 @@ func (d *Drainer) moveOne() bool {
 	if ok, _ := rt.canDrain(); pin.IsOffline() || !ok {
 		return false
 	}
+	if s.freeKept() > 0 {
+		// Room at once, and nothing sent for it. The WRITEs that wait take it first: only
+		// when that was not enough does a piece go up, at the next look.
+		return false
+	}
 	for _, e := range s.savesToMove() {
 		n, err := d.moveWithSlot(rt, e)
 		switch {
@@ -115,15 +120,14 @@ func (s *SpoolStore) pieceSize(checkpoint int64) int64 {
 	return max(n&^(frontAlign-1), frontAlign)
 }
 
-// savesToMove returns the open saves that can give room, the largest first. No save gets a
-// front while there is enough room.
+// savesToMove returns the open saves whose bytes go up now, the largest first: those that
+// can give room when it is short, and those that go up ahead of their name
+// (front_early.go). No other save gets a front.
 func (s *SpoolStore) savesToMove() []*SpoolEntry {
-	ec := s.effectiveCapacity()
-	if ec <= 0 {
-		return nil // no limit
-	}
-	waiting := s.StallWaiters() > 0
-	short := waiting || ec-s.used.Load() < min(ec/4, frontRoomMax)
+	ec := s.effectiveCapacity() // 0: no limit, so the room is never short
+	waiting := ec > 0 && s.StallWaiters() > 0
+	short := s.roomShort()
+	idle := time.Duration(s.fronts.idle.Load())
 	least := int64(largeSaveBytes)
 	if waiting {
 		least = frontMinSmall
@@ -136,11 +140,18 @@ func (s *SpoolStore) savesToMove() []*SpoolEntry {
 		}
 		e.mu.RLock()
 		here := extentBytes(e.toMoveLocked())
-		scattered := e.front != nil && len(e.front.moved) >= frontMaxParts/2
+		// Many ranges make the record long, and a WRITE that would split one more waits. Not
+		// when the local copy has kept them all: then such a WRITE forgets one (forgetKeptLocked).
+		scattered := e.front != nil && len(e.front.moved) >= frontMaxParts/2 && len(e.front.away) != 0
 		// What has a front goes up in any case, so the link need not stand still. But a
 		// program that writes the same places again and again would send them each time.
-		steady := e.front != nil && here >= frontAlign && e.front.again <= extentBytes(e.front.moved)/8
-		can := !e.closed && (e.front != nil || e.mayGetFrontLocked()) && e.staysHere == "" && here > 0 && (scattered || steady || short && (e.front != nil || here >= least))
+		// Not a save that only went up ahead and has every block here (away is empty): the
+		// room does not need its bytes on the server, and each piece flushes the local copy
+		// under the lock of the save, which holds the WRITEs of a program that goes on after
+		// its pause. Its bytes go up when it is silent again (goesAheadLocked).
+		steady := e.front != nil && len(e.front.away) != 0 && here >= frontAlign && e.front.again <= extentBytes(e.front.moved)/8
+		can := !e.closed && (e.front != nil || e.mayGetFrontLocked()) && e.staysHere == "" && here > 0 &&
+			(scattered || steady || short && (e.front != nil || here >= least) || e.goesAheadLocked(idle))
 		e.mu.RUnlock()
 		if can {
 			saves = append(saves, e)
@@ -231,6 +242,12 @@ func (d *Drainer) movePiece(rt drainRoute, e *SpoolEntry, limit int64, stop func
 	}
 	piece := choosePiece(e.toMoveLocked(), limit, e.closed, len(f.moved) >= frontMaxParts/2)
 	f.sending, f.changed = piece, nil
+	if !f.ahead && len(piece) != 0 && e.goesAheadLocked(time.Duration(s.fronts.idle.Load())) {
+		f.ahead = true
+		jmlog.Info("spool: a large save shows no sign of its end; its bytes go up now, and its name waits for 45 s of silence",
+			"path", e.nfsPath, "bytes", e.writtenEnd, "quiet_ms", time.Since(e.lastWrite.Load()).Milliseconds(),
+			"after_a_commit", e.committed, "went_on_after_a_commit_before", e.rec.goesOn, "pauses_before", e.wrongEnds)
+	}
 	e.mu.Unlock()
 	defer func() {
 		e.mu.Lock()
@@ -348,19 +365,25 @@ func (d *Drainer) settlePiece(e *SpoolEntry, f *front, sent []spoolExtent) (int6
 		return 0, err
 	}
 	frontStep("recorded", e)
-	e.freeMovedLocked(rw)
+	if s.roomShort() {
+		e.freeMovedLocked(rw)
+	} // else the blocks are kept: a read of them needs no link (front_early.go)
 	frontStep("freed", e)
 	s.roomMoves()
 	return extentBytes(arrived), nil
 }
 
 // freeMovedLocked frees the blocks of what is moved. The caller holds e.mu, so no read of
-// the local copy runs, and the record with the moved ranges is on the disk.
+// the local copy runs, and the record with the moved ranges is on the disk. From here on
+// this Mac reads them from the front.
 func (e *SpoolEntry) freeMovedLocked(rw *os.File) {
 	freed, err := punchBlocks(rw, cutExtents(blocksIn(e.front.moved), e.freed))
 	if err != nil {
 		jmlog.Warn("spool: this disk does not give blocks back; a save must fit in the room", "path", e.nfsPath, "error", err.Error())
 		e.staysHere = "the local disk does not give blocks back"
+		e.front.away = addExtents(e.front.away, freed)
+	} else {
+		e.front.away = e.front.moved
 	}
 	if n := extentBytes(freed); n > 0 {
 		e.freed = addExtents(e.freed, freed)

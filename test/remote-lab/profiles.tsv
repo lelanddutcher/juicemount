@@ -29,5 +29,6 @@ thin-far    200     0          0         10         10
 far-20      200     0          0         20         20
 # mid: a good link at home or in an office, some hundred kilometres from the server.
 mid         40      0          0         50         50
-# far-100: far, with the rate of a good home line. For many small files.
+# far-100: far, with the rate of a good home line. For many small files,
+# and for the pauses inside a large save.
 far-100   200     0          0         100        100

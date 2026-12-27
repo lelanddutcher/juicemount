@@ -1112,6 +1112,7 @@ func (s *SpoolStore) StartSweeper(idle, tick time.Duration) (stop func()) {
 	if tick <= 0 {
 		tick = 1 * time.Second
 	}
+	s.fronts.idle.Store(int64(idle)) // the mover goes by the same time (front_early.go)
 	done := make(chan struct{})
 	exited := make(chan struct{})
 	go func() {
@@ -3184,6 +3185,7 @@ func (e *SpoolEntry) NFSPath() string {
 // can observe a half-migrated entry.
 func (e *SpoolEntry) adoptRename(newPath string, newID int64) {
 	e.mu.Lock()
+	e.rec.renamed = e.rec.renamed || e.nfsPath != newPath // a sign of its end (endSignLocked)
 	e.nfsPath = newPath
 	e.id = newID
 	e.cohortID.Store(newID)
@@ -3624,6 +3626,7 @@ func (e *SpoolEntry) takeRoomLocked(off, end int64, place callerPlace) (reserved
 	defer e.store.line.leave(&turn)
 	call := roomCall{id: e.id, off: off}
 	for {
+		e.forgetKeptLocked(off, end)
 		if e.tooManyPartsLocked(off, end) {
 			// Not a matter of room: the mover closes the gaps of its record first.
 			e.store.wakeFronts()
@@ -3965,27 +3968,39 @@ func (e *SpoolEntry) endIfIdle(idle time.Duration) {
 
 // idleLocked is the rule for the end of a save. The caller holds e.mu.
 func (e *SpoolEntry) idleLocked(idle time.Duration) bool {
+	return e.silentLocked(e.quietLocked(idle))
+}
+
+// silentLocked reports that nothing came for the open save for quiet, and nothing of it is
+// on its way. The caller holds e.mu.
+func (e *SpoolEntry) silentLocked(quiet time.Duration) bool {
 	if e.closed || e.refcount != 0 || e.awaitsWrite() || e.rec.openEnded || !e.gapsOverLocked() {
 		return false
 	}
-	quiet := e.quietLocked(idle)
 	return time.Since(e.lastWrite.Load()) >= quiet && !e.waitsForClientLocked(quiet)
 }
 
 // quietLocked is how long nothing may come for the save before it has ended. The caller
 // holds e.mu.
 func (e *SpoolEntry) quietLocked(idle time.Duration) time.Duration {
+	if e.waitsForNameLocked() {
+		// A program that pauses for half a minute must not leave a half file under the
+		// name. All that is here goes up in the meantime, so little time is lost
+		// (front_early.go).
+		return nameQuiet(idle)
+	}
+	return e.earlyLocked(idle)
+}
+
+// earlyLocked is the usual silence: after it a save has ended, or, if it waits for its
+// name, its bytes go up ahead. The caller holds e.mu.
+func (e *SpoolEntry) earlyLocked(idle time.Duration) time.Duration {
 	// #105 fast finalize: a COMMITted entry (the client explicitly asked for
 	// durability — a Premiere save/export close) OR a SMALL file (written in one
 	// burst) finalizes on the SHORT idle. This cuts a large export's close from
 	// the full window to ~the short idle after its close-COMMIT. It is a guess: a
 	// WRITE that comes later stops the upload, and the save goes on
 	// (take_back.go). Large UNcommitted files keep the full window.
-	if e.front != nil {
-		// A program that pauses for half a minute must not leave a half file under the
-		// name. All that is here goes up in the meantime, so little time is lost.
-		return idle + idle/2
-	}
 	small := e.writtenEnd > 0 && e.writtenEnd <= smallSpoolFinalizeBytes
 	if (e.committed || small) && !e.fallsShortLocked() {
 		return quietTime(smallSpoolFinalizeIdle, idle, e.wrongEnds)
