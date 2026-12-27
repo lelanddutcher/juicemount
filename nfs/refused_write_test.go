@@ -281,8 +281,8 @@ func (a *timeoutApp) refuseAt(name string, send func() uint32, change func()) ui
 	return send()
 }
 
-// The WRITE that waits while this Mac puts another file at its name gets the
-// error, as it always did, and not "try later".
+// The WRITE that waits while this Mac puts another file at its name hears that its file is
+// gone, once, and not "try later".
 func TestWriteWhoseFileWasReplacedIsNotSentAgain(t *testing.T) {
 	ours, theirs := patternedPayload(20<<10, 2), patternedPayload(20<<10, 7)
 	a, c := startQuietApp(t)
@@ -296,8 +296,8 @@ func TestWriteWhoseFileWasReplacedIsNotSentAgain(t *testing.T) {
 			t.Fatal(c2.log)
 		}
 	})
-	if st != stIO || len(c.log) != 1 {
-		t.Errorf("WRITE: %d after %d answers, want one I/O error", st, len(c.log))
+	if st != uint32(nfslib.NFSStatusStale) || len(c.log) != 1 {
+		t.Errorf("WRITE: %d after %d answers, want one \"stale\"", st, len(c.log))
 	}
 	if n := a.finish(); n != 0 || !bytes.Equal(a.volume("x"), theirs) {
 		t.Errorf("%d uploads are stuck; the volume holds the new save: %v", n, bytes.Equal(a.volume("x"), theirs))
@@ -903,8 +903,9 @@ func TestOnlyAChangedRowIsSentAgain(t *testing.T) {
 	if same, known := jfs.holdsFile("x", 0); same || !known {
 		t.Errorf("the volume has no such file: same %v, known %v", same, known)
 	}
-	if err := jfs.sendAgain("x", metadata.ErrMirrorConflict); err != metadata.ErrMirrorConflict {
-		t.Errorf("a changed row of a deleted file: %v, want the error", err)
+	var status *nfslib.NFSStatusError
+	if err := jfs.sendAgain("x", metadata.ErrMirrorConflict); !errors.As(err, &status) || status.NFSStatus != nfslib.NFSStatusStale {
+		t.Errorf("a changed row of a deleted file: %v, want \"stale\"", err)
 	}
 }
 

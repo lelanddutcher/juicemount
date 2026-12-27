@@ -756,6 +756,10 @@
 - A program writes inside a file in the very moment in which another program saves over it.
   The write ended in "input/output error". Now it hears that its file was replaced, as it
   does a moment later.
+- A conflict copy although nobody else had saved: an upload reached the server but its answer
+  was lost, and more than 64 saves of the same file followed before the next upload. The
+  server kept the older text under the name, and the newest was in the copy. Now only a text
+  that an upload was about to send counts, and the record of it stays while the file is saved.
 
 ### Server
 

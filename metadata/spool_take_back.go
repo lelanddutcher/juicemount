@@ -50,7 +50,7 @@ func (s *SpoolStore) TakeBackDraining(id int64) (newID int64, _ error) {
 	if n, err := res.RowsAffected(); err != nil || n == 0 {
 		return 0, err
 	}
-	if err := noteReplacingSave(tx, newID); err != nil {
+	if err := s.noteReplacingSave(tx, newID, id); err != nil {
 		return 0, err
 	}
 	if _, err := tx.Exec(`UPDATE file_conflicts SET row_id=? WHERE row_id=?`, newID, id); err != nil {
@@ -59,6 +59,7 @@ func (s *SpoolStore) TakeBackDraining(id int64) (newID int64, _ error) {
 	if err := tx.Commit(); err != nil {
 		return 0, fmt.Errorf("spool take back %d: %w", id, err)
 	}
+	s.unsent.add(newID) // the text that the program writes now
 	return newID, nil
 }
 
