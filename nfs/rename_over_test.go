@@ -3,6 +3,8 @@ package nfs
 import (
 	"fmt"
 	"os"
+	"path/filepath"
+	"syscall"
 	"testing"
 
 	"github.com/lelanddutcher/juicemount/metadata"
@@ -148,4 +150,140 @@ func TestARenameToTheSameName(t *testing.T) {
 		a.uploads(true)
 		a.ends(map[string][]byte{"x.json": []byte("notes "), "open.json": []byte("half and the rest")})
 	})
+}
+
+// A file of the server is renamed over a save that waits. The save is the only copy of its
+// text, so it ends when the server has made the rename, and not before.
+func TestARenameOfAServerFileThatDoesNotHappen(t *testing.T) {
+	notes := []byte("notes ")
+	for _, k := range []struct {
+		name   string
+		before func(a *offlineApp) error // just before the server renames
+		both   map[string][]byte         // on the server at the end
+	}{
+		{"the server refuses", func(*offlineApp) error { return syscall.EACCES },
+			map[string][]byte{"x.json": notes, "theirs.json": teamTheirs}},
+		{"a teammate removes the file", func(a *offlineApp) error { a.gone("theirs.json"); return nil },
+			map[string][]byte{"x.json": notes}},
+	} {
+		for _, over := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s, over a version of the server=%v", k.name, over), func(t *testing.T) {
+				eachEngine(t, func(t *testing.T, a *offlineApp) {
+					a.onServer("/theirs.json", teamTheirs)
+					a.known("theirs.json")
+					if over {
+						a.onServer("/x.json", teamOld)
+						a.known("x.json")
+					}
+					a.uploads(false)
+					a.saveByRename("x.json", notes)
+					asked := 0
+					at := func() error { asked++; return k.before(a) }
+					a.atRename.Store(&at)
+					st := a.c.renameStatus("/theirs.json", "/x.json")
+					a.atRename.Store(nil)
+					if st == stOK || asked == 0 {
+						t.Fatalf("setup: status %d, the server was asked %d times", st, asked)
+					}
+					if _, body, err := a.c.read("/x.json"); err != nil || string(body) != string(notes) {
+						t.Errorf("x.json shows %q, %v; %s", body, err, a.rows())
+					}
+					a.uploads(true)
+					a.ends(k.both)
+				})
+			})
+		}
+	}
+}
+
+// The server has made the rename, and then the save that waited cannot end: the disk is
+// full, or the app stops. The save is not lost: it goes beside the file that has its name.
+func TestARenameOfAServerFileThatIsCutOff(t *testing.T) {
+	eachEngine(t, func(t *testing.T, a *offlineApp) {
+		a.onServer("/theirs.json", teamTheirs)
+		a.onServer("/x.json", teamOld)
+		a.known("theirs.json")
+		a.known("x.json")
+		a.uploads(false)
+		a.saveByRename("x.json", []byte("notes "))
+		if _, err := a.store.DB().Exec("CREATE TRIGGER fails BEFORE DELETE ON spool_entries BEGIN SELECT RAISE(ABORT,'the disk is full'); END"); err != nil {
+			t.Fatal(err)
+		}
+		if st := a.c.renameStatus("/theirs.json", "/x.json"); st == stOK {
+			t.Errorf("status %d", st)
+		}
+		if _, err := a.store.DB().Exec("DROP TRIGGER fails"); err != nil {
+			t.Fatal(err)
+		}
+		a.uploads(true)
+		a.kill()
+		a.beside("x.json", teamTheirs, []byte("notes "))
+	})
+}
+
+// A teammate has put another file under the name of the save that waits, and this Mac has not
+// heard of it. The renamed file goes beside it, and the save, which it replaces, ends.
+func TestARenameOfAServerFileOverASaveBesideATeammate(t *testing.T) {
+	eachEngine(t, func(t *testing.T, a *offlineApp) {
+		a.onServer("/mine.json", teamMine)
+		a.onServer("/x.json", teamOld)
+		a.known("mine.json")
+		a.known("x.json")
+		a.uploads(false)
+		a.saveByRename("x.json", []byte("notes "))
+		a.teammate("x.json", teamTheirs)
+		asked := 0
+		at := func() error { // the stand-in for the volume does not compare
+			if asked++; asked == 1 {
+				return errTheirs
+			}
+			return nil
+		}
+		a.atRename.Store(&at)
+		defer a.atRename.Store(nil)
+		if st := a.c.renameStatus("/mine.json", "/x.json"); st != stOK || asked == 0 {
+			t.Fatal(st, asked, a.c.log)
+		}
+		a.uploads(true)
+		a.beside("x.json", teamTheirs, teamMine)
+	})
+}
+
+// The server's answer to the rename got lost, and a later look says what became of it. The
+// save that waited ends when the file has its new name, and stays when a teammate has
+// removed that file.
+func TestARenameOfAServerFileWithoutAnAnswer(t *testing.T) {
+	for _, made := range []bool{true, false} {
+		t.Run(fmt.Sprintf("made=%v", made), func(t *testing.T) {
+			eachEngine(t, func(t *testing.T, a *offlineApp) {
+				a.onServer("/theirs.json", teamTheirs)
+				a.known("theirs.json")
+				a.uploads(false)
+				a.saveByRename("x.json", []byte("notes "))
+				row := *a.store.LookupByPath("theirs.json")
+				want := map[string][]byte{"x.json": []byte("notes ")}
+				switch {
+				case !made:
+					a.gone("theirs.json")
+				case a.cl != nil:
+					want["x.json"] = teamTheirs
+					if err := a.cl.pubDoorClient.Rename(t.Context(), 1, "theirs.json", 1, "x.json", 0); err != nil {
+						t.Fatal(err)
+					}
+				default:
+					want["x.json"] = teamTheirs
+					if err := os.Rename(filepath.Join(a.nas, "theirs.json"), filepath.Join(a.nas, "x.json")); err != nil {
+						t.Fatal(err)
+					}
+				}
+				source := row.Inode
+				if moved, err := a.srv.Handler().settleRename(&row, "theirs.json", "x.json", false, &source); err != nil || moved != made {
+					t.Fatalf("moved %v, %v", moved, err)
+				}
+				a.shows("after the look", want)
+				a.uploads(true)
+				a.ends(want)
+			})
+		})
+	}
 }

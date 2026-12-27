@@ -235,6 +235,9 @@ func (h *JuiceMountHandler) renameBeside(source *metadata.Entry, from, to string
 		"path", to, "conflict_copy", path.Base(copied))
 	h.noteBeside(to, copied, &there, statInode(fi), fi.ModTime().UnixNano(), fi.Size())
 	settle := func() error {
+		if err := h.endReplaced(to); err != nil {
+			return err
+		}
 		if h.store.LookupByPath(from) != nil {
 			if err := h.moveRow(from, copied); err != nil {
 				return err

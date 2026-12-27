@@ -1010,6 +1010,9 @@
   Mac. After a crash or with a full disk between them, the text was there only under the
   program's temporary name. And another program that opened the file in that moment could
   hear that there is no such file. Now it is one step.
+- A file on the volume is moved over a file whose last save is not uploaded yet, and the
+  server refuses the move. That save was gone, though the move did not happen. Now it stays
+  until the server has said yes.
 
 ### Server
 

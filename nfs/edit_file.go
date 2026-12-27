@@ -401,11 +401,6 @@ func (e fileEdit) replaceBy(tmp string, number *uint64, names []string, seen fil
 	if err := e.again(func() error { return h.Change(e.jfs).Chmod(tmp, seen.mode) }); err != nil {
 		return err
 	}
-	// The mark is on the disk before this file: else a power cut leaves the file alone, and
-	// the next start takes it for a save.
-	if err := testFlushLog(h.store); err != nil {
-		return err
-	}
 	if err := e.again(func() error { return e.jfs.CommitFile(tmp) }); err != nil {
 		return err
 	}
@@ -480,7 +475,8 @@ func (e fileEdit) drop(tmp string, number uint64) bool {
 
 // The temporary file of an edit is no save of a program, and is not uploaded. A mark in
 // the database says that it is one: a program can have a file with such a name too. The
-// mark is there before the file.
+// mark is on the disk before the file: else a power cut can leave the file alone, and the
+// next start takes it for a save.
 const editMark = "edit:"
 
 func (h *JuiceMountHandler) markEdit(tmpName string) error {
@@ -489,7 +485,10 @@ func (h *JuiceMountHandler) markEdit(tmpName string) error {
 		return nil // the file is made on the volume itself
 	}
 	spool.editTemps.Store(tmpName, true)
-	return h.store.SetMeta(editMark+tmpName, "1")
+	if err := h.store.SetMeta(editMark+tmpName, "1"); err != nil {
+		return err
+	}
+	return testFlushLog(h.store)
 }
 
 func (h *JuiceMountHandler) unmarkEdit(tmpName string) {

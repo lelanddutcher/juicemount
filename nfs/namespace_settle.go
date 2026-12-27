@@ -277,6 +277,23 @@ func (h *JuiceMountHandler) volumeLstat(rel string) (os.FileInfo, error) {
 	return fi, nil
 }
 
+// endReplaced ends the save that waited at name, after a rename has put a file of the server
+// there. Before the server's answer it must not: the rename can still be refused, and that
+// save is the only copy of its text. The operation of the caller owns the name.
+func (h *JuiceMountHandler) endReplaced(name string) error {
+	spool := h.spool.Load()
+	if spool == nil {
+		return nil
+	}
+	had, remove, err := spool.cancelSave(name)
+	if err != nil {
+		return err
+	}
+	(&juiceFS{handler: h}).flushNames(had, name)
+	_ = remove() // it says so in the log
+	return nil
+}
+
 // settleNames is the coordinator's settle: each name on its own.
 func (h *JuiceMountHandler) settleNames(names []string) error {
 	for _, name := range names {
@@ -501,7 +518,12 @@ func (h *JuiceMountHandler) settleRename(row *metadata.Entry, oldpath, newpath s
 	if err != nil {
 		return false, err
 	}
-	moved = oldInfo == nil && !h.waitsHere(oldpath) && (h.waitsHere(newpath) || isSource(row, newInfo))
+	moved = oldInfo == nil && !h.waitsHere(oldpath) && (localMoved && h.waitsHere(newpath) || isSource(row, newInfo))
+	if moved && !localMoved {
+		if err := h.endReplaced(newpath); err != nil {
+			return false, err
+		}
+	}
 	if moved && h.store.LookupByPath(oldpath) != nil {
 		from, to, err := h.store.CaptureRename(oldpath, newpath)
 		if err != nil {
