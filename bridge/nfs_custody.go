@@ -202,7 +202,7 @@ func stopOwnedNFSMount(path string) bool {
 	ejectBegins(takes + ejectTakes)
 	ejectNowGoesOn()
 	if err := c.Stop(context.Background(), takes); err != nil {
-		ejectEnds(ejectTakes) // its last try can have been a moment ago
+		ejectEnds(ejectSettles) // its last try can have been a moment ago
 		lastNFSStopError.Store(err.Error())
 		jmlog.Warn("the volume was not unmounted", "mount_point", path, "error", err.Error())
 		return false

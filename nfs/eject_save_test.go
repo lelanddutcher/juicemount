@@ -252,3 +252,31 @@ func TestAFileThatIsClosedAfterARefusedEject(t *testing.T) {
 		t.Errorf("the server has %d of %d bytes (-1: no file), and the list has %q", onServer, len(body), listed)
 	}
 }
+
+// While somebody ejects the volume nobody knows whether it stays, and the questions come
+// further and further apart. When the eject is over the next one comes at once.
+func TestTheQuestionAfterAnEjectDoesNotWait(t *testing.T) {
+	a := startVolumeApp(t)
+	a.mac(VolumeUnknown)
+	a.spool.EjectAsked(time.Minute)
+	a.spool.EjectOver(200 * time.Millisecond)
+	v := &a.spool.volume
+	v.mu.Lock()
+	v.pause = volumeAskLongest
+	v.mu.Unlock()
+	a.spool.volumeAnswered(VolumeUnknown, time.Now())
+	v.mu.Lock()
+	wait := time.Until(v.next)
+	v.mu.Unlock()
+	if wait > 200*time.Millisecond {
+		t.Errorf("the next question comes %v from now, the eject is over in 200 ms", wait)
+	}
+	time.Sleep(250 * time.Millisecond)
+	a.spool.volumeAnswered(VolumeUnknown, time.Now())
+	v.mu.Lock()
+	wait = time.Until(v.next)
+	v.mu.Unlock()
+	if wait < volumeAskLongest-time.Second {
+		t.Errorf("without an eject the next question comes after %v, want about %v", wait, volumeAskLongest)
+	}
+}

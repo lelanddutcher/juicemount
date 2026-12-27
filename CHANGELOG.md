@@ -39,7 +39,7 @@
   macOS refuses an eject because a file is open, it sends the app all that it holds, and
   that looked like the end of the save. The app now waits until the eject is over: from
   Finder, from the app's menu, and at a Stop. After a refused eject such a file can reach
-  the server a minute later than usual. An eject that the app began before it crashed is
+  the server up to half a minute later than usual. An eject that the app began before it crashed is
   taken back; the volume no longer goes some time later.
 - A program that saves over a file and pauses in the middle shows others no cut file
   while the new one is still much shorter than the old one (by more than a tenth and
