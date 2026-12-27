@@ -102,7 +102,7 @@ func (d *Drainer) openFrontTarget(rt drainRoute, row *metadata.SpoolRow, e *Spoo
 	}
 
 	var replace *replaceExpect
-	conflict := ""
+	conflict, compare := "", false
 	if there {
 		now := &replaceExpect{ino: ino, mtimeNs: st.Mtim.Nano(), size: st.Size, ctimeNs: st.Ctim.Nano()}
 		switch {
@@ -112,7 +112,9 @@ func (d *Drainer) openFrontTarget(rt drainRoute, row *metadata.SpoolRow, e *Spoo
 		case tainted && base.Kind != metadata.SpoolBaseAbsent:
 			conflict = "another Mac held the project after this save was accepted"
 		case mayTakeName(base, &st, tainted) || d.olderRowInstalledDestRoute(rt, row, dest, tainted):
-			replace = now
+			// Only the lists of blocks can tell now. replace is the file exactly as it is
+			// at this moment, so a change after the comparison is noticed too.
+			replace, compare = now, d.blocksDecide(base, &st)
 			if !ordinaryFile(&st) {
 				conflict = "the file on the server has other names or another owner, and a save of this size cannot be written into it"
 			}
@@ -123,6 +125,14 @@ func (d *Drainer) openFrontTarget(rt drainRoute, row *metadata.SpoolRow, e *Spoo
 		}
 	}
 	end()
+	if compare && conflict == "" { // not under the lease: a large file has many lists
+		if shown, err := d.isShownVersion(row, base, &st); err != nil {
+			d.failTransient(row, fmt.Errorf("compare the file on the server with the one that the save replaces: %w", err))
+			return nil, false
+		} else if !shown {
+			conflict = "the file this save replaces changed since the save"
+		}
+	}
 	if conflict != "" {
 		d.saveBeside(rt, row, nil, dest, conflict)
 		return nil, false

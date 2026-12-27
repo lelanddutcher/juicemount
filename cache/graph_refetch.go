@@ -112,6 +112,8 @@ func (r *Reader) RefetchGraphs(ctx context.Context, files []GraphRequest) ([]Con
 				w.bad = true
 			} else if w.slices[it.chunk], err = decodeSliceRecords(rows[1:]); err != nil {
 				w.bad = true
+			} else {
+				r.noteCtime(files[it.file].Inode, rows[0])
 			}
 			if last && !w.bad && r.publishGraph(files[it.file], w, remoteEpoch) {
 				out[it.file], _ = r.ExportContentGraph(files[it.file].Inode, files[it.file].Attr)

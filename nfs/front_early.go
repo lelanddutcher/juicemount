@@ -146,8 +146,8 @@ func (e *SpoolEntry) awayLocked() []spoolExtent {
 }
 
 // freeKept gives the room of kept blocks back when the room is short, and returns how
-// much that was. The record names all of front.moved already (settlePiece), so nothing is
-// sent or written for it.
+// much that was. The front has all of front.moved already (settlePiece), so nothing is sent
+// for it.
 func (s *SpoolStore) freeKept() (freed int64) {
 	if !s.roomShort() {
 		return 0

@@ -361,14 +361,14 @@ func (d *Drainer) settlePiece(e *SpoolEntry, f *front, sent []spoolExtent) (int6
 	if len(arrived) == 0 {
 		return 0, nil
 	}
-	was := f.moved
-	f.moved = addExtents(was, arrived)
+	was, wasFreed, short := f.moved, f.freed, s.roomShort()
+	f.moved, f.freed = addExtents(was, arrived), wasFreed || short
 	if err := e.recordMovedLocked(rw); err != nil {
-		f.moved = was // the bytes are here too, so an older record is right as well
+		f.moved, f.freed = was, wasFreed // the bytes are here too, so an older record is right as well
 		return 0, err
 	}
 	frontStep("recorded", e)
-	if s.roomShort() {
+	if short {
 		e.freeMovedLocked(rw)
 	} // else the blocks are kept: a read of them needs no link (front_early.go)
 	frontStep("freed", e)
@@ -378,8 +378,18 @@ func (d *Drainer) settlePiece(e *SpoolEntry, f *front, sent []spoolExtent) (int6
 
 // freeMovedLocked frees the blocks of what is moved. The caller holds e.mu, so no read of
 // the local copy runs, and the record with the moved ranges is on the disk. From here on
-// this Mac reads them from the front.
+// this Mac reads them from the front. The record says that blocks are freed before the
+// first one is: nobody can ask the file system later. macOS once gave one freed piece less
+// than there were (SEEK_HOLE), and that piece of a file would have stayed zeros.
 func (e *SpoolEntry) freeMovedLocked(rw *os.File) {
+	if !e.front.freed {
+		e.front.freed = true
+		if err := e.recordMovedLocked(rw); err != nil {
+			e.front.freed = false
+			jmlog.Warn("spool: the room of a part that is on the server cannot be given back yet", "path", e.nfsPath, "error", err.Error())
+			return
+		}
+	}
 	want := cutExtents(blocksIn(e.front.moved), e.freed)
 	freed, err := punchBlocks(rw, want)
 	if err != nil {
@@ -397,6 +407,14 @@ func (e *SpoolEntry) freeMovedLocked(rw *os.File) {
 }
 
 var testFrontSync = (*os.File).Sync // tests count and break it
+
+// movedIntoLocked writes into r what is moved. The caller holds e.mu.
+func (e *SpoolEntry) movedIntoLocked(r *spoolRecord) {
+	r.Moved, r.Front = e.front.moved, e.front.ino.Load()
+	if r.Flags &^= recordAllHere; !e.front.freed {
+		r.Flags |= recordAllHere
+	}
+}
 
 // recordMovedLocked writes the record again, with what is moved now, and flushes it. It
 // says the same about the end of the save as before: it has the same number, so the mark
@@ -418,7 +436,7 @@ func (e *SpoolEntry) recordMovedLocked(f *os.File) error {
 		}
 		rec = old
 		rec.Durable, rec.Fresh = rec.covered(), nil
-		rec.Moved, rec.Front = e.front.moved, e.front.ino.Load()
+		e.movedIntoLocked(rec)
 	} else {
 		for _, x := range e.rec.fresh {
 			e.rec.durable = insertExtent(e.rec.durable, x.start, x.end)

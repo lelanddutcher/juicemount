@@ -23,7 +23,8 @@ const backReserve = int64(1) << 30
 // partsOf returns the save of a failed row, or of a listed file without a row, that has a
 // part on the server, and which ranges of it must come from there. nil: it has no part there.
 //
-// What went up keeps its blocks here while there is room, and need not come back. But when
+// What went up keeps its blocks here while there is room, and need not come back. Our own
+// record says so (recordAllHere), not the file system (freeMovedLocked). But when
 // bytes followed the last record, these blocks can have some of them and not others. Then
 // all that went up comes back, as the program had it at its last COMMIT.
 func (s *SpoolStore) partsOf(file, name string) (_ *SpoolEntry, _ *spoolRecord, away []spoolExtent, _ error) {
@@ -48,8 +49,8 @@ func (s *SpoolStore) partsOf(file, name string) (_ *SpoolEntry, _ *spoolRecord, 
 		return nil, nil, nil, errors.New("a part of this file is on the server, and the notes about it on this Mac do not fit")
 	}
 	away = rec.Moved
-	if !open || openSeq != rec.Seq {
-		away = cutExtents(rec.Moved, cutExtents(rec.Moved, holesOf(f, rec.Size)))
+	if rec.Flags&recordAllHere != 0 && (!open || openSeq != rec.Seq) {
+		away = nil
 	}
 	return &SpoolEntry{nfsPath: name, spoolFile: file, store: s, closed: true,
 		front: newFront(ino, rec.Moved, row.Placed)}, rec, away, nil

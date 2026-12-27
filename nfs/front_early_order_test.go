@@ -7,6 +7,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -102,6 +103,40 @@ func TestAFinishedLargeFileAfterAPowerCut(t *testing.T) {
 		t.Errorf("Save to this Mac without a link: saved %d, left %d, %v: %q", len(res.Saved), len(res.Left), err, why)
 	}
 	a.online()
+}
+
+// The same, but before the power goes the room gets short, and the blocks of this file are
+// freed for another save. Now the server has the only copy, and all of it comes back.
+func TestAFinishedLargeFileWhoseBlocksWereFreed(t *testing.T) {
+	a := pauseApp(t, false)
+	a.room(64 << 20)
+	body, other := patternedPayload(testLarge, 1), patternedPayload(24<<20, 2)
+	a.committed(a.created("x.mov"), 0, body)
+	e := a.save("x.mov")
+	silentFor(e, early)
+	a.allUp(e)
+	a.wholeHere(e)
+	a.committed(a.created("y.mov"), 0, other) // less than a quarter of the room is left
+	untilTrue(t, "the kept blocks go", func() bool {
+		e.mu.RLock()
+		defer e.mu.RUnlock()
+		return extentBytes(e.freed) == testLarge
+	})
+	a.stopAndStart(everyStop["power cut"])
+	untilTrue(t, "the saves are in the list", func() bool { a.send(); return a.waiting() == 0 && a.spool.namesToShow.empty() })
+	res, err := a.spool.TakeOutKept(t.TempDir(), "Studio", keptAt)
+	if err != nil || len(res.Left) != 0 {
+		t.Fatalf("Save to this Mac: %+v, %v", res, err)
+	}
+	for _, s := range res.Saved {
+		want := map[string][]byte{"x.mov": body, "y.mov": other}[s.Path]
+		if got, err := os.ReadFile(s.File); err != nil || !bytes.Equal(got, want) {
+			t.Errorf("%s has %d bytes, and not those of the program (%v)", s.Path, len(got), err)
+		}
+	}
+	if !slices.ContainsFunc(res.Saved, func(s KeptSave) bool { return s.Path == "x.mov" }) {
+		t.Errorf("x.mov is not there: %+v", res)
+	}
 }
 
 // The blocks of what went up take room here. They need no link to go.
