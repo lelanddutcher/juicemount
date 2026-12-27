@@ -306,6 +306,28 @@ func (d *Drainer) finishHeldCompletion(rt drainRoute, id int64, h heldCompletion
 	// Compare the inode only: a new mount has another device number.
 	proven := err == nil && st.Mode&unix.S_IFMT == unix.S_IFREG && st.Size == row.Size &&
 		backingIdentityMatches(0, uint64(st.Ino), result.BackingIdentity)
+	// The folder can have another name since the upload (folder_follow.go).
+	at := row
+	var there *namespaceOperation
+	if !proven {
+		name, now, err := d.uploadedElsewhere(rt, row, result)
+		if err != nil {
+			return true, err
+		}
+		if name != "" {
+			if d.onDrainAdmission != nil {
+				if there = d.onDrainAdmission(name); there == nil {
+					return true, nil
+				}
+				defer there.finish(nil)
+			}
+			moved := *row
+			moved.NFSPath = name
+			at, st, dest, proven, missing = &moved, now, filepath.Join(d.fuseRoot, name), true, false
+			current = false // the list has the file at its former name
+		}
+	}
+	followed := at != row
 	different := false // read, and not this save's bytes
 	if h.unproved && row.LastError != metadata.HeldCopyUnproved {
 		if err := meta.MarkHeldCopyUnproved(id); err != nil { // the next start must know it too
@@ -314,12 +336,12 @@ func (d *Drainer) finishHeldCompletion(rt drainRoute, id int64, h heldCompletion
 	}
 	if proven && (h.unproved || row.LastError == metadata.HeldCopyUnproved) {
 		var decided bool
-		if proven, decided, err = d.heldCopyIsWhole(rt, row, h, dest, &st); err != nil || !decided {
+		if proven, decided, err = d.heldCopyIsWhole(rt, at, h, dest, &st); err != nil || !decided {
 			return true, err
 		}
 		different = !proven
 	}
-	main, isSidecar := mainFileOf(row.NFSPath)
+	main, isSidecar := mainFileOf(at.NFSPath)
 	if isSidecar && proven {
 		seen := d.lookAtMainFile(rt, main)
 		d.noteHeld(id, func(h *heldCompletion) { h.main = seen })
@@ -387,16 +409,27 @@ func (d *Drainer) finishHeldCompletion(rt drainRoute, id int64, h heldCompletion
 			jmlog.Warn("the date of a held upload was not set", "path", row.NFSPath, "error", err.Error())
 		}
 	}
-	if !proven && d.ns != nil {
+	if (!proven || followed) && d.ns != nil {
 		// This Mac listed the file it uploaded. Show what the server has.
 		if err := d.ns.settleName(row.NFSPath); err != nil {
-			jmlog.Info("the listing of a set-aside file is not corrected yet", "path", row.NFSPath, "error", err.Error())
+			jmlog.Info("the listing of a set-aside or moved file is not corrected yet", "path", row.NFSPath, "error", err.Error())
 		}
+	}
+	if followed && d.ns != nil {
+		if err := d.ns.settleName(at.NFSPath); err != nil {
+			jmlog.Info("an uploaded file is not listed in its renamed folder yet", "path", at.NFSPath, "error", err.Error())
+		}
+		if waits && save.ID() == id && there != nil {
+			if err := d.ns.setDate(there, at.NFSPath, save.ModTime(), uint64(st.Ino)); err != nil { //nolint:unconvert // int types differ on Darwin
+				jmlog.Warn("the date of a held upload was not set", "path", at.NFSPath, "error", err.Error())
+			}
+		}
+		jmlog.Info("drain: an uploaded file went along with its renamed folder; its upload is complete", "was", row.NFSPath, "now", at.NFSPath)
 	}
 	d.metrics.DrainsSucceeded.Add(1)
 	d.lastDrainSuccessNanos.Store(time.Now().UnixNano())
 	if d.onDrainSucceeded != nil {
-		d.onDrainSucceeded(row.NFSPath)
+		d.onDrainSucceeded(at.NFSPath)
 	}
 	return false, nil
 }

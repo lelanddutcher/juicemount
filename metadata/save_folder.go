@@ -174,7 +174,8 @@ type folderStep struct {
 // folderDepthMax bounds the way up from a folder to the volume.
 const folderDepthMax = 512
 
-// WhereIsFolder asks the server for the present path of the folder inode.
+// WhereIsFolder asks the server for the present path of the folder inode, or of a file with
+// one name.
 // fs.ErrNotExist: the folder was deleted. The server answers each question by itself, so
 // the path can mix two moments; who goes there looks whether the folder has that number.
 func (rc *RedisClient) WhereIsFolder(ctx context.Context, inode uint64) (FolderPlace, error) {

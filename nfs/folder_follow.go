@@ -13,6 +13,8 @@ import (
 	"time"
 
 	"github.com/juicedata/juicefs/pkg/jmengine/wire"
+	"golang.org/x/sys/unix"
+
 	"github.com/lelanddutcher/juicemount/internal/jmlog"
 	"github.com/lelanddutcher/juicemount/metadata"
 )
@@ -374,6 +376,40 @@ func (d *Drainer) frontWithFolder(rt drainRoute, e *SpoolEntry, own string, ino 
 		}
 	}
 	return "", errFrontGone
+}
+
+// uploadedElsewhere looks for the uploaded file of row, which is not at its path, by its
+// number on the server. It returns the name that the file has when only a folder above it
+// was renamed. "" is: the file was deleted, or has another name or length itself. Then
+// somebody changed the file, and that decides nothing about this save.
+func (d *Drainer) uploadedElsewhere(rt drainRoute, row *metadata.SpoolRow, result metadata.DrainCommitResult) (name string, st unix.Stat_t, _ error) {
+	ino, ok := serverFileOf(result.BackingIdentity)
+	if !ok || d.ns == nil {
+		return "", st, nil
+	}
+	rc := d.ns.redisClient.Load()
+	if rc == nil {
+		return "", st, nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), folderAskTimeout)
+	defer cancel()
+	place, err := rc.WhereIsFolder(ctx, ino)
+	if errors.Is(err, fs.ErrNotExist) || errors.Is(err, metadata.ErrMirrorConflict) {
+		return "", st, nil
+	} else if err != nil {
+		return "", st, fmt.Errorf("ask where the uploaded file %q is now: %w", row.NFSPath, err)
+	}
+	if place.Path == row.NFSPath || path.Base(place.Path) != path.Base(row.NFSPath) {
+		return "", st, nil
+	}
+	st, err = d.nsLstatUnix(rt, filepath.Join(d.fuseRoot, place.Path))
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return "", st, err
+	}
+	if err != nil || st.Mode&unix.S_IFMT != unix.S_IFREG || uint64(st.Ino) != ino || st.Size != row.Size { //nolint:unconvert // int types differ on Darwin
+		return "", st, nil
+	}
+	return place.Path, st, nil
 }
 
 // ---- folders and links that wait -----------------------------------------------------

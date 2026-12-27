@@ -2,6 +2,7 @@ package nfs
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"io"
 	"io/fs"
@@ -826,5 +827,83 @@ func TestTheListAfterASwappedFolder(t *testing.T) {
 				}
 			})
 		})
+	}
+}
+
+// The bytes of a save are on the server, and the app has not written that down when a
+// teammate renames the folder. The upload is complete then: the save is not sent again, and
+// not shown as failed. When the teammate deleted the file or changed it, the local copy is
+// kept aside, as before.
+func TestAnEndedUploadFollowsItsFolder(t *testing.T) {
+	for _, then := range []string{"renamed", "renamed, new file at the old name", "renamed and restarted", "renamed and deleted", "renamed and replaced", "renamed, the file too"} {
+		for _, size := range []int{smallFile, largeFile} {
+			t.Run(fmt.Sprintf("%s/%d bytes", then, size), func(t *testing.T) {
+				onFollowApps(t, func(t *testing.T, a *followApp) {
+					mine, theirs := patternedPayload(size, 1), patternedPayload(size, 2)
+					a.folders("in")
+					want := map[string][]byte{"out/": nil, "out/f": mine}
+					aside := 0
+					var once sync.Once
+					failed := make(chan struct{})
+					defer func() { testUploadStep = nil }()
+					testUploadStep = func(at string, _ *metadata.SpoolRow) {
+						if at != "done" {
+							return
+						}
+						once.Do(func() {
+							// A listing changes the row meanwhile, and the end of the upload is held.
+							row := *a.store.LookupByPath("in/f")
+							row.Mode ^= 0o100
+							if err := a.store.Insert(&row); err != nil {
+								t.Error(err)
+							}
+							a.rename("in", "out")
+							switch then {
+							case "renamed, new file at the old name":
+								if e := errors.Join(os.Mkdir(a.volume("in"), 0o755), os.WriteFile(a.volume("in/f"), theirs, 0o644)); e != nil {
+									t.Error(e)
+								}
+								want["in/"], want["in/f"] = nil, theirs
+							case "renamed and deleted":
+								removeFile(t, a.volume("out/f"))
+								delete(want, "out/f")
+								aside = 1
+							case "renamed, the file too":
+								a.rename("out/f", "out/g")
+								delete(want, "out/f")
+								want["out/g"], aside = mine, 1
+							case "renamed and replaced":
+								swapFile(t, a.volume("out/f"), theirs)
+								want["out/f"], aside = theirs, 1
+							}
+							close(failed)
+						})
+					}
+					a.put("in/f", mine)
+					select {
+					case <-failed:
+					case <-time.After(20 * time.Second):
+						t.Fatal("precondition: nothing was uploaded")
+					}
+					if then == "renamed and restarted" {
+						a.drainer.Stop(5 * time.Second)
+						if ids, err := a.spool.Meta().HeldCompletions(); err != nil || len(ids) != 1 {
+							t.Fatalf("precondition: held uploads %v, %v", ids, err)
+						}
+						a.restart()
+					}
+					a.serverIs(want)
+					if n := setAsideCount(t, a.spool); n != aside {
+						t.Errorf("%d files are shown as failed, want %d", n, aside)
+					}
+					for _, dir := range []string{"/", "out", "in"} {
+						if _, err := os.Stat(a.volume(dir)); err == nil {
+							a.redis.changed("d", dir)
+						}
+					}
+					a.listsSame()
+				})
+			})
+		}
 	}
 }
