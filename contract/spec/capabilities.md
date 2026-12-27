@@ -60,7 +60,7 @@ The canonical vocabulary — the **only** tokens that may appear in `capabilitie
 
 `health`, `whoami`, `residency`, `lookup`, `cache-status`, `offline`, `spool`, `activity`, `pin`, `unpin`,
 `self-test`, `verify-pins`, `metrics`, `derivatives`, `derivatives-batch`, `metadata`, `contribute`,
-`contribute-derivatives`, `changes`, `assertions`, `blob`.
+`contribute-derivatives`, `changes`, `assertions`, `assertions-keep-unknown`, `blob`.
 
 (`derivatives` + `metadata` are the JM-14 shared-derivative-platform reads — GUI-only, like residency/lookup.)
 
@@ -77,6 +77,11 @@ path == the token.)
 GUI-only. POST writes the `<media>.logger.json` sidecar (legacy `.loupe.json` still read) (the source of truth — atomic, LWW, merge-not-clobber) +
 upserts JuiceMount's rebuildable, content-hash-`asset_key`-keyed Tier-B index; GET reads the resolved set by
 `asset_key`, or by `inode`/`path` resolved to `asset_key`. The route path == the token.)
+
+(`assertions-keep-unknown` says that `POST /assertions` keeps everything in the sidecar that JuiceMount does not know: other
+keys, their order and large numbers stay byte for byte (ASSERTIONS_SIDECAR.md §1, "One file, two writers"). A build that says
+only `assertions` removes those keys. **A consumer that keeps its own data in the same file sends `POST /assertions` only to
+a server with this token.** The route serves both tokens; `GET /assertions` is the same in every build.)
 
 (`contribute` is the OL-1 on-device-AI contribute-back **write** — `POST /derivatives/register`. GUI-only;
 fail-open: a consumer that doesn't see it keeps its AI local, as today. The served route is
