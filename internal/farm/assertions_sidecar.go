@@ -113,13 +113,16 @@ var ErrSidecarCutOff = errors.New("the document is not whole")
 // Everything else in the text stays as it is, byte for byte, also what JuiceMount
 // does not know. assetKey + mediaFilename seed a new sidecar. On a reject-stale
 // (incoming asserted_at <= the stored winner for the same namespace,key) the new
-// text is nil and Accepted=false is returned with the stored winner's asserted_at. A
+// text is nil and Accepted=false is returned with the stored winner's asserted_at. The
+// very same triple again is accepted, and there is no new text. A
 // text that is not a sidecar is ErrNotASidecar or ErrSidecarCutOff: the caller leaves the
 // file as it is.
 func EditAssertionSidecar(old []byte, assetKey, mediaFilename string, incoming SidecarAssertion) ([]byte, ApplyAssertionResult, error) {
 	if old != nil {
 		text, winner, err := editAssertion(old, assetKey, mediaFilename, incoming)
-		if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+		if errors.Is(err, errSameAgain) {
+			return nil, ApplyAssertionResult{Accepted: true, WinningAssertedAt: incoming.AssertedAt}, nil
+		} else if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
 			return nil, ApplyAssertionResult{}, ErrSidecarCutOff
 		} else if err != nil {
 			return nil, ApplyAssertionResult{}, fmt.Errorf("%w: %w", ErrNotASidecar, err)

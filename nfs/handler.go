@@ -1640,7 +1640,7 @@ func (h *JuiceMountHandler) SetSpool(spool *SpoolStore, drainer *Drainer) {
 	h.spool.Store(spool)
 	h.store.SetMovedHere(spool.onlyMoved)
 	if spool != nil {
-		for _, name := range spool.editTemps {
+		for _, name := range spool.editLeft {
 			if err := h.store.Delete(name); err != nil {
 				jmlog.Warn("the temporary file of an edit stays in the list", "path", name, "error", err.Error())
 			}
@@ -5873,30 +5873,29 @@ func (jfs *juiceFS) rename(oldpath, newpath string, op *namespaceOperation) erro
 		// boot, which are deliberately NOT re-indexed (RecoverOnBoot): a
 		// rename over such a row left its stale drain queued, able to land
 		// after ours and overwrite the renamed file with the replaced file's
-		// bytes. CancelForDelete is a no-op when nothing exists (same
-		// unconditional pattern as Remove).
-		changed, cancelErr := spool.cancelForDelete(newpath)
-		op.mutated = changed
-		if cancelErr != nil {
-			stays()
-			return cancelErr
-		}
-		n, needSignal, err := spool.migrateForRename(oldpath, newpath, known)
+		// bytes. This is a no-op when nothing exists (same unconditional
+		// pattern as Remove).
+		//
+		// It is one step with the migration. The replaced save can be the only
+		// copy of a text that the renamed file has too: a program reads it,
+		// writes a new file and renames that. In two steps, a crash or a full
+		// disk between them left that text under a temporary name.
+		n, needSignal, replaced, removeReplaced, err := spool.renameOver(oldpath, newpath, known)
 		rowMoved()
 		if err != nil {
 			stays()
-			op.poison = true // a failed durable migration needs recovery
 			jmlog.Warn("rename: spool migration failed — failing RPC",
 				"old", oldpath, "new", newpath, "error", err.Error())
-			return err
+			return err // nothing has changed yet
 		}
 		migrated = n
-		op.mutated = op.mutated || n > 0
+		op.mutated = replaced || n > 0
 		if oldEntry == nil || !oldEntry.IsDir {
 			// The save has its new name on disk. The rest of the rename is not
 			// flushed: the start after a power cut ends it (settleRenamedSaves).
 			jfs.flushNames(n > 0, newpath)
 		}
+		_ = removeReplaced() // it says so in the log; the rename is made
 		if needSignal {
 			// Wake the drainer only AFTER our FUSE rename below. Waking it
 			// here raced us: draining a just-migrated entry MkdirAll's the

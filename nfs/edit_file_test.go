@@ -12,6 +12,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/lelanddutcher/juicemount/metadata"
 )
 
 // readShown reads what a program on this Mac sees under name.
@@ -55,6 +57,9 @@ func noTemporaries(t *testing.T, jfs *juiceFS, dir string) {
 		if strings.HasPrefix(fi.Name(), ".") {
 			t.Errorf("%s stays in the folder", fi.Name())
 		}
+	}
+	if marks, err := jfs.handler.store.MetaUnder(editMark); err != nil || len(marks) != 0 {
+		t.Errorf("the marks %v stay (%v)", marks, err)
 	}
 }
 
@@ -442,6 +447,146 @@ func TestEditFileCutOffByACrash(t *testing.T) {
 		}
 		a.ends(map[string][]byte{"x.json": []byte("old new")})
 	})
+}
+
+// The save that waited is uploaded while the edit runs, and then the edit ends without its
+// rename. The next start removes the temporary file: its text is an old one. It does not
+// come back beside the file, or under a name that a program has removed since.
+func TestEditFileCutOffAfterTheUpload(t *testing.T) {
+	for _, k := range []struct {
+		name  string
+		since func(a *offlineApp)
+		want  map[string][]byte
+	}{
+		{"nothing else", func(*offlineApp) {}, map[string][]byte{"x.json": []byte("notes ")}},
+		{"a newer save", func(a *offlineApp) { a.saveByRename("x.json", teamMine) }, map[string][]byte{"x.json": teamMine}},
+		{"removed", func(a *offlineApp) {
+			if st := a.c.remove("/x.json"); st != stOK {
+				a.t.Fatal(st, a.c.log)
+			}
+		}, nil},
+		{"renamed", func(a *offlineApp) { a.move("x.json", "y.json") }, map[string][]byte{"y.json": []byte("notes ")}},
+	} {
+		for _, stop := range []func(a *offlineApp){(*offlineApp).kill, (*offlineApp).restart} {
+			t.Run(k.name, func(t *testing.T) {
+				eachEngine(t, func(t *testing.T, a *offlineApp) {
+					a.uploads(false)
+					a.saveByRename("x.json", []byte("notes "))
+					defer func() { beforeEditRename = func(_, _ string) {} }()
+					beforeEditRename = func(_, _ string) {
+						a.uploads(true)
+						untilTrue(t, "the upload ends", func() bool { a.send(); return a.waiting() == 1 })
+						panic("the app ends here")
+					}
+					func() {
+						defer func() { _ = recover() }()
+						_ = a.srv.Handler().EditFile([]string{"x.json"}, 1<<20, add("new"))
+					}()
+					beforeEditRename = func(_, _ string) {}
+					k.since(a)
+					untilTrue(t, "the uploads end", func() bool { a.send(); return a.waiting() == 1 })
+					stop(a)
+					a.ends(k.want)
+					noTemporaries(t, a.fs(), "")
+				})
+			})
+		}
+	}
+}
+
+// A power cut after the COMMIT of the temporary file. The disk has what the last flush put
+// there: the mark and the row are in it, or the next start takes the file for a save.
+func TestEditFileCutOffByAPowerCut(t *testing.T) {
+	eachEngine(t, func(t *testing.T, a *offlineApp) {
+		a.onServer("/x.json", teamOld)
+		a.known("x.json")
+		var last int64
+		onDisk := map[string]string{}
+		flush := testFlushLog
+		defer func() {
+			testFlushLog, beforeEditRename = flush, func(_, _ string) {}
+			testBootID.Store(nil)
+		}()
+		testFlushLog = func(s *metadata.Store) error {
+			if err := s.DB().QueryRow(`SELECT COALESCE(max(id), 0) FROM spool_entries`).Scan(&last); err != nil {
+				t.Error(err)
+			}
+			onDisk, _ = s.MetaUnder(editMark)
+			return flush(s)
+		}
+		tmp := ""
+		beforeEditRename = func(_, at string) { tmp = at; panic("the power goes") }
+		func() {
+			defer func() { _ = recover() }()
+			_ = a.srv.Handler().EditFile([]string{"x.json"}, 1<<20, add("new"))
+		}()
+		db := a.store.DB()
+		for _, err := range []error{
+			errOf(db.Exec(`DELETE FROM spool_entries WHERE id>?`, last)),
+			errOf(db.Exec(`UPDATE sqlite_sequence SET seq=? WHERE name='spool_entries'`, last)),
+			errOf(db.Exec(`DELETE FROM entries WHERE path=? AND ?=0`, tmp, len(onDisk))),
+		} {
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+		if len(onDisk) == 0 {
+			_ = a.store.DeleteMeta(editMark + tmp)
+		}
+		testBootID.Store(&[16]byte{0x42})
+		a.kill()
+		a.ends(map[string][]byte{"x.json": teamOld})
+		noTemporaries(t, a.fs(), "")
+	})
+}
+
+func errOf(_ any, err error) error { return err }
+
+// A program has a file whose name looks like a temporary file of an edit. It is a file like
+// any other.
+func TestAFileNamedLikeATemporaryFileOfAnEdit(t *testing.T) {
+	const name = ".jm-0123456789abcdef.tmp"
+	a := startOfflineDirectApp(t)
+	a.onServer("/"+name, teamMine)
+	a.saveByRename(name, teamAgain)
+	a.kill()
+	a.ends(map[string][]byte{name: teamAgain})
+}
+
+// The rename waits for another change of the name. Meanwhile a program sweeps hidden files
+// away, also the temporary one. The edit is made all the same, or fails; it is never
+// "done" without the text.
+func TestEditFileWhoseTemporaryFileIsRemoved(t *testing.T) {
+	jfs, _, _, _ := newSpoolWiredHandlerNoDrain(t)
+	h := jfs.handler
+	saved(t, jfs, "a.json", "old ")
+	t.Setenv("JM_MUTATION_OP_TIMEOUT_MS", "50")
+	defer func() { beforeEditRename, afterEditLook = func(_, _ string) {}, func(string) {} }()
+	var tmp string
+	beforeEditRename = func(_, name string) { tmp = name }
+	var once sync.Once
+	afterEditLook = func(string) {
+		once.Do(func() {
+			held := make(chan struct{})
+			go func() {
+				_ = jfs.namespaceMutation([]string{"a.json"}, func(*namespaceOperation) error { close(held); time.Sleep(200 * time.Millisecond); return nil })
+			}()
+			<-held
+			sweep := tmp
+			time.AfterFunc(70*time.Millisecond, func() {
+				if err := jfs.Remove(sweep); err != nil {
+					t.Error(err)
+				}
+			})
+		})
+	}
+	if err := h.EditFile([]string{"a.json"}, 1<<20, add("new")); err != nil {
+		t.Fatal(err)
+	}
+	if got := readShown(t, jfs, "a.json"); got != "old new" {
+		t.Errorf("the edit is done, and the file is %q", got)
+	}
+	noTemporaries(t, jfs, "")
 }
 
 // Nothing changes when the edit refuses the text, has nothing to do, or the file is

@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"maps"
 	"net/http"
@@ -107,17 +108,35 @@ func TestContractAssertionsKeepUnknown(t *testing.T) {
 		}
 	}
 
+	// The answer to the last one got lost, and the client sends it again.
+	last := kinds[len(kinds)-1]
+	if out := postAssertion(t, fmt.Sprintf(`{"inode":1180621,"namespace":%q,"key":%q,"value":%s,"asserted_by":"a","asserted_at":"2026-06-27T18:4%d:00Z"}`,
+		last.namespace, last.key, last.value, len(kinds)-1)); out["accepted"] != true {
+		t.Errorf("the same again: %v", out)
+	}
+
 	// A file that cannot take the value stays as it is, and the client hears it: neither
 	// the file nor the index has the value. It can try again when a program is only at
 	// work on the file (503), else the file must change first (409).
+	globalMu.Lock()
+	store := globalStore
+	globalMu.Unlock()
+	now, before := time.Now(), time.Now().Add(-2*sidecarCutOffWait)
 	for text, status := range map[string]int{
 		fullSidecar[:200]:        http.StatusServiceUnavailable,
+		fullSidecar[:201]:        http.StatusConflict, // of long ago: nobody writes the rest
 		"":                       http.StatusServiceUnavailable,
 		`["not an object"]`:      http.StatusConflict,
 		`{"assertions": "text"}`: http.StatusConflict,
 		`{"pad":"` + strings.Repeat("x", maxSidecarBytes) + `"}`: http.StatusConflict,
 	} {
-		if err := os.WriteFile(p, []byte(text), 0o644); err != nil {
+		date := now
+		if text == fullSidecar[:201] {
+			date = before
+		}
+		row := *store.LookupByPath("Project_Foo/clip_205.mov.logger.json")
+		row.Size, row.Mtime = int64(len(text)), date
+		if err := errors.Join(os.WriteFile(p, []byte(text), 0o644), os.Chtimes(p, date, date), store.Insert(&row)); err != nil {
 			t.Fatal(err)
 		}
 		rr := httptest.NewRecorder()
@@ -268,5 +287,42 @@ func TestAssertionPathsOutsideTheVolume(t *testing.T) {
 				t.Errorf("%s was made in %s", f.Name(), dir)
 			}
 		}
+	}
+}
+
+// A program has written a part of the sidecar and works on the rest for minutes. The date of
+// the file is that of its start. The client can try again (503).
+func TestAssertionPostWhileAProgramWritesForMinutes(t *testing.T) {
+	_, restore := seedAdditive(t)
+	defer restore()
+	globalMu.Lock()
+	store, srv := globalStore, globalServer
+	globalMu.Unlock()
+	if err := metadata.InitSpoolSchema(store.DB()); err != nil {
+		t.Fatal(err)
+	}
+	spool, err := jmnfs.NewSpoolStore(t.TempDir(), 0, metadata.NewSpoolStore(store.DB()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv.Handler().SetSpool(spool, nil)
+
+	rel := "Project_Foo/clip_205.mov.logger.json"
+	e, err := spool.OpenWrite(rel)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.WriteAt([]byte(fullSidecar[:200]), 0); err != nil {
+		t.Fatal(err)
+	}
+	row := metadata.MakeEntry(rel, false, 200, time.Now().Add(-2*sidecarCutOffWait), 77)
+	if err := store.Insert(row); err != nil {
+		t.Fatal(err)
+	}
+	rr := httptest.NewRecorder()
+	handleAssertionsHTTP(rr, httptest.NewRequest("POST", "/assertions", strings.NewReader(
+		`{"inode":1180621,"namespace":"rating","key":"value","value":4,"asserted_by":"a","asserted_at":"2026-06-27T18:40:00Z"}`)))
+	if rr.Code != http.StatusServiceUnavailable {
+		t.Errorf("status %d, want 503: %s", rr.Code, rr.Body)
 	}
 }

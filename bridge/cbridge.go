@@ -7490,6 +7490,21 @@ func sidecarErrorStatus(err error) int {
 	return http.StatusServiceUnavailable
 }
 
+// sidecarCutOffWait is how long a program can need for the rest of a file that it writes.
+const sidecarCutOffWait = time.Minute
+
+// sidecarRests reports that no program on this Mac writes the first of names that is there,
+// and that it has not changed for sidecarCutOffWait.
+func sidecarRests(files *jmnfs.JuiceMountHandler, store *metadata.Store, names []string) bool {
+	for _, name := range names {
+		if row := store.LookupByPath(name); row != nil {
+			err := files.ReadFile(name, func(io.ReaderAt, int64) error { return nil })
+			return time.Since(row.Mtime) > sidecarCutOffWait && !errors.Is(err, jmnfs.ErrStillWritten)
+		}
+	}
+	return false
+}
+
 func handleAssertionsPost(w http.ResponseWriter, r *http.Request) {
 	var req assertRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
@@ -7612,8 +7627,12 @@ func handleAssertionsPost(w http.ResponseWriter, r *http.Request) {
 			return text, err
 		})
 		if err != nil {
+			status := sidecarErrorStatus(err)
+			if errors.Is(err, farm.ErrSidecarCutOff) && sidecarRests(srv.Handler(), store, farm.AssertionSidecarNames(mediaRel)) {
+				status = http.StatusConflict // nobody is writing it: it stays like that
+			}
 			jmlog.Warn("assertion sidecar write failed", "media", mediaRel, "error", err.Error())
-			http.Error(w, "the sidecar stays as it is: "+err.Error(), sidecarErrorStatus(err))
+			http.Error(w, "the sidecar stays as it is: "+err.Error(), status)
 			return
 		}
 		sidecarWritten = true

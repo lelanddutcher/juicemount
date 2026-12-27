@@ -11,7 +11,6 @@ import (
 	"io"
 	"os"
 	"path"
-	"regexp"
 	"strings"
 	"sync"
 	"syscall"
@@ -35,10 +34,6 @@ var ErrEditTooLarge = errors.New("larger than the largest file that is edited")
 var errLookAgain = errors.New("the file changed since the edit looked at it")
 
 var errFolderMoved = fmt.Errorf("its folder is not there any more: %w", os.ErrNotExist)
-
-// editTempRe names the temporary file of an edit. It is no save of a program: it is not
-// uploaded, and one that a crash leaves is removed at the next start (dropEditTemps).
-var editTempRe = regexp.MustCompile(`(^|/)\.jm-[0-9a-f]{16}\.tmp$`)
 
 // fileEdits are the edits under way.
 type fileEdits struct {
@@ -360,18 +355,27 @@ func (e fileEdit) text(name string, fi os.FileInfo) (text []byte, err error) {
 
 // replace puts text in the place of the file that the edit saw. errLookAgain: it is not
 // that file any more, and nothing has changed.
-func (e fileEdit) replace(names []string, seen fileSeen, text []byte) (err error) {
+func (e fileEdit) replace(names []string, seen fileSeen, text []byte) error {
 	h, id := e.jfs.handler, [8]byte{}
 	if _, err := rand.Read(id[:]); err != nil {
 		return err
 	}
-	tmp := path.Join(e.folder, ".jm-"+hex.EncodeToString(id[:])+".tmp")
+	name := ".jm-" + hex.EncodeToString(id[:]) + ".tmp"
+	if err := h.markEdit(name); err != nil {
+		return err
+	}
 	number := uint64(0)
-	defer func() {
-		if err != nil {
-			e.drop(tmp, number) // also when the create fails: it can have made the file
-		}
-	}()
+	err := e.replaceBy(path.Join(e.folder, name), &number, names, seen, text)
+	// Also when the create failed: it can have made the file.
+	if err == nil || e.drop(path.Join(e.folder, name), number) {
+		h.unmarkEdit(name)
+	}
+	return err
+}
+
+// replaceBy makes the file tmp with text and gives it the name. number is that of tmp.
+func (e fileEdit) replaceBy(tmp string, number *uint64, names []string, seen fileSeen, text []byte) error {
+	h := e.jfs.handler
 	if err := e.again(func() error {
 		f, err := e.jfs.CreateMode(tmp, nfslib.CreateHow{Mode: nfslib.CreateGuarded})
 		if err != nil {
@@ -382,7 +386,7 @@ func (e fileEdit) replace(names []string, seen fileSeen, text []byte) (err error
 		return err
 	}
 	if row := h.store.LookupByPath(tmp); row != nil {
-		number = row.Inode
+		*number = row.Inode
 	}
 	if err := e.again(func() error {
 		f, err := e.jfs.OpenFile(tmp, os.O_RDWR, seen.mode)
@@ -395,6 +399,11 @@ func (e fileEdit) replace(names []string, seen fileSeen, text []byte) (err error
 		return err
 	}
 	if err := e.again(func() error { return h.Change(e.jfs).Chmod(tmp, seen.mode) }); err != nil {
+		return err
+	}
+	// The mark is on the disk before this file: else a power cut leaves the file alone, and
+	// the next start takes it for a save.
+	if err := testFlushLog(h.store); err != nil {
 		return err
 	}
 	if err := e.again(func() error { return e.jfs.CommitFile(tmp) }); err != nil {
@@ -426,13 +435,16 @@ func (e fileEdit) replace(names []string, seen fileSeen, text []byte) (err error
 		if !comeAgain(err) && !lookAgain(err) {
 			return err
 		}
-		// After "come again" the rename can go on without us. Only it takes the
-		// temporary file away, so the edit is made when that is gone.
+		// After "come again" the rename can go on without us. When the temporary file is
+		// gone, the file says if the edit is made: a program can have removed the other one.
 		if _, err := e.stat(tmp); errors.Is(err, os.ErrNotExist) {
 			if e.folderMoved() {
 				return errFolderMoved
 			}
-			return nil
+			if now, err = e.read(names); err == nil && (now.name != seen.name || !bytes.Equal(now.old, text)) {
+				err = errLookAgain
+			}
+			return err
 		} else if err != nil {
 			return err
 		}
@@ -442,10 +454,11 @@ func (e fileEdit) replace(names []string, seen fileSeen, text []byte) (err error
 	}
 }
 
-// drop removes the temporary file, also when its folder has another name now.
-func (e fileEdit) drop(tmp string, number uint64) {
+// drop removes the temporary file, also when its folder has another name now. false: it
+// stays.
+func (e fileEdit) drop(tmp string, number uint64) bool {
 	h := e.jfs.handler
-	if row := h.store.LookupByInode(number); number != 0 && row != nil && editTempRe.MatchString(row.Path) {
+	if row := h.store.LookupByInode(number); number != 0 && row != nil && path.Base(row.Path) == path.Base(tmp) {
 		tmp = row.Path
 	}
 	// Any error can end by itself: a name is held for a moment after a change that failed.
@@ -453,30 +466,79 @@ func (e fileEdit) drop(tmp string, number uint64) {
 	for wait := 20 * time.Millisecond; ; wait *= 2 {
 		err := e.jfs.Remove(tmp)
 		if err == nil || errors.Is(err, os.ErrNotExist) {
-			return
+			return true
 		}
 		if wait > time.Second {
 			jmlog.Warn("the temporary file of an edit stays until the next start", "path", tmp, "error", err.Error())
-			return
+			return false
 		}
 		time.Sleep(wait)
 	}
 }
 
-// dropEditTemps removes what a crash left of an edit, before any of it is uploaded. SetSpool
-// takes the names out of the list.
-func (s *SpoolStore) dropEditTemps() {
+// ---- after a crash ---------------------------------------------------------
+
+// The temporary file of an edit is no save of a program, and is not uploaded. A mark in
+// the database says that it is one: a program can have a file with such a name too. The
+// mark is there before the file.
+const editMark = "edit:"
+
+func (h *JuiceMountHandler) markEdit(tmpName string) error {
+	spool := h.spool.Load()
+	if spool == nil {
+		return nil // the file is made on the volume itself
+	}
+	spool.editTemps.Store(tmpName, true)
+	return h.store.SetMeta(editMark+tmpName, "1")
+}
+
+func (h *JuiceMountHandler) unmarkEdit(tmpName string) {
+	spool := h.spool.Load()
+	if spool == nil {
+		return
+	}
+	if err := h.store.DeleteMeta(editMark + tmpName); err != nil {
+		jmlog.Warn("the mark of an edit stays until the next start", "file", tmpName, "error", err.Error())
+	}
+	spool.editTemps.Delete(tmpName)
+}
+
+// endCutEdits ends the edits that a crash cut off, before anything is uploaded: their
+// temporary files go away. The rename is one step in the database (renameOver), so the
+// file has its text from before the edit, or the new one and no temporary file.
+func (s *SpoolStore) endCutEdits() {
+	store := s.meta.Owner()
+	if store == nil {
+		return
+	}
+	marks, err := store.MetaUnder(editMark)
+	if err != nil || len(marks) == 0 {
+		if err != nil {
+			jmlog.Warn("the marks of edits cannot be read", "error", err.Error())
+		}
+		return
+	}
 	rows, err := s.meta.ListAll()
 	for _, r := range rows {
-		if editTempRe.MatchString(r.NFSPath) && r.DrainState != metadata.DrainDone {
-			if _, e := s.cancelForDelete(r.NFSPath); e != nil {
-				err = errors.Join(err, e)
-				continue
-			}
-			s.editTemps = append(s.editTemps, r.NFSPath)
+		key := editMark + path.Base(r.NFSPath)
+		if _, ok := marks[key]; !ok || r.DrainState == metadata.DrainDone {
+			continue
 		}
+		if _, err := s.cancelForDelete(r.NFSPath); err != nil {
+			jmlog.Warn("the temporary file of an edit that a crash cut off stays; the next start tries again", "path", r.NFSPath, "error", err.Error())
+			s.editTemps.Store(path.Base(r.NFSPath), true) // no upload meanwhile
+			delete(marks, key)
+			continue
+		}
+		s.editLeft = append(s.editLeft, r.NFSPath)
 	}
 	if err != nil {
-		jmlog.Warn("temporary files of edits stay", "error", err.Error())
+		jmlog.Warn("the edits that the crash cut off are not ended", "error", err.Error())
+		return
+	}
+	for key := range marks {
+		if err := store.DeleteMeta(key); err != nil {
+			jmlog.Warn("the mark of an edit stays until the next start", "mark", key, "error", err.Error())
+		}
 	}
 }
