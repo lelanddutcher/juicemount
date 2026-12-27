@@ -6,8 +6,11 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/lelanddutcher/juicemount/metadata"
 )
 
 // THE LIST IS BEHIND THE SERVER.
@@ -261,6 +264,53 @@ func TestTeammateTakesANameThatASaveWaitsFor(t *testing.T) {
 				}
 				a.bothStay(teamTheirs, teamAgain)
 			})
+		}
+	}
+}
+
+// The same, and the upload of the second save ends first. It puts the teammate's file
+// back into the list at x. The save before it had come to x1 with that file's number: the
+// list lost x1, and its upload could not end.
+func TestAMovedSaveHasANumberOfItsOwn(t *testing.T) {
+	a := startOfflineApp(t)
+	h := a.srv.Handler()
+	truthfulRedis(t, &juiceFS{handler: h}, a.nas, false)
+	startComparing(t)
+	a.onServer("/x", teamOld)
+	a.known("x")
+	a.uploads(false)
+	a.steps(textEditSaves("x", teamMine, false)...)
+	a.teammate("x", teamTheirs)
+	if err := h.redisClient.Load().ReconcileSubtree(1, 1); err != nil {
+		t.Fatal(err)
+	}
+	_, number := a.serverFile("x")
+	untilTrue(t, "the list has the teammate's file", func() bool { return a.store.LookupByPath("x").Inode == number })
+	var told atomic.Bool
+	hear := func(evt metadata.MetadataEvent) {
+		if evt.Op == "rename" && evt.OldPath == "x" {
+			told.Store(true)
+		}
+	}
+	h.hearEvent.Store(&hear)
+	a.steps(blenderSaves("x", teamAgain)...)
+	if row := a.store.LookupByPath("x1"); row == nil || row.Inode == number || row.Size != int64(len(teamMine)) {
+		t.Errorf("the row of x1 is %+v, and the teammate's file has the number %d", row, number)
+	}
+	if told.Load() {
+		t.Error("the teammates heard that their file has a new name")
+	}
+	a.atStep("x1", "named", func() {
+		untilTrue(t, "the other upload ends", func() bool {
+			row, _ := a.spool.Meta().LookupUndrainedByPath("x")
+			return row == nil
+		})
+	})
+	a.uploads(true)
+	a.bothStay(teamTheirs, teamAgain, teamMine)
+	for name, size := range map[string]int{"x": len(teamTheirs), "x1": len(teamMine)} {
+		if row := a.store.LookupByPath(name); row == nil || row.Size != int64(size) {
+			t.Errorf("the list has %+v for %s, want %d bytes", row, name, size)
 		}
 	}
 }

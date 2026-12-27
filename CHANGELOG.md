@@ -730,6 +730,10 @@
 - A file on the volume is moved over a file whose last save is not uploaded yet, and the
   server refuses the move. That save was gone, though the move did not happen. Now it stays
   until the server has said yes.
+- A teammate's new file takes a name at which a save of this Mac waits for its upload, and
+  a program here (Blender, for example) then moves "the old file" away. The save that moved
+  could be missing in Finder, with "server copy incomplete" in the menu, until the folder was
+  read again. All versions were on the server. Now the save has a row of its own.
 
 ### Server
 
