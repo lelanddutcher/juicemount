@@ -354,6 +354,8 @@ func InitSpoolSchema(db *sql.DB) error {
 		`ALTER TABLE spool_entries ADD COLUMN folder_path TEXT NOT NULL DEFAULT ''`,
 		// The former path of a save that went after its folder (SaveFollows).
 		`ALTER TABLE spool_entries ADD COLUMN followed_from TEXT NOT NULL DEFAULT ''`,
+		// The block lists of the file that a save by rename replaces (SpoolBase.Blocks).
+		`ALTER TABLE spool_entries ADD COLUMN base_blocks BLOB`,
 	} {
 		if _, err := db.Exec(migration); err != nil && !strings.Contains(err.Error(), "duplicate column") {
 			return fmt.Errorf("init spool schema (base identity migration): %w", err)

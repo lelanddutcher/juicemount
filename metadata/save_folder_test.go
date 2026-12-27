@@ -2,9 +2,11 @@ package metadata
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"io/fs"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -191,5 +193,32 @@ func TestWhereAFolderIs(t *testing.T) {
 	r.rc.testReadAttrs = func([]string) ([]interface{}, error) { return nil, lost }
 	if _, err := r.rc.WhereIsFolder(ctx, 13); !errors.Is(err, lost) {
 		t.Errorf("no answer: %v", err)
+	}
+}
+
+// The save expects in the renamed folder the same file as before, in every detail.
+func TestAFollowedSaveExpectsTheSameFile(t *testing.T) {
+	_, s := newFolderStore(t)
+	want := SpoolBase{Kind: SpoolBaseReplace, Ino: 77, MtimeNs: 5, CtimeNs: 6, Len: 7, Blocks: strings.Repeat("b", sha256.Size), BlocksCtimeNs: 8}
+	id, err := s.InsertWithBase("in/f", "/spool/1", want, 3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m, err := s.SaveFollows(id, "in/f", "out/f", 11, 0, 3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, epoch, err := s.DrainBase(m.NewID); err != nil || epoch != 3 || got != want {
+		t.Errorf("it expects %+v with epoch %d (%v), want %+v", got, epoch, err, want)
+	}
+	if from, err := s.FollowedFrom(m.NewID); err != nil || from != "in/f" {
+		t.Errorf("former path %q, %v", from, err)
+	}
+	// With its complete upload in the folder it expects that file, and no list of blocks.
+	if m, err = s.SaveFollows(m.NewID, "out/f", "last/f", 11, 88, 3); err != nil {
+		t.Fatal(err)
+	}
+	if got, _, err := s.DrainBase(m.NewID); err != nil || got.Kind != SpoolBaseClaimed || got.Ino != 88 || !got.Staged || got.Blocks != "" {
+		t.Errorf("it expects %+v (%v), want its own stage 88", got, err)
 	}
 }

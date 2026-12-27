@@ -5704,7 +5704,7 @@ func (jfs *juiceFS) rename(oldpath, newpath string, op *namespaceOperation) erro
 	}
 	sourceToken, destinationToken, destinationParentToken := tokens.source, tokens.destination, tokens.destinationParent
 
-	if alone == nil {
+	if alone == nil && keepAcceptedImages {
 		if handled, err := jfs.acceptOfflineReplacement(oldEntry, destEntry, op); handled {
 			if err == nil {
 				jfs.handler.noteEnded(destEntry)
@@ -5939,6 +5939,12 @@ func (jfs *juiceFS) rename(oldpath, newpath string, op *namespaceOperation) erro
 				asked()
 				err := d.nsRename(d.nsRoute(), from, to, wire.RenameFlagNoReplace)
 				if errors.Is(err, os.ErrExist) {
+					if uploaded != nil {
+						// The file under the old name is the one that the upload of this
+						// save made. The save goes beside the teammate's file; what the
+						// upload left is removed when its bytes say so (sent_files.go).
+						return errTheirs
+					}
 					jmlog.Warn("rename: another client's file has the new name; the file of this save keeps its old one on the volume", "old", from, "new", to)
 					return nil
 				}
@@ -6039,6 +6045,9 @@ func (jfs *juiceFS) rename(oldpath, newpath string, op *namespaceOperation) erro
 		}
 	}
 	op.mutated = true
+	if oldEntry != nil && !oldEntry.IsDir && !skipFUSERename {
+		jfs.handler.store.NoteOwnChange(jfs.handler.numberOnServer(oldEntry)) // the new name moved its change time
+	}
 	if migrated == 0 {
 		if err := jfs.handler.endReplaced(newpath); err != nil {
 			return err
@@ -6818,6 +6827,9 @@ func (jc *juiceChange) Chmod(name string, mode os.FileMode) error {
 			result.backendAttempted = true
 			chmodErr := h.fsChmod(me, we, rel, rights.server)
 			result.backendApplied = chmodErr == nil
+			if chmodErr == nil && row != nil {
+				h.store.NoteOwnChange(h.numberOnServer(row)) // the rights moved its change time
+			}
 			if chmodErr == nil {
 				result.errnoKnown = true
 			} else {

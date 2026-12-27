@@ -119,16 +119,17 @@ func (s *SpoolStore) FolderMade(dir string, inode uint64) error {
 // it yet: the next start knows it by its former path (FollowedFrom).
 func (s *SpoolStore) SaveFollows(id int64, from, to string, folder, staged uint64, epoch uint64) (SpoolPathMigration, error) {
 	var ino, mtime, ctime, length, claimed int64
+	var blocks []byte
 	if staged != 0 {
 		ino, mtime, ctime, length = SpoolBase{Kind: SpoolBaseClaimed, Ino: staged, Staged: true}.columns()
-	} else if err := s.db.QueryRow(`SELECT base_ino, base_mtime_ns, base_ctime_ns, base_len, claim_ctime_ns FROM spool_entries WHERE id=?`, id).
-		Scan(&ino, &mtime, &ctime, &length, &claimed); err != nil {
+	} else if err := s.db.QueryRow(`SELECT base_ino, base_mtime_ns, base_ctime_ns, base_len, claim_ctime_ns, base_blocks FROM spool_entries WHERE id=?`, id).
+		Scan(&ino, &mtime, &ctime, &length, &claimed, &blocks); err != nil {
 		return SpoolPathMigration{}, fmt.Errorf("save %d follows its folder: %w", id, err)
 	}
 	moved, err := s.migrateActive(from, to, id, func(_ string, old SpoolBase, _ uint64) (SpoolBase, uint64) { return old, epoch }, nil,
 		func(tx *sql.Tx, m SpoolPathMigration) error {
-			if _, err := tx.Exec(`UPDATE spool_entries SET base_ino=?, base_mtime_ns=?, base_ctime_ns=?, base_len=?, claim_ctime_ns=?, followed_from=? WHERE id=?`,
-				ino, mtime, ctime, length, claimed, from, m.NewID); err != nil {
+			if _, err := tx.Exec(`UPDATE spool_entries SET base_ino=?, base_mtime_ns=?, base_ctime_ns=?, base_len=?, claim_ctime_ns=?, base_blocks=?, followed_from=? WHERE id=?`,
+				ino, mtime, ctime, length, claimed, blocks, from, m.NewID); err != nil {
 				return err
 			}
 			// A stage of this save went along with the folder: a later start looks for it there.

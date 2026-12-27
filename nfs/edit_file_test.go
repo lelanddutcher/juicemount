@@ -579,13 +579,42 @@ func TestEditFileWhoseTemporaryFileIsRemoved(t *testing.T) {
 			<-held
 			sweep := tmp
 			time.AfterFunc(70*time.Millisecond, func() {
-				if err := jfs.Remove(sweep); err != nil {
+				err := jfs.Remove(sweep)
+				for ; comeAgain(err); err = jfs.Remove(sweep) {
+					time.Sleep(5 * time.Millisecond) // the edit has the name now; a client asks again too
+				}
+				if err != nil && !errors.Is(err, os.ErrNotExist) { // on a slow machine the edit can be first
 					t.Error(err)
 				}
 			})
 		})
 	}
 	if err := h.EditFile([]string{"a.json"}, 1<<20, add("new")); err != nil {
+		t.Fatal(err)
+	}
+	if got := readShown(t, jfs, "a.json"); got != "old new" {
+		t.Errorf("the edit is done, and the file is %q", got)
+	}
+	noTemporaries(t, jfs, "")
+}
+
+// The same just before the rename. The edit begins again: "there is no such file" would
+// say that the file itself is gone.
+func TestEditFileWhoseTemporaryFileGoesBeforeTheRename(t *testing.T) {
+	jfs, _, _, _ := newSpoolWiredHandlerNoDrain(t)
+	saved(t, jfs, "a.json", "old ")
+	defer func() { beforeEditRename, afterEditLook = func(_, _ string) {}, func(string) {} }()
+	var tmp string
+	beforeEditRename = func(_, name string) { tmp = name }
+	var once sync.Once
+	afterEditLook = func(string) {
+		once.Do(func() {
+			if err := jfs.Remove(tmp); err != nil {
+				t.Error(err)
+			}
+		})
+	}
+	if err := jfs.handler.EditFile([]string{"a.json"}, 1<<20, add("new")); err != nil {
 		t.Fatal(err)
 	}
 	if got := readShown(t, jfs, "a.json"); got != "old new" {

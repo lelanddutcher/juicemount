@@ -114,6 +114,7 @@ func TestH8AFailedBaselinePersistenceJoinsSubscription(t *testing.T) {
 }
 
 func TestH8ABootSkipDoesNotErasePumpedEventDebt(t *testing.T) {
+	driveNetprofileHighLatency(t) // only there a start can go without a SCAN
 	rdb := liveRedisOrSkip(t)
 	ctx := context.Background()
 	if err := rdb.ConfigSet(ctx, "notify-keyspace-events", keyspaceNotifyWant).Err(); err != nil {
@@ -227,6 +228,7 @@ func TestH8AReconcileInsertFailureDoesNotPublishCache(t *testing.T) {
 }
 
 func TestH8AIncompleteBaselineVetoesRestartSkip(t *testing.T) {
+	driveNetprofileHighLatency(t) // only there a start can go without a SCAN
 	store := openTestStore(t)
 	stamp := strconv.FormatInt(time.Now().Unix(), 10)
 	if err := store.SetMeta(metaKeyPushLastAlive, stamp); err != nil {

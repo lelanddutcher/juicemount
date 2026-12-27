@@ -84,6 +84,7 @@ type Reader struct {
 	// Legacy snapshots have no witness and can serve bytes, never terminal EOF.
 	attrWitness     map[string]ResidentAttr
 	inodeAttr       map[uint64]ResidentAttr // O(1) cross-chunk coherence guard
+	inodeCtime      map[uint64]seenCtime    // known_version.go
 	resetEpoch      uint64
 	remoteSuspended bool
 	remoteEpoch     uint64
@@ -314,6 +315,7 @@ func (r *Reader) compareMappings(ctx context.Context, rdb *redis.Client, batch [
 				return ErrSliceMapping
 			}
 			m.observed = decodeResidentAttr(items[0])
+			r.noteCtime(m.inode, items[0])
 			items = items[1:]
 		}
 		remote, decodeErr := decodeSliceRecords(items)
@@ -440,6 +442,7 @@ func NewReader(cacheDir string, blockSize int64, rdb *redis.Client) *Reader {
 		sliceFetched: make(map[string]time.Time),
 		attrWitness:  make(map[string]ResidentAttr),
 		inodeAttr:    make(map[uint64]ResidentAttr),
+		inodeCtime:   make(map[uint64]seenCtime),
 		inodeEpoch:   make(map[uint64]uint64),
 		flights:      make(map[string]*sliceFlight),
 	}
@@ -576,6 +579,7 @@ func (r *Reader) loadMappingSnapshot() (int, error) {
 	clear(r.sliceFetched) // restored mappings are due for a remote re-read
 	clear(r.attrWitness)
 	clear(r.inodeAttr)
+	clear(r.inodeCtime)
 	conflicting := make(map[uint64]struct{})
 	for key, slices := range validated {
 		r.sliceCache[key] = slices
@@ -1323,6 +1327,7 @@ func (r *Reader) InvalidateSliceCache(inode uint64) {
 	r.sliceMu.Lock()
 	r.inodeEpoch[inode]++
 	delete(r.inodeAttr, inode)
+	delete(r.inodeCtime, inode)
 	r.usedMu.Lock()
 	delete(r.used, inode)
 	r.usedMu.Unlock()
@@ -1364,6 +1369,7 @@ func (r *Reader) InvalidateAll() {
 	clear(r.sliceFetched)
 	clear(r.attrWitness)
 	clear(r.inodeAttr)
+	clear(r.inodeCtime)
 	r.sliceMu.Unlock()
 	r.scheduleMappingPersist()
 }

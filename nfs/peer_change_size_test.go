@@ -49,6 +49,8 @@ type volumeRedis struct {
 	slices bool
 	// wrong: what it says when it is asked for a name in a folder: "error", or "nothing".
 	wrong string
+	// lists are the block lists of every file, nil: no answer about them.
+	lists []string
 }
 
 func startVolumeRedis(t *testing.T, root string) *volumeRedis {
@@ -120,6 +122,13 @@ func (m *volumeRedis) serve(c net.Conn) {
 				m.send(false, bulks("message", args[1], args[2]))
 			}
 			reply = ":1\r\n"
+		case "LRANGE":
+			m.mu.Lock()
+			lists := m.lists
+			m.mu.Unlock()
+			if reply = "-LOADING no answer\r\n"; lists != nil {
+				reply = bulks(lists...)
+			}
 		case "LLEN":
 			reply = ":0\r\n"
 		case "LINDEX":

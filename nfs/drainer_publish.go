@@ -642,7 +642,7 @@ func (d *Drainer) openDrainTargetOnce(rt drainRoute, row *metadata.SpoolRow, des
 	if seen != nil {
 		st = *seen
 	} else if st, lerr = d.nsLstatUnix(rt, dest); lerr == nil && st.Mode&unix.S_IFMT == unix.S_IFREG &&
-		base.Kind != metadata.SpoolBaseUnknown && !rt.active() && (base.Keep || !lookFollows(base, &st, tainted)) {
+		base.Kind != metadata.SpoolBaseUnknown && !rt.active() && (base.Keep || d.blocksDecide(base, &st) || !lookFollows(base, &st, tainted)) {
 		// The kernel's answer can be old (fresh_look.go). It is good enough
 		// only for a decision that a later look checks. It never says whose
 		// the file is, and a save in place needs that (ordinaryFile).
@@ -654,6 +654,17 @@ func (d *Drainer) openDrainTargetOnce(rt drainRoute, row *metadata.SpoolRow, des
 		}
 		d.waitForOtherWriter(row)
 		return nil, nil, nil, false
+	}
+	if lerr == nil && !tainted && d.blocksDecide(base, &st) {
+		if !own.covers(&st) {
+			if op != nil {
+				op.finish(nil)
+			}
+			return nil, &st, nil, false
+		}
+		if base.CtimeNs = 1; own.shown { // 1: another version
+			base.CtimeNs = st.Ctim.Nano()
+		}
 	}
 	if base.Keep && lerr == nil && !tainted && expectOf(base).matches(&st) && (inPlace != "" || !ordinaryFile(&st)) {
 		// A new file cannot take the place of this one without a loss.
