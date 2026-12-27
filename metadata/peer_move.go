@@ -30,9 +30,10 @@ import (
 //   - A request below either name waits for the move (AwaitSubtreeMove), and
 //     is told to come back when it takes long. It never sees half a folder. A
 //     request for one file waits only until that file's own row has moved.
-//   - Rows of local uploads stay at the old path: the drain writes them
-//     there, and recreates the folder on the volume. Their folders stay too,
-//     until the local work is done (saved_names.go).
+//   - Rows of local uploads stay at the old path until each upload begins: it
+//     finds the folder by its number and takes the save along
+//     (save_folder.go). Their folders stay too, until the local work is done
+//     (saved_names.go).
 
 const (
 	// moveChunk is how many rows move in one transaction, with the event lock
@@ -85,6 +86,7 @@ type subtreeMove struct {
 	saves     map[string]struct{} // those with a save that waited in any pass
 	owned     map[string]struct{} // those that a running local operation owns
 	standIns  []string            // folders made for the kept rows
+	folders   map[string]uint64   // the folders that those stand for
 	dirs      []string            // moved folders, new paths
 	started   time.Time
 	rowsDone  atomic.Bool // each file has its final path; done waits for more
@@ -269,9 +271,7 @@ func (s *Store) moveSubtreeChunk(m *subtreeMove, pending func(string) bool) (end
 		// A save stays even if its upload has ended since the last pass: the
 		// volume has it under the old name.
 		_, save := m.saves[e.Path]
-		// A folder with a temporary inode is an MKDIR not on the volume yet.
-		return path || inode || owned || save ||
-			(e.IsDir && e.LocalOnly && syntheticInode(e.Inode))
+		return path || inode || owned || save || waitingFolder(e)
 	}
 	// Rows already below the new path: a create that overtook the rename, or a
 	// local upload. The moved row replaces the former and yields to the latter.
@@ -456,6 +456,10 @@ func (s *Store) keepFoldersOf(m *subtreeMove, pending func(string) bool) error {
 			return err
 		}
 		m.standIns = append(m.standIns, d)
+		if at := s.LookupByPath(m.new + d[len(m.old):]); at != nil && at.IsDir && !syntheticInode(at.Inode) {
+			m.folders[d] = at.Inode
+			s.standsForFolder(d, at.Inode)
+		}
 	}
 	return nil
 }
@@ -595,7 +599,8 @@ func (rc *RedisClient) announceFolderMoveLocked(old, new string, reread uint64) 
 		return nil
 	}
 	m := &subtreeMove{old: old, new: new, reread: reread, passes: 1,
-		kept: make(map[string]struct{}), owned: make(map[string]struct{}), started: time.Now(), done: make(chan struct{})}
+		folders: make(map[string]uint64),
+		kept:    make(map[string]struct{}), owned: make(map[string]struct{}), started: time.Now(), done: make(chan struct{})}
 	rc.store.announceMove(m)
 	return m
 }
@@ -681,7 +686,7 @@ func (rc *RedisClient) stepFolderMoveLocked(m *subtreeMove) bool {
 		if e := rc.store.LookupByPath(m.new); e != nil {
 			folder = e.Inode
 		}
-		rc.keepLeftover(leftoverMove{Old: m.old, Inode: folder, StandIns: m.standIns})
+		rc.keepLeftover(leftoverMove{Old: m.old, Inode: folder, StandIns: m.standIns, Folders: m.folders})
 	}
 	if fn := rc.store.onPeerSubtreeMoved.Load(); fn != nil && *fn != nil {
 		(*fn)(m.old, m.new)

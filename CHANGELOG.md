@@ -4,6 +4,14 @@
 
 ### App
 
+- You copy files into a folder, and a teammate renames that folder on another Mac
+  meanwhile: the copy now goes on in the renamed folder. The old folder came back with
+  the rest of the files, so the copy was split in two, and some files were there twice.
+  The same holds when the folder above it is renamed, for new folders and links inside,
+  for a file that is still being written, and when your Mac has no link at that time.
+  A file of the teammate with the same name stays; yours is beside it as a conflict copy.
+  A folder that the teammate deleted still comes back with your files, so that nothing
+  is lost.
 - A program that opens a project gets hundreds of cached files at once. Before the
   first read of a cached file the app asks the server whether the path still leads to
   it. Four such questions ran at the same moment, the others were refused, and each

@@ -171,6 +171,7 @@ type Drainer struct {
 	onPendingDirNameTaken     func(string) (string, error) // spooled_mkdir.go
 	mediaGateWaiters          atomic.Int32                 // media-lane drains waiting for a gate slot
 	mediaGateHeld             atomic.Int32                 // media-lane drains holding a gate slot
+	places                    folderPlaces                 // where renamed folders are (folder_follow.go)
 	besideNext                sync.Map                     // row id -> the claimed row of the conflict copy that its save became
 	smallReserveHeld          atomic.Int32                 // small-lane drains holding a reserved slot
 	onDrainEffects            func(metadata.DrainCommitItem, metadata.DrainCommitResult, *os.File, []byte) error
@@ -1048,6 +1049,13 @@ func (d *Drainer) materializePendingSymlinks() bool {
 		// with its reserved inode, then sets symlinkWake.
 		if d.spool.pendingAncestor(p.LinkPath) || len(d.unreadyAbove(p.LinkPath)) > 0 {
 			remaining = true
+			continue
+		}
+		if follows, err := d.linkFollows(rt, p); follows || err != nil {
+			if err != nil {
+				jmlog.Info("drain: a link waits for its renamed folder", "path", p.LinkPath, "error", err.Error())
+			}
+			remaining = true // it is made at its new path in the next round
 			continue
 		}
 		done := d.ownChanges.begin(p.LinkPath)

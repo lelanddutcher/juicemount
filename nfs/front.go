@@ -331,7 +331,7 @@ func (d *Drainer) whereFront(rt drainRoute, e *SpoolEntry, f *front) (string, er
 			return "", err
 		}
 	}
-	return "", errFrontGone
+	return d.frontWithFolder(rt, e, own, ino)
 }
 
 // ---- after a start ---------------------------------------------------------

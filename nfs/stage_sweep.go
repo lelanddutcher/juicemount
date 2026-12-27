@@ -28,6 +28,29 @@ type stageSweep struct {
 	noted   sync.Map // folders that this process recorded (NoteStageDir)
 	own     sync.Map // names of the stages that this process made, until done
 	left    sync.Map // folders with stages of an earlier process, until they were looked at
+	gone    sync.Map // those of left that were not at their path (stagesFollow)
+}
+
+// keepsNames: a folder can be looked into later, so the names of own stages count.
+func (s *stageSweep) keepsNames() bool {
+	keeps := !s.done.Load()
+	s.gone.Range(func(_, _ any) bool { keeps = true; return false })
+	return keeps
+}
+
+// stagesFollow: a teammate renamed the folder from while a save in it waited. The stage that
+// an earlier process left there went along, and the sweep, which found no folder, looks again.
+func (d *Drainer) stagesFollow(from, to string) {
+	if _, gone := d.sweep.gone.Load(from); !gone {
+		return
+	}
+	if err := d.spool.Meta().NoteStageDir(to, d.sweep.started.UnixNano()-1); err != nil {
+		log.Printf("drainer: a stage in %q may stay on the server: %v", to, err)
+		return
+	}
+	d.sweep.left.Store(to, true)
+	d.sweep.gone.Delete(from)
+	d.sweep.done.Store(false)
 }
 
 // noteLeft lists the folders where an earlier process made stages.
@@ -69,7 +92,7 @@ func (d *Drainer) noteStage(rt drainRoute, stage string) {
 	if d == nil || d.spool == nil {
 		return // a test makes a stage without a spool
 	}
-	if !d.sweep.done.Load() {
+	if d.sweep.keepsNames() {
 		d.sweep.own.Store(filepath.Base(stage), true)
 	}
 	dir := d.relativeStageDir(rt, filepath.Dir(stage))
@@ -107,7 +130,13 @@ func (d *Drainer) startStageSweep() {
 		}
 		if done {
 			d.sweep.done.Store(true)
-			d.sweep.own.Clear()
+			d.sweep.left.Range(func(_, _ any) bool { // noted meanwhile (stagesFollow)
+				d.sweep.done.Store(false)
+				return false
+			})
+			if !d.sweep.keepsNames() {
+				d.sweep.own.Clear()
+			}
 		}
 		return done
 	})
@@ -201,7 +230,8 @@ func (d *Drainer) sweepStageDir(rt drainRoute, dir, instance string, lastID int6
 	}
 	ents, err := d.nsReadDir(rt, at)
 	if errors.Is(err, fs.ErrNotExist) {
-		return 0, nil // the folder is gone, and its stages with it
+		d.sweep.gone.Store(dir, true)
+		return 0, nil // the folder is gone, and its stages with it, or it was renamed
 	}
 	if err != nil {
 		return 0, err

@@ -1,0 +1,195 @@
+package metadata
+
+import (
+	"context"
+	"errors"
+	"io/fs"
+	"path/filepath"
+	"testing"
+	"time"
+)
+
+func newFolderStore(t *testing.T) (*Store, *SpoolStore) {
+	t.Helper()
+	store, err := Open(filepath.Join(t.TempDir(), "meta.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	if err := InitSpoolSchema(store.DB()); err != nil {
+		t.Fatal(err)
+	}
+	s := NewSpoolStore(store.DB())
+	store.SetSpoolStore(s)
+	return store, s
+}
+
+// A save knows the number of its folder, whatever a program of this Mac renames.
+func TestASaveKnowsItsFolder(t *testing.T) {
+	store, s := newFolderStore(t)
+	for dir, inode := range map[string]uint64{"in": 10, "in/sub": 11, "else": 12} {
+		if err := store.Insert(MakeEntry(dir, true, 0, time.Now(), inode)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	id, err := s.Insert("in/sub/f", "/spool/1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := func(when string, folder uint64) {
+		t.Helper()
+		if got, err := s.SaveFolder(id); err != nil || got != folder {
+			t.Errorf("%s: folder %d, %v, want %d", when, got, err, folder)
+		}
+	}
+	move := func(from, to string) {
+		t.Helper()
+		m, err := s.MigrateActivePaths(from, to)
+		if err != nil || len(m) != 1 {
+			t.Fatalf("%v, %v", m, err)
+		}
+		id = m[0].NewID
+	}
+	want("made", 11)
+	move("in/sub/f", "in/sub/g")
+	want("renamed in its folder", 11)
+	move("in", "in2")
+	want("the folder above is renamed", 11)
+	move("in2/sub/g", "else/g")
+	want("moved to another folder", 12)
+	if err := s.MarkReady(id, 1, nil); err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := s.MarkDraining(id); err != nil || !ok {
+		t.Fatal(ok, err)
+	}
+	move("else/g", "else/h")
+	want("renamed during its upload", 12)
+	move("else/h", "nowhere/h")
+	want("moved to a folder that is not known", 0)
+	move("nowhere/h", "else/h")
+	// An older app changes the path and not the number.
+	if _, err := s.db.Exec(`UPDATE spool_entries SET nfs_path='in/h' WHERE id=?`, id); err != nil {
+		t.Fatal(err)
+	}
+	want("moved by an older app", 0)
+	if _, err := s.Insert("f", "/spool/2"); err != nil { // the volume itself has no number that counts
+		t.Fatal(err)
+	}
+}
+
+// A database of an older app gets the columns, and its rows go by their names.
+func TestRowsOfAnOlderAppHaveNoFolder(t *testing.T) {
+	store, s := newFolderStore(t)
+	for _, table := range []string{"spool_entries", "pending_dirs", "pending_symlinks"} {
+		for _, column := range []string{"folder_ino", "folder_path", "followed_from"} {
+			if column == "followed_from" && table != "spool_entries" {
+				continue
+			}
+			if _, err := s.db.Exec(`ALTER TABLE ` + table + ` DROP COLUMN ` + column); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	if _, err := s.db.Exec(`INSERT INTO spool_entries(nfs_path,spool_file,drain_state,created_at,updated_at) VALUES('in/f','/spool/1','ready',1,1)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.db.Exec(`INSERT INTO pending_dirs(dir_path,inode,created_at) VALUES('in/new',77,1)`); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		if err := InitSpoolSchema(store.DB()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	rows, err := s.ListAll()
+	if err != nil || len(rows) != 1 {
+		t.Fatal(rows, err)
+	}
+	if folder, err := s.SaveFolder(rows[0].ID); err != nil || folder != 0 {
+		t.Errorf("folder %d, %v", folder, err)
+	}
+	if dirs, err := s.ListPendingDirs(); err != nil || len(dirs) != 1 || dirs[0].Folder != 0 {
+		t.Errorf("%+v, %v", dirs, err)
+	}
+	// What the older app writes afterwards fits too.
+	if _, err := s.db.Exec(`INSERT INTO spool_entries(nfs_path,spool_file,drain_state,created_at,updated_at) VALUES('in/g','/spool/2','ready',1,1)`); err != nil {
+		t.Error(err)
+	}
+	// It gives a save another path and does not know of the number: that counts no more.
+	if err := s.FolderMade("in", 20); err != nil {
+		t.Fatal(err)
+	}
+	if folder, err := s.SaveFolder(rows[0].ID); err != nil || folder != 20 {
+		t.Errorf("folder %d, %v, want 20", folder, err)
+	}
+	if _, err := s.db.Exec(`UPDATE spool_entries SET nfs_path='other/f' WHERE id=?`, rows[0].ID); err != nil {
+		t.Fatal(err)
+	}
+	if folder, err := s.SaveFolder(rows[0].ID); err != nil || folder != 0 {
+		t.Errorf("after a rename by the older app: folder %d, %v, want 0", folder, err)
+	}
+}
+
+// What waits in a new folder learns the number that the folder got on the server.
+func TestAMadeFolderTellsItsSaves(t *testing.T) {
+	_, s := newFolderStore(t)
+	ids := map[string]int64{}
+	for i, name := range []string{"new/a", "new/b/c", "newer/d"} {
+		id, err := s.Insert(name, string(rune('1'+i)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		ids[name] = id
+	}
+	if _, err := s.PutPendingDir("new/b", 21, false); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.FolderMade("new", 20); err != nil {
+		t.Fatal(err)
+	}
+	for name, want := range map[string]uint64{"new/a": 20, "new/b/c": 0, "newer/d": 0} {
+		if got, err := s.SaveFolder(ids[name]); err != nil || got != want {
+			t.Errorf("%s: folder %d, %v, want %d", name, got, err, want)
+		}
+	}
+	if dirs, err := s.ListPendingDirs(); err != nil || dirs[0].Folder != 20 {
+		t.Errorf("%+v, %v", dirs, err)
+	}
+}
+
+// Where the server has a folder now, and what this Mac lists then.
+func TestWhereAFolderIs(t *testing.T) {
+	store, _ := newFolderStore(t)
+	r := newPeerRig(t, store)
+	day1(t, r)
+	r.list(1, "Day1_selects", 10, true, 0) // renamed; the feed has not said it
+	r.list(10, "clip1.mov", 11, false, 1000)
+	r.list(10, "sub", 13, true, 0)
+	ctx := context.Background()
+	at, err := r.rc.WhereIsFolder(ctx, 13)
+	if err != nil || at.Path != "Day1_selects/sub" {
+		t.Fatalf("%q, %v", at.Path, err)
+	}
+	if !r.rc.ShowFolderAt(at) {
+		t.Error("the folder is not listed at its new path")
+	}
+	r.want(t, "Day1")
+	r.want(t, "Day1_selects", "clip1.mov", "clip2.mov", "sub")
+	r.want(t, "Day1_selects/sub", "clip3.mov")
+	if !r.rc.ShowFolderAt(at) {
+		t.Error("the second time")
+	}
+	if _, err := r.rc.WhereIsFolder(ctx, NewSyntheticInode()); !errors.Is(err, ErrMirrorConflict) {
+		t.Errorf("a temporary number: %v", err)
+	}
+	r.rc.testReadAttrs = func([]string) ([]interface{}, error) { return []interface{}{nil}, nil }
+	if _, err := r.rc.WhereIsFolder(ctx, 13); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("a deleted folder: %v", err)
+	}
+	lost := errors.New("no answer")
+	r.rc.testReadAttrs = func([]string) ([]interface{}, error) { return nil, lost }
+	if _, err := r.rc.WhereIsFolder(ctx, 13); !errors.Is(err, lost) {
+		t.Errorf("no answer: %v", err)
+	}
+}

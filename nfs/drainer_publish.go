@@ -1248,6 +1248,12 @@ func (d *Drainer) installNewName(rt drainRoute, row *metadata.SpoolRow, stage *d
 	}
 	if !errors.Is(err, os.ErrExist) {
 		finish()
+		if missing(err) {
+			// Every byte is on the server, in a folder that has another name now.
+			if gone, _ := d.uploadFollows(rt, row, stage.toMoveBeside()); gone {
+				return false
+			}
+		}
 		stage.discard()
 		d.failTransient(row, fmt.Errorf("install drain stage: %w", err))
 		return false

@@ -121,7 +121,7 @@ func (s *SpoolStore) addPendingDir(dirPath string, inode uint64) error {
 	if err != nil {
 		return err
 	}
-	m[dirPath] = metadata.PendingDir{ID: id, Path: dirPath, Inode: inode, CreatedAt: time.Now(), Noted: online}
+	m[dirPath] = metadata.PendingDir{ID: id, Path: dirPath, Inode: inode, CreatedAt: time.Now(), Noted: online, Folder: s.meta.FolderNumberOf(dirPath)}
 	return nil
 }
 
@@ -309,6 +309,9 @@ func (s *SpoolStore) movePendingDirsInMemoryLocked(oldPath, newPath string) {
 	for d, p := range s.dirs.byPath {
 		if metadata.PathAtOrUnder(d, oldPath) {
 			p.Path = newPath + d[len(oldPath):]
+			if d == oldPath && path.Dir(oldPath) != path.Dir(newPath) {
+				p.Folder = s.meta.FolderNumberOf(newPath)
+			}
 		}
 		next[p.Path] = p
 	}
@@ -907,6 +910,16 @@ func (d *Drainer) materializeDir(p metadata.PendingDir) bool {
 	if op != nil {
 		op.finish(nil)
 	}
+	if moved := (*folderElsewhere)(nil); errors.As(err, &moved) && d.ns != nil {
+		if ferr := d.ns.moveWaitingFolder(d, p, moved); ferr != nil {
+			d.dirRetry.failed(p.ID)
+			jmlog.Info("a new folder waits for its renamed folder", "path", p.Path, "now", moved.to, "error", ferr.Error())
+		} else {
+			d.dirRetry.clear(p.ID)
+			d.spool.SignalReady()
+		}
+		return false // it is made at its new path in the next round
+	}
 	if errors.Is(err, errPendingDirIsFile) && d.onPendingDirNameTaken != nil {
 		d.dirRetry.clear(p.ID) // the renamed row is new work, not a retry
 		if conflict, rerr := d.onPendingDirNameTaken(p.Path); rerr != nil {
@@ -969,6 +982,9 @@ func (d *Drainer) materializeDirOwned(rt drainRoute, p metadata.PendingDir, op *
 	cur, ok := d.spool.pendingDir(p.Path)
 	if !ok || cur.ID != p.ID {
 		return nil // removed or renamed meanwhile: nothing to create here
+	}
+	if err := d.folderFollows(cur, false); err != nil {
+		return err
 	}
 	if err := d.spool.noteAsked(cur); err != nil {
 		return err
@@ -1034,6 +1050,9 @@ func (d *Drainer) materializeDirOwned(rt drainRoute, p metadata.PendingDir, op *
 		if errors.Is(err, os.ErrNotExist) {
 			if d.spool.pendingAncestor(p.Path) {
 				return errPendingParent
+			}
+			if ferr := d.folderFollows(cur, true); ferr != nil {
+				return errors.Join(ferr, d.spool.noteTried(p, false))
 			}
 			if dir := path.Dir(p.Path); dir != "." && dir != "" {
 				if mErr := d.nsMkdirAll(rt, dir, 0o755); mErr != nil {
@@ -1117,6 +1136,12 @@ func (d *Drainer) materializeDirOwned(rt drainRoute, p metadata.PendingDir, op *
 			}
 		})
 		if err != nil {
+			return err
+		}
+	}
+	if realIno != row {
+		// The saves inside know it by the number that it was to have.
+		if err := d.spool.folderMade(p.Path, realIno); err != nil {
 			return err
 		}
 	}

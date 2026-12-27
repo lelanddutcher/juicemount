@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/redis/go-redis/v9"
@@ -205,8 +206,70 @@ type leftoverMove struct {
 	Old      string   `json:"old"`
 	Inode    uint64   `json:"inode"` // the renamed folder
 	StandIns []string `json:"stand_ins"`
-	saves    []string // that waited when the stand-ins were made
+	// Folders are the numbers of the folders that the stand-ins stand for.
+	Folders map[string]uint64 `json:"folders,omitempty"`
+	saves   []string          // that waited when the stand-ins were made
 }
+
+// standIn is what a stand-in stands for. A program can still know only the old name and
+// make its next file there; that file goes into the folder under its new name
+// (save_folder.go). So the stand-in stays for a moment after the last of them.
+type standIn struct {
+	folder uint64
+	used   atomic.Int64 // UnixNano
+}
+
+// StandInQuiet is how long a stand-in stays after the last program made something in it
+// (tests make it short). A
+// copy of many files has short breaks between two of them.
+var StandInQuiet = 5 * time.Second
+
+// standsForFolder notes that the row at dir is a stand-in for the folder inode.
+func (s *Store) standsForFolder(dir string, inode uint64) {
+	e := s.LookupByPath(dir)
+	if e == nil || !e.IsDir || !e.LocalOnly || !syntheticInode(e.Inode) || inode <= 1 || syntheticInode(inode) {
+		return
+	}
+	if _, there := s.standsFor.Load(e.Inode); !there {
+		at := &standIn{folder: inode}
+		at.used.Store(time.Now().UnixNano())
+		s.standsFor.Store(e.Inode, at)
+	}
+}
+
+// folderOfStandIn is the folder that the stand-in with the temporary number inode stands
+// for, or 0. used: a program makes something in it.
+func (s *Store) folderOfStandIn(inode uint64, used bool) uint64 {
+	v, _ := s.standsFor.Load(inode)
+	at, _ := v.(*standIn)
+	if at == nil {
+		return 0
+	}
+	if used {
+		at.used.Store(time.Now().UnixNano())
+	}
+	return at.folder
+}
+
+// standInUsed reports that a program made something in the stand-in a moment ago.
+func (s *Store) standInUsed(inode uint64) bool {
+	v, _ := s.standsFor.Load(inode)
+	at, _ := v.(*standIn)
+	return at != nil && time.Since(time.Unix(0, at.used.Load())) < StandInQuiet
+}
+
+// SetStandInKnown sets the question whether a program that knows the folder dir by this
+// name still writes a file from there, which has its new name already.
+func (s *Store) SetStandInKnown(known func(dir string) bool) { s.standInAsk.Store(&known) }
+
+func (s *Store) standInKnown(dir string) bool {
+	known := s.standInAsk.Load()
+	return known != nil && (*known)(dir)
+}
+
+// waitingFolder reports a folder that a program made here and that is not on the volume
+// yet. Online it has its later number already.
+func waitingFolder(e *Entry) bool { return e.IsDir && e.LocalOnly }
 
 // standIn runs before the folder old gets its new name here. It keeps a folder
 // at old, and below it, for every save and running operation of this client, so
@@ -229,16 +292,17 @@ func (rc *RedisClient) standIn(old, new string, inode uint64) (former []*Entry) 
 			// before the folder is read again under its new name.
 			rc.store.noteSavedOver(e)
 		}
-		if save || (e.IsDir && syntheticInode(e.Inode)) || rc.store.ForegroundOwned(e.Path) {
+		if save || waitingFolder(e) || rc.store.ForegroundOwned(e.Path) {
 			for d := path.Dir(e.Path); pathWithin(d, old); d = path.Dir(d) {
 				want[d] = struct{}{}
 			}
 		}
 	}
 	var made []string
+	folders := make(map[string]uint64)
 	for _, d := range slices.Sorted(maps.Keys(want)) {
 		at := rc.store.LookupByPath(d)
-		if at == nil || !at.IsDir || syntheticInode(at.Inode) {
+		if at == nil || !at.IsDir || at.LocalOnly || syntheticInode(at.Inode) {
 			continue
 		}
 		e := MakeEntry(d, true, 0, time.Now(), NewSyntheticInode())
@@ -247,6 +311,8 @@ func (rc *RedisClient) standIn(old, new string, inode uint64) (former []*Entry) 
 			break
 		}
 		made, former = append(made, d), append(former, at.snapshot())
+		folders[d] = at.Inode
+		rc.store.standsForFolder(d, at.Inode)
 		if d != old { // second: a name that loses its inode is dropped
 			n := MakeEntry(new+d[len(old):], true, at.Size, at.Mtime, at.Inode)
 			n.Mode = at.Mode
@@ -257,7 +323,7 @@ func (rc *RedisClient) standIn(old, new string, inode uint64) (former []*Entry) 
 	}
 	if len(made) > 0 {
 		rc.publicationGeneration++
-		rc.keepLeftover(leftoverMove{Old: old, Inode: inode, StandIns: made, saves: saves})
+		rc.keepLeftover(leftoverMove{Old: old, Inode: inode, StandIns: made, Folders: folders, saves: saves})
 	}
 	return former
 }
@@ -312,6 +378,14 @@ func (rc *RedisClient) keepLeftover(m leftoverMove) {
 		if l.list[i].Old == m.Old {
 			m.StandIns = append(m.StandIns, l.list[i].StandIns...)
 			m.saves = append(m.saves, l.list[i].saves...)
+			for d, inode := range l.list[i].Folders {
+				if _, newer := m.Folders[d]; !newer {
+					if m.Folders == nil {
+						m.Folders = make(map[string]uint64)
+					}
+					m.Folders[d] = inode
+				}
+			}
 			l.list = append(l.list[:i], l.list[i+1:]...)
 			break
 		}
@@ -350,6 +424,11 @@ func (rc *RedisClient) loadLeftoversLocked() {
 	}
 	if err != nil {
 		jmlog.Warn("folder rename: leftovers not read", "error", err.Error())
+	}
+	for _, m := range l.list {
+		for d, inode := range m.Folders {
+			rc.store.standsForFolder(d, inode)
+		}
 	}
 }
 
@@ -439,6 +518,7 @@ type belowName struct {
 	rows []*Entry
 	work map[string]bool
 	mark string // equal marks: nothing has changed in between
+	at   *Entry
 }
 
 func (rc *RedisClient) lookBelow(dir string) (b belowName, err error) {
@@ -446,7 +526,7 @@ func (rc *RedisClient) lookBelow(dir string) (b belowName, err error) {
  WHERE path>? AND path<? ORDER BY path`, dir+"/", dir+"0")); err != nil {
 		return b, err
 	}
-	b.work = map[string]bool{dir: rc.localWork(dir)}
+	b.at, b.work = rc.store.LookupByPath(dir), map[string]bool{dir: rc.localWork(dir)}
 	marks := []string{fmt.Sprint(b.work[dir])}
 	for _, e := range b.rows {
 		b.work[e.Path] = rc.localWork(e.Path)
@@ -494,6 +574,11 @@ func (rc *RedisClient) settleStandIn(m leftoverMove, dir string) bool {
 		return false
 	}
 	gone, stay := []*Entry{at}, now.work[dir]
+	for _, d := range m.StandIns {
+		if e := rc.store.LookupByPath(d); e != nil && pathWithin(d, dir) && (rc.store.standInUsed(e.Inode) || rc.store.standInKnown(d)) {
+			return false // the next file of a copy can come in a moment
+		}
+	}
 	for _, e := range now.rows {
 		switch {
 		case rc.staysBelow(m, e, now.work[e.Path]):
@@ -530,6 +615,11 @@ func (rc *RedisClient) settleStandIn(m leftoverMove, dir string) bool {
 		return false
 	}
 	rc.leftovers.asked.Delete(dir)
+	for _, e := range append(now.rows, asked.at) {
+		if e != nil {
+			rc.store.standsFor.Delete(e.Inode)
+		}
+	}
 	rc.publicationGeneration++
 	rc.store.NotifyPathInvalidated(dir, true)
 	rc.store.NoteDirectoryChanged(path.Dir(dir))
@@ -548,7 +638,7 @@ func (rc *RedisClient) staysBelow(m leftoverMove, e *Entry, work bool) bool {
 	if rc.store.spoolPending.Load() == nil && e.LocalOnly && !e.IsDir {
 		return true // the start has not reached the saves yet
 	}
-	return work || (e.IsDir && e.LocalOnly && syntheticInode(e.Inode) && !slices.Contains(m.StandIns, e.Path))
+	return work || (waitingFolder(e) && !slices.Contains(m.StandIns, e.Path))
 }
 
 // childInode asks Redis which inode folder dir has at name; 0 for none.

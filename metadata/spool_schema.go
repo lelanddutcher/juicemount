@@ -51,6 +51,9 @@ CREATE TABLE IF NOT EXISTS spool_entries (
     replacement_witness BLOB,
     replacement_publication_required INTEGER NOT NULL DEFAULT 0,
     waiting_folder  INTEGER NOT NULL DEFAULT 0,
+    folder_ino      INTEGER NOT NULL DEFAULT 0,
+    folder_path     TEXT NOT NULL DEFAULT '',
+    followed_from   TEXT NOT NULL DEFAULT '',
     created_at      INTEGER NOT NULL,
     updated_at      INTEGER NOT NULL
 );
@@ -214,7 +217,9 @@ CREATE TABLE IF NOT EXISTS pending_symlinks (
     id          INTEGER PRIMARY KEY AUTOINCREMENT,
     link_path   TEXT NOT NULL UNIQUE,
     target      TEXT NOT NULL,
-    created_at  INTEGER NOT NULL
+    created_at  INTEGER NOT NULL,
+    folder_ino  INTEGER NOT NULL DEFAULT 0,
+    folder_path TEXT NOT NULL DEFAULT ''
 );
 `
 
@@ -235,7 +240,9 @@ CREATE TABLE IF NOT EXISTS pending_dirs (
     dir_path    TEXT NOT NULL UNIQUE,
     inode       INTEGER NOT NULL,
     created_at  INTEGER NOT NULL,
-    tried       INTEGER NOT NULL DEFAULT 0
+    tried       INTEGER NOT NULL DEFAULT 0,
+    folder_ino  INTEGER NOT NULL DEFAULT 0,
+    folder_path TEXT NOT NULL DEFAULT ''
 );
 -- waiting_folder is the pending_dirs id of the innermost folder, not on the
 -- volume yet, that a ready row was seen waiting for (ListReadySkipping); 0 =
@@ -341,6 +348,12 @@ func InitSpoolSchema(db *sql.DB) error {
 		// What earlier sends with the claimed number carried, when the
 		// application saved into the row in between (NoteResend).
 		`ALTER TABLE spool_entries ADD COLUMN claim_earlier BLOB`,
+		// The number of the folder that the save is in, and the path that the folder had
+		// then (save_folder.go). 0 in the rows of an older app: not known.
+		`ALTER TABLE spool_entries ADD COLUMN folder_ino INTEGER NOT NULL DEFAULT 0`,
+		`ALTER TABLE spool_entries ADD COLUMN folder_path TEXT NOT NULL DEFAULT ''`,
+		// The former path of a save that went after its folder (SaveFollows).
+		`ALTER TABLE spool_entries ADD COLUMN followed_from TEXT NOT NULL DEFAULT ''`,
 	} {
 		if _, err := db.Exec(migration); err != nil && !strings.Contains(err.Error(), "duplicate column") {
 			return fmt.Errorf("init spool schema (base identity migration): %w", err)
@@ -438,8 +451,16 @@ END;
 	if _, err := db.Exec(pendingDirSchema); err != nil {
 		return fmt.Errorf("init pending-folder schema: %w", err)
 	}
-	if _, err := db.Exec(`ALTER TABLE pending_dirs ADD COLUMN tried INTEGER NOT NULL DEFAULT 0`); err != nil && !strings.Contains(err.Error(), "duplicate column") {
-		return fmt.Errorf("init spool schema (pending folders migration): %w", err)
+	for _, migration := range []string{
+		`ALTER TABLE pending_dirs ADD COLUMN tried INTEGER NOT NULL DEFAULT 0`,
+		`ALTER TABLE pending_dirs ADD COLUMN folder_ino INTEGER NOT NULL DEFAULT 0`,
+		`ALTER TABLE pending_dirs ADD COLUMN folder_path TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE pending_symlinks ADD COLUMN folder_ino INTEGER NOT NULL DEFAULT 0`,
+		`ALTER TABLE pending_symlinks ADD COLUMN folder_path TEXT NOT NULL DEFAULT ''`,
+	} {
+		if _, err := db.Exec(migration); err != nil && !strings.Contains(err.Error(), "duplicate column") {
+			return fmt.Errorf("init spool schema (pending folders migration): %w", err)
+		}
 	}
 	return nil
 }
