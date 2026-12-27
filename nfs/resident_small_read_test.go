@@ -111,12 +111,7 @@ func TestResidentSmallCrossEOFMissPreservesOriginalCount(t *testing.T) {
 			}
 			// Backend is deliberately larger and has F bytes. If a failed local
 			// proof clamps Count to old EOF, this request would silently truncate.
-			if err := os.WriteFile(filepath.Join(x.fuseRoot, "media/clip.mov"), bytes.Repeat([]byte{'F'}, 131072), 0600); err != nil {
-				t.Fatal(err)
-			}
-			if kind == "unqualified" {
-				x.serverSays(t, 131072) // the first read of a file asks it
-			}
+			x.grows(t, bytes.Repeat([]byte{'F'}, 131072))
 			client := localSidecarLoopback(t, x.jfs.handler)
 			residentWireRead(t, client, x.jfs.handler, 63488, 4096, bytes.Repeat([]byte{'F'}, 4096), 0)
 		})

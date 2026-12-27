@@ -65,6 +65,21 @@ func newBoundCacheFixtureWithRedisVolume(t *testing.T, rawURL, uuid string, hand
 	return seedBoundCacheFixture(t, x, handlerOpts...)
 }
 
+// grows: somebody made the file longer. JuiceFS writes the length to Redis first, and the
+// mount shows it after that; the list of this Mac has not heard of it.
+func (x *boundCacheFixture) grows(t *testing.T, body []byte) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	attr := meta.Attr{Typ: meta.TypeFile, Parent: 2, Length: uint64(len(body)), Mtime: 1700000009}
+	if err := x.rdb.Set(ctx, boundInodeKey(), attr.Marshal(), 0).Err(); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(x.fuseRoot, "media/clip.mov"), body, 0600); err != nil {
+		t.Fatal(err)
+	}
+}
+
 // seedBoundCacheFixture accepts caller-owned persistent paths for process tests.
 func seedBoundCacheFixture(t *testing.T, x *boundCacheFixture, handlerOpts ...HandlerOption) *boundCacheFixture {
 	t.Helper()
