@@ -753,6 +753,9 @@
   could be missing in Finder, with "server copy incomplete" in the menu, until the folder was
   read again. All versions were on the server. Now the save has a row of its own, except
   when the app was started again in between.
+- A program writes inside a file in the very moment in which another program saves over it.
+  The write ended in "input/output error". Now it hears that its file was replaced, as it
+  does a moment later.
 
 ### Server
 

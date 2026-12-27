@@ -1307,3 +1307,33 @@ func TestSecondOpenKeepsTheHandle(t *testing.T) {
 		t.Errorf("the descriptor belongs to handle %x, want %x", wf.file, jfs.file)
 	}
 }
+
+// Another program saves over the file while a WRITE opens it: the list changes under the
+// open. The WRITE hears that its file is gone, as it would a moment later, and not
+// "input/output error". A WRITE of the file that is there now is asked for again.
+func TestAWriteWhoseFileWasReplacedAtThatMoment(t *testing.T) {
+	eachEngine(t, func(t *testing.T, a *offlineApp) {
+		a.onServer("/x", teamOld)
+		a.known("x")
+		before := a.store.LookupByPath("x").Inode
+		a.uploads(false)
+		a.saveByRename("x", teamMine)
+		now := a.store.LookupByPath("x").Inode
+		if now == before {
+			t.Fatal("setup: the save has the number of the old file")
+		}
+		answer := func(file uint64) error {
+			return (&juiceFS{handler: a.srv.Handler(), file: file}).sendAgain("x", metadata.ErrMirrorConflict)
+		}
+		var status *nfslib.NFSStatusError
+		if err := answer(before); !errors.As(err, &status) || status.NFSStatus != nfslib.NFSStatusStale {
+			t.Errorf("the old file: %v, want stale", err)
+		}
+		if err := answer(now); !errors.Is(err, errFUSETimeout) {
+			t.Errorf("the file that is there: %v, want try later", err)
+		}
+		if err := answer(0); errors.As(err, &status) || errors.Is(err, errFUSETimeout) {
+			t.Errorf("no file known: %v, want the error itself", err)
+		}
+	})
+}
