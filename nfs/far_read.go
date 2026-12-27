@@ -28,8 +28,10 @@ import (
 //     (readQoS), as before;
 //  3. opens the file and reads the bytes in its turn. The open is the first of
 //     the two trips. Before, every READ began it at once, ahead of the lane
-//     (open_overlap.go); now at most farOpensAhead do, so that hundreds of
-//     opens do not take the places of the helper from the reads;
+//     (open_overlap.go); now only a few do (farOpensAheadMax), so that
+//     hundreds of opens do not take the places of the helper from the reads.
+//     For a folder of files the open is made by the question for the size,
+//     and the turn finds the file open;
 //  4. is told to come again after farSilence, wherever it is. Its turn stays:
 //     the bytes come, and the READ that comes again joins it
 //     (pendingFUSEReadResults) or finds them on this machine (a pass).
