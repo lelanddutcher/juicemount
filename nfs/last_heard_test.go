@@ -185,3 +185,63 @@ func TestTeammateKeepsTheDateAtTheEndOfALargeSave(t *testing.T) {
 		}
 	})
 }
+
+// What this Mac itself does to a file on the server moves the change time of the file. The
+// link goes before the next answer of the feed, and the user saves the file without a link:
+// nobody else changed anything, so there is one file.
+func TestOwnChangesBeforeTheLinkGoes(t *testing.T) {
+	for what, do := range map[string]func(a *offlineApp){
+		"rights": func(a *offlineApp) { a.chmod("x", 0o600) },
+		"a date": func(a *offlineApp) {
+			h, at := a.srv.Handler(), time.Now().Add(-time.Hour).Truncate(time.Second)
+			if err := h.Change(&juiceFS{handler: h}).Chtimes("x", at, at); err != nil {
+				a.t.Fatal(err)
+			}
+		},
+		"a new name": func(a *offlineApp) {
+			if !a.c.rename("/x", "/w") || !a.c.rename("/w", "/x") {
+				a.t.Fatal(a.c.log)
+			}
+		},
+		"a write in place": func(a *offlineApp) {
+			st, fh := a.c.lookup("/x")
+			if st != stOK || a.c.writeOnceAt(fh, 3, []byte("in place")) != stOK || a.c.commit(fh) != stOK {
+				a.t.Fatal(a.c.log)
+			}
+			untilTrue(a.t, "the write is on the server", func() bool {
+				a.send()
+				_, read := a.server()
+				return a.waiting() == 0 && bytes.Contains(read("x"), []byte("in place"))
+			})
+		},
+		"a save, and the app quits and starts": func(a *offlineApp) {
+			a.saveByRename("x", teamAgain)
+			a.bothStay(teamAgain)
+			a.known("x")
+			a.store.SaveHeard()
+			a.offline()
+			a.startsWithoutALink(false)
+		},
+	} {
+		for _, how := range []string{"by rename", "in place"} {
+			for engine, direct := range map[string]bool{"fuse": false, "direct": true} {
+				t.Run(what+", then a save "+how+", "+engine, func(t *testing.T) {
+					fixConflictClock(t)
+					a := startStoppableApp(t, direct)
+					a.follows()
+					a.onServer("/x", teamOld)
+					a.known("x")
+					a.store.NoteHeard(time.Now()) // the last answer
+					time.Sleep(20 * time.Millisecond)
+					do(a)
+					a.known("x")
+					time.Sleep(20 * time.Millisecond)
+					a.offline()
+					waysToSave[how](a, teamMine, func() {})
+					a.online()
+					a.bothStay(teamMine)
+				})
+			}
+		}
+	}
+}

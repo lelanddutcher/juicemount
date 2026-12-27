@@ -6030,6 +6030,9 @@ func (jfs *juiceFS) rename(oldpath, newpath string, op *namespaceOperation) erro
 		}
 	}
 	op.mutated = true
+	if oldEntry != nil && !oldEntry.IsDir && !skipFUSERename {
+		jfs.handler.store.NoteOwnChange(jfs.handler.numberOnServer(oldEntry)) // the new name moved its change time
+	}
 	if oldEntry == nil || (destEntry != nil && !jfs.handler.store.SameFile(oldEntry.Inode, destEntry.Inode)) {
 		jfs.handler.noteEnded(destEntry)
 		jfs.handler.dropAttrs(destEntry) // the file that is there now came with its own
@@ -6800,6 +6803,9 @@ func (jc *juiceChange) Chmod(name string, mode os.FileMode) error {
 			result.backendAttempted = true
 			chmodErr := h.fsChmod(me, we, rel, rights.server)
 			result.backendApplied = chmodErr == nil
+			if chmodErr == nil && row != nil {
+				h.store.NoteOwnChange(h.numberOnServer(row)) // the rights moved its change time
+			}
 			if chmodErr == nil {
 				result.errnoKnown = true
 			} else {

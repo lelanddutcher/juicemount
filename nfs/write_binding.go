@@ -384,6 +384,9 @@ func (f *writeFile) verifyMutation(m metadata.OnlineMutation) error {
 func (f *writeFile) publishMutation(m metadata.OnlineMutation, from, to time.Time) error {
 	if !from.IsZero() && !to.Before(from) {
 		f.handler.store.NoteOwnBytes(f.name, m.TargetEOF, from, to)
+		if ino, ok := serverFileOf(m.BackingIdentity); ok {
+			f.handler.store.NoteOwnChange(ino)
+		}
 		jmlog.Debug("own write marked", "path", f.name, "kind", m.Kind, "size", m.TargetEOF,
 			"from_ns", from.UnixNano(), "to_ns", to.UnixNano())
 	}
