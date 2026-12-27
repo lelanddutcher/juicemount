@@ -244,6 +244,18 @@ func TestNoAnswerIsNotAClose(t *testing.T) {
 	}
 	p.closes()
 	a.noHalfFile(e, 3*time.Second, "after a question without an answer")
+	for want, asked := range map[holds]func() error{
+		holdsUnknown:  func() error { return syscall.EIO },
+		holdsNoVolume: func() error { return openfiles.ErrNoVolume },
+		holdsNone:     nil,
+	} {
+		k.mu.Lock()
+		k.asked = asked
+		k.mu.Unlock()
+		if got := a.spool.whoHolds(k, []openfiles.Holder{p.h}); got != want {
+			t.Errorf("the answer to a short question is %d, want %d", got, want)
+		}
+	}
 }
 
 // The question at a COMMIT stands still in the kernel. The COMMIT gets its answer after

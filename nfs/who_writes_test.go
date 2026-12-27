@@ -426,12 +426,15 @@ func TestALookBeforeTheLastWriteDoesNotCount(t *testing.T) {
 		body := patternedPayload(testLarge, 1)
 		stop := a.teammateSees("x.mov", body)
 		fh, e, p := a.begun(k, "x.mov", body[:testHalf])
+		kernel := a.dial() // it sends at the same time as the test
 		first, _ := k.counts()
 		var again *program
 		k.mu.Lock()
 		k.before = func(n int) {
 			if n == first+1 { // the walk after the close: its picture has nobody
-				a.committed(fh, testHalf, body[testHalf:])
+				if _, _, ok := kernel.writeAt(fh, testHalf, body[testHalf:testHalf+1<<20]); !ok || kernel.commit(fh) != stOK {
+					t.Errorf("the last WRITEs: %v", kernel.log)
+				}
 				again = k.opens(a.fileOf(fh))
 			}
 		}
@@ -445,6 +448,9 @@ func TestALookBeforeTheLastWriteDoesNotCount(t *testing.T) {
 		if _, state := whoOf(e); !state.nobody.IsZero() {
 			t.Errorf("the look counts as one that saw nobody: %+v", state)
 		}
+		// The WRITE in the walk made it a long one, and the next one waits until that is paid for.
+		untilTrue(t, "a look sees the program again", func() bool { says, _ := whoOf(e); return says == whoOpen })
+		a.put(fh, testHalf+1<<20, body[testHalf+1<<20:])
 		again.closes()
 		silentFor(e, 0)
 		if a.c.commit(fh) != stOK {
