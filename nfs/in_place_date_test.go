@@ -41,8 +41,8 @@ func stateOnDisk(t *testing.T, name string) (uint64, fileState) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	st := fi.Sys().(*syscall.Stat_t)
-	return st.Ino, fileState{fi.ModTime().UnixNano(), st.Ctim.Nano()}
+	changed := ctimeOf(fi)
+	return fi.Sys().(*syscall.Stat_t).Ino, fileState{fi.ModTime().UnixNano(), changed.Nano()}
 }
 
 func keepBook(t *testing.T, p *peerApp) *juicefsBook {

@@ -26,7 +26,7 @@ import (
 // (nfs_vnops.c: nfs_getattr_internal, nfs3_write_rpc_async_finish).
 //
 //	-way stream    -mb MiB inside a file of insidespeed (-run), in WRITEs of -part KB,
-//	               with a look every 0.25 s and a COMMIT every 3 s. How long a look
+//	               with a look every 0.25 s and a COMMIT every 3 s (-pauses 0: none). How long a look
 //	               takes: when the date is not the known one, until every WRITE that was
 //	               sent before it has its answer.
 //	-way dates     -rounds saves of a few WRITEs, with COMMITs in between. The date at the
@@ -204,7 +204,7 @@ func dateStream(l *lab, r *result) {
 			}
 			hold.Unlock()
 			looks = append(looks, time.Since(at).Seconds())
-			if time.Since(commit) > 3*time.Second {
+			if l.pauses > 0 && time.Since(commit) > 3*time.Second {
 				commit = time.Now()
 				ended(m.commit(), "COMMIT")
 			}
