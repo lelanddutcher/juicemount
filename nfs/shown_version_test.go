@@ -96,17 +96,23 @@ func (x *boundCacheFixture) otherBlocks(t *testing.T) {
 	}
 }
 
+// otherRights changes the rights of the file after this Mac read it. The feed answered after
+// that, so the change time does not say "a teammate's": only the blocks can tell.
+func otherRights(t *testing.T) func(x *boundCacheFixture, dest string) {
+	return func(x *boundCacheFixture, dest string) {
+		if err := os.Chmod(dest, 0o640); err != nil {
+			t.Fatal(err)
+		}
+		x.store.NoteHeard(time.Now())
+	}
+}
+
 // An offline save over a file that this Mac had read waits like every other save, and
 // goes up. A teammate's version stays, also one with the length and the date of the
 // old file; what is not a change does not make a second file.
 func TestOfflineSaveOverAFileThatWasRead(t *testing.T) {
 	theirs := bytes.Repeat([]byte{'T'}, 65536)
 	stamp := time.Unix(1700000000, 123)
-	rights := func(_ *boundCacheFixture, dest string) {
-		if err := os.Chmod(dest, 0o640); err != nil {
-			t.Fatal(err)
-		}
-	}
 	write := func(x *boundCacheFixture, dest string) {
 		if err := os.WriteFile(dest, theirs, 0); err != nil {
 			t.Fatal(err)
@@ -120,12 +126,12 @@ func TestOfflineSaveOverAFileThatWasRead(t *testing.T) {
 		}
 	}
 	for name, tc := range map[string]struct {
-		unheard, after func(x *boundCacheFixture, dest string)
+		unheard, after func(x *boundCacheFixture, dest string) // before and after the link goes
 		conflict       bool
 	}{
 		"nothing changed":                                 {},
 		"the server packed the blocks":                    {after: func(x *boundCacheFixture, _ string) { x.otherBlocks(t) }},
-		"the rights changed, unheard":                     {unheard: rights},
+		"the rights changed after the read":               {unheard: otherRights(t)},
 		"a teammate wrote":                                {after: write, conflict: true},
 		"a teammate wrote, and set the date back":         {after: writeOldDate, conflict: true},
 		"a teammate wrote and set the date back, unheard": {unheard: writeOldDate, conflict: true},
@@ -190,11 +196,7 @@ func TestOfflineSaveOverAFileThatWasRead(t *testing.T) {
 
 // Without an answer about the blocks the save waits. It replaces nothing.
 func TestOfflineSaveWaitsForTheAnswerAboutTheBlocks(t *testing.T) {
-	x, spool, d, dest := readThenOffline(t, func(_ *boundCacheFixture, dest string) {
-		if err := os.Chmod(dest, 0o640); err != nil { // only the blocks can tell now
-			t.Fatal(err)
-		}
-	})
+	x, spool, d, dest := readThenOffline(t, otherRights(t))
 	const file, temp = "media/clip.mov", "media/clip.mov.tmp"
 	simulateNFSCreateThenWrite(t, x.jfs, temp, []byte("ours"), 4)
 	if err := x.jfs.Rename(temp, file); err != nil {
@@ -276,6 +278,8 @@ func TestTheServerSaysWhichFileIsCompared(t *testing.T) {
 	}
 	known := changedAt()
 	k.change(dest, func(dest string) { overwrite(t, dest, patternedPayload(900, 7), true) })
+	// The feed answered after that, so the change time alone does not say "a teammate's".
+	jfs.handler.store.NoteHeard(time.Now())
 	pin.SetOffline(true)
 	t.Cleanup(func() { pin.SetOffline(false) })
 	simulateNFSCreateThenWrite(t, jfs, name+".tmp", patternedPayload(900, 2), 1<<20)
