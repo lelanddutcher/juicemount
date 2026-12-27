@@ -6,6 +6,9 @@ import (
 	"path/filepath"
 	"testing"
 	"time"
+
+	nfsc "github.com/willscott/go-nfs-client/nfs"
+	"github.com/willscott/go-nfs-client/nfs/rpc"
 )
 
 // whereItEnds waits for the uploads and says where the save "x" is.
@@ -184,6 +187,7 @@ func TestAnEjectIsOver(t *testing.T) {
 		t.Error("the second announcement ended the first eject")
 	}
 	a.spool.EjectOver(20 * time.Millisecond)
+	a.spool.EjectOver(time.Hour) // a late word about an older one
 	if !a.spool.EjectUnderWay() {
 		t.Error("the last COMMITs of the eject have no time to come")
 	}
@@ -199,5 +203,52 @@ func TestAnEjectIsOver(t *testing.T) {
 	save.mu.RUnlock()
 	if open {
 		t.Error("a COMMIT after the eject does not count")
+	}
+}
+
+// macOS can write the last part of a file with a WRITE that is a COMMIT at the same time.
+func TestAStableWriteWhileTheVolumeIsEjected(t *testing.T) {
+	a := startVolumeApp(t)
+	a.mac(VolumeUnknown)
+	fh := a.created("x") // its COMMIT comes from this test only
+	a.spool.EjectAsked(time.Minute)
+	if st, _ := a.c.call("WRITE", &struct {
+		rpc.Header
+		FH            []byte
+		Offset        uint64
+		Count, Stable uint32
+		Data          []byte
+	}{hdr(nfsc.NFSProc3Write), fh, 0, uint32(len(a.part)), 2, a.part}); st != stOK { // 2: FILE_SYNC
+		t.Fatal(a.c.log)
+	}
+	a.spool.sweepOnce(0) // the silence, inside the hold
+	if save, open := a.spool.LookupActive("x"); !open || save.IsClosed() {
+		t.Error("the save ended inside the hold")
+	}
+}
+
+// A file that was open at a refused eject and that its program closes long after is
+// finished, also for the next start of the app.
+func TestAFileThatIsClosedAfterARefusedEject(t *testing.T) {
+	a := startVolumeApp(t)
+	a.mac(VolumeThere)
+	body := patternedPayload(3_000_000, 5)
+	fh := a.created("x")
+	a.write(fh, 0, body[:1<<20], stOK)
+	a.spool.EjectAsked(time.Minute)
+	if a.c.commit(fh) != stOK { // macOS writes all out before it refuses
+		t.Fatal(a.c.log)
+	}
+	a.spool.EjectOver(0)
+	for off := 1 << 20; off < len(body); off += 1 << 20 {
+		a.write(fh, off, body[off:min(off+1<<20, len(body))], stOK)
+	}
+	if a.c.commit(fh) != stOK { // the close
+		t.Fatal(a.c.log)
+	}
+	a.stopAndStart(theStop{}) // a kill or a power cut in the seconds after it
+	a.answers()
+	if onServer, listed := whereItEnds(t, a); onServer != len(body) || len(listed) != 0 {
+		t.Errorf("the server has %d of %d bytes (-1: no file), and the list has %q", onServer, len(body), listed)
 	}
 }

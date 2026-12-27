@@ -151,7 +151,7 @@ func (e *SpoolEntry) bytesFollow() bool {
 // all that it holds and sends a COMMIT for each file. So until the eject is over a COMMIT no
 // longer shows that a program closed its file, neither for a save that is open now nor for
 // one that begins meanwhile (syncAs). Such a save asks for the volume, and ends when that
-// stays.
+// stays. A COMMIT after the eject counts again.
 func (s *SpoolStore) EjectAsked(takes time.Duration) {
 	until := time.Now().Add(takes)
 	for {
@@ -170,10 +170,15 @@ func (s *SpoolStore) EjectAsked(takes time.Duration) {
 }
 
 // EjectOver: that eject has ended, or somebody took it back, and its last COMMITs come
-// within the time after. The volume is there, or mounted again.
+// within the time after. The volume is there, or mounted again. It never makes an eject longer.
 func (s *SpoolStore) EjectOver(after time.Duration) {
 	until := time.Now().Add(after)
-	s.ejectUntil.Store(&until)
+	for {
+		was := s.ejectUntil.Load()
+		if was == nil || was.Before(until) || s.ejectUntil.CompareAndSwap(was, &until) {
+			return
+		}
+	}
 }
 
 // EjectUnderWay reports whether the volume can go at any moment, although it is there now.
