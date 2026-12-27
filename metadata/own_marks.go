@@ -255,6 +255,20 @@ func (o *ownMarks) exact(inode uint64, size int64, mtime time.Time, sig sliceSig
 	return o.exactAt(inode, size, mtime, time.Time{}, sig)
 }
 
+// knowsState reports whether a change of ours left this size and date, and its mark has the
+// date of the attributes.
+func (o *ownMarks) knowsState(inode uint64, size int64, mtime time.Time) bool {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	mk := o.m[inode]
+	for i := 0; mk != nil && i < mk.n; i++ {
+		if w := &mk.writes[i]; w.ctimeNS != 0 && w.size == size && w.fromNS == mtime.UnixNano() {
+			return true
+		}
+	}
+	return false
+}
+
 // exactAt is exact for a caller that has read the date of the attributes too.
 func (o *ownMarks) exactAt(inode uint64, size int64, mtime, ctime time.Time, sig sliceSig) bool {
 	o.mu.Lock()
@@ -376,6 +390,25 @@ func (s *Store) NoteOwnState(path string, size int64, mtime, ctime time.Time) {
 		s.own.note(ownWrite{size: size, fromNS: mtime.UnixNano(), toNS: mtime.UnixNano(), ctimeNS: ctime.UnixNano()}, e.Inode, false)
 		s.attrObs.put(e.Inode, attrObs{mtimeNS: mtime.UnixNano(), ctimeNS: ctime.UnixNano(), sig: unknownSig}, false)
 	}
+}
+
+// SetOwnState sets the question what the last change of this process left of a file:
+// its date and that of its attributes, or zeros when that is not known.
+func (s *Store) SetOwnState(fn func(inode uint64) (mtimeNS, ctimeNS int64)) { s.ownState.Store(&fn) }
+
+// ownChangeOf decides about an event of a file with the size and the date that we know,
+// and whose slices do not tell whose change it is. An echo mark is only a guess: the event
+// of a teammate who gives the file our date again can come first. So where we know the state
+// that our change left, the server's state must be the one of our last change of any kind.
+func (s *Store) ownChangeOf(inode uint64, size int64, mtime, ctime time.Time) bool {
+	if ask := s.ownState.Load(); ask != nil && s.own.knowsState(inode, size, mtime) {
+		if m, c := (*ask)(inode); m != mtime.UnixNano() || c != ctime.UnixNano() {
+			return false
+		}
+		s.takeOwnChange(inode)
+		return true
+	}
+	return s.takeOwnChange(inode)
 }
 
 // ownBytes: Redis's size, dates and slices of inode are exactly the Mac's own. ctime is

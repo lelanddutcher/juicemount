@@ -321,7 +321,7 @@ func (rc *RedisClient) reconcileFileAttrsOwned(inodes []uint64, generation uint6
 					rc.store.attrObs.putIf(e.Inode, obs, prev, have)
 					continue
 				}
-				if (!sig.known() || !prev.sig.known()) && rc.store.takeOwnChange(e.Inode) {
+				if (!sig.known() || !prev.sig.known()) && rc.store.ownChangeOf(e.Inode, size, mtime, ctime) {
 					// The signature cannot decide, and this process just
 					// changed the file itself: that one event is its echo
 					// (review H1 of the second review; the mark is used up).

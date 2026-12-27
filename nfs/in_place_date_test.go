@@ -273,6 +273,9 @@ func TestATeammatesChangeBesideAWriteInPlaceIsNeverHidden(t *testing.T) {
 				if r.IntN(3) == 0 {
 					date = fi.ModTime() // a tool that keeps the date
 				}
+				if r.IntN(2) == 0 {
+					p.store.NoteOwnWrite(strings.TrimPrefix(name, "/")) // left by an upload or a rename
+				}
 				if err := os.Chtimes(at, date, date); err != nil {
 					t.Error(err)
 				}
@@ -774,3 +777,71 @@ func (c *saveClient) inPlaceCall(call any) {
 }
 
 var _ nfslib.DateTeller = (*juiceFS)(nil)
+
+// The upload of a file leaves a mark: "the next event is about this Mac's own change". When
+// a teammate changes the file and gives it our date again, and the feed has not brought our
+// own change yet, the next event is about theirs.
+func TestATeammatesChangeWithOurDateIsNotOurEcho(t *testing.T) {
+	overBothEngines(t, func(t *testing.T) {
+		t.Setenv("JM_PEER_REFRESH_INTERVAL", "20ms")
+		p := startPeerApp(t)
+		defer p.stop()
+		p.redis.mu.Lock()
+		p.redis.slices = true
+		p.redis.mu.Unlock()
+		b, c := keepBook(t, p), p.dial()
+		const name = "/f.mov"
+		uploadedPages(t, p, c, 6, name)
+		b.born(name)
+		m := openOnMac(t, p, c, name)
+		m.writeHow(4, make([]byte, macPage), 0)
+		m.commitNow()
+		m.read(5)
+		// Our own new mode, before the feed has brought the bytes: the date stands still.
+		at := p.volume(name)
+		time.Sleep(6 * time.Millisecond)
+		if err := os.Chmod(at, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		ino, is := stateOnDisk(t, at)
+		b.mu.Lock()
+		b.runs[ino].end = is
+		b.mu.Unlock()
+		p.store.NoteOwnWrite("f.mov")
+		p.redis.changed("i", name)
+		for range 20 {
+			time.Sleep(20 * time.Millisecond)
+			m.look("after our new mode")
+		}
+		if m.drops != 0 {
+			t.Error("macOS forgets the file at our own new mode")
+		}
+		m.writeHow(4, make([]byte, macPage), 0) // the feed has not brought this one
+		m.commitNow()
+		m.read(5)
+		p.store.NoteOwnWrite("f.mov") // the mark of an upload, not used yet
+		fi, err := os.Stat(at)
+		if err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(6 * time.Millisecond) // a tick of the disk's clock
+		body, err := os.ReadFile(at)
+		if err != nil {
+			t.Fatal(err)
+		}
+		copy(body[5*macPage:], bytes.Repeat([]byte("theirs"), 100))
+		if err := os.WriteFile(at, body, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chtimes(at, fi.ModTime(), fi.ModTime()); err != nil {
+			t.Fatal(err)
+		}
+		p.redis.changed("i", name)
+		for end := time.Now().Add(5 * time.Second); m.drops == 0 && time.Now().Before(end); time.Sleep(20 * time.Millisecond) {
+			m.look("after their change")
+		}
+		if m.drops == 0 {
+			t.Error("macOS keeps its bytes of the page that a teammate changed")
+		}
+	})
+}
