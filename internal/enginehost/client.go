@@ -82,6 +82,7 @@ type Client struct {
 	peerMajor, peerMinor atomic.Int32
 	peerControl          atomic.Bool
 	peerResolve          atomic.Bool // the peer resolves a path in one round trip (OpResolve)
+	peerSyncNow          atomic.Bool // the peer flushes what is written so far (OpSyncNow)
 	peerMeta             atomic.Bool
 	peerWrites           atomic.Bool
 }
@@ -159,6 +160,7 @@ func (cl *Client) noteHello(h wire.HelloReply) {
 	cl.peerMinor.Store(int32(h.ProtoMinor))
 	cl.peerControl.Store(slices.Contains(h.Ops, wire.OpControl.String()))
 	cl.peerResolve.Store(slices.Contains(h.Ops, wire.OpResolve.String()))
+	cl.peerSyncNow.Store(slices.Contains(h.Ops, wire.OpSyncNow.String()))
 	cl.peerMeta.Store(
 		slices.Contains(h.Ops, wire.OpLookup.String()) &&
 			slices.Contains(h.Ops, wire.OpReadDir.String()) &&
@@ -202,6 +204,12 @@ func (cl *Client) SupportsMeta() bool {
 // metadata round trip (OpResolve in its hello; juicefs patch 0046).
 func (cl *Client) SupportsResolve() bool {
 	return cl.SupportsMeta() && cl.peerResolve.Load()
+}
+
+// SupportsSyncNow reports whether the peer can wait for what was written so far
+// without holding later writes (OpSyncNow in its hello; juicefs patch 0055).
+func (cl *Client) SupportsSyncNow() bool {
+	return cl.SupportsWrites() && cl.peerSyncNow.Load()
 }
 
 // SupportsWrites reports whether the peer speaks protocol 1.4 or later, is not
@@ -388,6 +396,8 @@ func (cl *Client) exchange(ctx context.Context, class wire.Class, op wire.Op, bo
 	case wire.OpMkdir, wire.OpUnlink, wire.OpRmdir, wire.OpRename, wire.OpSetAttr,
 		wire.OpSymlink, wire.OpLink, wire.OpCreate, wire.OpWrite, wire.OpFsync:
 		supported = cl.SupportsWrites()
+	case wire.OpSyncNow:
+		supported = cl.SupportsSyncNow()
 	}
 	if !supported {
 		return nil, 0, syscall.ENOSYS
@@ -770,6 +780,23 @@ func (cl *Client) Write(ctx context.Context, fh, off uint64, data []byte) (uint3
 		return 0, io.ErrShortWrite
 	}
 	return n, nil
+}
+
+// MarkSoFar closes what was written through fh before the call and starts its upload
+// (juicefs patch 0055). It does not wait. SentSoFar returns when the blocks of all up
+// to a mark are uploaded, KeptSoFar when the server has all of it. A Write that comes
+// after the mark is not held, and is not part of it.
+func (cl *Client) MarkSoFar(ctx context.Context, fh, ino uint64) (uint64, error) {
+	r, err := exchangeJSON[wire.SyncNowReply](cl, ctx, wire.ClassWrite, wire.OpSyncNow, wire.SyncNowRequest{FH: fh, Ino: ino})
+	return r.Mark, err
+}
+
+func (cl *Client) SentSoFar(ctx context.Context, fh, ino, mark uint64) error {
+	return cl.exchangeEmpty(ctx, wire.ClassWrite, wire.OpSyncNow, wire.SyncNowRequest{FH: fh, Ino: ino, Wait: wire.SyncNowSent, Mark: mark})
+}
+
+func (cl *Client) KeptSoFar(ctx context.Context, fh, ino, mark uint64) error {
+	return cl.exchangeEmpty(ctx, wire.ClassWrite, wire.OpSyncNow, wire.SyncNowRequest{FH: fh, Ino: ino, Wait: wire.SyncNowKept, Mark: mark})
 }
 
 // Fsync flushes buffered writes on ClassWrite.
