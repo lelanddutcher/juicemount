@@ -195,6 +195,9 @@ type SpoolStore struct {
 	// tests shorten it via SetStuckEscalationWindow before concurrency
 	// starts. <=0 disables escalation.
 	escalateAfter time.Duration
+
+	// who asks the kernel which programs have a save open for writing (who_writes.go).
+	who whoWatch
 }
 
 // spoolOpenShards is the number of per-path OpenWrite locks. 64 keeps
@@ -365,6 +368,7 @@ func NewSpoolStore(root string, capacity int64, meta *metadata.SpoolStore) (*Spo
 	}
 	s.hashFileOnRecovery = s.hashSpoolFileWatched
 	s.fronts.wake = make(chan struct{}, 1)
+	s.who.wake, s.who.sweep, s.who.stop = make(chan struct{}, 1), make(chan struct{}, 1), make(chan struct{})
 	s.ended = newEndedLog(root, s.liveSaves)
 	// Seed the live ceiling synchronously, before anyone can admit a byte.
 	// cachedCeiling's single-flight is non-blocking, so a caller that loses the
@@ -1076,6 +1080,7 @@ func (s *SpoolStore) sweepOnce(idle time.Duration) int {
 	// So the row stays open, but the save's record says that it was idle for the
 	// usual time: after a kill or a power cut offline, hours of finished saves are
 	// there again. A WRITE that comes later takes that word back.
+	s.whoTick(time.Now())
 	if pin.IsOffline() {
 		for _, e := range s.index.Snapshot() {
 			e.endIfIdle(idle)
@@ -1140,6 +1145,8 @@ func (s *SpoolStore) StartSweeper(idle, tick time.Duration) (stop func()) {
 				return
 			case <-t.C:
 				s.sweepOnce(idle)
+			case <-s.who.sweep:
+				s.sweepOnce(idle) // the program of a save closed it (who_writes.go)
 			case <-gcTick.C:
 				runGC()
 			}
@@ -1348,6 +1355,7 @@ func (s *SpoolStore) Meta() *metadata.SpoolStore { return s.meta }
 // must close them first. Idempotent.
 func (s *SpoolStore) Stop() {
 	s.closed.Store(true)
+	s.whoStop()
 	s.ended.stop()
 	if s.manifest != nil {
 		_ = s.manifest.Close()
@@ -3125,6 +3133,9 @@ type SpoolEntry struct {
 	// rec is what the entry keeps for the record of an open save
 	// (spool_record.go). Guarded by mu.
 	rec recordState
+	// who is what the kernel said about the programs that have the save open
+	// (who_writes.go). Guarded by mu, and never written to disk.
+	who whoState
 	// base and epoch are what the row got when it was made, for the record.
 	base  metadata.SpoolBase
 	epoch uint64
@@ -3476,13 +3487,14 @@ type callerPlace struct {
 }
 
 func (e *SpoolEntry) WriteAt(p []byte, off int64) (n int, err error) {
-	n, _, err = e.writeAt(p, off, callerPlace{}, func() bool { return true })
+	n, _, err = e.writeAt(p, off, callerPlace{}, writeSender{}, func() bool { return true })
 	return n, err
 }
 
 // writeAt also returns what clients knew of the save until then. newest is that of
-// nfslib.DatedWriter.
-func (e *SpoolEntry) writeAt(p []byte, off int64, place callerPlace, newest func() bool) (n int, before nfslib.Heard, err error) {
+// nfslib.DatedWriter. from is who sent the WRITE; the zero value is a write of the
+// service itself.
+func (e *SpoolEntry) writeAt(p []byte, off int64, place callerPlace, from writeSender, newest func() bool) (n int, before nfslib.Heard, err error) {
 	defer func() {
 		if errors.Is(err, errRoomLater) {
 			return // nothing changed, and the client sends it again
@@ -3534,6 +3546,9 @@ func (e *SpoolEntry) writeAt(p []byte, off int64, place callerPlace, newest func
 		return 0, before, err
 	}
 	e.committed = false // that COMMIT was not the end
+	if from != (writeSender{}) {
+		e.writtenByLocked(from)
+	}
 	e.rec.resent, e.rec.reserved = true, e.rec.grown
 	e.noteReopenedBusy()
 	e.changesLocked(off, newEnd)
@@ -3568,6 +3583,7 @@ func (e *SpoolEntry) writeAt(p []byte, off int64, place callerPlace, newest func
 		if e.hashValid {
 			_, _ = e.hasher.Write(p[:n])
 		}
+		e.whoWatchLocked()
 	} else if reserved > 0 {
 		// Zero-byte write — refund the reservation entirely.
 		e.store.releaseCapacity(reserved)
@@ -3861,6 +3877,7 @@ const smallSpoolFinalizeIdle = 5 * time.Second
 func (e *SpoolEntry) MarkCommitted() {
 	e.mu.Lock()
 	e.committed = true
+	e.whoCommittedLocked()
 	e.mu.Unlock()
 }
 
@@ -3914,6 +3931,15 @@ func (e *SpoolEntry) endIfIdle(idle time.Duration) {
 
 // idleLocked is the rule for the end of a save. The caller holds e.mu.
 func (e *SpoolEntry) idleLocked(idle time.Duration) bool {
+	switch e.whoLocked() {
+	case whoClosed:
+		// Its program closed it, and nothing came since: no more silence is needed.
+		return e.silentLocked(e.whoSettleLocked())
+	case whoOpen:
+		// A program has it open. It ends only as a file that stays open for hours must:
+		// after a silence that no pause of a program lasts (who_writes.go).
+		return e.heldLongLocked() && e.silentLocked(e.quietLocked(idle))
+	}
 	return e.silentLocked(e.quietLocked(idle))
 }
 

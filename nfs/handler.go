@@ -3232,6 +3232,15 @@ type juiceFS struct {
 	// hasTurn: the request is a WRITE that has the turn of its file
 	// (write_turn.go). It may wait longer for the open.
 	hasTurn bool
+	// senderUID is the user that the credential of a WRITE names, if senderNamed
+	// (who_writes.go). Nothing is given or refused by it.
+	senderUID   uint32
+	senderNamed bool
+}
+
+// SetWriteSender implements internal/nfs.WriteSenderSetter.
+func (jfs *juiceFS) SetWriteSender(uid uint32, named bool) {
+	jfs.senderUID, jfs.senderNamed = uid, named
 }
 
 // deletedHandleFS represents a recently-unlinked AppleDouble file or removed
@@ -4629,6 +4638,7 @@ func (jfs *juiceFS) openFileBound(filename string, flag int, perm os.FileMode, c
 			}
 			if save, ok := f.(*spoolWriteFile); ok {
 				save.file, save.place = jfs.file, jfs.place
+				save.sender = writeSender{file: jfs.file, uid: jfs.senderUID, named: jfs.senderNamed}
 			}
 			if wf, ok := f.(*writeFile); ok {
 				wf.file = jfs.file

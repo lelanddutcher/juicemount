@@ -244,7 +244,11 @@ func (d *Drainer) movePiece(rt drainRoute, e *SpoolEntry, limit int64, stop func
 	f.sending, f.changed = piece, nil
 	if !f.ahead && len(piece) != 0 && e.goesAheadLocked(time.Duration(s.fronts.idle.Load())) {
 		f.ahead = true
-		jmlog.Info("spool: a large save shows no sign of its end; its bytes go up now, and its name waits for 45 s of silence",
+		what := "spool: a large save shows no sign of its end; its bytes go up now, and its name waits for 45 s of silence"
+		if e.whoLocked() == whoOpen {
+			what = "spool: a program has a large save open and is silent; its bytes go up now, and its name waits for the close"
+		}
+		jmlog.Info(what,
 			"path", e.nfsPath, "bytes", e.writtenEnd, "quiet_ms", time.Since(e.lastWrite.Load()).Milliseconds(),
 			"after_a_commit", e.committed, "went_on_after_a_commit_before", e.rec.goesOn, "pauses_before", e.wrongEnds)
 	}

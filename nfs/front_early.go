@@ -30,6 +30,10 @@ import (
 //
 // After a stop, the record of the local copy names the hidden file and what it holds, as
 // for every front, and the rules of spool_resume.go decide whether the save had ended.
+//
+// The times here are for a save of which nothing more is known. When the kernel says that
+// a program has the file open, the save does not end at all, and when a look saw that the
+// program closed it, it ends at once (who_writes.go).
 
 // endSignLocked reports that something besides silence says that the program is done with
 // the save, and no byte came since:
@@ -70,6 +74,12 @@ func (e *SpoolEntry) leftCleanlyLocked() bool {
 func (e *SpoolEntry) waitsForNameLocked() bool {
 	if e.front == nil && (e.writtenEnd <= largeSaveBytes || e.staysHere != "" || e.canHaveFrontLocked() != "") {
 		return false // first, so that a small save pays nothing for this rule
+	}
+	switch e.whoLocked() {
+	case whoOpen:
+		return true // a program has it open: no sign says more than that (who_writes.go)
+	case whoClosed:
+		return false
 	}
 	return !e.endSignLocked()
 }
