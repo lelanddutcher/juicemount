@@ -542,6 +542,13 @@ func attrCtx(ctx context.Context, cl hybridClient, ino uint64) (wire.Attr, error
 		if cerr := ctx.Err(); r.err != nil && cerr != nil {
 			r.err = cerr
 		}
+		// The limit of the call itself (a deadline on the socket) can end a
+		// moment before ctx. It is the same thing: the helper did not answer
+		// in time. Without this a READ on a full link got "input/output
+		// error" for it, and not "come again".
+		if errors.Is(r.err, os.ErrDeadlineExceeded) {
+			r.err = context.DeadlineExceeded
+		}
 		return r.a, r.err
 	case <-ctx.Done():
 		return wire.Attr{}, ctx.Err()

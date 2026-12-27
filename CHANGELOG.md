@@ -12,6 +12,27 @@
   and FUSE volume, `nfsstat.txt` is no longer empty, and the export ends within
   60 s. It no longer asks macOS about the file providers, so it should no
   longer bring up the question about iCloud Drive.
+- A folder of hundreds of small files that this Mac does not have yet opens several
+  times faster over a far link (for example from abroad). Each such file costs two
+  trips to the server, one after the other. Only four files were on their way at once,
+  whatever the link could carry, so 500 small files took 45 seconds and more on a link
+  that carries them in four. The files that waited were told "come again later", and
+  macOS then sleeps 4, 8 and 16 seconds. Files that ARE on the Mac waited behind them:
+  up to half a minute for a file on the local disk. Now the number of files on their
+  way follows the link: the app makes it larger while a file still takes only a few
+  times as long as one file alone, and smaller when files get much slower. A read
+  that waits for the server no longer keeps one of the 128 places for reads, not
+  during the first trip either (the question for the true size of the file), so
+  files on the Mac are answered at once. A read that must be told "come again"
+  (after 9 seconds without an answer) keeps its turn, and finds its bytes when it
+  comes again. Without macFUSE up to 64 small files are on their way at once. With
+  macFUSE the limit that protects it stays at 8, so there the folder itself gains
+  little; files on the Mac and a film that plays beside it no longer wait.
+- Without macFUSE, a small file that was read over a full link could end in
+  "input/output error": the app asked its helper for the size of the file, and an
+  answer that took longer than two seconds counted as an error. Now the program is
+  told to come again.
+
 - A program that opens a project gets hundreds of cached files at once. Before the
   first read of a cached file the app asks the server whether the path still leads to
   it. Four such questions ran at the same moment, the others were refused, and each

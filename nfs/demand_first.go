@@ -294,9 +294,11 @@ func newPendingFUSEReads(max int) *pendingFUSEReads {
 	return &pendingFUSEReads{m: make(map[pendingReadKey]*pendingFUSERead), max: max, epochs: make(map[uint64]uint64), nameAt: make(map[string]uint64)}
 }
 
-// pendingFUSEReadResults is the process-wide registry. Its size is also
-// bounded by the FUSE data gate: each running entry holds one data slot.
-var pendingFUSEReadResults = newPendingFUSEReads(64)
+// pendingFUSEReadResults is the process-wide registry. A read that waits in
+// the line for the far server (far_read.go) is in it from the moment its READ
+// was told to come again, so it has room for the whole line. Each entry holds
+// a buffer of the read's own length; the line bounds their sum.
+var pendingFUSEReadResults = newPendingFUSEReads(farWaitingMax + farLongWaitingMax)
 
 // pendingReadJoinMaxAge: a retry joins a pread only while it is younger
 // than this. An older pread is presumed wedged, and the retry starts its own.
