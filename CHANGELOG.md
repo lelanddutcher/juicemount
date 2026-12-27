@@ -81,8 +81,9 @@
   its name as fast as before. A large file from a program that gives no sign, such as a
   plain `cp`, is seen by teammates up to 40 s later than before on a fast link. The Mac
   itself shows the file all the time and reads it from its own disk. Smaller files are
-  saved as before. When the app crashes or the Mac loses power in such a wait, the
-  file is in the list of failed saves, and "Save to this Mac" puts it together.
+  saved as before. When the Mac loses power in such a wait, the file is in the
+  list of failed saves, also when the program had written all of it: the app cannot know
+  that. "Save to this Mac" gives it back. Check it, and copy it to the volume again.
 - `ls` and Finder answer at once beside a program that writes a large file. macOS took
   each new date of that file for a change by another computer: it wrote out all that it
   held of the file before it answered, up to 18 s on a slow link. JuiceMount now tells it

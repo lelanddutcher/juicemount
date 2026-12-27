@@ -81,10 +81,10 @@ type options struct {
 	later        bool   // openproject, opencold, farfolder: wait for another link before the server starts
 	film         int    // farfolder: the film's Mbit/s
 	over         bool   // longcopy: over a file that the server has
+	dated        bool   // longcopy: the writer sets a date at its end
 	way          string // insidespeed: prepare, mac, dd or small
 	atOnce       int    // insidespeed: how many WRITEs wait for an answer at most
 	bin          string // the folder under /lab/bin with another build of jm5 and juicefs
-	dated        bool   // longcopy: the writer sets a date at its end
 }
 
 type caseFunc func(*lab, *result)

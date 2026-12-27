@@ -215,8 +215,11 @@ func (s *SpoolStore) reopenSave(r *metadata.SpoolRow) (_ *SpoolEntry, reason str
 		covered = rec.covered()
 		if len(rec.Moved) != 0 {
 			defer func() {
-				if reason == savedNotFinished || reason == savedMaybeHalf {
-					reason = savedHalfUp // more useful, and as true
+				switch reason { // more useful, and as true
+				case savedNotFinished:
+					reason = savedHalfUp
+				case savedMaybeHalf:
+					reason = savedNoName
 				}
 			}()
 		}
