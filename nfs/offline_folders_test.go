@@ -41,9 +41,21 @@ func (a *offlineApp) mkdir(name string, mode os.FileMode) {
 	a.soon("mkdir "+name, func() error { return a.fs().MkdirAll(name, mode) })
 }
 
+// asksAgain does what a client does when the drainer had the name just then.
+func (a *offlineApp) asksAgain(do func() error) error {
+	err := do()
+	for try := 0; errors.Is(err, errFUSETimeout) && try < 20; try++ {
+		time.Sleep(10 * time.Millisecond)
+		err = do()
+	}
+	return err
+}
+
 func (a *offlineApp) setMode(name string, mode os.FileMode) {
 	a.t.Helper()
-	a.soon("chmod "+name, func() error { return a.srv.Handler().Change(a.fs()).Chmod(name, mode) })
+	a.soon("chmod "+name, func() error {
+		return a.asksAgain(func() error { return a.srv.Handler().Change(a.fs()).Chmod(name, mode) })
+	})
 	if fi, err := a.fs().Lstat(name); err != nil || fi.Mode().Perm() != mode {
 		a.t.Errorf("after chmod %o this Mac shows %s as %v, %v", mode, name, fi, err)
 	}
@@ -52,12 +64,7 @@ func (a *offlineApp) setMode(name string, mode os.FileMode) {
 func (a *offlineApp) setDate(name string, at time.Time) {
 	a.t.Helper()
 	a.soon("date of "+name, func() error {
-		err := a.srv.Handler().Change(a.fs()).Chtimes(name, at, at)
-		for try := 0; errors.Is(err, errFUSETimeout) && try < 20; try++ { // the drainer had the name: the client asks again
-			time.Sleep(10 * time.Millisecond)
-			err = a.srv.Handler().Change(a.fs()).Chtimes(name, at, at)
-		}
-		return err
+		return a.asksAgain(func() error { return a.srv.Handler().Change(a.fs()).Chtimes(name, at, at) })
 	})
 	if fi, err := a.fs().Lstat(name); err != nil || !fi.IsDir() && !fi.ModTime().Equal(at) {
 		a.t.Errorf("after the change of its date this Mac shows %s as %v, %v", name, fi, err)

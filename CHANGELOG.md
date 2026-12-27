@@ -4,6 +4,24 @@
 
 ### App
 
+- A save that you make without a link, over a file that this Mac had read before,
+  now goes to the server when the link is back. Versions 0.5.0 to 0.5.2 kept it on
+  this Mac without an end, and the next save over the same file failed. Saves that
+  wait from one of these versions go up after the update. If a teammate changed the
+  file while this Mac had no link, both versions are kept, also when their version has
+  the same length and date as the old file, and when the app was started again before
+  the save. For the last of these the app now writes down when it last heard from the
+  server. After a crash that note can be some minutes old, and then a second file can
+  appear where nobody else changed anything. What counts is the last answer of the
+  server, not when the app noticed that the link was gone, so this also holds for a Mac
+  that slept. One case is left: a file that this Mac had not read, which a teammate
+  changed in the very moment in which the link went, with the same length and date. The
+  save then replaces that version. The comparison goes by the clocks of the two Macs, so
+  they must be right.
+- After a day on which nobody changed anything, the next start of the app did not read
+  the list of files again, and what teammates had changed while the app was not running
+  could stay unseen for up to a day. Now each start reads the list, beside your work. On a
+  slow link it may wait with that until somebody changes something.
 - A program that opens a project gets hundreds of cached files at once. Before the
   first read of a cached file the app asks the server whether the path still leads to
   it. Four such questions ran at the same moment, the others were refused, and each
