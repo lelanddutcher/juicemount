@@ -506,7 +506,7 @@ func TestNewFoldersFollowTheRenamedFolder(t *testing.T) {
 // finds the files that went there already.
 func TestAProgramGoesOnWithTheOldName(t *testing.T) {
 	onFollowApps(t, func(t *testing.T, a *followApp) {
-		metadata.StandInQuiet = 2 * time.Second
+		metadata.StandInQuiet = 4 * time.Second
 		one, two := patternedPayload(smallFile, 1), patternedPayload(largeFile, 2)
 		a.folders("in")
 		pin.SetOffline(true)
@@ -516,6 +516,7 @@ func TestAProgramGoesOnWithTheOldName(t *testing.T) {
 		a.goesOn()
 		a.uploaded("/in/one", "/out/one")
 		untilTrue(t, "the file is in the renamed folder here too", func() bool { return a.store.LookupByPath("out/one") != nil })
+		time.Sleep(2 * time.Second) // old names are looked at each second
 		if _, _, err := a.c.v.Lookup("/in/one"); err != nil {
 			t.Errorf("the program does not find its file by the old name: %v", err)
 		}
