@@ -270,7 +270,8 @@ func TestTeammateTakesANameThatASaveWaitsFor(t *testing.T) {
 
 // The same, and the upload of the second save ends first. It puts the teammate's file
 // back into the list at x. The save before it had come to x1 with that file's number: the
-// list lost x1, and its upload could not end.
+// list lost x1, and its upload could not end. That comes only when the list has the
+// teammate's file before x1 ends; the number of the row decides, so the test looks at it.
 func TestAMovedSaveHasANumberOfItsOwn(t *testing.T) {
 	a := startOfflineApp(t)
 	h := a.srv.Handler()
