@@ -132,7 +132,7 @@ func (h *JuiceMountHandler) removeKnown(name string, row *metadata.Entry, save l
 	if now.Size == 0 || h.isMoved(f, name, save, &now) {
 		// The file that was looked at, and no other (delete_known.go).
 		there := fileNow(&now)
-		if err = h.fsRemoveOver(name, &there); nameTaken(err) || errors.Is(err, errExpectNotSaid) {
+		if err = h.fsRemoveOver(name, &there); nameTaken(err) {
 			return errNotSent // it changed since the look: the next try looks again
 		}
 		return err

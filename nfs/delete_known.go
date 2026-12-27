@@ -3,7 +3,6 @@ package nfs
 import (
 	"encoding/binary"
 	"errors"
-	"fmt"
 	"os"
 	"strings"
 	"sync/atomic"
@@ -44,7 +43,8 @@ import (
 //
 // Where this Mac does not know enough to name the file (no row, a folder, a link, no
 // number of the folder on the server, no link to the server, a juicefs without the
-// patch), the delete goes by the name as before, and deletesUnchecked counts it.
+// patch or one that does not answer the message), the delete goes by the name as
+// before, and deletesUnchecked counts it.
 
 // jfsMsgUnlinkExpect is meta.JMUnlinkExpect (patch 0058). It must go to the juicefs
 // process that does the unlink.
@@ -104,9 +104,6 @@ func (h *JuiceMountHandler) removeShown(name string, dest shownFile) error {
 		}
 		err := h.fsRemoveOver(name, &over)
 		if !nameTaken(err) {
-			if errors.Is(err, errExpectNotSaid) {
-				return errNotSent
-			}
 			return err
 		}
 		if looked {
@@ -131,11 +128,14 @@ func (s shownFile) namesAFile() bool {
 // folder parent. It returns errNameTaken when the name holds something else by then.
 func (h *JuiceMountHandler) unlinkOver(parent uint64, name string, over metadata.FileNow, unlink func() error) error {
 	err := tellUnlink(h, unlinkExpectSet, parent, name, over.Inode, uint64(over.MtimeNs), uint64(over.CtimeNs), uint64(over.Size)) //nolint:gosec // two's complement on the wire
-	switch {
-	case errors.Is(err, errControlUnsupported):
+	if err != nil {
+		// juicefs answers the message without the server. When it does not, it is stuck
+		// or gone, and the unlink will say so: the delete goes by the name, as before,
+		// and a call without an answer goes the way of one (askAgain, deleteAlone).
 		deletesUnchecked.Add(1)
-	case err != nil:
-		return fmt.Errorf("%w: %w", errExpectNotSaid, err)
+		if !errors.Is(err, errControlUnsupported) {
+			jmlog.Warn("remove: juicefs did not confirm which file the delete removes; it goes by the name", "path", name, "error", err.Error())
+		}
 	}
 	said := err == nil
 	if betweenLookAndUnlink != nil {

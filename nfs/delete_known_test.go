@@ -316,28 +316,21 @@ func TestADeleteWithAnOlderJuicefs(t *testing.T) {
 	})
 }
 
-// juicefs does not confirm the message. Nothing is deleted, and the client asks again.
+// juicefs does not confirm the message: it is stuck or gone, and the unlink says so. The
+// delete goes by the name, as before, and is counted.
 func TestADeleteWhoseMessageIsNotConfirmed(t *testing.T) {
 	eachEngine(t, func(t *testing.T, a *offlineApp) {
 		a.onServer("/x.json", teamOld)
 		a.known("x.json")
 		was := tellUnlink
-		tries := 0
-		tellUnlink = func(h *JuiceMountHandler, what byte, parent uint64, name string, fields ...uint64) error {
-			if what != unlinkExpectSet {
-				return was(h, what, parent, name, fields...)
-			}
-			if tries++; tries == 1 {
-				return errControlLost
-			}
-			if body, _ := a.serverFile("x.json"); !bytes.Equal(body, teamOld) {
-				t.Errorf("after the first message the server's file has %d bytes", len(body))
-			}
-			return was(h, what, parent, name, fields...)
-		}
+		tellUnlink = func(*JuiceMountHandler, byte, uint64, string, ...uint64) error { return errControlLost }
 		t.Cleanup(func() { tellUnlink = was })
-		if st := a.c.remove("/x.json"); st != stOK || tries < 2 {
-			t.Fatalf("remove: status %d after %d messages", st, tries)
+		before := deletesUnchecked.Load()
+		if st := a.c.remove("/x.json"); st != stOK {
+			t.Fatalf("remove: status %d", st)
+		}
+		if deletesUnchecked.Load() == before {
+			t.Error("the delete by the name is not counted")
 		}
 		a.ends(map[string][]byte{})
 	})
