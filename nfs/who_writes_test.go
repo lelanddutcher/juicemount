@@ -3,8 +3,14 @@
 package nfs
 
 import (
+	"fmt"
+	"math/rand/v2"
+	"os"
 	"slices"
+	"strconv"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -200,9 +206,7 @@ func TestSaveThatAProgramHasOpenDoesNotEnd(t *testing.T) {
 		}
 		took := endsSoon(t, e, "after the close")
 		a.allSent(map[string][]byte{"x.mov": body})
-		if seen := stop(); !slices.Equal(seen, []int{len(body)}) {
-			t.Errorf("a teammate saw the sizes %v, want only %d", seen, len(body))
-		}
+		onlyWhole(t, stop(), len(body))
 		if n := sent.Load(); n != int64(len(body)) {
 			t.Errorf("%d bytes went up for a file of %d: some went twice, or not ahead", n, len(body))
 		}
@@ -231,6 +235,14 @@ func TestSaveEndsWhenItsProgramClosesIt(t *testing.T) {
 		stop()
 		t.Logf("the save ended %v after the COMMIT of the close", took.Round(10*time.Millisecond))
 	})
+}
+
+// onlyWhole: the teammate saw the file with all its bytes, or not yet, and never a part.
+func onlyWhole(t *testing.T, seen []int, size int) {
+	t.Helper()
+	if slices.ContainsFunc(seen, func(n int) bool { return n != size }) {
+		t.Errorf("a teammate saw the sizes %v, want only %d", seen, size)
+	}
 }
 
 // notKnown: the save has no answer, so it ends as before: not 6 s after its COMMIT, and not
@@ -403,9 +415,7 @@ func TestTheLastWritesOfACloseComeAfterTheLook(t *testing.T) {
 			t.Errorf("the save ended %v after the COMMIT; after one look that was too early the wait is %v", took, 2*whoSettle)
 		}
 		a.allSent(map[string][]byte{"x.mov": body})
-		if seen := stop(); !slices.Equal(seen, []int{len(body)}) {
-			t.Errorf("a teammate saw the sizes %v, want only %d", seen, len(body))
-		}
+		onlyWhole(t, stop(), len(body))
 	})
 }
 
@@ -503,23 +513,57 @@ func TestSaveThatStaysOpenEndsAfterTenMinutes(t *testing.T) {
 	})
 }
 
-// A small file ends as before, also when a program keeps it open: a lock or a marker must
-// get its name at once.
-func TestSmallSaveThatStaysOpenEndsAsBefore(t *testing.T) {
+// RULE 1 is for a file of any size from 1 MiB on: a program writes 8 of 20 MiB, flushes
+// them and is silent. The part gets no name, though it is a small save by its size.
+func TestPauseInTheFirstMegabytesShowsNoHalfFile(t *testing.T) {
 	eachPauseApp(t, func(t *testing.T, a *offlineApp) {
 		k := a.withKernel()
-		body := patternedPayload(largeSaveBytes, 1)
-		fh := a.created("x.lock")
-		k.opens(a.fileOf(fh))
-		a.committed(fh, 0, body)
-		e := a.save("x.lock")
-		untilTrue(t, "a look was made", func() bool { _, s := whoOf(e); return !s.looked.IsZero() })
-		if says, _ := whoOf(e); says != whoNotKnown {
-			t.Errorf("a save of 16 MiB has the answer %d", says)
+		body := patternedPayload(20<<20, 1)
+		const part = 8 << 20
+		stop := a.teammateSees("x.mov", body)
+		fh, e, p := a.begun(k, "x.mov", body[:part])
+		for _, pause := range []time.Duration{early, nameTime, 9 * time.Minute} {
+			silentFor(e, pause)
+			a.spool.sweepOnce(usualIdle)
+			if e.IsClosed() {
+				t.Fatalf("the save of 8 MiB ended after %v of silence, with its file open", pause)
+			}
 		}
-		silentFor(e, early)
-		untilTrue(t, "the save ends after the usual silence", e.IsClosed)
-		a.allSent(map[string][]byte{"x.lock": body})
+		a.put(fh, part, body[part:])
+		p.closes()
+		if a.c.commit(fh) != stOK {
+			t.Fatal(a.c.log)
+		}
+		endsSoon(t, e, "after the close")
+		a.allSent(map[string][]byte{"x.mov": body})
+		onlyWhole(t, stop(), len(body))
+	})
+}
+
+// A file of less than 1 MiB ends as before, also when a program keeps it open: a lock or a
+// marker must get its name at once. So does a file with a name that other programs look
+// at while it changes, of any size. No look is made for either.
+func TestLocksAndLogsEndAsBefore(t *testing.T) {
+	eachPauseApp(t, func(t *testing.T, a *offlineApp) {
+		k := a.withKernel()
+		want := map[string][]byte{"project.lock": patternedPayload(900<<10, 1), "render.log": patternedPayload(3<<20, 2)}
+		for name, body := range want {
+			fh := a.created(name)
+			k.opens(a.fileOf(fh))
+			a.committed(fh, 0, body)
+		}
+		time.Sleep(4 * whoPoll)
+		if walks, shorts := k.counts(); walks != 0 || shorts != 0 {
+			t.Errorf("%d looks and %d short questions for a lock and a log", walks, shorts)
+		}
+		for name := range want {
+			e := a.save(name)
+			if says, _ := whoOf(e); says != whoNotKnown {
+				t.Errorf("%s has the answer %d", name, says)
+			}
+			silentFor(e, early)
+		}
+		a.allSent(want)
 	})
 }
 
@@ -689,5 +733,246 @@ func TestBothKindsOfMountAtOneServer(t *testing.T) {
 		}
 		a.endsBySilence(oldSave, "the save of the mount with AUTH_NONE")
 		a.allSent(map[string][]byte{"x.mov": body, "new.mov": body})
+	})
+}
+
+// modelProgram is a program on a Mac, with the kernel between it and the server. What the
+// program has written lies in the kernel until that sends it: at once, at a flush, or at
+// the close. At a close the kernel takes the file away from the program first, and then
+// sends the rest and one COMMIT.
+type modelProgram struct {
+	a       *offlineApp
+	c       *macClient
+	k       *fakeKernel
+	rng     *rand.Rand
+	n       int
+	name    string // as the folder shows it now
+	names   []string
+	fh      []byte
+	body    []byte
+	wrote   int // what the program wrote
+	sent    int // what the server has
+	p       *program
+	open    atomic.Bool // the program has the file
+	removed bool
+	steps   []string
+	failed  string
+}
+
+func (m *modelProgram) fail(format string, args ...any) {
+	if m.failed == "" {
+		m.failed = fmt.Sprintf(format, args...)
+	}
+}
+
+func (m *modelProgram) send() {
+	if m.sent < m.wrote {
+		if _, _, ok := m.c.writeAt(m.fh, m.sent, m.body[m.sent:m.wrote]); !ok {
+			m.fail("WRITE: %v", m.c.log)
+		}
+		m.sent = m.wrote
+	}
+}
+
+func (m *modelProgram) flush() {
+	m.send()
+	if m.c.commit(m.fh) != stOK {
+		m.fail("COMMIT: %v", m.c.log)
+	}
+}
+
+func (m *modelProgram) nap(longest time.Duration) {
+	time.Sleep(time.Duration(m.rng.Int64N(int64(longest))))
+}
+
+// run does a random order of steps, and closes the file at its end, or is killed before.
+func (m *modelProgram) run() {
+	rng := m.rng
+	if !m.c.save("/"+m.name, nil) {
+		m.fail("CREATE: %v", m.c.log)
+		return
+	}
+	_, m.fh = m.c.lookup("/" + m.name)
+	m.p = m.k.opens(m.a.fileOf(m.fh))
+	m.open.Store(true)
+	killAt := len(m.body) + 1
+	if rng.IntN(8) == 0 {
+		killAt = largeSaveBytes + 1 + rng.IntN(len(m.body)-largeSaveBytes-1)
+	}
+	// A program that makes a large file writes at once. (A file of less than 1 MiB is a
+	// small file to the app, and one that is open and silent gets its name: it can be a lock.)
+	m.wrote = (1 + rng.IntN(4)) << 20
+	m.send()
+	m.steps = append(m.steps, fmt.Sprintf("write to %d", m.wrote))
+	for m.wrote < len(m.body) && m.wrote < killAt && m.failed == "" {
+		switch step := rng.IntN(12); {
+		case step < 5: // it writes, and the kernel sends that at once, or keeps it
+			m.wrote = min(m.wrote+(1+rng.IntN(8))<<20, len(m.body), killAt)
+			if rng.IntN(3) != 0 {
+				m.send()
+			}
+			m.steps = append(m.steps, fmt.Sprintf("write to %d", m.wrote))
+		case step < 7: // a flush of the program, or macOS writes the file out
+			m.flush()
+			m.steps = append(m.steps, "flush")
+		case step < 10: // the program is silent, with the file open
+			pause := []time.Duration{2 * time.Second, early, 20 * time.Second, notYet, nameTime, 3 * time.Minute, 9 * time.Minute}[rng.IntN(7)]
+			m.steps = append(m.steps, "pause "+pause.String())
+			if e, ok := m.a.spool.LookupActive(m.name); ok {
+				time.Sleep(whoPoll + 50*time.Millisecond) // the looks go on meanwhile
+				silentFor(e, pause)
+				m.a.spool.sweepOnce(usualIdle)
+				m.a.drainer.wakeNonBlocking()
+				m.nap(3 * frontPoll)
+			}
+		case step == 10 && len(m.names) == 1 && !m.removed: // it gives its file another name
+			to := m.name + ".named"
+			if !m.c.rename("/"+m.name, "/"+to) {
+				m.fail("RENAME: %v", m.c.log)
+			}
+			m.name, m.names = to, append(m.names, to)
+			m.steps = append(m.steps, "rename")
+		case step == 11 && !m.removed && rng.IntN(3) == 0: // it deletes its open file: macOS hides it under another name
+			to := fmt.Sprintf(".nfs.%08x", 0x20000000+m.n)
+			if !m.c.rename("/"+m.name, "/"+to) {
+				m.fail("RENAME of a deleted file: %v", m.c.log)
+			}
+			m.name, m.names, m.removed = to, append(m.names, to), true
+			m.steps = append(m.steps, "delete")
+		}
+	}
+	if m.wrote >= killAt {
+		m.steps = append(m.steps, "kill")
+	}
+	// The close, or the end of a program that was killed: the kernel takes the file away,
+	// sends what it holds, and one COMMIT. A look can come between any two of these.
+	m.open.Store(false)
+	m.p.closes()
+	m.nap(100 * time.Millisecond)
+	m.send()
+	m.nap(100 * time.Millisecond)
+	if m.c.commit(m.fh) != stOK {
+		m.fail("the COMMIT of the close: %v", m.c.log)
+	}
+	if m.removed {
+		if st := m.c.remove("/" + m.name); st != stOK {
+			m.fail("REMOVE: %d", st)
+		}
+	}
+	m.steps = append(m.steps, "close")
+}
+
+// The challenge of the work: 200 programs, each with its own random order of writes,
+// flushes, pauses up to nine minutes, a new name, a delete, a kill and a close, 20 at a
+// time, with the looks of the server falling where they fall. A teammate lists the folder
+// all the time and never sees a file of a program that has it open. At the end the server
+// has every file whole, as its program left it.
+func TestRandomOrdersShowNoHalfFile(t *testing.T) {
+	const orders, atOnce = 100, 20 // on each of the two engines
+	eachPauseApp(t, func(t *testing.T, a *offlineApp) {
+		k := a.withKernel()
+		seed := uint64(time.Now().UnixNano())
+		if s := os.Getenv("JM_TEST_SEED"); s != "" {
+			seed, _ = strconv.ParseUint(s, 10, 64)
+		}
+		t.Logf("JM_TEST_SEED=%d", seed)
+		rng := rand.New(rand.NewPCG(seed, 69))
+		programs := make([]*modelProgram, orders)
+		clients := make([]*macClient, atOnce)
+		for i := range clients {
+			clients[i] = a.dial()
+		}
+		for n := range programs {
+			size := largeSaveBytes + 1<<20 + rng.IntN(6<<20)
+			programs[n] = &modelProgram{a: a, k: k, n: n, name: fmt.Sprintf("order-%03d.mov", n), body: patternedPayload(size, byte(n)),
+				rng: rand.New(rand.NewPCG(seed, uint64(n)))}
+			programs[n].names = []string{programs[n].name}
+		}
+		// The teammate.
+		var half sync.Map // name: what was seen
+		stop, done := make(chan struct{}), make(chan struct{})
+		byName := func(name string) *modelProgram {
+			var n int
+			if _, err := fmt.Sscanf(name, "order-%03d.mov", &n); err == nil && n < len(programs) {
+				return programs[n]
+			}
+			if _, err := fmt.Sscanf(name, ".nfs.%08x", &n); err == nil && n-0x20000000 < len(programs) && n >= 0x20000000 {
+				return programs[n-0x20000000]
+			}
+			return nil
+		}
+		go func() {
+			defer close(done)
+			for {
+				names, _ := a.server()
+				for _, name := range names {
+					if m := byName(name); m != nil && m.open.Load() {
+						half.LoadOrStore(name, "the server shows it while its program has it open")
+					} else if m != nil && strings.HasPrefix(name, ".nfs.") {
+						half.LoadOrStore(name, "the server shows a file that its program deleted")
+					}
+				}
+				select {
+				case <-stop:
+					return
+				case <-time.After(20 * time.Millisecond):
+				}
+			}
+		}()
+		slots := make(chan *macClient, atOnce)
+		for _, c := range clients {
+			slots <- c
+		}
+		var wg sync.WaitGroup
+		for _, m := range programs {
+			m.c = <-slots
+			wg.Add(1)
+			go func() {
+				defer func() { slots <- m.c; wg.Done() }()
+				m.run()
+			}()
+		}
+		wg.Wait()
+		// Every save ends by itself: its program was seen, and it closed the file. One that
+		// a look caught twice in the middle of its close ends by silence.
+		want := map[string][]byte{}
+		for _, m := range programs {
+			if m.failed != "" {
+				t.Errorf("order %d (%s): %s", m.n, strings.Join(m.steps, ", "), m.failed)
+			}
+			if !m.removed {
+				want[m.name] = m.body[:m.wrote]
+			}
+		}
+		slow := 0
+		for deadline := time.Now().Add(8 * time.Second); ; time.Sleep(50 * time.Millisecond) {
+			left := 0
+			for _, e := range a.spool.index.Snapshot() {
+				if !e.IsClosed() {
+					if left++; time.Now().After(deadline) {
+						slow++
+						silentFor(e, nameTime)
+					}
+				}
+			}
+			if left == 0 {
+				break
+			}
+			if time.Now().After(deadline) {
+				a.spool.sweepOnce(usualIdle)
+				deadline, slow = time.Now().Add(time.Second), 0
+			}
+		}
+		a.allSent(want)
+		time.Sleep(100 * time.Millisecond)
+		close(stop)
+		<-done
+		half.Range(func(name, what any) bool {
+			m := byName(name.(string))
+			t.Errorf("%s: %s (order %d: %s)", name, what, m.n, strings.Join(m.steps, ", "))
+			return true
+		})
+		walks, shorts := k.counts()
+		t.Logf("%d orders, %d walks, %d short questions", orders, walks, shorts)
 	})
 }

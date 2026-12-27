@@ -23,10 +23,10 @@ import (
 //
 //	open       a program has the file open for writing. The save does not end, however
 //	           long it is silent: a new file gets no name, a save over a file does not
-//	           replace it. Its bytes go up into the hidden file meanwhile, as for every
-//	           large save that waits for its name. After whoLongest of silence it ends
-//	           all the same, as it did by silence: a file that stays open for hours must
-//	           reach the server
+//	           replace it. The bytes of a large one go up into the hidden file meanwhile,
+//	           as for every large save that waits for its name. After whoLongest of
+//	           silence it ends all the same, as it did by silence: a file that stays
+//	           open for hours must reach the server
 //	closed     a program was seen with the file open, and a later look saw nobody. The
 //	           save ends now
 //	not known  everything else. The rules of front_early.go decide, as before
@@ -51,9 +51,11 @@ import (
 //     that the look reads (a memory map, another mount). So each change of a file needs
 //     its own program that was seen.
 //
-// Only a save of more than largeSaveBytes asks. A small file is open for less time than a
-// look takes, so it is never seen, and it ends as before. A small file that a program
-// keeps open (a lock, a marker) must get its name at once: teammates read it.
+// Only a save of whoFirstBytes or more asks. A smaller file that a program keeps open (a
+// lock, a marker) must get its name at once: teammates read it. So must the files that
+// other programs look at while they change (liveNameRe). And a file that a program writes
+// in one piece is open for less time than a look takes: it is never seen, and it ends as
+// before.
 //
 // The goroutine asks one question at a time and holds no lock while it does. Nobody waits
 // for it: a WRITE, the sweeper, an eject and a Quit read what it left, and an answer that
@@ -65,8 +67,9 @@ import (
 // Nothing of this is written to disk. After a stop no save is known to be closed by it.
 
 const (
-	// whoFirstBytes: a save is looked at for the first time when it has this much. A
-	// file that is smaller is closed before a look can see it.
+	// whoFirstBytes: a save is looked at for the first time when it has this much, and
+	// only such a save is held while its program has it open. Locks and markers are
+	// smaller, and a teammate must see them at once.
 	whoFirstBytes = int64(1) << 20
 	// whoPoll lies between two short questions about a save that is silent.
 	whoPoll = 250 * time.Millisecond
@@ -169,7 +172,9 @@ type whoWatch struct {
 
 	looks, shorts atomic.Int64 // how many walks and short questions
 	spent         atomic.Int64 // ns in them
-	since         atomic.Int64 // UnixNano when a save first waited: the cost counts from then
+	waited        atomic.Int64 // ns in which a save waited for an answer: the cost counts against that
+	waitsSince    time.Time    // zero: none waits now. Only the goroutine uses it, and costSaid
+	costSaid      int64
 	noUserSaid    atomic.Bool
 }
 
@@ -231,7 +236,8 @@ func (s *SpoolStore) whoTick(now time.Time) {
 
 // whoCountsLocked: the save is one that asks who has it open. The caller holds e.mu.
 func (e *SpoolEntry) whoCountsLocked() bool {
-	return e.writtenEnd > largeSaveBytes && !isAppleDoubleNFSPath(e.nfsPath) && !isDerivativePath(e.nfsPath)
+	return e.writtenEnd >= whoFirstBytes && !isAppleDoubleNFSPath(e.nfsPath) && !isDerivativePath(e.nfsPath) &&
+		!liveNameRe.MatchString(e.nfsPath)
 }
 
 // coveredLocked: a COMMIT came after the last byte, and no WRITE waits. The caller holds e.mu.
@@ -301,8 +307,7 @@ func (e *SpoolEntry) writtenByLocked(from writeSender) {
 // caller holds e.mu, after a WRITE.
 func (e *SpoolEntry) whoWatchLocked() {
 	w := &e.who
-	if w.watched || w.hidden || w.file == 0 || e.writtenEnd < whoFirstBytes || e.store == nil || e.store.who.ask.Load() == nil ||
-		isAppleDoubleNFSPath(e.nfsPath) || isDerivativePath(e.nfsPath) {
+	if w.watched || w.hidden || w.file == 0 || e.store == nil || e.store.who.ask.Load() == nil || !e.whoCountsLocked() {
 		return
 	}
 	w.watched = true
@@ -313,7 +318,6 @@ func (e *SpoolEntry) whoWatchLocked() {
 	}
 	ww.saves[e] = struct{}{}
 	ww.mu.Unlock()
-	ww.since.CompareAndSwap(0, time.Now().UnixNano())
 	e.store.whoWake()
 }
 
@@ -370,9 +374,15 @@ func (s *SpoolStore) whoStep(now time.Time) (next time.Duration) {
 		saves = append(saves, e)
 	}
 	w.mu.Unlock()
+	if !w.waitsSince.IsZero() {
+		w.waited.Add(int64(now.Sub(w.waitsSince)))
+		w.waitsSince = time.Time{}
+	}
 	if ask == nil || len(saves) == 0 {
+		s.whoSayCost()
 		return 0
 	}
+	w.waitsSince = now
 	sooner := func(d time.Duration) {
 		if d = max(d, time.Millisecond); next == 0 || d < next {
 			next = d
@@ -566,13 +576,21 @@ func (e *SpoolEntry) whoSayLocked() {
 }
 
 // WhoCost reports what the looks took: how many walks and short questions, their time, and
-// the time since a save first waited for an answer.
+// the time in which a save waited for an answer.
 func (s *SpoolStore) WhoCost() (looks, shorts int64, spent, over time.Duration) {
 	w := &s.who
-	if since := w.since.Load(); since != 0 {
-		over = time.Since(time.Unix(0, since))
+	return w.looks.Load(), w.shorts.Load(), time.Duration(w.spent.Load()), time.Duration(w.waited.Load())
+}
+
+// whoSayCost writes the cost to the log when no save waits any more, if it grew.
+func (s *SpoolStore) whoSayCost() {
+	looks, shorts, spent, over := s.WhoCost()
+	if looks+shorts == s.who.costSaid {
+		return
 	}
-	return w.looks.Load(), w.shorts.Load(), time.Duration(w.spent.Load()), over
+	s.who.costSaid = looks + shorts
+	jmlog.Info("spool: what the looks at open files took, since the start",
+		"walks", looks, "short_questions", shorts, "spent_ms", float64(spent.Microseconds())/1000, "while_saves_waited_s", over.Seconds())
 }
 
 // OpenFilesAt asks about the volume that this machine has mounted at path, when it has.
