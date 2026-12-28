@@ -67,18 +67,44 @@ func (u *uploadNotes) note(inode uint64, f uploadedFile) {
 	u.m[inode] = f
 }
 
+func (u *uploadNotes) forget(inode uint64) {
+	if inode <= 1 {
+		return
+	}
+	u.mu.Lock()
+	delete(u.m, inode)
+	u.mu.Unlock()
+}
+
+func (u *uploadNotes) forgetIfChanged(inode uint64, name string, size int64, mtime time.Time, exact bool) {
+	if inode <= 1 {
+		return
+	}
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	f, ok := u.m[inode]
+	if !ok {
+		return
+	}
+	if f.name == name && f.size == size && (!exact || !f.exact || f.mtime.Equal(mtime)) {
+		return
+	}
+	delete(u.m, inode)
+}
+
 // UploadedAs reports that the server's file inode at name, with this length and date,
 // is as an upload of this run left it. exact: the date is the server's own, to the
-// nanosecond. Any other date is this Mac's note of it, which can be some moments off.
+// nanosecond. An upload whose date was not confirmed to the nanosecond does not
+// authorize replacement across the two-second window.
 func (s *Store) UploadedAs(name string, inode uint64, size int64, mtime time.Time, exact bool) bool {
 	u := &s.uploaded
 	u.mu.Lock()
 	defer u.mu.Unlock()
 	f, ok := u.m[inode]
-	if !ok || f.name != name || f.size != size || u.clock().Sub(f.at) >= uploadedKept {
+	if !ok || !f.exact || f.name != name || f.size != size || u.clock().Sub(f.at) >= uploadedKept {
 		return false
 	}
-	if f.exact && exact {
+	if exact {
 		return f.mtime.Equal(mtime)
 	}
 	return f.mtime.Sub(mtime).Abs() <= 2*time.Second

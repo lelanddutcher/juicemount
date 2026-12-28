@@ -392,6 +392,10 @@ func (s *Store) CompleteOnlineMutationDated(m OnlineMutation, mtime time.Time, e
 	}
 	e.Mtime = mtime
 	s.mu.Lock()
+	s.uploaded.forget(e.Inode)
+	if mapped, ok := s.fileInodes.onVolume(e.Inode); ok {
+		s.uploaded.forget(mapped)
+	}
 	if old := s.pathCache[m.Path]; old != nil && exact {
 		s.attrObs.noteAsIs(old.Inode, old.NFSMtime().UnixNano())
 	}

@@ -62,7 +62,7 @@ func (h *JuiceMountHandler) noteTheirsMoved(from, to string, file uint64) {
 // noteMovedAway records that this Mac renames the file that it shows at from.
 func (h *JuiceMountHandler) noteMovedAway(from, to string, shown shownFile) {
 	moved := movedFile{was: from, shown: shown, at: time.Now()}
-	if !shown.save.waits && !shown.entry.MtimeNsecKnown {
+	if !shown.save.waits && shown.entry != nil && !shown.entry.MtimeNsecKnown {
 		moved.file = h.numberOnServer(shown.entry) // the save that comes to the name has a record of its own
 	}
 	h.moves.put(to, moved)

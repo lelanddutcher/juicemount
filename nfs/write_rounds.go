@@ -115,7 +115,7 @@ type roundEnd struct {
 // operation is what it was.
 func (f *writeFile) goesInRounds(lead *writeLead, positioned, grows, full bool) bool {
 	if f.inPlace == nil || lead == nil || lead.alone || !positioned || grows || !full || f.file == 0 ||
-		!inRounds.Load() || f.handler.testSyncOnlineMutation != nil {
+		!inRounds.Load() || f.handler.testSyncOnlineMutation != nil || f.handler.firstTries.tracks(f.name) {
 		return false
 	}
 	_, ok := f.inPlace.marks()
@@ -153,7 +153,7 @@ func (f *writeFile) noted(op *namespaceOperation, parts []*gatherPart, wrote []i
 
 // finish is the end of an operation whose bytes the mount or the helper has: the
 // flush, the look, the end of the row.
-func (f *writeFile) finish(op *namespaceOperation, m metadata.OnlineMutation, from time.Time) error {
+func (f *writeFile) finish(op *namespaceOperation, m metadata.OnlineMutation, from time.Time, proof *inPlaceProof) error {
 	if err := f.sync(); err != nil { // no stat before it: operationDate
 		return f.handler.classifyBlipError(err)
 	}
@@ -161,7 +161,7 @@ func (f *writeFile) finish(op *namespaceOperation, m metadata.OnlineMutation, fr
 	if err := f.verifyMutation(m); err != nil {
 		return err
 	}
-	if err := f.publishMutation(m, from, to); err != nil {
+	if err := f.publishMutation(m, from, to, proof); err != nil {
 		return err
 	}
 	f.handler.refusedWrites.worked(f.file)
@@ -182,7 +182,7 @@ func (f *writeFile) writeRounds(op *namespaceOperation, m metadata.OnlineMutatio
 	defer release()
 	wrote, h, mark, flushed, err := in.putFirst(ctx, first.parts)
 	if n, err = f.noted(op, first.parts, wrote, own, err); err == nil && flushed {
-		err = f.finish(op, m, from) // a helper without marks: the operation that it was
+		err = f.finish(op, m, from, nil) // a helper without marks: the operation that it was
 	}
 	if err != nil || flushed {
 		lead.took(first.with, err == nil, err != nil && refused(err))
@@ -340,7 +340,7 @@ func (f *writeFile) writeRounds(op *namespaceOperation, m metadata.OnlineMutatio
 				return err
 			})
 			if n, err = f.noted(op, first.parts, wrote, own, err); err == nil {
-				err = f.finish(op, m, from)
+				err = f.finish(op, m, from, nil)
 			}
 			lead.took(first.with, err == nil, err != nil && refused(err))
 			return n, err
@@ -358,5 +358,5 @@ func (f *writeFile) writeRounds(op *namespaceOperation, m metadata.OnlineMutatio
 	} else {
 		in.see(last)
 	}
-	return n, f.finish(op, m, from)
+	return n, f.finish(op, m, from, nil)
 }

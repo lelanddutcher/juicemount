@@ -110,5 +110,13 @@ func (h *JuiceMountHandler) showInPlaceDate(name string) error {
 	row, at := f.row, f.at
 	f.row.Mtime = at
 	d.mu.Unlock()
-	return h.store.ShowOwnMtime(&row, at)
+	if err := h.store.ShowOwnMtime(&row, at); err != nil {
+		return err
+	}
+	if !h.firstTries.none() {
+		if after := h.shownRow(name); after != nil && after.MtimeNsecKnown && after.Mtime.Equal(at) && h.store.SameFile(row.Inode, after.Inode) {
+			h.changedHere(name, &row, after)
+		}
+	}
+	return nil
 }

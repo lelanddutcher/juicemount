@@ -300,6 +300,11 @@ type Store struct {
 	// SetOnSubtreeRenamed; nil when unwired. Guarded by mu.
 	onSubtreeRenamed func(oldDir, newDir string)
 
+	// onDrainUploaded is fired after completeDrains commits a verified upload
+	// with an exact server mtime so waiting renames can advance before later
+	// local edits change the file's tuple. Guarded by mu.
+	onDrainUploaded func(path string, row *Entry, sha256 []byte)
+
 	// onPathInvalidated is fired when a REMOTE mutation (a peer's, the farm's or
 	// OpenLoupe's delete/rename, applied via RedisClient.applyEvent) changes what
 	// lives at a path, so the NFS layer can drop the pooled FUSE fds for it.
@@ -821,6 +826,14 @@ func (s *Store) SetSpoolStore(ss *SpoolStore) {
 func (s *Store) SetOnSubtreeRenamed(fn func(oldDir, newDir string)) {
 	s.mu.Lock()
 	s.onSubtreeRenamed = fn
+	s.mu.Unlock()
+}
+
+// SetOnDrainUploaded registers a callback fired outside s.mu after completeDrains
+// commits an upload with an exact server date.
+func (s *Store) SetOnDrainUploaded(fn func(path string, row *Entry, sha256 []byte)) {
+	s.mu.Lock()
+	s.onDrainUploaded = fn
 	s.mu.Unlock()
 }
 

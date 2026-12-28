@@ -31,6 +31,8 @@ type DrainCommitItem struct {
 	// The mirror row can have another: a folder read during the wait brings
 	// back the file that the save replaces.
 	Inode uint64
+	// SHA256 is the uploaded content digest when known (32 bytes).
+	SHA256 []byte
 }
 
 // saveInode is the save's own number. A local number in the row is the save's
@@ -301,7 +303,14 @@ func (s *Store) completeDrains(items []DrainCommitItem, exactSize bool) ([]Drain
 	// under s.mu, AFTER the durable commit, so a reader either sees the old
 	// cached size (still correct — the shadow hasn't been evicted yet by the
 	// caller) or the freshly-published one.
+	type uploadedNotice struct {
+		path   string
+		row    *Entry
+		sha256 []byte
+	}
+	var notices []uploadedNotice
 	s.mu.Lock()
+	onUploaded := s.onDrainUploaded
 	for i, it := range items {
 		if !results[i].Done {
 			continue
@@ -348,8 +357,16 @@ func (s *Store) completeDrains(items []DrainCommitItem, exactSize bool) ([]Drain
 				e.Version.Revision++
 			}
 		}
+		if onUploaded != nil && it.MtimeExact {
+			if cur := s.pathCache[it.NFSPath]; cur != nil {
+				notices = append(notices, uploadedNotice{path: it.NFSPath, row: cur.snapshot(), sha256: it.SHA256})
+			}
+		}
 	}
 	s.mu.Unlock()
+	for _, n := range notices {
+		onUploaded(n.path, n.row, n.sha256)
+	}
 
 	return results, nil
 }

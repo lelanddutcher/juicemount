@@ -1106,6 +1106,7 @@ func NewHandler(store *metadata.Store, fusePath string, opts ...HandlerOption) *
 			h.renameDirListingTree(oldDir, newDir)
 			h.moveWriteSize(oldDir, newDir, true)
 		})
+		store.SetOnDrainUploaded(h.uploadedHere)
 		// R1: REMOTE mutations (a peer, the farm, OpenLoupe — this is an
 		// explicitly multi-writer product) reached the mirror and stopped there,
 		// so a pooled fd survived a delete/rename it never saw and kept serving
@@ -5975,9 +5976,14 @@ func (jfs *juiceFS) rename(oldpath, newpath string, op *namespaceOperation) erro
 		if oldEntry != nil && oldEntry.Mode.IsRegular() && destEntry == nil {
 			shown := shownFile{entry: oldEntry, save: save}
 			if first, theirs := jfs.teammateSince(oldpath, newpath, oldpath); theirs {
-				shown = shownFile{entry: first}
+				if ino := jfs.handler.numberOnServer(oldEntry); ino != 0 && !syntheticInode(ino) {
+					jfs.handler.noteTheirsMoved(oldpath, newpath, ino)
+				} else {
+					jfs.handler.noteMovedAway(oldpath, newpath, shownFile{entry: first})
+				}
+			} else {
+				jfs.handler.noteMovedAway(oldpath, newpath, shown)
 			}
-			jfs.handler.noteMovedAway(oldpath, newpath, shown)
 		}
 		var file uint64 // set when the server is asked what became of the rename
 		done := jfs.handler.ownChange(oldpath, newpath)

@@ -483,12 +483,21 @@ func (f *inPlaceFile) once(ctx context.Context, err error) error {
 
 // Truncate gives the file a new length.
 func (f *inPlaceFile) Truncate(size int64) error {
-	return f.change(func(ctx context.Context) error {
-		_, err := onLane(ctx, func() (EngineMetaAttr, error) {
+	_, err := f.TruncateAttr(size)
+	return err
+}
+
+// TruncateAttr gives the file a new length and returns the server's post-op attributes.
+func (f *inPlaceFile) TruncateAttr(size int64) (EngineMetaAttr, error) {
+	var attr EngineMetaAttr
+	err := f.change(func(ctx context.Context) error {
+		var err error
+		attr, err = onLane(ctx, func() (EngineMetaAttr, error) {
 			return f.eng.SetAttr(ctx, NodeRef{Ino: f.ino}, EngineSetAttr{Set: wire.SetAttrSize, Size: uint64(size)})
 		})
 		return err
 	})
+	return attr, err
 }
 
 func (f *inPlaceFile) ReadAt(p []byte, off int64) (n int, err error) {
