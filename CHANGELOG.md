@@ -30,7 +30,7 @@
   program waits for the server on a far link, the fetch stands aside, also in the middle
   of a block, and goes on half a second later. It does not stand still for ever: beside a
   program that always reads it still gets half of the time. Uploads and the app's own
-  read-ahead do not stop it. On a near link nothing changes. `JM_PIN_GIVE_WAY=0` brings
+  read-ahead do not stop it. On a fast link nothing changes. `JM_PIN_GIVE_WAY=0` brings
   the old rules back. (JuiceFS patch 0059, `-jm43`.)
 - Without macFUSE, a small file that was read over a full link could end in
   "input/output error": the app asked its helper for the size of the file, and an

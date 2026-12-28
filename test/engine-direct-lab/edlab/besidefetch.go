@@ -251,7 +251,15 @@ func caseBesideFetch(l *lab, r *result) {
 
 	// Ready means: the bytes are here. Every pinned file reads right, and reading
 	// them brings nothing from the server.
+	// (First the read-ahead of the film or of the program must have ended.)
 	was := l.objectBytes(false)
+	for quiet, end := 0, time.Now().Add(30*time.Second); quiet < 6 && time.Now().Before(end); time.Sleep(500 * time.Millisecond) {
+		if now := l.objectBytes(false); now != was {
+			was, quiet = now, 0
+		} else {
+			quiet++
+		}
+	}
 	wrong := 0
 	for i := range pins {
 		got, err := readUncached(filepath.Join(vol, pin(i)))
