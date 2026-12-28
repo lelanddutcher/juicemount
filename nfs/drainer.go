@@ -951,7 +951,7 @@ func (d *Drainer) dispatchLoop() {
 					unsettled = true // its folder can be closed on the server still
 					continue
 				}
-				if d.spool.waitsForServer(row.NFSPath) || d.ns.heldName(row.NFSPath) != nil {
+				if d.spool.waitsForServer(row.NFSPath) {
 					unsettled = true // the names first (waiting_moves_settle.go)
 					continue
 				}

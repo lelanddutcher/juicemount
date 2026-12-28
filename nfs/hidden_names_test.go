@@ -38,6 +38,9 @@ func (a *offlineApp) dies() {
 	h.n.Store(0)
 	h.sharedN.Store(0)
 	h.mu.Unlock()
+	ownNames.mu.Lock()
+	ownNames.until = nil
+	ownNames.mu.Unlock()
 	a.kill()
 }
 
@@ -374,8 +377,18 @@ func TestSomethingNewWithoutALinkAtAHeldName(t *testing.T) {
 					if killed {
 						a.dies()
 					}
+					var deleted atomic.Int32
+					onRemove := func(name string) {
+						if name == "x" {
+							deleted.Add(1)
+						}
+					}
+					a.onRemove.Store(&onRemove)
 					a.online()
 					a.noHold()
+					if save := strings.HasSuffix(name, "file") || strings.HasPrefix(name, "a save"); save && deleted.Load() != 0 {
+						t.Error("x is deleted first: teammates have no x until the upload")
+					}
 					a.closesOld()
 					if tc.want != nil {
 						a.ends(want)
@@ -399,10 +412,13 @@ func TestAHoldWithoutALinkAsksNobody(t *testing.T) {
 		a.hides("x")
 		a.offline()
 		time.Sleep(20 * time.Millisecond) // a call that was on its way
-		calls := a.calls.Load()
+		calls, asked := a.calls.Load(), a.asked.Load()
 		time.Sleep(3 * hiddenHoldFor)
 		if n := a.calls.Load() - calls; n != 0 {
 			t.Errorf("%d calls to the dead server", n)
+		}
+		if n := a.asked.Load() - asked; n != 0 {
+			t.Errorf("the dead server was asked %d times", n)
 		}
 		a.online()
 		untilTrue(t, "x is gone on the server", func() bool { return a.onServerNow("x") == nil })
@@ -665,6 +681,10 @@ func TestTheHoldWaitsForASaveThatIsToldToComeBack(t *testing.T) {
 				a.hides("x")
 				waits := metadata.WaitingMove{File: metadata.SpoolBase{Kind: metadata.SpoolBaseReplace, Ino: 987654, MtimeNs: 1, Len: 1},
 					Shown: "x.tmp", Places: []string{"x.tmp"}, To: "other"}
+				busy := a.srv.Handler().namespace.begin([]string{"other"}) // the uploader cannot settle it
+				if busy == nil {
+					t.Fatal("the name is busy already")
+				}
 				if err := a.spool.putMoves([]metadata.WaitingMove{waits}); err != nil {
 					t.Fatal(err)
 				}
@@ -675,6 +695,7 @@ func TestTheHoldWaitsForASaveThatIsToldToComeBack(t *testing.T) {
 				if err := a.spool.putMoves(nil, waits.File.Ino); err != nil {
 					t.Fatal(err)
 				}
+				busy.finish(nil)
 				if err := <-done; err != nil {
 					a.ok("the rename of the save", a.c.rename("/x.tmp", "/x"))
 				}
@@ -703,6 +724,163 @@ func TestTheUploadOfTheSaveBeganBeforeItsRename(t *testing.T) {
 		a.closesOld()
 		a.uploads(true)
 		a.ends(map[string][]byte{"x": stayNew})
+	})
+}
+
+// The same, and the upload begins in the moment between the look before the rename and the
+// rename itself.
+func TestTheUploadOfTheSaveBeginsInsideItsRename(t *testing.T) {
+	eachEngine(t, func(t *testing.T, a *offlineApp) {
+		a.openOld("x")
+		a.ok("the save", a.c.save("/x.tmp", stayNew))
+		a.begunUpload("x.tmp", nil)
+		a.uploads(false)
+		a.online()
+		a.hides("x")
+		h := a.srv.Handler()
+		jfs := &juiceFS{handler: h}
+		if _, err := runNamespaceOperation(h, []string{"x.tmp", "x"}, func(op *namespaceOperation) (struct{}, error) {
+			return struct{}{}, jfs.renameOnce("x.tmp", "x", op)
+		}, nil); err != nil {
+			t.Fatal(err)
+		}
+		a.closesOld()
+		a.uploads(true)
+		a.ends(map[string][]byte{"x": stayNew})
+	})
+}
+
+// The program closes the old file, and the app dies before the upload of the save. The
+// close moved the change time of the file that the save replaces; that is still known.
+func TestTheCloseOfTheOldFileIsKnownAfterAKill(t *testing.T) {
+	for name, closes := range map[string]func(a *offlineApp){
+		"with a link": (*offlineApp).closesOld,
+		"without a link": func(a *offlineApp) {
+			a.offline()
+			a.steps(stepRemove(macHidden))
+			a.online()
+			untilTrue(a.t, "the hidden name goes", func() bool { a.send(); return a.spool.movesWaiting() == 0 })
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			eachEngine(t, func(t *testing.T, a *offlineApp) {
+				a.savedOverOpen()
+				time.Sleep(20 * time.Millisecond) // the clock of file times has steps
+				closes(a)
+				a.dies()
+				a.ends(map[string][]byte{"x": stayNew})
+			})
+		})
+	}
+}
+
+// A date that a program gives the old file without a link is for the old file. Dates and
+// rights wait for the names of the Linux client only (attrsWait).
+func TestADateOfTheOldFileWithoutALink(t *testing.T) {
+	eachEngine(t, func(t *testing.T, a *offlineApp) {
+		a.openOld("x")
+		a.uploads(false)
+		a.ok("the save", a.c.save("/x.tmp", stayNew) && a.c.rename("/x", "/"+linuxHidden) && a.c.rename("/x.tmp", "/x"))
+		a.offline()
+		a.setDate(linuxHidden, time.Unix(1_600_000_000, 0))
+		a.online()
+		a.uploads(true)
+		untilTrue(t, "the server has the date", func() bool { a.send(); return a.store.CountWaitingAttrs() == 0 })
+		if st := a.c.remove("/" + linuxHidden); st != stOK {
+			t.Errorf("the close of the old file: %d", st)
+		}
+		a.ends(map[string][]byte{"x": stayNew})
+	})
+}
+
+// This Mac's list has a date for x that is some moments behind the server's, as after its
+// own writes in place. The delete of the open file still goes through.
+func TestADeletedOpenFileWithADateThatIsBehind(t *testing.T) {
+	eachEngine(t, func(t *testing.T, a *offlineApp) {
+		a.openOld("x")
+		row := *a.store.LookupByPath("x")
+		row.Mtime = row.Mtime.Add(-10 * time.Second)
+		if err := a.store.Insert(&row); err != nil {
+			t.Fatal(err)
+		}
+		a.hides("x")
+		a.noHold()
+		a.serverAt("after the hold", "x", nil)
+	})
+}
+
+// The unlink is refused once, for a change of the file that nobody sees at the next look.
+// It is made then.
+func TestTheDeleteIsMadeAgainAfterARefusal(t *testing.T) {
+	a := startOfflineApp(t)
+	a.openOld("x")
+	remove := mountRemove
+	t.Cleanup(func() { mountRemove = remove })
+	var once sync.Once
+	mountRemove = func(name string) (err error) {
+		if filepath.Base(name) == "x" {
+			once.Do(func() { err = &os.PathError{Op: "remove", Path: name, Err: syscall.EBUSY} })
+		}
+		if err != nil {
+			return err
+		}
+		return remove(name)
+	}
+	a.hides("x")
+	a.noHold()
+	a.serverAt("after the hold", "x", nil)
+}
+
+// A teammate changes the file in the hold, and the app dies before the hold ends.
+func TestATeammateChangesAHeldFileAndTheAppDies(t *testing.T) {
+	a := startOfflineApp(t)
+	a.openOld("x")
+	a.hides("x")
+	time.Sleep(20 * time.Millisecond) // the clock of file times has steps
+	theirs := patternedPayload(len(stayOld), 31)
+	overwrite(t, filepath.Join(a.nas, "x"), theirs, true)
+	a.dies()
+	a.noHold()
+	a.serverAt("after the hold", "x", theirs)
+}
+
+// The hold comes while the upload of a save at its name is about to look at the server.
+// The upload goes back, and takes the held file at the next round.
+func TestAnUploadGoesBackForAHold(t *testing.T) {
+	eachEngine(t, func(t *testing.T, a *offlineApp) {
+		a.openOld("x")
+		a.hides("x")
+		h := a.srv.Handler()
+		k := h.heldName("x")
+		h.hidden.mu.Lock()
+		h.endLocked(k)
+		h.hidden.mu.Unlock()
+		a.offline()
+		a.steps(stepSave("x", stayNew))
+		var once sync.Once
+		drainPreOpenHook = func(row *metadata.SpoolRow) {
+			if row.NFSPath == "x" {
+				once.Do(func() { h.addHold(k, time.Hour) })
+			}
+		}
+		t.Cleanup(func() { drainPreOpenHook = nil })
+		a.online()
+		a.uploadsAll()
+		a.closesOld()
+		a.ends(map[string][]byte{"x": stayNew})
+	})
+}
+
+// A teammate's file at the name ends everything that this Mac knows of the two names.
+func TestNothingIsLeftOfAHoldAfterATeammatesSave(t *testing.T) {
+	eachEngine(t, func(t *testing.T, a *offlineApp) {
+		a.openOld("x")
+		a.hides("x")
+		a.teammate("x", stayTheirs)
+		a.noHold()
+		if got := a.holdRecords(); len(got) != 0 {
+			t.Errorf("still written down: %q", got)
+		}
 	})
 }
 

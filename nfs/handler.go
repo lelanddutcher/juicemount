@@ -5807,11 +5807,11 @@ func (jfs *juiceFS) rename(oldpath, newpath string, op *namespaceOperation) erro
 	// The file of the server that got a hidden name a moment ago has this name there
 	// still (hidden_names.go): the save replaces it.
 	held := jfs.handler.takesHeld(oldpath, newpath)
-	if held != nil && uploaded != nil {
-		if err := jfs.handler.endHeldNow(held, "the upload of the save began"); err != nil {
+	if k := jfs.handler.heldName(newpath); k != nil && held == nil && !offline && oldpath != newpath {
+		// Its upload began after hiddenFirst: the name is free first, as there.
+		if err := jfs.handler.removeHeld(k, "the upload of the save began"); err != nil {
 			return err // nothing has changed yet
 		}
-		held = nil
 	}
 	// A folder read can have brought the name back meanwhile: the same file.
 	var heldFile *hiddenHold // a file of the server replaces it, in one rename

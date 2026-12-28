@@ -534,8 +534,7 @@ func (h *JuiceMountHandler) replacedOnServer(file uint64) {
 // takesHeld returns the hold that a rename of oldpath to newpath takes: a save whose
 // row says that the server has nothing of it comes to the held name, or a file of the
 // server (a save that was uploaded under its temporary name while its rename waited).
-// An upload that began without a word is found by the rename (uploadedAt), which ends
-// the hold then.
+// When its upload has begun, the name has to be free first (hiddenFirst, rename).
 func (h *JuiceMountHandler) takesHeld(oldpath, newpath string) *hiddenHold {
 	k := h.heldName(newpath)
 	if k == nil || oldpath == newpath || sillyName(oldpath) { // the held file itself, or another open one
@@ -578,10 +577,6 @@ func (h *JuiceMountHandler) saveComes(oldpath, newpath string) {
 		h.hidden.mu.Unlock()
 	}
 }
-
-// endHeldNow ends hold k inside a change that has its name: the save that comes there
-// began its upload, and that goes on as before.
-func (h *JuiceMountHandler) endHeldNow(k *hiddenHold, why string) error { return h.removeHeld(k, why) }
 
 // holdEnds is the end of the time of hold k.
 func (h *JuiceMountHandler) holdEnds(k *hiddenHold) {

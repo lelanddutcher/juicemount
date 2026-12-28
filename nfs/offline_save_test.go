@@ -63,6 +63,7 @@ type offlineApp struct {
 	// mount compares, as juicefs with patch 0058 does. noWord is the answer to that
 	// message instead.
 	unlinks sync.Map
+	asked   atomic.Int64 // looks and changes that got no answer
 	noWord  atomic.Pointer[error]
 	cfg     Config // of the next start
 	forced  bool   // a restart ejects the volume by force
@@ -401,6 +402,7 @@ func memoryDir(t *testing.T) string {
 
 // noAnswer is the time that a call waits for the dead server.
 func (a *offlineApp) noAnswer() {
+	a.asked.Add(1)
 	for end := time.Now().Add(a.hang); time.Now().Before(end) && !(a.callsEnd.Load() && pin.IsOffline()); {
 		time.Sleep(min(10*time.Millisecond, time.Until(end)))
 	}
