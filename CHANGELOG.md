@@ -12,7 +12,9 @@
   the old version reads it to the end, also after the upload. The macOS and the Linux
   NFS client both do this. A file that you delete while a program has it open is gone
   for teammates within about a second. If a teammate saves under the name in that
-  second, their version stays, and yours goes beside it as before.
+  second, their version stays, and yours goes beside it as before. Such a delete is
+  also finished when the app crashes, or quits without a link, at that moment. What a
+  program still writes into the old version stays in the old version.
 - A save that you make without a link, over a file that this Mac had read before,
   now goes to the server when the link is back. Versions 0.5.0 to 0.5.2 kept it on
   this Mac without an end, and the next save over the same file failed. Saves that

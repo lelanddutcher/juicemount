@@ -113,6 +113,9 @@ func (h *JuiceMountHandler) removeKnown(name string, save localSave) (err error)
 			h.moves.forget(name)
 		}
 	}()
+	if done, err := h.removeHiddenName(name); done { // hidden_names.go
+		return err
+	}
 	if !moved {
 		return h.fsRemove(name)
 	}

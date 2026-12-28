@@ -410,6 +410,10 @@ func (d *Drainer) settleAttr(rt drainRoute, name string, w metadata.WaitingAttrs
 	if _, _, ok := d.attrsDue(name, w, below); !ok {
 		return
 	}
+	if !w.Dir && d.ns.ownFileFirst(name) != nil { // hidden_names.go
+		d.scheduleDelayedWake(200 * time.Millisecond)
+		return
+	}
 	store := d.ns.store
 	admit := d.onDirAdmission
 	if !w.Dir {

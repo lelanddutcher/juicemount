@@ -632,7 +632,10 @@ func (h *JuiceMountHandler) movesFirstUnlessSaved(name string) error {
 			return nil
 		}
 	}
-	return h.movesFirst(name)
+	if err := h.movesFirst(name); err != nil {
+		return err
+	}
+	return h.ownFileFirst(strings.TrimPrefix(name, "/")) // hidden_names.go
 }
 
 // showMoved writes the row of a file that has name on this Mac only.

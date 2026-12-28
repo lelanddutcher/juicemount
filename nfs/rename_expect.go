@@ -106,6 +106,17 @@ func (h *JuiceMountHandler) tellRename(what byte, fields ...uint64) error {
 	for _, v := range fields {
 		msg = binary.BigEndian.AppendUint64(msg, v)
 	}
+	err := h.tellJuicefs(msg)
+	if errors.Is(err, errControlUnsupported) && !renameExpectMissing.Swap(true) {
+		jmlog.Warn("this juicefs cannot compare the file that a save replaces inside the rename (patch 0048); two saves in the same moment can lose one version")
+	}
+	return err
+}
+
+// tellJuicefs sends msg, a message that juicefs answers with an errno and without the
+// server, to the juicefs process that makes the changes of this Mac.
+// errControlUnsupported: that juicefs does not know the message.
+func (h *JuiceMountHandler) tellJuicefs(msg []byte) error {
 	var ch controlChannel = engineControl{h.engine, ControlQuick}
 	if h.engine == nil {
 		ch = refreshJFSControl(h.fusePath)
@@ -113,20 +124,15 @@ func (h *JuiceMountHandler) tellRename(what byte, fields ...uint64) error {
 	reply, err := exchangeOver(ch, msg, 1, func([]byte) int { return 1 }, renameExpectTimeout)
 	switch {
 	case controlFileMissing(err), errors.Is(err, syscall.ENOSYS), errors.Is(err, errControlUnsupported):
-		err = errControlUnsupported
+		return errControlUnsupported
 	case err != nil:
 		return err
 	case len(reply) == 0:
 		return errControlLost
 	case syscall.Errno(reply[0]) == syscall.EINVAL, syscall.Errno(reply[0]) == syscall.ENOTSUP:
-		err = errControlUnsupported
-	default:
-		return controlErrno(reply[0])
+		return errControlUnsupported
 	}
-	if !renameExpectMissing.Swap(true) {
-		jmlog.Warn("this juicefs cannot compare the file that a save replaces inside the rename (patch 0048); two saves in the same moment can lose one version")
-	}
-	return err
+	return controlErrno(reply[0])
 }
 
 // fileNow is st as a look at the server reports it.

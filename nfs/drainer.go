@@ -876,6 +876,10 @@ func (d *Drainer) dispatchLoop() {
 		}
 		d.startLostStages(rt)
 		unsettled = d.finishHeldWork(rt)
+		if d.settleHeldNames() {
+			unsettled = true // nothing goes to these names before (hidden_names.go)
+			continue
+		}
 		sentWait := d.settleSentFiles(rt)
 		unsettled = unsettled || len(sentWait) > 0
 		movesWait := d.settleWaitingMoves(rt, sentWait)
@@ -947,7 +951,7 @@ func (d *Drainer) dispatchLoop() {
 					unsettled = true // its folder can be closed on the server still
 					continue
 				}
-				if d.spool.waitsForServer(row.NFSPath) {
+				if d.spool.waitsForServer(row.NFSPath) || d.ns.heldName(row.NFSPath) != nil {
 					unsettled = true // the names first (waiting_moves_settle.go)
 					continue
 				}

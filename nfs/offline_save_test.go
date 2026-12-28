@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"testing"
@@ -58,9 +59,14 @@ type offlineApp struct {
 	onRename atomic.Pointer[func(from, to string) error]
 	// onRemove, when set, runs before each delete that reaches the server.
 	onRemove atomic.Pointer[func(name string)]
-	cfg      Config // of the next start
-	forced   bool   // a restart ejects the volume by force
-	untold   bool   // a restart does not say how the volume went away
+	// unlinks is what the app said about the next unlink of a name (folder/name). The
+	// mount compares, as juicefs with patch 0058 does. noWord is the answer to that
+	// message instead.
+	unlinks sync.Map
+	noWord  atomic.Pointer[error]
+	cfg     Config // of the next start
+	forced  bool   // a restart ejects the volume by force
+	untold  bool   // a restart does not say how the volume went away
 }
 
 func (a *offlineApp) removes(name string) {
@@ -69,10 +75,24 @@ func (a *offlineApp) removes(name string) {
 	}
 }
 
+func (a *offlineApp) mayUnlink(full string) bool {
+	var st, dir unix.Stat_t
+	if unix.Lstat(full, &st) != nil || unix.Lstat(filepath.Dir(full), &dir) != nil {
+		return true
+	}
+	said, known := a.unlinks.LoadAndDelete(fmt.Sprintf("%d/%s", dir.Ino, filepath.Base(full)))
+	if !known {
+		return true
+	}
+	want := said.([]uint64) //nolint:forcetypeassert // see tellUnlink
+	return st.Ino == want[0] && uint64(st.Mtim.Nano()) == want[1] && (want[2] == 0 || uint64(st.Ctim.Nano()) == want[2]) && uint64(st.Size) == want[3]
+}
+
 // cutClient is the helper of the engine without a mount, behind the same link.
 type cutClient struct {
 	*pubDoorClient
-	a *offlineApp
+	a          *offlineApp
+	linkAnswer atomic.Bool // the answers of Link are lost
 }
 
 func (c *cutClient) dead(change bool) bool {
@@ -303,8 +323,26 @@ func init() {
 		}
 		if a := offlineAppNow.Load(); a != nil {
 			a.removes(filepath.Base(name))
+			if a.cl == nil && !a.mayUnlink(name) {
+				return &os.PathError{Op: "remove", Path: name, Err: syscall.EBUSY}
+			}
 		}
 		return rem(name)
+	}
+	tell := tellUnlink
+	tellUnlink = func(h *JuiceMountHandler, what byte, parent uint64, name string, fields ...uint64) error {
+		a := offlineAppNow.Load()
+		if a == nil || a.cl != nil {
+			return tell(h, what, parent, name, fields...)
+		}
+		if err := a.noWord.Load(); err != nil {
+			return *err
+		}
+		key := fmt.Sprintf("%d/%s", parent, name)
+		if a.unlinks.Delete(key); what == unlinkExpectSet {
+			a.unlinks.Store(key, fields)
+		}
+		return nil
 	}
 }
 
@@ -319,7 +357,7 @@ func startOfflineAppOn(t *testing.T, direct bool) *offlineApp {
 	a := &offlineApp{timeoutApp: &timeoutApp{t: t, dir: memoryDir(t)}, hang: 1500 * time.Millisecond}
 	a.nas = filepath.Join(a.dir, "nas")
 	if direct {
-		a.cl = &cutClient{newPubDoorClient(), a}
+		a.cl = &cutClient{pubDoorClient: newPubDoorClient(), a: a}
 		a.cl.children[1] = map[string]uint64{} // an empty volume
 	}
 	a.run()

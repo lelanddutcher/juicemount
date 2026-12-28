@@ -90,7 +90,7 @@ func expectOf(base metadata.SpoolBase) *replaceExpect {
 func (r *replaceExpect) matches(st *unix.Stat_t) bool {
 	if r.ctimeNs < 0 {
 		return st.Mode&unix.S_IFMT == unix.S_IFREG && uint64(st.Ino) == r.ino && //nolint:unconvert // int types differ on Darwin
-			st.Size == r.size && sinceHeard(st, r.mtimeNs, -r.ctimeNs)
+			st.Size == r.size && sinceHeard(st, r.mtimeNs, max(-r.ctimeNs, ownNames.of(r.ino))) // hidden_names.go
 	}
 	return st.Mode&unix.S_IFMT == unix.S_IFREG && uint64(st.Ino) == r.ino &&
 		st.Mtim.Nano() == r.mtimeNs && st.Size == r.size && (r.ctimeNs == 0 || st.Ctim.Nano() == r.ctimeNs)
@@ -628,7 +628,7 @@ func (d *Drainer) openDrainTargetOnce(rt drainRoute, row *metadata.SpoolRow, des
 		}
 		return nil, nil, nil, false
 	}
-	if d.spool.waitsForServer(row.NFSPath) {
+	if d.spool.waitsForServer(row.NFSPath) || d.ns.heldName(row.NFSPath) != nil {
 		if op != nil {
 			op.finish(nil)
 		}
@@ -1243,6 +1243,7 @@ func (d *Drainer) installNewName(rt drainRoute, row *metadata.SpoolRow, stage *d
 			op.mutated = true
 		}
 		d.recordPlacedIdentity(row.ID, stage.dev, stage.ino, over)
+		d.ns.replacedOnServer(over)
 		// H-8B: the name now holds THIS row's complete inode. A retry (a
 		// completion that failed after the install) adopts it untainted, and
 		// never conflict-copies it. Best-effort: on error the in-memory

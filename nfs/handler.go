@@ -1590,6 +1590,7 @@ func (h *JuiceMountHandler) SetSpool(spool *SpoolStore, drainer *Drainer) {
 		// nil drainer (the drainer's hooks are wired separately by the caller).
 		h.store.SetSpoolStore(spool.Meta())
 		h.checkMoves(spool)
+		defer h.loadHolds(spool) // when the spool is there for everybody
 
 		// NFS closes the file after every WRITE RPC, so finalize is driven
 		// by quiescence (idle sweeper), not by Close. Stopped in StopHandler.
@@ -5826,11 +5827,19 @@ func (jfs *juiceFS) rename(oldpath, newpath string, op *namespaceOperation) erro
 	// A save that waits here gets a hidden name: it goes there as a new file, and the
 	// server's file that it replaces keeps its name for the next save (hidden_names.go).
 	keptOver, keeps := jfs.handler.hidesSave(oldpath, newpath, destEntry, save)
-	if keeps && alone == nil && held == nil {
+	var kept *hiddenHold
+	if keeps = keeps && alone == nil && held == nil; keeps {
+		kept = jfs.handler.prepareHold(oldpath, newpath, keptOver, save.epoch, false)
+		keeps = kept != nil
+	}
+	if keeps {
+		defer func() {
+			if !jfs.handler.isHeld(kept) {
+				jfs.handler.dropRecord(kept) // the save did not move
+			}
+		}()
 		absent := metadata.SpoolBase{Kind: metadata.SpoolBaseAbsent}
 		known = &knownFile{base: absent, epoch: save.epoch, waits: true, own: &absent}
-	} else {
-		keeps = false
 	}
 	if spool := jfs.handler.spool.Load(); spool != nil {
 		stays := func() {} // the names stay: the server must not follow
@@ -5885,7 +5894,7 @@ func (jfs *juiceFS) rename(oldpath, newpath string, op *namespaceOperation) erro
 			jfs.handler.takeHidden(held)
 		}
 		if keeps && n > 0 {
-			jfs.handler.holdHidden(oldpath, newpath, keptOver, save.epoch)
+			jfs.handler.holdHidden(kept)
 		} else {
 			keeps = false
 		}
@@ -5991,38 +6000,35 @@ func (jfs *juiceFS) rename(oldpath, newpath string, op *namespaceOperation) erro
 	}
 	// An open file gets a hidden name before a save takes its name: on the server it
 	// keeps the name too, for a moment (hidden_names.go).
-	linked := uint64(0)
-	var linkedOver metadata.SpoolBase
-	// The save's own upload put its file at the name already, and the end was not heard
-	// yet: that file keeps the name too, as the server's file of an open file does.
-	if uploaded != nil && migrated > 0 && !skipFUSERename && destEntry == nil && jfs.handler.hides(oldpath, newpath) {
-		plain, file := move, uploaded.ino
-		over := metadata.SpoolBase{Kind: metadata.SpoolBaseReplace, Ino: file, MtimeNs: uploaded.st.Mtim.Nano(), Len: uploaded.st.Size}
-		move = func(from, to string) error {
-			asked()
-			if err := jfs.handler.linkHidden(from, to, file); !errors.Is(err, errNotThatFile) {
-				if err == nil {
-					linked, linkedOver = file, over
-				}
-				return err
-			}
-			linked = 0
-			return plain(from, to)
-		}
-	}
-	if file, ok := jfs.handler.hidesAsLink(oldpath, newpath, oldEntry, destEntry, save); ok && migrated == 0 && uploaded == nil {
-		linkedOver = jfs.handler.knownFile(oldpath, oldEntry, offline).base // what a save that comes to the name replaces
+	var link, linked *hiddenHold // link: the server was asked for the second name
+	asLink := func(over metadata.SpoolBase) {
 		plain := move
 		move = func(from, to string) error {
 			asked()
-			if err := jfs.handler.linkHidden(from, to, file); !errors.Is(err, errNotThatFile) {
-				if err == nil {
-					linked = file
-				}
-				return err
+			if link == nil {
+				link = jfs.handler.prepareHold(oldpath, newpath, over, 0, true)
 			}
-			linked = 0
-			return plain(from, to)
+			if link == nil {
+				return plain(from, to)
+			}
+			err := jfs.handler.linkHidden(link)
+			if errors.Is(err, errNotThatFile) {
+				jfs.handler.dropRecord(link)
+				link = nil
+				return plain(from, to)
+			}
+			return err
+		}
+	}
+	// The save's own upload put its file at the name already, and the end was not heard
+	// yet: that file keeps the name too, as the server's file of an open file does.
+	if uploaded != nil && migrated > 0 && !skipFUSERename && destEntry == nil && jfs.handler.hides(oldpath, newpath) {
+		asLink(metadata.SpoolBase{Kind: metadata.SpoolBaseReplace, Ino: uploaded.ino, MtimeNs: uploaded.st.Mtim.Nano(), Len: uploaded.st.Size})
+	}
+	if file, ok := jfs.handler.hidesAsLink(oldpath, newpath, oldEntry, destEntry, save); ok && migrated == 0 && uploaded == nil {
+		// What a save that comes to the name replaces.
+		if over := jfs.handler.knownFile(oldpath, oldEntry, offline).base; over.Kind == metadata.SpoolBaseReplace && over.Ino == file {
+			asLink(over)
 		}
 	}
 	// A save that was never sent takes the name of another file: the volume has
@@ -6088,9 +6094,17 @@ func (jfs *juiceFS) rename(oldpath, newpath string, op *namespaceOperation) erro
 			if !landed {
 				if lookErr != nil && !os.IsNotExist(err) {
 					op.mutated = true // the volume did not say; it may have happened
+				} else if link != nil {
+					jfs.handler.dropRecord(link)
+					link = nil
 				}
 				op.settle = func() error {
-					_, err := jfs.handler.settleRename(oldEntry, oldpath, newpath, migrated > 0, &source)
+					landed, err := jfs.handler.settleRename(oldEntry, oldpath, newpath, migrated > 0, &source)
+					if link != nil && landed { // the server got the second name after all
+						jfs.handler.holdHidden(link)
+					} else if link != nil && err == nil {
+						jfs.handler.dropRecord(link)
+					}
 					return err
 				}
 				if !op.mutated && lookErr == nil && oldEntry != nil && os.IsNotExist(err) {
@@ -6112,11 +6126,15 @@ func (jfs *juiceFS) rename(oldpath, newpath string, op *namespaceOperation) erro
 		if uploaded != nil && migrated > 0 {
 			uploaded.moved(newpath)
 		}
-		if linked != 0 && err == nil {
-			jfs.handler.holdHidden(oldpath, newpath, linkedOver, 0)
+		if link != nil && err == nil {
+			linked = link
+			jfs.handler.holdHidden(linked)
+		} else if link != nil {
+			jfs.handler.dropRecord(link)
 		}
 		if heldFile != nil && err == nil {
 			jfs.handler.takeHidden(heldFile)
+			jfs.handler.replacedOnServer(heldFile.file)
 		}
 	}
 	op.mutated = true
@@ -6265,7 +6283,7 @@ func (jfs *juiceFS) rename(oldpath, newpath string, op *namespaceOperation) erro
 		if alone != nil || beside {
 			return nil // it has not happened for anybody else yet
 		}
-		if linked != 0 || keeps { // the server has the file at the first name: a rename event would take it from teammates
+		if linked != nil || keeps { // the server has the file at the first name: a rename event would take it from teammates
 			if spool := jfs.handler.spool.Load(); spool != nil {
 				spool.noteRecentMove(oldpath, newpath)
 			}

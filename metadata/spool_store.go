@@ -2236,7 +2236,7 @@ func (s *SpoolStore) HoldRowsCopiedFromOtherMac() (int64, error) {
 	defer s.writeMu.Unlock()
 	// The other Mac looks after the files that its uploads left on the server, and
 	// after the names that it changed without a link.
-	for _, table := range []string{"spool_sent_files", "waiting_moves", "spool_fronts"} {
+	for _, table := range []string{"spool_sent_files", "waiting_moves", "hidden_holds", "spool_fronts"} {
 		if _, err := s.db.Exec(`DELETE FROM ` + table); err != nil {
 			return 0, fmt.Errorf("spool clone hold: %w", err)
 		}
