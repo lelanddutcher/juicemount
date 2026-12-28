@@ -5,6 +5,7 @@ package meta
 
 import (
 	"sync"
+	"syscall"
 	"time"
 )
 
@@ -13,15 +14,18 @@ import (
 //
 // unlink(2) takes a name. The app shows a version of a file; a teammate can save
 // a newer one under the same name a moment before the person deletes it, and the
-// delete then removed a version that nobody here had seen. So the app says
-// directly before the unlink which file it may remove, for the folder and the
-// name, and the transaction of the unlink compares: it has WATCHed the entry and
-// the file's attributes. Another file, or the same file with another length or
-// date, makes the unlink fail with EBUSY, and nothing has changed.
+// delete then removed a version that nobody here had seen.
 //
-// An expectation is for one unlink of that name. It ends with it, however that
-// ends. A process that did not get the message (it started after) deletes as
-// upstream does.
+// Two modes share control message 1112:
+//   - JMUnlinkExpect / JMUnlinkForget (what=1, 2): registers an expectation for
+//     the next unlink of (parent, name) on this process. Kept for compatibility.
+//   - JMUnlinkIf (what=3): executes the WATCH-checked unlink directly by
+//     (parent, name, expectation) in one call, without process-local state, so a
+//     helper restart, expiry, or concurrent folder rename cannot drop the check.
+//
+// Inside the transaction, the entry and inode attributes are WATCHed. Another
+// file, or the same file with another length or date, fails with EBUSY and
+// leaves everything unchanged.
 
 // jmUnlinkKey is the name that an unlink removes.
 type jmUnlinkKey struct {
@@ -71,14 +75,48 @@ func (m *redisMeta) JMUnlinkExpect(parent Ino, name string, want JMRenameExpecta
 // JMUnlinkForget takes back what was said for name in parent.
 func (m *redisMeta) JMUnlinkForget(parent Ino, name string) { m.jmUnlink.forget(parent, name) }
 
+// JMUnlinkIf atomically unlinks name in parent only if the entry still refers to
+// the exact regular file described by want. It fails closed with EBUSY on any
+// mismatch and does not use process-local expectation state.
+func (m *redisMeta) JMUnlinkIf(ctx Context, parent Ino, name string, want JMRenameExpectation) syscall.Errno {
+	if parent == RootInode && name == TrashName || isTrash(parent) && ctx.Uid() != 0 {
+		return syscall.EPERM
+	}
+	if m.conf.ReadOnly {
+		return syscall.EROFS
+	}
+	defer m.timeit("Unlink", time.Now())
+	parent = m.checkRoot(parent)
+	var attr Attr
+	err := m.doUnlinkWant(ctx, parent, name, &attr, &want)
+	if err == 0 {
+		var diffLength uint64
+		if attr.Typ == TypeFile {
+			diffLength = attr.Length
+		}
+		m.updateDirStat(ctx, parent, -int64(diffLength), -align4K(diffLength), -1)
+		if !parent.IsTrash() {
+			m.updateDirQuota(ctx, parent, -align4K(diffLength), -1)
+		}
+	}
+	return err
+}
+
 // jmMayUnlink decides inside the transaction whether the file ino, which has the
 // name now, may go. attr is what the transaction read of it, nil for nothing.
-func (m *redisMeta) jmMayUnlink(parent Ino, name string, ino Ino, attr *Attr) bool {
-	m.jmUnlink.Lock()
-	want, known := m.jmUnlink.byName[jmUnlinkKey{parent, name}]
-	m.jmUnlink.Unlock()
-	if !known || time.Since(want.at) > jmUnlinkExpectAge {
-		return true
+// When direct is non-nil (JMUnlinkIf), it checks *direct directly and fails closed.
+func (m *redisMeta) jmMayUnlink(parent Ino, name string, ino Ino, attr *Attr, direct *JMRenameExpectation) bool {
+	var want JMRenameExpectation
+	if direct != nil {
+		want = *direct
+	} else {
+		m.jmUnlink.Lock()
+		rec, known := m.jmUnlink.byName[jmUnlinkKey{parent, name}]
+		m.jmUnlink.Unlock()
+		if !known || time.Since(rec.at) > jmUnlinkExpectAge {
+			return true
+		}
+		want = rec.JMRenameExpectation
 	}
 	if ino != want.Inode || attr == nil {
 		return false
