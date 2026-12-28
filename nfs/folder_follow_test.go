@@ -704,7 +704,8 @@ func TestNoAnswerWhereTheFolderIs(t *testing.T) {
 				a.rename("in", "out")
 				says(wrong)
 				a.goesOn()
-				if time.Sleep(1500 * time.Millisecond); wrong == "error" {
+				if wrong == "error" {
+					time.Sleep(4 * time.Second) // in half of that an upload by the old name was not seen yet
 					var waits, attempts int
 					if err := a.store.DB().QueryRow(`SELECT count(*), max(drain_attempts) FROM spool_entries WHERE drain_state<>'done'`).Scan(&waits, &attempts); err != nil || waits != 2 || attempts > 1 {
 						t.Errorf("%d saves wait after %d attempts (%v), want 2 after none", waits, attempts, err)
