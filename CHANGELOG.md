@@ -4,6 +4,15 @@
 
 ### App
 
+- A program saved a file by rename while another program had the old version open,
+  for example a preview. For 6 to 30 seconds the server then had no file under that
+  name: a teammate got "no such file", and when the program closed the old version, the
+  server had neither version until the upload ended. Now the server keeps the old file
+  under its name until the upload replaces it in one step, and the program that holds
+  the old version reads it to the end, also after the upload. The macOS and the Linux
+  NFS client both do this. A file that you delete while a program has it open is gone
+  for teammates within about a second. If a teammate saves under the name in that
+  second, their version stays, and yours goes beside it as before.
 - A save that you make without a link, over a file that this Mac had read before,
   now goes to the server when the link is back. Versions 0.5.0 to 0.5.2 kept it on
   this Mac without an end, and the next save over the same file failed. Saves that

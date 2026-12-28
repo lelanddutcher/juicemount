@@ -80,7 +80,9 @@ func sillyName(name string) bool { return sillyNameRe.MatchString(path.Base(name
 // NFS client gave it the hidden one.
 type hiddenHold struct {
 	name, hidden string
-	file         uint64 // the server's number of the file
+	file         uint64             // the server's number of the file
+	base         metadata.SpoolBase // what the save that takes the name replaces: that file
+	epoch        uint64
 	timer        *time.Timer
 	tries        int
 }
@@ -124,6 +126,34 @@ func (h *JuiceMountHandler) hidesAsLink(oldpath, newpath string, source, dest *m
 		return 0, false
 	}
 	return file, true
+}
+
+// hidesSave reports that the rename of oldpath to newpath gives a save that waits here a
+// hidden name, and that the server's file which the save replaces can keep oldpath. A
+// program saves again while another one holds the save before; that save then goes to
+// the hidden name on this Mac alone, as a new file. over is the base that the next save
+// at oldpath takes.
+func (h *JuiceMountHandler) hidesSave(oldpath, newpath string, dest *metadata.Entry, save localSave) (over metadata.SpoolBase, ok bool) {
+	if !sillyName(newpath) || sillyName(oldpath) || path.Dir(oldpath) != path.Dir(newpath) || pin.IsOffline() || dest != nil || !save.waits {
+		return over, false
+	}
+	switch save.base.Kind {
+	case metadata.SpoolBaseReplace, metadata.SpoolBasePresent:
+	default:
+		return over, false // nothing on the server, or an upload that began: as before
+	}
+	h.hidden.mu.Lock()
+	stopped := h.hidden.stopped
+	h.hidden.mu.Unlock()
+	if stopped || save.base.Ino == 0 || syntheticInode(save.base.Ino) || h.drainer.Load() == nil {
+		return over, false
+	}
+	over = save.base
+	if over.Kind == metadata.SpoolBasePresent {
+		over = metadata.SpoolBase{Kind: metadata.SpoolBaseReplace, Ino: over.Ino, MtimeNs: over.MtimeNs, CtimeNs: over.CtimeNs, Len: over.Len}
+	}
+	over.Keep = false
+	return over, true
 }
 
 // errNotThatFile: the server has another file than the one that this Mac shows at the
@@ -199,8 +229,11 @@ func (h *JuiceMountHandler) serverFileAt(name string) (uint64, error) {
 }
 
 // holdHidden records that the server's file keeps name, and gives it hiddenHoldFor.
-func (h *JuiceMountHandler) holdHidden(name, hidden string, file uint64) {
-	k := &hiddenHold{name: name, hidden: hidden, file: file}
+func (h *JuiceMountHandler) holdHidden(name, hidden string, base metadata.SpoolBase, epoch uint64) {
+	if base.Kind == metadata.SpoolBaseReplace {
+		base.CtimeNs = heldCtime
+	}
+	k := &hiddenHold{name: name, hidden: hidden, file: base.Ino, base: base, epoch: epoch}
 	h.hidden.mu.Lock()
 	defer h.hidden.mu.Unlock()
 	if h.hidden.by == nil {

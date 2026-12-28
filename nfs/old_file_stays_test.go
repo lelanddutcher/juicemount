@@ -332,3 +332,37 @@ func TestTheNameIsListedAgainBetweenTheTwoRenames(t *testing.T) {
 		a.ends(map[string][]byte{"x": stayNew})
 	})
 }
+
+// A program saves again and again, and another one holds the version before each save,
+// which waits for its upload. The server keeps its file at the name all the time.
+func TestSavedAgainWhileTheSaveBeforeIsOpen(t *testing.T) {
+	second := patternedPayload(3500, 15)
+	eachEngine(t, func(t *testing.T, a *offlineApp) {
+		a.openOld("x")
+		a.uploads(false)
+		if !a.c.save("/x.tmp", stayNew) || !a.c.rename("/x", "/"+macHidden) || !a.c.rename("/x.tmp", "/x") || a.c.remove("/"+macHidden) != stOK {
+			t.Fatal(a.c.log)
+		}
+		st, fh := a.c.lookup("/x") // the first save, open
+		if st != stOK {
+			t.Fatal(st)
+		}
+		const hidden2 = ".nfs.2005111f.4617"
+		if !a.c.save("/x.tmp", second) || !a.c.rename("/x", "/"+hidden2) {
+			t.Fatal(a.c.log)
+		}
+		a.serverAt("after the second hidden rename", "x", stayOld)
+		if !a.c.rename("/x.tmp", "/x") {
+			t.Fatal(a.c.log)
+		}
+		a.serverAt("after the second save", "x", stayOld)
+		if got, body := a.c.readBy(fh); got != stOK || !bytes.Equal(body, stayNew) {
+			t.Errorf("the program that holds the first save reads %d bytes, status %d", len(body), got)
+		}
+		if st := a.c.remove("/" + hidden2); st != stOK {
+			t.Errorf("the close of the first save: %d", st)
+		}
+		a.uploads(true)
+		a.ends(map[string][]byte{"x": second})
+	})
+}

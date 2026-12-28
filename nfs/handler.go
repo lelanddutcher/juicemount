@@ -5807,16 +5807,18 @@ func (jfs *juiceFS) rename(oldpath, newpath string, op *namespaceOperation) erro
 	held := jfs.handler.takesHeld(oldpath, newpath)
 	// A folder read can have brought the name back meanwhile: the same file.
 	if held != nil && alone == nil && (destEntry == nil || destEntry.Mode.IsRegular() && jfs.handler.numberOnServer(destEntry) == held.file) {
-		if row := jfs.handler.store.LookupByPath(held.hidden); row != nil && jfs.handler.numberOnServer(row) == held.file {
-			known = jfs.handler.knownFile(newpath, row, offline)
-			known.held = true
-			if known.base.Kind == metadata.SpoolBaseReplace {
-				known.base.CtimeNs = heldCtime
-			}
-		}
-	}
-	if known == nil || !known.held {
+		known = &knownFile{base: held.base, epoch: held.epoch, held: true}
+	} else {
 		held = nil
+	}
+	// A save that waits here gets a hidden name: it goes there as a new file, and the
+	// server's file that it replaces keeps its name for the next save (hidden_names.go).
+	keptOver, keeps := jfs.handler.hidesSave(oldpath, newpath, destEntry, save)
+	if keeps && alone == nil && held == nil {
+		absent := metadata.SpoolBase{Kind: metadata.SpoolBaseAbsent}
+		known = &knownFile{base: absent, epoch: save.epoch, waits: true, own: &absent}
+	} else {
+		keeps = false
 	}
 	if spool := jfs.handler.spool.Load(); spool != nil {
 		stays := func() {} // the names stay: the server must not follow
@@ -5869,6 +5871,11 @@ func (jfs *juiceFS) rename(oldpath, newpath string, op *namespaceOperation) erro
 		op.mutated = op.mutated || n > 0
 		if held != nil && n > 0 {
 			jfs.handler.takeHidden(held)
+		}
+		if keeps && n > 0 {
+			jfs.handler.holdHidden(oldpath, newpath, keptOver, save.epoch)
+		} else {
+			keeps = false
 		}
 		if oldEntry == nil || !oldEntry.IsDir {
 			// The save has its new name on disk. The rest of the rename is not
@@ -5963,10 +5970,15 @@ func (jfs *juiceFS) rename(oldpath, newpath string, op *namespaceOperation) erro
 	if pendingSource && destEntry == nil {
 		skipFUSERename = true
 	}
+	if keeps {
+		skipFUSERename = true // the save is a new file under the hidden name
+	}
 	// An open file gets a hidden name before a save takes its name: on the server it
 	// keeps the name too, for a moment (hidden_names.go).
 	linked := uint64(0)
+	var linkedOver metadata.SpoolBase
 	if file, ok := jfs.handler.hidesAsLink(oldpath, newpath, oldEntry, destEntry, save); ok && migrated == 0 && uploaded == nil {
+		linkedOver = jfs.handler.knownFile(oldpath, oldEntry, offline).base // what a save that comes to the name replaces
 		plain := move
 		move = func(from, to string) error {
 			asked()
@@ -6068,7 +6080,7 @@ func (jfs *juiceFS) rename(oldpath, newpath string, op *namespaceOperation) erro
 			uploaded.moved(newpath)
 		}
 		if linked != 0 && err == nil {
-			jfs.handler.holdHidden(oldpath, newpath, linked)
+			jfs.handler.holdHidden(oldpath, newpath, linkedOver, 0)
 		}
 	}
 	op.mutated = true
@@ -6217,7 +6229,7 @@ func (jfs *juiceFS) rename(oldpath, newpath string, op *namespaceOperation) erro
 		if alone != nil || beside {
 			return nil // it has not happened for anybody else yet
 		}
-		if linked != 0 { // the server has both names: a rename event would take the first one from teammates
+		if linked != 0 || keeps { // the server has the file at the first name: a rename event would take it from teammates
 			if spool := jfs.handler.spool.Load(); spool != nil {
 				spool.noteRecentMove(oldpath, newpath)
 			}
