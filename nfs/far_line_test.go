@@ -485,6 +485,12 @@ func openFolderOverModelLink(t *testing.T, files, bytesEach int, trips time.Dura
 // the bytes under way.
 func openFolderWith(t *testing.T, l *farLine, c *lineClock, files, bytesEach int, trips time.Duration, bytesPerSec float64) (took time.Duration, width int) {
 	t.Helper()
+	return openFolderThatCounts(t, l, c, files, bytesEach, trips, bytesPerSec, true)
+}
+
+// openFolderThatCounts: counts says whether the line learns from the reads (end).
+func openFolderThatCounts(t *testing.T, l *farLine, c *lineClock, files, bytesEach int, trips time.Duration, bytesPerSec float64, counts bool) (took time.Duration, width int) {
+	t.Helper()
 	start := c.at
 	var waiting []*farTurn
 	for range files {
@@ -514,7 +520,11 @@ func openFolderWith(t *testing.T, l *farLine, c *lineClock, files, bytesEach int
 	for events.Len() > 0 {
 		e := heap.Pop(events).(linkEvent)
 		c.at = e.at
-		e.turn.end(e.at.Sub(e.asked), nil)
+		atServer := e.at.Sub(e.asked)
+		if !counts {
+			atServer = 0
+		}
+		e.turn.end(atServer, nil)
 		begin()
 	}
 	width, _, _, _ = l.state()
@@ -607,13 +617,7 @@ func TestFarLineOnALinkThatBecameSomewhatSlower(t *testing.T) {
 // link: it is the one it knows. 15 s later the laptop is elsewhere. The line must measure
 // again soon (with a wait of a minute: 500 files in 48 s in the lab).
 func TestFarLineMeasuresAgainWhenTheLinkChangesAfterAMeasurement(t *testing.T) {
-	l, c := testLine(farWidthMaxDirect)
-	openFolderWith(t, l, c, 50, 77_000, 10*time.Millisecond, 125e6)
-	l.width, l.turns, l.asks = farWidthStart, nil, nil
-	round(t, l, c, 30*l.best, true)
-	if !l.probing {
-		t.Fatal("the line does not measure")
-	}
+	l, c := measuring(t)
 	for range farProbeTrips / farProbeWidth {
 		round(t, l, c, l.best, true)
 	}
@@ -624,6 +628,44 @@ func TestFarLineMeasuresAgainWhenTheLinkChangesAfterAMeasurement(t *testing.T) {
 	took, width := openFolderWith(t, l, c, 500, 77_000, 400*time.Millisecond, 12.5e6)
 	if took > 8*time.Second {
 		t.Fatalf("500 files took %.1f s, width %d at the end; want at most 8 s", took.Seconds(), width)
+	}
+}
+
+// measuring is a line that knows the office, saw one slow round and measures the link again.
+func measuring(t *testing.T) (*farLine, *lineClock) {
+	t.Helper()
+	l, c := testLine(farWidthMaxDirect)
+	openFolderWith(t, l, c, 50, 77_000, 10*time.Millisecond, 125e6)
+	l.width, l.turns, l.asks = farWidthStart, nil, nil
+	round(t, l, c, 30*l.best, true)
+	if !l.probing {
+		t.Fatal("the line does not measure")
+	}
+	return l, c
+}
+
+// On a busy link the app may not learn in time which blocks are on this machine, and then
+// the line learns from no read. A measurement without its trips must end all the same: it
+// lets two files go at a time, half of the old four.
+func TestFarLineEndsAMeasurementWithoutTrips(t *testing.T) {
+	const files, each, trips, speed = 500, 77_000, 400 * time.Millisecond, 12.5e6
+	old, clock := testLine(farWidthMin)
+	four, _ := openFolderThatCounts(t, old, clock, files, each, trips, speed, false)
+	l, c := measuring(t)
+	took, width := openFolderThatCounts(t, l, c, files, each, trips, speed, false)
+	if l.probing || width < farWidthMin || took > four*11/10 {
+		t.Errorf("%d files took %.1f s, width %d at the end, still measuring: %v; four places: %.1f s", files, took.Seconds(), width, l.probing, four.Seconds())
+	}
+}
+
+// A minute of silence ends a measurement too: the first files after it all go at once.
+func TestFarLineForgetsAMeasurementAfterAMinute(t *testing.T) {
+	l, c := measuring(t)
+	c.at = c.at.Add(farIdleReset + time.Second)
+	for i := range farWidthStart {
+		if turn := mustEnter(t, l, nil, 1); !began(turn) || turn.probe {
+			t.Fatalf("file %d after a minute: began %v, part of the old measurement %v", i, began(turn), turn.probe)
+		}
 	}
 }
 

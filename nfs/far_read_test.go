@@ -211,6 +211,35 @@ func TestFarReadsWaitInTheLineWithoutAPlace(t *testing.T) {
 	}
 }
 
+// The reader of this fixture has no list of blocks, as the app has none when the server does
+// not answer that question in time. The line learns nothing from such reads, and a
+// measurement must not wait for them.
+func TestReadsWithoutABlockListEndTheMeasurement(t *testing.T) {
+	const files = 24
+	h, e := farFixture(t, files, false)
+	e.readTook = 20 * time.Millisecond
+	l := h.farLine
+	l.mu.Lock()
+	l.best, l.bestAt = 10*time.Millisecond, l.now()
+	l.probing, l.after, l.width = true, farWidthStart, farProbeWidth // as learn leaves it
+	l.probeSince = l.now().Add(50*time.Millisecond - farProbeMost)
+	l.mu.Unlock()
+	var wg sync.WaitGroup
+	for i := range files {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if a := farRead(t, h, i); !a.good(i) {
+				t.Errorf("file %d: %d bytes, %v", i, a.n, a.err)
+			}
+		}()
+	}
+	wg.Wait()
+	if width, _, _, _ := l.state(); l.probing || width != farWidthStart || e.most.Load() < farWidthMin {
+		t.Errorf("still measuring: %v, width %d, at most %d files at the server at once", l.probing, width, e.most.Load())
+	}
+}
+
 // On a near link nothing changes: no line, and the READ keeps its place.
 func TestNearReadsDoNotUseTheLine(t *testing.T) {
 	h, _ := farFixture(t, 1, false)
