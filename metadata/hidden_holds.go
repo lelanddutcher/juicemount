@@ -103,7 +103,7 @@ func (s *SpoolStore) OwnNameChange(ino uint64, untilNs int64) error {
  AND claim_ctime_ns>? AND retired_by=0 AND drain_state<>'done'`, -untilNs, int64(ino), spoolBaseCtimeRepl, spoolBaseCtimeKeep, -untilNs); err != nil { //nolint:gosec // two's complement
 			return err
 		}
-		_, err := tx.Exec(`UPDATE hidden_holds SET ctime_ns=? WHERE inode=? AND ctime_ns>?`, -untilNs, int64(ino), -untilNs) //nolint:gosec // two's complement
+		_, err := tx.Exec(`UPDATE hidden_holds SET ctime_ns=? WHERE inode=? AND ctime_ns<0 AND ctime_ns>?`, -untilNs, int64(ino), -untilNs) //nolint:gosec // two's complement
 		return err
 	})
 }

@@ -402,6 +402,49 @@ func (c *pubDoorClient) ReadDir(_ context.Context, ino uint64, plus bool, _ uint
 
 func (c *pubDoorClient) Control(ctx context.Context, cmd uint32, p []byte) ([]byte, error) {
 	if cmd == jfsMsgUnlinkExpect {
+		if len(p) == 0 {
+			return []byte{byte(syscall.EINVAL)}, nil
+		}
+		if p[0] == unlinkExpectNow {
+			const fixed = 1 + 8 + 4*8
+			if len(p) <= fixed {
+				return []byte{unlinkNowReplyMark, byte(syscall.EINVAL)}, nil
+			}
+			parent := binary.BigEndian.Uint64(p[1:9])
+			var want [4]uint64
+			for i := range want {
+				want[i] = binary.BigEndian.Uint64(p[9+8*i:])
+			}
+			name := string(p[fixed:])
+			c.mu.Lock()
+			defer c.mu.Unlock()
+			if c.writeErr != nil {
+				return nil, c.writeErr
+			}
+			ch, ok := c.children[parent]
+			if !ok {
+				return []byte{unlinkNowReplyMark, byte(syscall.ENOTDIR)}, nil
+			}
+			ino, there := ch[name]
+			if !there {
+				return []byte{unlinkNowReplyMark, byte(syscall.ENOENT)}, nil
+			}
+			at := c.attrs[ino]
+			if at.Type != 1 || at.Inode != want[0] || uint64(at.Mtime) != want[1] || (want[2] != 0 && uint64(at.Ctime) != want[2]) || at.Size != want[3] { //nolint:gosec // a test's numbers
+				return []byte{unlinkNowReplyMark, byte(syscall.EBUSY)}, nil
+			}
+			delete(ch, name)
+			if at.Nlink > 0 {
+				at.Nlink--
+				at.Ctime = time.Now().UnixNano()
+				c.attrs[ino] = at
+			}
+			if at.Nlink == 0 {
+				delete(c.attrs, ino)
+				delete(c.data, ino)
+			}
+			return []byte{unlinkNowReplyMark, 0}, nil
+		}
 		fixed := 9
 		if p[0] == unlinkExpectSet {
 			fixed += 32

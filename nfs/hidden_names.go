@@ -97,6 +97,10 @@ const (
 	hiddenFolderLooks = 2000
 )
 
+// hiddenRefuseFor is how long transient resource/lease refusals (EROFS, ENOSPC,
+// EDQUOT) are retried before a hold stops retrying (matching moveGivesUpAfter).
+var hiddenRefuseFor = moveGivesUpAfter
+
 var sillyNameRe = regexp.MustCompile(`^\.nfs(\.[0-9a-f]{8}\.[0-9a-f]{4}|[0-9a-f]{24})$`)
 
 // sillyName reports a hidden name that an NFS client of macOS or Linux gives an open
@@ -114,6 +118,9 @@ type hiddenHold struct {
 	// linked: the hidden name is a second name of the server's file. Else a save that
 	// waits here got the hidden name, and the server has the file at its name only.
 	linked bool
+	// beforeOK: pre-link stat confirmed the server file matched what this Mac knew
+	// (or its own write), so advancing k.base.CtimeNs past our link is safe.
+	beforeOK bool
 	// at is the file when it got the hidden name. Without a number: not known.
 	at metadata.FileNow
 	// recovered: of the run before. Nobody knows whether the server got the second name.
@@ -121,6 +128,7 @@ type hiddenHold struct {
 
 	timer          *time.Timer
 	tries, refused int
+	refusedAt      time.Time // when transient refusals (EROFS/ENOSPC/EDQUOT) began
 	lost           time.Time // since when its folder is not found
 	// until: a save's rename to the name was answered "try later"; the client comes back
 	// with it, and the hold waits for it until then.
@@ -295,8 +303,12 @@ var errNotThatFile = errors.New("the server has another file at the name")
 // its own. nil: that is not possible, and the file is renamed as before.
 func (h *JuiceMountHandler) prepareHold(name, hidden string, base metadata.SpoolBase, epoch uint64, linked bool) *hiddenHold {
 	k := &hiddenHold{name: name, hidden: hidden, file: base.Ino, base: base, epoch: epoch, linked: linked}
-	if linked {
-		k.base.CtimeNs = -time.Now().Add(ownRenameTakes).UnixNano() // the link moves it
+	if dir := path.Dir(name); dir != "." {
+		if row := h.store.LookupByPath(dir); row != nil && row.IsDir {
+			if ino := h.fileOf(row.Inode); !syntheticInode(ino) {
+				k.folder = ino
+			}
+		}
 	}
 	if err := h.spool.Load().Meta().PutHiddenHold(k.record(false)); err != nil {
 		jmlog.Warn("rename: cannot write down that an open file keeps its name on the server; it gets the hidden name alone", "path", name, "error", err.Error())
@@ -307,6 +319,28 @@ func (h *JuiceMountHandler) prepareHold(name, hidden string, base metadata.Spool
 		(&juiceFS{handler: h}).flushNames(true, hidden)
 	}
 	return k
+}
+
+// checkBeforeLink checks st (read from the server before creating the hard link)
+// against k.base so a teammate's pre-link in-place edit is never silently adopted
+// or blessed by our link's ctime update.
+func (k *hiddenHold) checkBeforeLink(h *JuiceMountHandler, st *unix.Stat_t) {
+	if st.Mode&unix.S_IFMT != unix.S_IFREG || uint64(st.Ino) != k.file { //nolint:unconvert // int types differ on Darwin
+		return
+	}
+	if expectOf(k.base).matches(st) {
+		k.beforeOK = true
+		k.at = fileNow(st)
+		return
+	}
+	bound := max(-k.base.CtimeNs, ownNames.of(k.file))
+	ctimeOK := k.base.CtimeNs < 0 && st.Ctim.Nano() <= bound
+	if ctimeOK && (h.store.OwnBytesMarked(k.name, st.Size, time.Unix(0, st.Mtim.Nano())) ||
+		(st.Size == k.base.Len && st.Mtim.Nano() >= k.base.MtimeNs && st.Mtim.Nano() <= bound)) {
+		k.beforeOK = true
+		k.at = fileNow(st)
+		k.base.MtimeNs, k.base.Len = st.Mtim.Nano(), st.Size
+	}
 }
 
 // linkHidden gives the server's file of k its second name, the hidden one.
@@ -321,7 +355,6 @@ func (h *JuiceMountHandler) linkHidden(k *hiddenHold) error {
 	if d := h.drainer.Load(); d != nil {
 		st, lookErr := d.lookNow(d.nsRoute(), k.hidden)
 		if lookErr == nil && uint64(st.Ino) == k.file { //nolint:unconvert // int types differ on Darwin
-			k.at = fileNow(&st)
 			return nil
 		}
 		if lookErr == nil && errors.Is(err, os.ErrExist) {
@@ -345,7 +378,7 @@ func (h *JuiceMountHandler) linkHiddenOnce(k *hiddenHold) error {
 		if err := kernelLstat(path.Dir(full), &folder); err == nil {
 			k.folder = folder.Ino
 		}
-		k.at = fileNow(&st)
+		k.checkBeforeLink(h, &st)
 		return mountLink(full, path.Join(h.fusePath, k.hidden))
 	}
 	ctx, cancel := foregroundCtx()
@@ -355,15 +388,23 @@ func (h *JuiceMountHandler) linkHiddenOnce(k *hiddenHold) error {
 		if err != nil {
 			return notSent(err)
 		}
+		before, statErr := me.Stat(ctx, NodeRef{Ino: k.file, RelPath: k.name})
+		if errors.Is(statErr, os.ErrNotExist) {
+			return errNotThatFile
+		}
+		if statErr != nil {
+			return foregroundErr(statErr)
+		}
+		stBefore := engineUnixStat(before)
+		k.checkBeforeLink(h, &stBefore)
 		// By the number: the program has this file open, also when a teammate has put
 		// another one at the name meanwhile. That one keeps the name.
-		a, err := we.Link(ctx, NodeRef{Ino: k.file, RelPath: k.name}, np, nb)
+		_, err = we.Link(ctx, NodeRef{Ino: k.file, RelPath: k.name}, np, nb)
 		if errors.Is(err, os.ErrNotExist) {
 			return errNotThatFile // gone on the server: a rename finds out what to answer
 		}
 		if err == nil {
-			st := engineUnixStat(a)
-			k.folder, k.at = np.Ino, fileNow(&st)
+			k.folder = np.Ino
 		}
 		return foregroundErr(err)
 	})
@@ -372,7 +413,7 @@ func (h *JuiceMountHandler) linkHiddenOnce(k *hiddenHold) error {
 // holdHidden: the server's file of k has its hidden name on this Mac, and keeps its
 // name on the server for hiddenHoldFor.
 func (h *JuiceMountHandler) holdHidden(k *hiddenHold) {
-	if k.linked {
+	if k.linked && k.beforeOK {
 		k.base.CtimeNs = -time.Now().UnixNano()
 	}
 	if err := h.spool.Load().Meta().PutHiddenHold(k.record(false)); err != nil {
@@ -445,27 +486,41 @@ func (h *JuiceMountHandler) endLocked(k *hiddenHold) {
 	if h.hidden.by[k.name] == k {
 		delete(h.hidden.by, k.name)
 		h.hidden.n.Add(-1)
+		if k.timer != nil {
+			k.timer.Stop()
+		}
+	}
+}
+
+func (h *JuiceMountHandler) stopTimer(k *hiddenHold) {
+	h.hidden.mu.Lock()
+	if k.timer != nil {
 		k.timer.Stop()
 	}
+	h.hidden.mu.Unlock()
 }
 
 // takeHidden ends the hold of k, and the server's file keeps the name: for the save
-// that came and replaces it, or because a teammate has changed it.
+// that came and replaces it, because a teammate has changed it, or because the server
+// refused to remove x while .nfs... remains linked.
+// SQLite is updated before removing k from memory so hold completion is strictly ordered.
 func (h *JuiceMountHandler) takeHidden(k *hiddenHold) {
+	h.stopTimer(k)
+	if !k.linked {
+		h.dropRecord(k)
+	} else if err := h.spool.Load().Meta().PutHiddenHold(k.record(true)); err != nil {
+		jmlog.Warn("rename: cannot write down that a save took a name", "path", k.name, "error", err.Error())
+	}
 	h.hidden.mu.Lock()
 	h.endLocked(k)
 	h.hidden.mu.Unlock()
-	if !k.linked {
-		h.dropRecord(k)
-		return
-	}
-	if err := h.spool.Load().Meta().PutHiddenHold(k.record(true)); err != nil {
-		jmlog.Warn("rename: cannot write down that a save took a name", "path", k.name, "error", err.Error())
-	}
 }
 
 // dropHidden ends k: the server's file has one name again, or none.
+// The SQLite row is deleted before clearing memory so hold completion is strictly ordered.
 func (h *JuiceMountHandler) dropHidden(k *hiddenHold) {
+	h.stopTimer(k)
+	h.dropRecord(k)
 	h.hidden.mu.Lock()
 	h.endLocked(k)
 	if h.hidden.shared[k.file] == k {
@@ -473,7 +528,6 @@ func (h *JuiceMountHandler) dropHidden(k *hiddenHold) {
 		h.hidden.sharedN.Store(int32(len(h.hidden.shared))) //nolint:gosec // a handful
 	}
 	h.hidden.mu.Unlock()
-	h.dropRecord(k)
 }
 
 func (h *JuiceMountHandler) dropRecord(k *hiddenHold) {
@@ -612,12 +666,14 @@ func (h *JuiceMountHandler) holds() (all []*hiddenHold) {
 
 // hiddenFirst ends each hold that a change of names needs: one at a name, or under a
 // folder, of names. A rename of a save to a held name takes the hold instead (rename).
+// Returns errFUSETimeout if a hold could not settle yet so callers (such as REMOVE of
+// the hidden name) retry instead of dropping the hold while x stays on the server.
 //
 // Without a link nothing is ended: the change is done on this Mac alone, and the hold
 // ends when the link is back (settleHeldNames).
-func (h *JuiceMountHandler) hiddenFirst(names ...string) {
+func (h *JuiceMountHandler) hiddenFirst(names ...string) error {
 	if h.hidden.n.Load() == 0 || pin.IsOffline() {
-		return
+		return nil
 	}
 	for _, k := range h.holds() {
 		needs := slices.ContainsFunc(names, func(name string) bool {
@@ -639,8 +695,11 @@ func (h *JuiceMountHandler) hiddenFirst(names ...string) {
 			}
 			why += " (" + h.sourceState(names[0]) + ")"
 		}
-		h.endFor(k, why)
+		if h.endFor(k, why); h.isHeld(k) {
+			return errFUSETimeout
+		}
 	}
+	return nil
 }
 
 // settleHeldNames ends, before the uploads, the holds of names that got something on
@@ -696,13 +755,19 @@ func (h *JuiceMountHandler) endHidden(k *hiddenHold) {
 		return
 	}
 	h.hidden.mu.Lock()
+	transientRefuse := errors.Is(err, syscall.EROFS) || errors.Is(err, syscall.ENOSPC) || errors.Is(err, syscall.EDQUOT)
 	if newNameRefused(err) && !errors.Is(err, os.ErrNotExist) {
 		k.refused++
+		if transientRefuse && k.refusedAt.IsZero() {
+			k.refusedAt = time.Now()
+		}
 	}
-	if k.refused >= sentTries {
+	if k.refused >= sentTries && (!transientRefuse || time.Since(k.refusedAt) >= hiddenRefuseFor) {
 		h.hidden.mu.Unlock()
 		jmlog.Warn("rename: the server refuses to delete the former name of an open file; it stays there", "path", k.name, "error", err.Error())
-		h.dropHidden(k)
+		// Keep k in shared (Taken=true) while x and .nfs... remain linked on the
+		// server so subsequent writes into .nfs... still pass through ownFileFirst.
+		h.takeHidden(k)
 		return
 	}
 	defer h.hidden.mu.Unlock()
@@ -746,6 +811,13 @@ func (h *JuiceMountHandler) removeHeld(k *hiddenHold, why string) error {
 // saveTakes gives the held file to the save that waits at its name. A save that was
 // made without a link says that there was no file.
 func (h *JuiceMountHandler) saveTakes(k *hiddenHold) (took bool, _ error) {
+	if k.folder != 0 {
+		if dir := path.Dir(k.name); dir != "." {
+			if dirRow := h.store.LookupByPath(dir); dirRow == nil || !dirRow.IsDir || h.fileOf(dirRow.Inode) != k.folder {
+				return false, nil // another folder now has dir (e.g., offline mv d e + mkdir d)
+			}
+		}
+	}
 	meta := h.spool.Load().Meta()
 	row, err := meta.LookupByPath(k.name)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -822,7 +894,7 @@ func (h *JuiceMountHandler) removeName(k *hiddenHold, name, why string) (gone bo
 			return false, nil
 		}
 		h.store.NoteOwnWrite(at)
-		err = h.ownNameChange(k.file, func() error { return h.removeOnly(at, fileNow(&st)) })
+		err = h.ownNameChange(k.file, func() error { return h.removeOnly(at, k.folder, fileNow(&st)) })
 		switch {
 		case nameTaken(err):
 			continue // a teammate was faster: look again
@@ -846,7 +918,10 @@ func (h *JuiceMountHandler) removeName(k *hiddenHold, name, why string) (gone bo
 // name, at is the name now.
 func (h *JuiceMountHandler) heldAt(d *Drainer, rt drainRoute, k *hiddenHold, name string) (at string, st unix.Stat_t, err error) {
 	st, err = d.lookNow(rt, name)
-	if !errors.Is(err, os.ErrNotExist) && !errors.Is(err, syscall.ENOTDIR) {
+	if err == nil && uint64(st.Ino) == k.file { //nolint:unconvert // int types differ on Darwin
+		return name, st, nil
+	}
+	if err != nil && !errors.Is(err, os.ErrNotExist) && !errors.Is(err, syscall.ENOTDIR) {
 		return name, st, err
 	}
 	dir := path.Dir(name)
@@ -858,7 +933,7 @@ func (h *JuiceMountHandler) heldAt(d *Drainer, rt drainRoute, k *hiddenHold, nam
 		return err == nil && uint64(s.Ino) == k.folder //nolint:unconvert // int types differ on Darwin
 	}
 	if isFolder(dir) {
-		return name, st, err // the file is gone, and not the folder
+		return name, st, err // the file is gone or replaced in place, and not the folder
 	}
 	var maybe []string
 	if row := h.store.LookupByInode(k.folder); row != nil && row.IsDir {
@@ -904,43 +979,44 @@ func (h *JuiceMountHandler) heldAt(d *Drainer, rt drainRoute, k *hiddenHold, nam
 	return name, st, os.ErrNotExist // deleted, with everything in it
 }
 
-// removeOnly removes name on the server if it has the file over, as the caller just
-// looked at it. errNameTaken: it has another one, or the same one was changed, and
-// nothing was removed. juicefs compares inside the unlink (patch 0058).
-func (h *JuiceMountHandler) removeOnly(name string, over metadata.FileNow) error {
+// removeOnly atomically removes name inside folder on the server only if it still
+// holds the exact file over (patch 0058, message 1112 what=3). Operating by
+// (folder inode, base) avoids path-based races when a folder is renamed and recreated.
+func (h *JuiceMountHandler) removeOnly(name string, folder uint64, over metadata.FileNow) error {
+	base := path.Base(name)
 	me, we := h.writeRoute()
 	if we == nil {
-		full := path.Join(h.fusePath, name)
-		var folder unix.Stat_t
-		if err := kernelLstat(path.Dir(full), &folder); err != nil {
-			return &os.PathError{Op: "remove", Path: name, Err: err}
+		if folder == 0 {
+			full := path.Join(h.fusePath, name)
+			var st unix.Stat_t
+			if err := kernelLstat(path.Dir(full), &st); err != nil {
+				return &os.PathError{Op: "remove", Path: name, Err: err}
+			}
+			folder = st.Ino
 		}
-		return h.unlinkOnly(folder.Ino, path.Base(name), over, func() error { return mountRemove(full) })
+		return h.unlinkOnly(folder, base, over)
 	}
 	ctx, cancel := foregroundCtx()
 	defer cancel()
 	return whenFree(ctx, func() error {
-		folder, base, err := h.writeParent(ctx, me, name)
-		if err != nil {
-			return notSent(err)
+		if folder == 0 {
+			p, b, err := h.writeParent(ctx, me, name)
+			if err != nil {
+				return notSent(err)
+			}
+			folder, base = p.Ino, b
 		}
-		return h.unlinkOnly(folder.Ino, base, over, func() error { return foregroundErr(we.Unlink(ctx, folder, base)) })
+		return foregroundErr(h.unlinkOnly(folder, base, over))
 	})
 }
 
-// unlinkOnly tells juicefs which file unlink may remove, and runs it. Without the
-// confirmation nothing is removed. A juicefs without the patch removes by the name.
-func (h *JuiceMountHandler) unlinkOnly(folder uint64, name string, over metadata.FileNow, unlink func() error) error {
-	err := tellUnlink(h, unlinkExpectSet, folder, name, over.Inode, uint64(over.MtimeNs), uint64(over.CtimeNs), uint64(over.Size)) //nolint:gosec // two's complement on the wire
-	if err != nil && !errors.Is(err, errControlUnsupported) {
+// unlinkOnly executes an atomic conditional unlink (patch 0058 what=3) by
+// (folder inode, name, expectation). It always fails closed — never falling back to
+// an unconditional unlink on errControlUnsupported or transient control errors.
+func (h *JuiceMountHandler) unlinkOnly(folder uint64, name string, over metadata.FileNow) error {
+	err := tellUnlink(h, unlinkExpectNow, folder, name, over.Inode, uint64(over.MtimeNs), uint64(over.CtimeNs), uint64(over.Size)) //nolint:gosec // two's complement on the wire
+	if errors.Is(err, errControlUnsupported) || errors.Is(err, errControlLost) {
 		return errors.Join(errExpectNotSaid, err)
-	}
-	said := err == nil
-	err = unlink()
-	if err != nil && said && !nameTaken(err) && !mayStillRun(err) {
-		// The unlink may not have come as far as the transaction, which ends the
-		// message. A later unlink of the same name must not meet it.
-		_ = tellUnlink(h, unlinkExpectForget, folder, name)
 	}
 	return err
 }
@@ -959,23 +1035,38 @@ func (h *JuiceMountHandler) ownFileFirst(hidden string) error {
 		if h.endFor(k, why); h.isHeld(k) {
 			return errFUSETimeout
 		}
-		return nil
+		if now, _ := h.sharedFile(hidden); now != k {
+			return nil // hold ended and x is no longer linked
+		}
+		// Hold ended via takeHidden (save took x, teammate edited x, or server refused),
+		// so k is still in shared: fall through to separate or refuse below.
 	}
+	var gone bool
 	_, err := runNamespaceOperation(h, []string{name}, func(op *namespaceOperation) (struct{}, error) {
 		if now, _ := h.sharedFile(hidden); now != k {
+			gone = true
 			return struct{}{}, nil
 		}
-		// Not gone: a teammate has changed the file, and has it under its name. What the
-		// program writes goes into the same file, and the save goes beside it.
-		_, err := h.removeName(k, name, why)
-		if err == nil {
+		var rmErr error
+		gone, rmErr = h.removeName(k, name, why)
+		if rmErr == nil && gone {
 			h.dropHidden(k)
 		}
-		return struct{}{}, err
+		return struct{}{}, rmErr
 	}, nil)
 	if err != nil {
+		if newNameRefused(err) {
+			jmlog.Warn("a change of an open file is refused: the server refused to separate its former name", "path", name, "error", err.Error())
+			return err
+		}
 		jmlog.Info("a change of an open file waits: the server still has the file under its former name", "path", name, "error", err.Error())
 		return errFUSETimeout
+	}
+	if !gone {
+		// A teammate changed x in place while .nfs... is still linked: keep shared intact
+		// and refuse the late in-place change so it cannot overwrite the teammate's x.
+		jmlog.Warn("a change of an open file is refused: a teammate changed the file at its former name", "path", name)
+		return &os.PathError{Op: "change", Path: hidden, Err: syscall.EIO}
 	}
 	return nil
 }
@@ -988,27 +1079,48 @@ func (h *JuiceMountHandler) removeHiddenName(hidden string) (done bool, _ error)
 	if k == nil || d == nil || pin.IsOffline() {
 		return false, nil
 	}
+	if h.isHeld(k) {
+		return true, errFUSETimeout // hold has not settled yet; never remove .nfs... and drop k
+	}
 	rt := d.nsRoute()
-	st, err := d.lookNow(rt, name)
-	switch {
-	case errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) || err == nil && uint64(st.Ino) != k.file: //nolint:unconvert // int types differ on Darwin
-		h.dropHidden(k) // it has one name only
-		return false, nil
-	case err != nil:
-		return true, errNotSent
+	for range drainLooksLimit {
+		st, err := d.lookNow(rt, name)
+		switch {
+		case errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) || err == nil && uint64(st.Ino) != k.file: //nolint:unconvert // int types differ on Darwin
+			h.dropHidden(k) // it has one name only
+			return false, nil
+		case err != nil:
+			return true, errNotSent
+		}
+		if expectOf(k.base).matches(&st) {
+			// Atomically unlink hidden only while the shared inode still has the exact
+			// attributes verified above, so a concurrent same-size/same-mtime teammate
+			// edit cannot be stamped into ownNames.
+			err = h.ownNameChange(k.file, func() error { return h.removeOnly(hidden, k.folder, fileNow(&st)) })
+			if nameTaken(err) {
+				continue // teammate edited x between lookNow and unlink: re-look
+			}
+			if errors.Is(err, errExpectNotSaid) {
+				if errors.Is(err, errControlUnsupported) {
+					// Old juicefs without what=3: remove hidden without stamping ownNames
+					// (safe side: keeps any concurrent teammate edit as a conflict copy).
+					err = h.fsRemove(hidden)
+				} else {
+					return true, errNotSent
+				}
+			}
+		} else { // a teammate changed the file: it keeps its name, and the save goes beside it
+			err = h.fsRemove(hidden)
+		}
+		switch {
+		case errors.Is(err, os.ErrNotExist):
+			h.hiddenNameWent(k, &st)
+		case err == nil:
+			h.dropHidden(k)
+		}
+		return true, err
 	}
-	if remove := func() error { return h.fsRemove(hidden) }; expectOf(k.base).matches(&st) {
-		err = h.ownNameChange(k.file, remove)
-	} else { // a teammate changed the file: it keeps its name, and the save goes beside it
-		err = remove()
-	}
-	switch {
-	case errors.Is(err, os.ErrNotExist):
-		h.hiddenNameWent(k, &st)
-	case err == nil:
-		h.dropHidden(k)
-	}
-	return true, err
+	return true, errNotSent
 }
 
 // hiddenNameWent: the hidden name of k is not on the server any more, and this Mac did

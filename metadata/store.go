@@ -1555,6 +1555,7 @@ func (s *Store) insertWriteLocked(e *Entry) error {
 	s.evictInodeOrphanLocked(e)
 	s.subtreeUpsertLocked(old, e) // INSTANT-NAV #2: (new−old) size/count delta
 	s.inodeCache[e.Inode] = e
+	e.ObservedAt = time.Now().UnixNano()
 	s.markCachePublicationLocked(e)
 	s.pathCache[e.Path] = e
 	s.addToChildrenIdx(e)
@@ -1675,6 +1676,7 @@ func (s *Store) InsertToCache(e *Entry) {
 	s.evictInodeOrphanLocked(e)
 	s.subtreeUpsertLocked(old, e) // INSTANT-NAV #2
 	s.inodeCache[e.Inode] = e
+	e.ObservedAt = time.Now().UnixNano()
 	s.markCachePublicationLocked(e)
 	s.pathCache[e.Path] = e
 	s.addToChildrenIdx(e)
@@ -2829,6 +2831,7 @@ func (s *Store) publishAbsentRows(committed []*Entry) {
 		}
 		s.subtreeUpsertLocked(nil, e)
 		s.inodeCache[e.Inode] = e
+		e.ObservedAt = time.Now().UnixNano()
 		s.markCachePublicationLocked(e)
 		s.pathCache[e.Path] = e
 		s.addToChildrenIdx(e)

@@ -62,10 +62,11 @@ type offlineApp struct {
 	// unlinks is what the app said about the next unlink of a name (folder/name). The
 	// mount compares, as juicefs with patch 0058 does. noWord is the answer to that
 	// message instead.
-	unlinks sync.Map
-	asked   atomic.Int64 // looks and changes that got no answer
-	noWord  atomic.Pointer[error]
-	cfg     Config // of the next start
+	unlinks     sync.Map
+	asked       atomic.Int64 // looks and changes that got no answer
+	noWord      atomic.Pointer[error]
+	inUnlinkNow atomic.Bool
+	cfg         Config // of the next start
 	forced  bool   // a restart ejects the volume by force
 	untold  bool   // a restart does not say how the volume went away
 }
@@ -110,8 +111,38 @@ func (c *cutClient) dead(change bool) bool {
 	return true
 }
 
+func (a *offlineApp) dirByIno(want uint64) (found string) {
+	_ = filepath.WalkDir(a.nas, func(p string, d os.DirEntry, err error) error {
+		if err != nil || !d.IsDir() {
+			return nil
+		}
+		var st unix.Stat_t
+		if unix.Lstat(p, &st) == nil && uint64(st.Ino) == want { //nolint:unconvert // int types differ on Darwin
+			found = p
+			return filepath.SkipAll
+		}
+		return nil
+	})
+	return found
+}
+
 // Control makes the folders that the app asks for.
 func (c *cutClient) Control(ctx context.Context, cmd uint32, p []byte) ([]byte, error) {
+	if cmd == jfsMsgUnlinkExpect && len(p) > 41 && p[0] == unlinkExpectNow {
+		if c.a.busy.Add(-1) >= 0 {
+			return nil, enginehost.ErrNoPlace
+		}
+		if c.a.cut.Load() && c.a.didIt.Load() {
+			c.a.behindTheLink(func() error { _, err := c.pubDoorClient.Control(ctx, cmd, p); return err })
+		}
+		if c.dead(true) {
+			return nil, syscall.EIO
+		}
+		if err := c.a.noWord.Load(); err != nil {
+			return nil, *err
+		}
+		c.a.removes(string(p[41:]))
+	}
 	return (&pinDoorClient{pubDoorClient: c.pubDoorClient}).Control(ctx, cmd, p)
 }
 
@@ -322,7 +353,7 @@ func init() {
 		if hangs(true) {
 			return &os.PathError{Op: "remove", Path: name, Err: syscall.EIO}
 		}
-		if a := offlineAppNow.Load(); a != nil {
+		if a := offlineAppNow.Load(); a != nil && !a.inUnlinkNow.Load() {
 			a.removes(filepath.Base(name))
 			if a.cl == nil && !a.mayUnlink(name) {
 				return &os.PathError{Op: "remove", Path: name, Err: syscall.EBUSY}
@@ -335,6 +366,40 @@ func init() {
 		a := offlineAppNow.Load()
 		if a == nil || a.cl != nil {
 			return tell(h, what, parent, name, fields...)
+		}
+		if what == unlinkExpectNow {
+			if a.cut.Load() && a.didIt.Load() {
+				a.behindTheLink(func() error {
+					if dir := a.dirByIno(parent); dir != "" {
+						return rem(filepath.Join(dir, name))
+					}
+					return os.ErrNotExist
+				})
+			}
+			if hangs(true) {
+				return &os.PathError{Op: "remove", Path: name, Err: syscall.EIO}
+			}
+			if err := a.noWord.Load(); err != nil {
+				return *err
+			}
+			a.removes(name)
+			dir := a.dirByIno(parent)
+			if dir == "" {
+				return &os.PathError{Op: "remove", Path: name, Err: syscall.ENOENT}
+			}
+			full := filepath.Join(dir, name)
+			var st unix.Stat_t
+			if err := unix.Lstat(full, &st); err != nil {
+				return &os.PathError{Op: "remove", Path: full, Err: err}
+			}
+			if st.Mode&unix.S_IFMT != unix.S_IFREG || uint64(st.Ino) != fields[0] || uint64(st.Mtim.Nano()) != fields[1] || //nolint:gosec,unconvert // test numbers
+				(fields[2] != 0 && uint64(st.Ctim.Nano()) != fields[2]) || uint64(st.Size) != fields[3] { //nolint:gosec // test numbers
+				return syscall.EBUSY
+			}
+			a.inUnlinkNow.Store(true)
+			err := mountRemove(full)
+			a.inUnlinkNow.Store(false)
+			return err
 		}
 		if err := a.noWord.Load(); err != nil {
 			return *err

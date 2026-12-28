@@ -5344,7 +5344,9 @@ func (jfs *juiceFS) CreateMode(filename string, how nfslib.CreateHow) (billy.Fil
 	if err := jfs.handler.movesFirst(filename); err != nil {
 		return nil, err
 	}
-	jfs.handler.hiddenFirst(filename)
+	if err := jfs.handler.hiddenFirst(filename); err != nil {
+		return nil, err
+	}
 	f, err := runNamespaceOperation(jfs.handler, []string{filename}, func(op *namespaceOperation) (billy.File, error) {
 		return jfs.createOnce(filename, how, op)
 	}, closeNamespaceFile)
@@ -6023,7 +6025,7 @@ func (jfs *juiceFS) rename(oldpath, newpath string, op *namespaceOperation) erro
 	// The save's own upload put its file at the name already, and the end was not heard
 	// yet: that file keeps the name too, as the server's file of an open file does.
 	if uploaded != nil && migrated > 0 && !skipFUSERename && destEntry == nil && jfs.handler.hides(oldpath, newpath) {
-		asLink(metadata.SpoolBase{Kind: metadata.SpoolBaseReplace, Ino: uploaded.ino, MtimeNs: uploaded.st.Mtim.Nano(), Len: uploaded.st.Size})
+		asLink(metadata.SpoolBase{Kind: metadata.SpoolBaseReplace, Ino: uploaded.ino, MtimeNs: uploaded.st.Mtim.Nano(), CtimeNs: uploaded.st.Ctim.Nano(), Len: uploaded.st.Size})
 	}
 	if file, ok := jfs.handler.hidesAsLink(oldpath, newpath, oldEntry, destEntry, save); ok && migrated == 0 && uploaded == nil {
 		// What a save that comes to the name replaces.
@@ -6065,6 +6067,9 @@ func (jfs *juiceFS) rename(oldpath, newpath string, op *namespaceOperation) erro
 		done(err)
 		if errors.Is(err, errTheirs) {
 			if migrated == 0 {
+				if heldFile != nil {
+					jfs.handler.takeHidden(heldFile)
+				}
 				return jfs.handler.renameBeside(oldEntry, oldpath, newpath, op)
 			}
 			if err = jfs.handler.leaveUploaded(oldpath, newpath, save); err != nil {

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -17,7 +18,10 @@ import (
 	"golang.org/x/sys/unix"
 
 	"github.com/juicedata/juicefs/pkg/jmengine/wire"
+	"github.com/juicedata/juicefs/pkg/meta"
+	"github.com/juicedata/juicefs/pkg/vfs"
 
+	"github.com/lelanddutcher/juicemount/internal/enginehost"
 	"github.com/lelanddutcher/juicemount/internal/metrics"
 	"github.com/lelanddutcher/juicemount/metadata"
 )
@@ -884,7 +888,8 @@ func TestNothingIsLeftOfAHoldAfterATeammatesSave(t *testing.T) {
 	})
 }
 
-// The server refuses the delete for good. The hold ends: it must not keep the uploads.
+// The server refuses the delete for good. The hold ends so it does not keep the uploads,
+// while shared tracking stays until the program closes the hidden name.
 func TestTheServerRefusesTheDeleteOfAHeldFile(t *testing.T) {
 	a := startOfflineApp(t)
 	a.openOld("x")
@@ -903,7 +908,419 @@ func TestTheServerRefusesTheDeleteOfAHeldFile(t *testing.T) {
 	if n := asked.Load(); n != sentTries {
 		t.Errorf("the server was asked %d times", n)
 	}
-	if got := a.holdRecords(); len(got) != 0 {
-		t.Errorf("still written down: %q", got)
+	if got := a.holdRecords(); !slices.Equal(got, []string{"x"}) {
+		t.Errorf("shared record while open: %q, want [\"x\"]", got)
 	}
+	a.closesOld()
+	if got := a.holdRecords(); len(got) != 0 {
+		t.Errorf("still written down after close: %q", got)
+	}
+}
+
+func peerEditInPlace(t *testing.T, a *offlineApp, rel string, b []byte, keepMtime bool) {
+	t.Helper()
+	time.Sleep(20 * time.Millisecond)
+	if a.cl == nil {
+		overwrite(t, filepath.Join(a.nas, rel), b, keepMtime)
+		return
+	}
+	c := a.cl
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	ino, ok := c.resolveInoLocked(rel)
+	if !ok {
+		t.Fatalf("resolve %s failed", rel)
+	}
+	st := c.attrs[ino]
+	st.Ctime = time.Now().UnixNano()
+	if !keepMtime {
+		st.Mtime = st.Ctime
+	}
+	st.Size = uint64(len(b))
+	c.attrs[ino] = st
+	c.data[ino] = bytes.Clone(b)
+}
+
+func assertServerHasBytes(t *testing.T, a *offlineApp, b []byte) {
+	t.Helper()
+	names, read := a.server()
+	for _, n := range names {
+		if bytes.Equal(read(n), b) {
+			return
+		}
+	}
+	t.Errorf("lost %d peer bytes: x=%d names=%q", len(b), len(a.onServerNow("x")), names)
+}
+
+type unlinkWireBridge struct {
+	*dClient
+	v *vfs.VFS
+}
+
+func (b *unlinkWireBridge) Control(ctx context.Context, cmd uint32, body []byte) ([]byte, error) {
+	reply, s := b.v.HandleJMControl(ctx, cmd, body)
+	if s != 0 {
+		return nil, s
+	}
+	return reply, nil
+}
+
+// Atomic conditional unlink (message 1112 what=3) end-to-end against real JuiceFS VFS + Redis:
+// matching file is removed, while changed, replaced, and helper-restart cases fail closed with EBUSY.
+func TestUnlinkIfWireEndToEnd(t *testing.T) {
+	addr := os.Getenv("JM_UNLINK_TEST_REDIS_URL")
+	if addr == "" {
+		addr = os.Getenv("REVIEW_REDIS")
+	}
+	if addr == "" {
+		t.Skip("JM_UNLINK_TEST_REDIS_URL not set")
+	}
+	ctx := meta.Background()
+	m := meta.NewClient(addr, meta.DefaultConf())
+	if err := m.Init(&meta.Format{Name: "unlinkif309", UUID: "unlinkif309", BlockSize: 4096}, true); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.Load(false); err != nil {
+		t.Fatal(err)
+	}
+	must := func(st syscall.Errno) {
+		if st != 0 {
+			t.Fatal(st)
+		}
+	}
+	for i, mode := range []string{"match", "changed", "new-file", "restart"} {
+		t.Run(mode, func(t *testing.T) {
+			name := fmt.Sprintf("cut %d.mov", i)
+			var x, other meta.Ino
+			var a meta.Attr
+			must(m.Mknod(ctx, 1, name, meta.TypeFile, 0644, 0, 0, "", &x, &a))
+			must(m.Truncate(ctx, x, 0, 5678, &a, true))
+			must(m.Link(ctx, x, 1, fmt.Sprintf(".nfs.2005111e.%04d", i), &a))
+			must(m.SetAttr(ctx, x, meta.SetAttrMtime, 0, &meta.Attr{Mtime: 1700000000, Mtimensec: 345678912}))
+			must(m.GetAttr(ctx, x, &a))
+			st := engineUnixStat(wireAttrToEngineMetaAttr(wire.Attr{
+				Type: 1, Inode: uint64(x), Mode: 0644, Nlink: a.Nlink, Size: a.Length,
+				Mtime: a.Mtime*1e9 + int64(a.Mtimensec), Ctime: a.Ctime*1e9 + int64(a.Ctimensec),
+			}))
+			b := &unlinkWireBridge{&dClient{control: true, writes: true}, &vfs.VFS{Meta: m}}
+			src := newDSource(b, enginehost.Status{})
+			e := newDirectEngine(src)
+			defer e.Close()
+			h := &JuiceMountHandler{engine: e}
+			switch mode {
+			case "new-file", "restart":
+				must(m.Mknod(ctx, 1, "other", meta.TypeFile, 0644, 0, 0, "", &other, &meta.Attr{}))
+				must(m.Rename(ctx, 1, "other", 1, name, 0, new(meta.Ino), new(meta.Attr)))
+				if mode == "restart" {
+					fresh := meta.NewClient(addr, meta.DefaultConf())
+					if _, err := fresh.Load(false); err != nil {
+						t.Fatal(err)
+					}
+					src.mu.Lock()
+					src.cl = &unlinkWireBridge{&dClient{control: true, writes: true}, &vfs.VFS{Meta: fresh}}
+					src.mu.Unlock()
+					e.bump()
+				}
+			case "changed":
+				must(m.SetAttr(ctx, x, meta.SetAttrMode, 0, &meta.Attr{Mode: 0600}))
+			}
+			err := h.unlinkOnly(1, name, fileNow(&st))
+			var at meta.Ino
+			lookup := m.Lookup(ctx, 1, name, &at, &meta.Attr{}, false)
+			t.Logf("unlink=%v lookup=%v inode=%d peer=%d", err, lookup, at, other)
+			if mode == "match" {
+				if err != nil || lookup != syscall.ENOENT {
+					t.Error("valid unlink failed")
+				}
+			} else if !errors.Is(err, syscall.EBUSY) || lookup != 0 || (other != 0 && at != other) {
+				t.Error("changed/replaced file was NOT protected")
+			}
+		})
+	}
+}
+
+// Teammate edits x in place BEFORE the hard link (both delete and save).
+func TestTeammateEditsBeforeHiddenLink(t *testing.T) {
+	for _, save := range []bool{false, true} {
+		name := "delete"
+		if save {
+			name = "save"
+		}
+		t.Run(name, func(t *testing.T) {
+			eachEngine(t, func(t *testing.T, a *offlineApp) {
+				a.openOld("x")
+				a.uploads(false)
+				if save {
+					a.ok("new", a.c.save("/x.tmp", stayNew))
+				}
+				peer := stayTheirs
+				if save {
+					peer = patternedPayload(len(stayOld), 31)
+				}
+				peerEditInPlace(t, a, "x", peer, save)
+				a.hides("x")
+				if save {
+					a.ok("new rename", a.c.rename("/x.tmp", "/x"))
+				}
+				a.noHold()
+				a.closesOld()
+				a.uploadsAll()
+				assertServerHasBytes(t, a, peer)
+			})
+		})
+	}
+}
+
+// Teammate edits x in place DURING removeHiddenName (between lookNow and unlink of .nfs...).
+func TestTeammateEditsInsideHiddenClose(t *testing.T) {
+	eachEngine(t, func(t *testing.T, a *offlineApp) {
+		a.savedOverOpen()
+		peer := patternedPayload(len(stayOld), 31)
+		var once sync.Once
+		f := func(n string) {
+			if n == macHidden {
+				once.Do(func() { peerEditInPlace(t, a, "x", peer, true) })
+			}
+		}
+		a.onRemove.Store(&f)
+		a.closesOld()
+		a.onRemove.Store(nil)
+		a.serverAt("right after close", "x", peer)
+		a.uploadsAll()
+		assertServerHasBytes(t, a, peer)
+	})
+}
+
+// Already-uploaded save over a held open file preserves upper-bound ctime check.
+func TestUploadedSaveOverHeldOpenFileKeepsTeammateEdit(t *testing.T) {
+	eachEngine(t, func(t *testing.T, a *offlineApp) {
+		a.openOld("x")
+		a.ok("save tmp", a.c.save("/x.tmp", stayNew))
+		a.uploadsAll() // x.tmp is now a server file (save.waits == false)
+		a.hides("x")   // heldFile created with negative CtimeNs
+		peer := patternedPayload(len(stayOld), 33)
+		peerEditInPlace(t, a, "x", peer, true) // same length and mtime, newer ctime
+		a.ok("rename uploaded tmp over x", a.c.rename("/x.tmp", "/x"))
+		a.closesOld()
+		assertServerHasBytes(t, a, peer)
+	})
+}
+
+// A transient tellUnlink failure on close (.nfs...) retries instead of dropping the hold
+// and resurrecting deleted x forever.
+func TestHiddenFirstTransientFailureOnCloseDoesNotResurrectFile(t *testing.T) {
+	eachEngine(t, func(t *testing.T, a *offlineApp) {
+		a.openOld("x")
+		a.hides("x")
+		var failedOnce atomic.Bool
+		orig := tellUnlink
+		t.Cleanup(func() { tellUnlink = orig })
+		tellUnlink = func(h *JuiceMountHandler, what byte, parent uint64, name string, fields ...uint64) error {
+			if name == "x" && what == unlinkExpectNow && failedOnce.CompareAndSwap(false, true) {
+				return errControlLost
+			}
+			return orig(h, what, parent, name, fields...)
+		}
+		a.closesOld()
+		a.noHold()
+		time.Sleep(700 * time.Millisecond)
+		a.serverAt("after close with 1 transient tellUnlink failure", "x", nil)
+	})
+}
+
+// Folder renamed and recreated with teammate's d/x (both after-control on FUSE and before-look on both engines).
+func TestReusedFolderAfterRenameProtectsTeammateAndRemovesOld(t *testing.T) {
+	t.Run("after-control-fuse", func(t *testing.T) {
+		a := startOfflineApp(t)
+		if st := a.c.mkdir("/d"); st != stOK {
+			t.Fatal(st)
+		}
+		a.openOld("d/x")
+		a.hides("d/x")
+		var once sync.Once
+		swap := func(n string) {
+			if n == "x" {
+				once.Do(func() {
+					d := filepath.Join(a.nas, "d")
+					if err := os.Rename(d, filepath.Join(a.nas, "e")); err != nil {
+						t.Error(err)
+					}
+					if err := os.Mkdir(d, 0755); err != nil {
+						t.Error(err)
+					}
+					if err := os.WriteFile(filepath.Join(d, "x"), stayTheirs, 0644); err != nil {
+						t.Error(err)
+					}
+				})
+			}
+		}
+		a.onRemove.Store(&swap)
+		a.noHold()
+		a.onRemove.Store(nil)
+		a.serverAt("peer", "d/x", stayTheirs)
+		a.serverAt("old", "e/x", nil)
+	})
+	t.Run("before-look", func(t *testing.T) {
+		eachEngine(t, func(t *testing.T, a *offlineApp) {
+			if st := a.c.mkdir("/d"); st != stOK {
+				t.Fatal(st)
+			}
+			a.openOld("d/x")
+			a.hides("d/x")
+			if a.cl == nil {
+				d := filepath.Join(a.nas, "d")
+				if err := os.Rename(d, filepath.Join(a.nas, "e")); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Mkdir(d, 0755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(d, "x"), stayTheirs, 0644); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				c := a.cl
+				c.mu.Lock()
+				dIno := c.children[1]["d"]
+				delete(c.children[1], "d")
+				c.children[1]["e"] = dIno
+				c.next++
+				newD := c.next
+				c.attrs[newD] = wire.Attr{Type: 2, Inode: newD, Mode: 0755, Nlink: 2}
+				c.children[1]["d"] = newD
+				c.children[newD] = map[string]uint64{}
+				c.next++
+				newX := c.next
+				now := time.Now().UnixNano()
+				c.attrs[newX] = wire.Attr{Type: 1, Inode: newX, Mode: 0644, Nlink: 1, Size: uint64(len(stayTheirs)), Mtime: now, Ctime: now}
+				c.data[newX] = bytes.Clone(stayTheirs)
+				c.children[newD]["x"] = newX
+				c.mu.Unlock()
+			}
+			a.noHold()
+			a.serverAt("peer", "d/x", stayTheirs)
+			a.serverAt("old", "e/x", nil)
+		})
+	})
+}
+
+// Late write into hidden handle AFTER teammate edits x in place never overwrites teammate's x
+// and never spins on JUKEBOX when shrunk.
+func TestLateWriteAfterTeammateInPlaceEdit(t *testing.T) {
+	for _, sameSize := range []bool{false, true} {
+		label := "diff-size"
+		if sameSize {
+			label = "same-size"
+		}
+		t.Run(label, func(t *testing.T) {
+			eachEngine(t, func(t *testing.T, a *offlineApp) {
+				fh := a.savedOverOpen()
+				peer := stayTheirs
+				if sameSize {
+					peer = patternedPayload(len(stayOld), 37)
+				}
+				peerEditInPlace(t, a, "x", peer, false)
+				start := time.Now()
+				a.c.end = start.Add(2 * time.Second)
+				wrote := a.c.fill(fh, stayLate)
+				elapsed := time.Since(start)
+				a.c.end = time.Time{}
+				if wrote {
+					t.Errorf("late write into shared inode succeeded after teammate edit; x_len=%d", len(a.onServerNow("x")))
+				}
+				if elapsed >= 1500*time.Millisecond {
+					t.Errorf("late write spun for %v instead of failing cleanly", elapsed)
+				}
+				a.closesOld()
+				a.uploadsAll()
+				assertServerHasBytes(t, a, peer)
+			})
+		})
+	}
+}
+
+// Giving up after repeated refusals keeps k in shared while x and .nfs... remain linked,
+// so late writes cannot bypass ownFileFirst and expose bytes at x.
+func TestRefusalsKeepSharedTracking(t *testing.T) {
+	was := hiddenRefuseFor
+	hiddenRefuseFor = 0 // test giving up on ENOSPC without waiting a minute
+	t.Cleanup(func() { hiddenRefuseFor = was })
+	eachEngine(t, func(t *testing.T, a *offlineApp) {
+		fh := a.openOld("x")
+		var block atomic.Bool
+		block.Store(true)
+		if a.cl == nil {
+			remove := mountRemove
+			t.Cleanup(func() { mountRemove = remove })
+			mountRemove = func(n string) error {
+				if filepath.Base(n) == "x" && block.Load() {
+					return &os.PathError{Op: "remove", Path: n, Err: syscall.ENOSPC}
+				}
+				return remove(n)
+			}
+		} else {
+			f := func(n string) {
+				if n == "x" && block.Load() {
+					a.cl.mu.Lock()
+					a.cl.writeErr = syscall.ENOSPC
+					a.cl.mu.Unlock()
+				}
+			}
+			a.onRemove.Store(&f)
+			t.Cleanup(func() {
+				block.Store(false)
+				a.onRemove.Store(nil)
+				a.cl.mu.Lock()
+				a.cl.writeErr = nil
+				a.cl.mu.Unlock()
+			})
+		}
+		a.hides("x")
+		a.noHold()
+		// While server still refuses, a late write must be refused and must NOT corrupt x.
+		a.c.end = time.Now().Add(time.Second)
+		if a.c.fill(fh, stayLate) {
+			t.Errorf("late write succeeded while x is still linked under ENOSPC")
+		}
+		a.c.end = time.Time{}
+		if bytes.Equal(a.onServerNow("x"), stayLate) {
+			t.Errorf("x exposes %d late bytes while ENOSPC persists, records=%v", len(stayLate), a.holdRecords())
+		}
+		// Once ENOSPC clears, ownFileFirst unlinks x first and the late write succeeds safely.
+		block.Store(false)
+		if a.cl != nil {
+			a.cl.mu.Lock()
+			a.cl.writeErr = nil
+			a.cl.mu.Unlock()
+		}
+		a.ok("late after recovery", a.c.fill(fh, stayLate))
+		if a.onServerNow("x") != nil {
+			t.Errorf("x still exists after ownFileFirst separated it (%d bytes)", len(a.onServerNow("x")))
+		}
+		a.closesOld()
+	})
+}
+
+// errControlUnsupported fails closed instead of falling back to unconditional unlink.
+func TestUnsupportedControlFailsClosed(t *testing.T) {
+	eachEngine(t, func(t *testing.T, a *offlineApp) {
+		a.openOld("x")
+		no := error(errControlUnsupported)
+		a.noWord.Store(&no)
+		var once sync.Once
+		f := func(n string) {
+			if n == "x" {
+				once.Do(func() { a.teammate("x", stayTheirs) })
+			}
+		}
+		a.onRemove.Store(&f)
+		a.hides("x")
+		time.Sleep(800 * time.Millisecond)
+		// While unsupported, x is left untouched (neither old nor teammate deleted).
+		a.teammate("x", stayTheirs)
+		a.onRemove.Store(nil)
+		a.noWord.Store(nil)
+		a.noHold()
+		a.serverAt("peer", "x", stayTheirs)
+	})
 }

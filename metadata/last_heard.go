@@ -207,6 +207,14 @@ func (h *lastHeard) noteOwnLocked(inode uint64) {
 	h.own[inode], h.ownNew = time.Now().UnixNano(), true
 }
 
+// Followed reports whether this store is following a live server feed.
+func (s *Store) Followed() bool {
+	h := &s.heard
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.followed
+}
+
 // HeardUntil is up to when this Mac heard of changes to the file inode. since is when the
 // link went.
 func (s *Store) HeardUntil(inode uint64, since time.Time) time.Time {

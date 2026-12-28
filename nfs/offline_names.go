@@ -227,6 +227,13 @@ func (h *JuiceMountHandler) knownBase(e *metadata.Entry, save localSave) metadat
 	heard, ino := time.Now(), h.numberOnServer(e)
 	if since := pin.OfflineSince(); !since.IsZero() {
 		heard = h.store.HeardUntil(ino, since) // an app that started without a link heard nothing since
+	} else if e.ObservedAt > 0 {
+		heard = time.Unix(0, e.ObservedAt)
+		if h.store.Followed() {
+			if f := h.store.HeardUntil(ino, time.Now()); f.After(heard) {
+				heard = f
+			}
+		}
 	}
 	fromRow := metadata.SpoolBase{Kind: metadata.SpoolBaseReplace, Ino: ino, MtimeNs: rowMtimeNs(e), Len: e.Size, CtimeNs: -heard.UnixNano()}
 	if save.waits {
