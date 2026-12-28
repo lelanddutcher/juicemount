@@ -174,6 +174,43 @@ func TestCallEndsBeforeTheAppKnows(t *testing.T) {
 	}
 }
 
+// Even when doubt lasts longer than the initial 800 ms mutation timeout (or a
+// busy disk takes hundreds of ms after doubt ends), askAgain grants a fresh
+// post-doubt budget instead of surfacing JUKEBOX at 800 ms.
+func TestCallEndsBeforeTheAppKnowsPastInitialTimeout(t *testing.T) {
+	for name, back := range map[string]bool{"then the app is offline": false, "then the server answers again": true} {
+		t.Run(name, func(t *testing.T) {
+			a := startOfflineDirectApp(t)
+			a.didIt.Store(false)
+			a.looksWork.Store(true)
+			t.Cleanup(liveness.NoDoubt)
+			a.onServer("/x", moveOld)
+			a.known("x")
+			a.hang = 200 * time.Millisecond
+			pin.SetOffline(false)
+			a.link(false)
+			liveness.Unanswered(liveness.Now())
+			known := make(chan struct{})
+			time.AfterFunc(950*time.Millisecond, func() {
+				defer close(known)
+				if back {
+					a.link(true)
+					liveness.NoDoubt()
+				} else {
+					pin.SetOffline(true)
+				}
+			})
+			a.c.log = nil
+			if !stepMove("x", "y").run(a) || a.c.triedAgain() {
+				t.Errorf("rename past 800ms doubt: %s", strings.Join(a.c.log, "\n"))
+			}
+			<-known
+			a.online()
+			a.ends(map[string][]byte{"y": moveOld})
+		})
+	}
+}
+
 // A write inside a file of the server ended without an answer. Offline the next one is
 // refused at once, as any such write is; it waits only when the server can say soon
 // what the file is now.

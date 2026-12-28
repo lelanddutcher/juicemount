@@ -136,7 +136,7 @@ func TestInstalledServiceRunsAtDirect(t *testing.T) {
 		}
 	}
 	argsFile := filepath.Join(root, "argv")
-	script := "#!/bin/sh\n[ \"$1\" = jm-engine ] || { echo \"$1\" >> '" + root + "/other-calls'; exit 1; }\nprintf '%s\\n' \"$@\" > '" + argsFile + "'\nexec cat <&3 >/dev/null\n" // as the real helper: it ends when the app is gone
+	script := "#!/bin/sh\n[ \"$1\" = jm-engine ] || { echo \"$1\" >> '" + root + "/other-calls'; exit 1; }\ntmp='" + argsFile + ".tmp.'$$\nprintf '%s\\n' \"$@\" > \"$tmp\" && mv \"$tmp\" '" + argsFile + "'\nexec cat <&3 >/dev/null\n" // as the real helper: it ends when the app is gone
 	if err := os.WriteFile(filepath.Join(bin, "juicefs"), []byte(script), 0o700); err != nil {
 		t.Fatal(err)
 	}

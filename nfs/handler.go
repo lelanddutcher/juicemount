@@ -4886,6 +4886,25 @@ func (jfs *juiceFS) openFileExpected(op *namespaceOperation, filename string, fl
 			if identityKnown && (identity.Version != e.Version || identity.Inode != e.Inode || identity.Size != e.Size || identity.MtimeNS != e.Mtime.UnixNano()) {
 				conflict = true
 			}
+			if conflict {
+				// An in-place update of the same mirror row (for example
+				// ShowOwnMtime or an in-place write/append) during openReadLease
+				// is not a replacement. Match changedUnderRead: a replacement
+				// (new incarnation) or a shrink still refuses with EAGAIN.
+				if live := jfs.handler.store.LookupByPath(filename); live != nil && !live.IsDir && !live.LocalOnly &&
+					live.Path == e.Path && live.Inode == e.Inode &&
+					e.Version.Incarnation != "" && live.Version.Incarnation == e.Version.Incarnation &&
+					live.Version.StoreID == e.Version.StoreID && live.Version.Revision > e.Version.Revision &&
+					live.Size >= e.Size {
+					e = live
+					identity, identityKnown = jfs.handler.store.LookupCachedFileIdentity(filename)
+					if identityKnown && identity.Version == e.Version && identity.Inode == e.Inode && identity.Size == e.Size && identity.MtimeNS == e.Mtime.UnixNano() {
+						conflict = false
+					} else if !identityKnown && !e.MtimeNsecKnown {
+						conflict = false
+					}
+				}
+			}
 			return &cachedFile{
 				cacheIdentityConflict: conflict,
 				cacheIdentity:         identity,
@@ -5965,7 +5984,7 @@ func (jfs *juiceFS) rename(oldpath, newpath string, op *namespaceOperation) erro
 		}
 		var file uint64 // set when the server is asked what became of the rename
 		done := jfs.handler.ownChange(oldpath, newpath)
-		gone, err := askAgain(func() error { return move(oldpath, newpath) }, func() (became, error) {
+		gone, err := askAgainOn(op, func() error { return move(oldpath, newpath) }, func() (became, error) {
 			if file = jfs.handler.numberOf(oldpath, oldEntry, save); uploaded != nil {
 				file = uploaded.ino
 			}
@@ -6317,7 +6336,7 @@ func (jfs *juiceFS) remove(filename string, rmdir bool, op *namespaceOperation) 
 	if !skipBackendRemove {
 		var gone bool
 		done := jfs.handler.ownChange(filename)
-		gone, removeErr = askAgain(func() error { return jfs.handler.removeKnown(filename, save) }, func() (is became, _ error) {
+		gone, removeErr = askAgainOn(op, func() error { return jfs.handler.removeKnown(filename, save) }, func() (is became, _ error) {
 			is, taken = jfs.handler.deleteBecame(filename, e, jfs.handler.numberOf(filename, e, save))
 			return is, nil
 		})
@@ -6465,7 +6484,7 @@ func (jfs *juiceFS) mkdirAll(dirname string, perm os.FileMode, op *namespaceOper
 		}
 		// The namespace runner bounds the RPC, retaining the worker on timeout.
 		// A second try does no harm: a folder that is there is what was asked for.
-		_, err := askAgain(func() error { return jfs.handler.fsMkdirAll(dirname, perm) },
+		_, err := askAgainOn(op, func() error { return jfs.handler.fsMkdirAll(dirname, perm) },
 			func() (became, error) { return asBefore, nil })
 		if err != nil {
 			return err
@@ -6578,7 +6597,7 @@ func (jfs *juiceFS) symlink(target, link string, op *namespaceOperation) error {
 	}
 	if !offline {
 		// The namespace runner bounds the RPC, retaining the worker on timeout.
-		_, err := askAgain(func() error { return jfs.handler.fsSymlink(target, link) },
+		_, err := askAgainOn(op, func() error { return jfs.handler.fsSymlink(target, link) },
 			func() (became, error) { return jfs.handler.linkBecame(target, link) })
 		if err != nil {
 			// os.Symlink wraps the syscall errno in *os.LinkError; the onSymlink

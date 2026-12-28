@@ -225,6 +225,31 @@ func TestBoundCacheOpenSnapshotReplacementNeverFallsThrough(t *testing.T) {
 	}
 }
 
+// An in-place date update (ShowOwnMtime) of the same mirror row between
+// LookupByPath and LookupCachedFileIdentity is not a file replacement and must
+// not return EAGAIN/JUKEBOX to a concurrent READ.
+func TestBoundCacheOpenSnapshotInPlaceDateAdvanceDoesNotRefuse(t *testing.T) {
+	x := newBoundCacheFixture(t)
+	x.jfs.handler.testCacheBeforeIdentity = func(name string) {
+		e := x.store.LookupByPath(name)
+		if e == nil {
+			t.Fatalf("missing row for %s", name)
+		}
+		if err := x.store.ShowOwnMtime(e, e.Mtime.Add(time.Second)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cf := openBoundCacheFile(t, x)
+	x.jfs.handler.testCacheBeforeIdentity = nil
+	got := make([]byte, len(x.want))
+	// With the mirror mtime advanced past the stale SSD-cache Redis attr, the
+	// read falls through coherently to the live backing file rather than
+	// refusing with EAGAIN/JUKEBOX.
+	if n, err := cf.ReadAt(got, 0); err != nil || n != len(got) || !bytes.Equal(got, bytes.Repeat([]byte{'F'}, len(got))) {
+		t.Fatalf("in-place date advance read = n=%d err=%v", n, err)
+	}
+}
+
 func TestBoundCacheRefusalCoversBackendReadRoutes(t *testing.T) {
 	for _, route := range []string{"known-row-no-reader", "unknown-row", "retained-uncached"} {
 		t.Run(route, func(t *testing.T) {
