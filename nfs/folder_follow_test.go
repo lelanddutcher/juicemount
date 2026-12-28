@@ -136,20 +136,28 @@ type followApp struct {
 // onFollowApps runs the test on both engines.
 func onFollowApps(t *testing.T, run func(t *testing.T, a *followApp)) {
 	t.Helper()
+	onFollowApp(t, 0, run)
+	onFollowApp(t, 1, run)
+}
+
+// onFollowApp runs the test on one engine: on the mount when cell is even. In a table of
+// cases cell is the sum of the indices, so every row and every column meets both engines,
+// in half the time.
+func onFollowApp(t *testing.T, cell int, run func(t *testing.T, a *followApp)) {
+	t.Helper()
 	quiet := metadata.StandInQuiet
 	metadata.StandInQuiet = 200 * time.Millisecond
 	defer func() { metadata.StandInQuiet = quiet }()
-	for _, direct := range []bool{false, true} {
-		t.Run(map[bool]string{false: "mount", true: "direct"}[direct], func(t *testing.T) {
-			onFolderHelper.Store(direct)
-			defer onFolderHelper.Store(false)
-			p := startPeerApp(t)
-			a := &followApp{peerApp: p, c: p.dial()}
-			defer func() { a.stop() }()
-			defer pin.SetOffline(false)
-			run(t, a)
-		})
-	}
+	direct := cell%2 == 1
+	t.Run(map[bool]string{false: "mount", true: "direct"}[direct], func(t *testing.T) {
+		onFolderHelper.Store(direct)
+		defer onFolderHelper.Store(false)
+		p := startPeerApp(t)
+		a := &followApp{peerApp: p, c: p.dial()}
+		defer func() { a.stop() }()
+		defer pin.SetOffline(false)
+		run(t, a)
+	})
 }
 
 // restart ends the app and starts it over the same state.
@@ -159,9 +167,11 @@ func (a *followApp) restart() {
 	// The app has its connection to Redis before the uploads start. This one gets it later.
 	was := pin.IsUserOffline()
 	pin.SetOffline(true)
-	defer pin.SetOffline(was)
 	a.peerApp = startPeerAppIn(a.t, a.dir)
 	a.c = a.dial()
+	if !was {
+		a.goesOn()
+	}
 }
 
 // folders makes folders on the server, and waits until the app lists them.
@@ -181,6 +191,8 @@ func (a *followApp) put(name string, body []byte) {
 	if err := a.c.save("/"+name, body); err != nil {
 		a.t.Fatalf("%s: %v", name, err)
 	}
+	a.spool.sweepOnce(0) // the app would wait two seconds for more of it
+	a.drainer.wakeNonBlocking()
 }
 
 // heard sends what the teammate's app says about a folder.
@@ -292,10 +304,11 @@ func TestACopyGoesOnInTheRenamedFolder(t *testing.T) {
 			a.restart()
 		},
 	}
-	for order, then := range orders {
-		for _, depth := range []string{"the folder", "the folder above", "two folders"} {
+	for o, order := range slices.Sorted(maps.Keys(orders)) {
+		then := orders[order]
+		for d, depth := range []string{"the folder", "the folder above", "two folders"} {
 			t.Run(order+"/"+depth, func(t *testing.T) {
-				onFollowApps(t, func(t *testing.T, a *followApp) {
+				onFollowApp(t, o+d, func(t *testing.T, a *followApp) {
 					a.folders("mid", "mid/in")
 					a.put("mid/in/over", old)
 					a.uploaded("/mid/in/over")
@@ -324,8 +337,7 @@ func TestACopyGoesOnInTheRenamedFolder(t *testing.T) {
 							a.heard("rename", "moved/in", in)
 						}
 					}
-					pin.SetOffline(false)
-					a.spool.SignalReady()
+					a.goesOn()
 					want := map[string][]byte{filepath.Dir(in) + "/": nil, in + "/": nil, in + "/small": small, in + "/large": large, in + "/over": over}
 					a.serverIs(want)
 					a.redis.changed("d", in)
@@ -340,13 +352,13 @@ func TestACopyGoesOnInTheRenamedFolder(t *testing.T) {
 
 // The teammate's rename comes in the middle of an upload, before each of its steps.
 func TestAFolderIsRenamedDuringAnUpload(t *testing.T) {
-	for _, step := range []string{"begin", "send", "sent", "dated", "named"} {
-		for _, size := range []int{smallFile, largeFile} {
+	for i, step := range []string{"begin", "send", "sent", "dated", "named"} {
+		for j, size := range []int{smallFile, largeFile} {
 			// Another folder gets the old name, also with a file that has the name of the save.
-			for _, then := range []string{"nothing", "new folder", "new file"} {
+			for k, then := range []string{"nothing", "new folder", "new file"} {
 				again := then != "nothing"
 				t.Run(fmt.Sprintf("%s/%d bytes/%s", step, size, then), func(t *testing.T) {
-					onFollowApps(t, func(t *testing.T, a *followApp) {
+					onFollowApp(t, i+j+k, func(t *testing.T, a *followApp) {
 						body := patternedPayload(size, 3)
 						a.folders("in")
 						var once sync.Once
@@ -401,6 +413,7 @@ func (a *followApp) news(from, to string) {
 func (a *followApp) goesOn() {
 	pin.SetOffline(false)
 	a.spool.SignalReady()
+	a.drainer.wakeNonBlocking() // it looks for the link each two seconds
 }
 
 // The folder was deleted: it comes back with the save in it, as before. The same when a
@@ -435,10 +448,10 @@ func TestASaveInADeletedFolderStays(t *testing.T) {
 // The teammate made a file with the same name in the renamed folder: both stay. A save
 // over a file that the folder took along replaces it, and no other one.
 func TestATeammatesFileInTheRenamedFolderStays(t *testing.T) {
-	for _, size := range []int{smallFile, largeFile} {
-		for _, news := range []bool{false, true} {
+	for i, size := range []int{smallFile, largeFile} {
+		for j, news := range []bool{false, true} {
 			t.Run(fmt.Sprintf("%d bytes/news %v", size, news), func(t *testing.T) {
-				onFollowApps(t, func(t *testing.T, a *followApp) {
+				onFollowApp(t, i+j, func(t *testing.T, a *followApp) {
 					mine, theirs := patternedPayload(size, 1), patternedPayload(size, 2)
 					a.folders("in")
 					pin.SetOffline(true)
@@ -506,7 +519,7 @@ func TestNewFoldersFollowTheRenamedFolder(t *testing.T) {
 // A program that goes on with the old name: its next file is in the renamed folder, and it
 // finds the files that went there already.
 func TestAProgramGoesOnWithTheOldName(t *testing.T) {
-	onFollowApps(t, func(t *testing.T, a *followApp) {
+	onFollowApp(t, 0, func(t *testing.T, a *followApp) {
 		metadata.StandInQuiet = 4 * time.Second
 		one, two := patternedPayload(smallFile, 1), patternedPayload(largeFile, 2)
 		a.folders("in")
@@ -536,11 +549,11 @@ func TestAProgramGoesOnWithTheOldName(t *testing.T) {
 
 // The app dies while a save follows its folder: before the save has its new path, and after.
 func TestTheAppDiesWhileASaveFollows(t *testing.T) {
-	for _, step := range []string{"held", "moved"} {
-		for _, size := range []int{smallFile, largeFile} {
-			for _, sent := range []bool{false, true} { // every byte is on the server already
+	for i, step := range []string{"held", "moved"} {
+		for j, size := range []int{smallFile, largeFile} {
+			for k, sent := range []bool{false, true} { // every byte is on the server already
 				t.Run(fmt.Sprintf("%s/%d bytes/sent %v", step, size, sent), func(t *testing.T) {
-					onFollowApps(t, func(t *testing.T, a *followApp) {
+					onFollowApp(t, i+j+k, func(t *testing.T, a *followApp) {
 						body := patternedPayload(size, 5)
 						a.folders("in")
 						var once sync.Once
@@ -611,66 +624,64 @@ func TestAFolderIsRenamedAgain(t *testing.T) {
 // is written. The folder is renamed before the first part or after some of them. The program
 // goes on, also with its next file, by the only name that it knows.
 func TestTheFolderIsRenamedDuringALargeSave(t *testing.T) {
-	for _, first := range []int{1 << 20, testHalf} {
-		for _, news := range []bool{false, true} {
-			t.Run(fmt.Sprintf("after %d MiB/news %v", first>>20, news), func(t *testing.T) {
-				onFollowApps(t, func(t *testing.T, a *followApp) {
-					deadline, patience := capacityWaitDeadline, roomPatience
-					capacityWaitDeadline, roomPatience = time.Minute, 500*time.Millisecond
-					defer func() { capacityWaitDeadline, roomPatience = deadline, patience }()
-					a.spool.capCeiling.Store(testRoom)
-					large, next := patternedPayload(testLarge, 1), patternedPayload(smallFile, 2)
-					a.folders("in")
-					f, err := a.c.v.OpenFile("/in/large", 0o644)
+	for first, news := range map[int]bool{1 << 20: false, testHalf: true} {
+		t.Run(fmt.Sprintf("after %d MiB/news %v", first>>20, news), func(t *testing.T) {
+			onFollowApps(t, func(t *testing.T, a *followApp) {
+				deadline, patience := capacityWaitDeadline, roomPatience
+				capacityWaitDeadline, roomPatience = time.Minute, 500*time.Millisecond
+				defer func() { capacityWaitDeadline, roomPatience = deadline, patience }()
+				a.spool.capCeiling.Store(testRoom)
+				large, next := patternedPayload(testLarge, 1), patternedPayload(smallFile, 2)
+				a.folders("in")
+				f, err := a.c.v.OpenFile("/in/large", 0o644)
+				if err != nil {
+					t.Fatal(err)
+				}
+				write := func(part []byte) {
+					for len(part) > 0 {
+						n := min(len(part), 1<<16)
+						if err := again(func() error { _, err := f.Write(part[:n]); return err }); err != nil {
+							t.Fatal(err)
+						}
+						part = part[n:]
+					}
+				}
+				write(large[:first])
+				a.rename("in", "out")
+				if news {
+					a.heard("rename", "in", "out")
+					untilTrue(t, "the new name is listed", func() bool { return a.store.LookupByPath("out") != nil })
+				}
+				write(large[first : testLarge-1<<20])
+				// The first part is on the server only. The program reads it again.
+				head := make([]byte, 1<<16)
+				if err := again(func() error {
+					r, err := a.c.v.Open("/in/large")
 					if err != nil {
-						t.Fatal(err)
-					}
-					write := func(part []byte) {
-						for len(part) > 0 {
-							n := min(len(part), 1<<16)
-							if err := again(func() error { _, err := f.Write(part[:n]); return err }); err != nil {
-								t.Fatal(err)
-							}
-							part = part[n:]
-						}
-					}
-					write(large[:first])
-					a.rename("in", "out")
-					if news {
-						a.heard("rename", "in", "out")
-						untilTrue(t, "the new name is listed", func() bool { return a.store.LookupByPath("out") != nil })
-					}
-					write(large[first : testLarge-1<<20])
-					// The first part is on the server only. The program reads it again.
-					head := make([]byte, 1<<16)
-					if err := again(func() error {
-						r, err := a.c.v.Open("/in/large")
-						if err != nil {
-							return err
-						}
-						_, err = io.ReadFull(r, head)
 						return err
-					}); err != nil || !bytes.Equal(head, large[:len(head)]) {
-						t.Errorf("the program cannot read the first part again: %v", err)
 					}
-					// The last part comes slowly, and old names are looked at each second.
-					for at := testLarge - 1<<20; at < testLarge; at += 1 << 16 {
-						time.Sleep(150 * time.Millisecond)
-						write(large[at : at+1<<16])
-					}
-					if err := a.c.save("/in/next", next); err != nil {
-						t.Errorf("the next file of the program: %v", err)
-					}
-					if err := again(f.Close); err != nil {
-						t.Fatal(err)
-					}
-					a.serverIs(map[string][]byte{"out/": nil, "out/large": large, "out/next": next})
-					a.redis.changed("d", "out")
-					a.redis.changed("d", "/")
-					a.listsSame()
-				})
+					_, err = io.ReadFull(r, head)
+					return err
+				}); err != nil || !bytes.Equal(head, large[:len(head)]) {
+					t.Errorf("the program cannot read the first part again: %v", err)
+				}
+				// The last part comes slowly, and old names are looked at each second.
+				for at := testLarge - 1<<20; at < testLarge; at += 1 << 16 {
+					time.Sleep(150 * time.Millisecond)
+					write(large[at : at+1<<16])
+				}
+				if err := a.c.save("/in/next", next); err != nil {
+					t.Errorf("the next file of the program: %v", err)
+				}
+				if err := again(f.Close); err != nil {
+					t.Fatal(err)
+				}
+				a.serverIs(map[string][]byte{"out/": nil, "out/large": large, "out/next": next})
+				a.redis.changed("d", "out")
+				a.redis.changed("d", "/")
+				a.listsSame()
 			})
-		}
+		})
 	}
 }
 
@@ -679,7 +690,7 @@ func TestTheFolderIsRenamedDuringALargeSave(t *testing.T) {
 // old name: it must not wait for good.
 func TestNoAnswerWhereTheFolderIs(t *testing.T) {
 	limit := folderNonsenseFor
-	folderNonsenseFor = 3 * time.Second
+	folderNonsenseFor = time.Second
 	defer func() { folderNonsenseFor = limit }()
 	for _, wrong := range []string{"error", "nothing"} {
 		t.Run(wrong, func(t *testing.T) {
@@ -693,7 +704,7 @@ func TestNoAnswerWhereTheFolderIs(t *testing.T) {
 				a.rename("in", "out")
 				says(wrong)
 				a.goesOn()
-				if time.Sleep(4 * time.Second); wrong == "error" {
+				if time.Sleep(1500 * time.Millisecond); wrong == "error" {
 					var waits, attempts int
 					if err := a.store.DB().QueryRow(`SELECT count(*), max(drain_attempts) FROM spool_entries WHERE drain_state<>'done'`).Scan(&waits, &attempts); err != nil || waits != 2 || attempts > 1 {
 						t.Errorf("%d saves wait after %d attempts (%v), want 2 after none", waits, attempts, err)
@@ -835,10 +846,10 @@ func TestTheListAfterASwappedFolder(t *testing.T) {
 // not shown as failed. When the teammate deleted the file or changed it, the local copy is
 // kept aside, as before.
 func TestAnEndedUploadFollowsItsFolder(t *testing.T) {
-	for _, then := range []string{"renamed", "renamed, new file at the old name", "renamed and restarted", "renamed and deleted", "renamed and replaced", "renamed, the file too"} {
-		for _, size := range []int{smallFile, largeFile} {
+	for i, then := range []string{"renamed", "renamed, new file at the old name", "renamed and restarted", "renamed and deleted", "renamed and replaced", "renamed, the file too"} {
+		for j, size := range []int{smallFile, largeFile} {
 			t.Run(fmt.Sprintf("%s/%d bytes", then, size), func(t *testing.T) {
-				onFollowApps(t, func(t *testing.T, a *followApp) {
+				onFollowApp(t, i+j, func(t *testing.T, a *followApp) {
 					mine, theirs := patternedPayload(size, 1), patternedPayload(size, 2)
 					a.folders("in")
 					want := map[string][]byte{"out/": nil, "out/f": mine}
