@@ -953,3 +953,31 @@ func TestTheSameMountNumberAgainIsAnotherMount(t *testing.T) {
 	}
 	a.noHalfFile(e, 2*time.Second, "after the volume was gone")
 }
+
+// A COMMIT books a walk, and then finds the volume mounted anew: no walk runs, and what it
+// booked goes back to the budget.
+func TestBookedWalkThatDoesNotRunIsGivenBack(t *testing.T) {
+	a := pauseApp(t, true)
+	k := a.withKernel()
+	_, e, p := a.begun(k, "x.mov", patternedPayload(testLarge, 1))
+	p.closes()
+	untilTrue(t, "a question finds the file closed", func() bool { _, s := whoOf(e); return !s.left.IsZero() })
+	time.Sleep(300 * time.Millisecond)
+	w := &a.spool.who
+	w.walkTook.Store(int64(whoBank / 2)) // what the COMMIT books
+	w.paid.Store(0)
+	e.mu.Lock()
+	e.who.mount.gone-- // the program was seen on a mount that is gone
+	e.mu.Unlock()
+	q := e.askAtCommit()
+	if q == nil {
+		t.Fatal("the COMMIT asks nothing")
+	}
+	if q.closedNow(a.spool) {
+		t.Error("a COMMIT on another mount counts as the one of a close")
+	}
+	time.Sleep(50 * time.Millisecond) // a walk of the goroutine books and gives back too
+	if bank := w.bankAt(time.Now()); bank < whoBank-20*time.Millisecond {
+		t.Errorf("no walk ran, and the bank is %v, not %v", bank.Round(time.Millisecond), whoBank)
+	}
+}
