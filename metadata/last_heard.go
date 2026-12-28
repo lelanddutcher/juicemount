@@ -215,6 +215,15 @@ func (s *Store) Followed() bool {
 	return h.followed
 }
 
+// OpenedAt reports when this process opened the store and loaded persisted rows
+// from SQLite. Zero for uninitialized stores.
+func (s *Store) OpenedAt() time.Time {
+	if s == nil {
+		return time.Time{}
+	}
+	return s.openedAt
+}
+
 // HeardUntil is up to when this Mac heard of changes to the file inode. since is when the
 // link went.
 func (s *Store) HeardUntil(inode uint64, since time.Time) time.Time {

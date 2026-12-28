@@ -6923,7 +6923,11 @@ func (jc *juiceChange) Chmod(name string, mode os.FileMode) error {
 			chmodErr := h.fsChmod(me, we, rel, rights.server)
 			result.backendApplied = chmodErr == nil
 			if chmodErr == nil && row != nil {
-				h.store.NoteOwnChange(h.numberOnServer(row)) // the rights moved its change time
+				ino := h.numberOnServer(row)
+				h.store.NoteOwnChange(ino) // the rights moved its change time
+				if ino != 0 && !syntheticInode(ino) {
+					ownNames.set(ino, time.Now())
+				}
 			}
 			if chmodErr == nil {
 				result.errnoKnown = true

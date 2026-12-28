@@ -244,7 +244,7 @@ func (h *JuiceMountHandler) hidesAsLink(oldpath, newpath string, source, dest *m
 	if !h.hides(oldpath, newpath) {
 		return 0, false
 	}
-	if source == nil || !source.Mode.IsRegular() || source.LocalOnly || dest != nil || save.waits {
+	if source == nil || !source.Mode.IsRegular() || source.LocalOnly || dest != nil || save.waits || h.movedForSave(oldpath) {
 		return 0, false
 	}
 	if spool := h.spool.Load(); spool == nil || spool.waitsForUpload(oldpath) || h.drainer.Load() == nil {
@@ -335,8 +335,7 @@ func (k *hiddenHold) checkBeforeLink(h *JuiceMountHandler, st *unix.Stat_t) {
 	}
 	bound := max(-k.base.CtimeNs, ownNames.of(k.file))
 	ctimeOK := k.base.CtimeNs < 0 && st.Ctim.Nano() <= bound
-	if ctimeOK && (h.store.OwnBytesMarked(k.name, st.Size, time.Unix(0, st.Mtim.Nano())) ||
-		(st.Size == k.base.Len && st.Mtim.Nano() >= k.base.MtimeNs && st.Mtim.Nano() <= bound)) {
+	if ctimeOK && h.store.OwnBytesMarked(k.name, st.Size, time.Unix(0, st.Mtim.Nano())) {
 		k.beforeOK = true
 		k.at = fileNow(st)
 		k.base.MtimeNs, k.base.Len = st.Mtim.Nano(), st.Size

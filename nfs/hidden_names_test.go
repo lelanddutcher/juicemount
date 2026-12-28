@@ -1324,3 +1324,314 @@ func TestUnsupportedControlFailsClosed(t *testing.T) {
 		a.serverAt("peer", "x", stayTheirs)
 	})
 }
+
+func thirdAlone(t *testing.T, a *offlineApp, want []byte) {
+	t.Helper()
+	names, read := a.server()
+	var kept []string
+	for _, n := range names {
+		if !drainStageName.MatchString(n) {
+			kept = append(kept, n)
+		}
+	}
+	got := read("x")
+	if want == nil {
+		if a.onServerNow("x") != nil {
+			t.Errorf("FALSE KEEP: the deleted x is on the server with %d bytes; names=%q", len(got), kept)
+		}
+		return
+	}
+	if !bytes.Equal(got, want) || len(kept) != 1 {
+		t.Errorf("FALSE CONFLICT: x has %d bytes (want %d), names=%q", len(got), len(want), kept)
+	}
+}
+
+func thirdModes(t *testing.T, run func(t *testing.T, a *offlineApp)) {
+	for _, mode := range []string{"no-feed", "feed-not-whole", "feed-live", "feed-late"} {
+		t.Run(mode, func(t *testing.T) {
+			eachEngine(t, func(t *testing.T, a *offlineApp) {
+				switch mode {
+				case "feed-not-whole":
+					a.follows()
+				case "feed-live":
+					a.follows()
+					a.store.NoteHeard(time.Now())
+				case "feed-late":
+					a.follows()
+					a.store.NoteHeard(time.Now().Add(-11 * time.Second))
+				}
+				run(t, a)
+			})
+		})
+	}
+}
+
+func thirdSaveOverOpen(a *offlineApp, body []byte) {
+	a.t.Helper()
+	a.ok("the save", a.c.save("/x.tmp", body))
+	a.hides("x")
+	a.ok("the rename of the save", a.c.rename("/x.tmp", "/x"))
+	a.uploadsAll()
+	a.closesOld()
+	a.uploadsAll()
+}
+
+// Chmod of x by this Mac, then a save over the open x.
+func TestThirdChmodThenSave(t *testing.T) {
+	thirdModes(t, func(t *testing.T, a *offlineApp) {
+		a.openOld("x")
+		a.chmod("x", 0o600)
+		time.Sleep(30 * time.Millisecond)
+		thirdSaveOverOpen(a, stayNew)
+		thirdAlone(t, a, stayNew)
+	})
+}
+
+// Chmod of x by this Mac, then a delete of the open x.
+func TestThirdChmodThenDelete(t *testing.T) {
+	thirdModes(t, func(t *testing.T, a *offlineApp) {
+		a.openOld("x")
+		a.chmod("x", 0o600)
+		time.Sleep(30 * time.Millisecond)
+		a.hides("x")
+		a.noHold()
+		thirdAlone(t, a, nil)
+		a.closesOld()
+	})
+}
+
+// This Mac sets the date of x, then a save over the open x.
+func TestThirdDateThenSave(t *testing.T) {
+	thirdModes(t, func(t *testing.T, a *offlineApp) {
+		a.openOld("x")
+		a.setDate("x", time.Now().Add(-time.Hour).Truncate(time.Second))
+		time.Sleep(30 * time.Millisecond)
+		thirdSaveOverOpen(a, stayNew)
+		thirdAlone(t, a, stayNew)
+	})
+}
+
+// This Mac changes the rights of x, another program saves x by rename, and the
+// program that has the old x open writes into it. One Mac: the write must succeed.
+func TestThirdChmodThenLateWrite(t *testing.T) {
+	thirdModes(t, func(t *testing.T, a *offlineApp) {
+		fh := a.openOld("x")
+		a.chmod("x", 0o600)
+		time.Sleep(30 * time.Millisecond)
+		a.uploads(false)
+		a.ok("the save", a.c.save("/x.tmp", stayNew))
+		a.hides("x")
+		a.ok("the rename of the save", a.c.rename("/x.tmp", "/x"))
+		a.uploads(true)
+		a.c.end = time.Now().Add(3 * time.Second)
+		wrote := a.c.fill(fh, stayLate)
+		a.c.end = time.Time{}
+		if !wrote {
+			t.Errorf("FALSE REFUSAL: the write into the open old file failed: %s", strings.Join(a.c.log[max(0, len(a.c.log)-3):], " | "))
+		}
+		a.closesOld()
+		a.uploadsAll()
+	})
+}
+
+// The app restarts (its rows come from SQLite with ObservedAt==0), a teammate edits
+// x in place with the same length and date, and then a save comes over the open x.
+func TestThirdTeammateEditAfterRestart(t *testing.T) {
+	eachEngine(t, func(t *testing.T, a *offlineApp) {
+		a.openOld("x")
+		a.restart()
+		if st, _ := a.c.lookup("/x"); st != stOK {
+			t.Fatal(st)
+		}
+		a.uploads(false)
+		a.ok("new", a.c.save("/x.tmp", stayNew))
+		peer := patternedPayload(len(stayOld), 31)
+		peerEditInPlace(t, a, "x", peer, true)
+		a.hides("x")
+		a.ok("new rename", a.c.rename("/x.tmp", "/x"))
+		a.noHold()
+		a.closesOld()
+		a.uploadsAll()
+		assertServerHasBytes(t, a, peer)
+	})
+}
+
+// A teammate edits x in place (same length, new date). The feed has answered ahead
+// of the row refresh, then a save comes over the open x.
+func TestThirdTeammateEditHeardRowBehind(t *testing.T) {
+	eachEngine(t, func(t *testing.T, a *offlineApp) {
+		a.follows()
+		a.openOld("x")
+		a.uploads(false)
+		a.ok("new", a.c.save("/x.tmp", stayNew))
+		peer := patternedPayload(len(stayOld), 31)
+		peerEditInPlace(t, a, "x", peer, false)
+		time.Sleep(5 * time.Millisecond)
+		a.store.NoteHeard(time.Now())
+		a.hides("x")
+		a.ok("new rename", a.c.rename("/x.tmp", "/x"))
+		a.noHold()
+		a.closesOld()
+		a.uploadsAll()
+		assertServerHasBytes(t, a, peer)
+	})
+}
+
+// Transient resource refusals (EROFS, ENOSPC) keep retrying for hiddenRefuseFor (1 min)
+// instead of giving up immediately after sentTries attempts.
+func TestHiddenRefuseForTransientResourceErrorsWaitsFullWindow(t *testing.T) {
+	if hiddenRefuseFor < 30*time.Second {
+		t.Fatalf("unexpected hiddenRefuseFor=%v", hiddenRefuseFor)
+	}
+	for name, refusal := range map[string]syscall.Errno{"ENOSPC": syscall.ENOSPC, "EROFS": syscall.EROFS} {
+		t.Run(name, func(t *testing.T) {
+			a := startOfflineApp(t)
+			a.openOld("x")
+			remove := mountRemove
+			t.Cleanup(func() { mountRemove = remove })
+			var block atomic.Bool
+			block.Store(true)
+			mountRemove = func(n string) error {
+				if filepath.Base(n) == "x" && block.Load() {
+					return &os.PathError{Op: "remove", Path: n, Err: refusal}
+				}
+				return remove(n)
+			}
+			a.hides("x")
+			h := a.srv.Handler()
+			k := h.heldName("x")
+			if k == nil {
+				t.Fatal("hold not registered")
+			}
+			for range sentTries + 1 {
+				h.endHidden(k)
+			}
+			if !h.isHeld(k) {
+				t.Fatalf("hold gave up on %s before hiddenRefuseFor (%v) elapsed", name, hiddenRefuseFor)
+			}
+			h.hidden.mu.Lock()
+			if k.refused < sentTries || k.refusedAt.IsZero() {
+				h.hidden.mu.Unlock()
+				t.Fatalf("unexpected refusal tracking: refused=%d refusedAt=%v", k.refused, k.refusedAt)
+			}
+			k.refusedAt = time.Now().Add(-hiddenRefuseFor - time.Second)
+			h.hidden.mu.Unlock()
+			h.endHidden(k)
+			if h.isHeld(k) {
+				t.Fatalf("hold stayed active after hiddenRefuseFor elapsed on %s", name)
+			}
+			if h.sharedByNumber(k.file) != k {
+				t.Fatalf("shared tracking dropped after %s refusal give-up", name)
+			}
+			block.Store(false)
+			a.closesOld()
+		})
+	}
+}
+
+// A lost what=3 control reply wraps errExpectNotSaid so ownNameChange restores ownNames
+// and removeHiddenName retries with errNotSent instead of failing with a raw control error.
+func TestLostUnlinkControlCountsAsNotSaid(t *testing.T) {
+	a := startOfflineApp(t)
+	a.savedOverOpen()
+	h := a.srv.Handler()
+	k, _ := h.sharedFile(macHidden)
+	if k == nil {
+		t.Fatal("expected shared hidden hold")
+	}
+	orig := tellUnlink
+	t.Cleanup(func() { tellUnlink = orig })
+	tellUnlink = func(h *JuiceMountHandler, what byte, parent uint64, name string, fields ...uint64) error {
+		if what == unlinkExpectNow {
+			return errControlLost
+		}
+		return orig(h, what, parent, name, fields...)
+	}
+	err := h.unlinkOnly(1, "x", metadata.FileNow{Inode: k.file})
+	if !errors.Is(err, errExpectNotSaid) || !errors.Is(err, errControlLost) {
+		t.Fatalf("unlinkOnly err=%v, want errExpectNotSaid wrapping errControlLost", err)
+	}
+	before := ownNames.of(k.file)
+	_ = h.ownNameChange(k.file, func() error {
+		return h.unlinkOnly(1, "x", metadata.FileNow{Inode: k.file})
+	})
+	if got := ownNames.of(k.file); got != before {
+		t.Fatalf("ownNames advanced on lost control reply: got %d, want %d", got, before)
+	}
+	done, rmErr := h.removeHiddenName(macHidden)
+	if !done || !errors.Is(rmErr, errNotSent) {
+		t.Fatalf("removeHiddenName on lost control reply: done=%v err=%v, want done=true errNotSent", done, rmErr)
+	}
+	if h.sharedByNumber(k.file) != k {
+		t.Fatal("shared hold dropped after lost control reply")
+	}
+	tellUnlink = orig
+	a.closesOld()
+	a.uploadsAll()
+}
+
+// When an already-uploaded save hits errTheirs over a held open file, handler.go calls
+// takeHidden(heldFile) immediately so the hold ends while shared tracking stays.
+func TestUploadedSaveOverTeammateTakesHoldImmediately(t *testing.T) {
+	eachEngine(t, func(t *testing.T, a *offlineApp) {
+		a.openOld("x")
+		a.ok("save tmp", a.c.save("/x.tmp", stayNew))
+		a.uploadsAll()
+		a.hides("x")
+		h := a.srv.Handler()
+		k := h.heldName("x")
+		if k == nil {
+			t.Fatal("expected active hold on x")
+		}
+		peer := patternedPayload(len(stayOld), 35)
+		peerEditInPlace(t, a, "x", peer, true)
+		a.ok("rename uploaded tmp over x", a.c.rename("/x.tmp", "/x"))
+		if h.heldName("x") != nil {
+			t.Fatalf("hold on x was not ended immediately by takeHidden on errTheirs")
+		}
+		if h.sharedByNumber(k.file) != k {
+			t.Fatalf("shared tracking was dropped instead of kept as Taken=true")
+		}
+		holds, err := a.spool.Meta().HiddenHolds()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(holds) != 1 || !holds[0].Taken {
+			t.Fatalf("SQLite hidden_holds after errTheirs: %+v, want 1 row with Taken=true", holds)
+		}
+		a.closesOld()
+		assertServerHasBytes(t, a, peer)
+	})
+}
+
+// When a teammate edits x in place while an offline date change waits for the hidden
+// handle, settleAttr drops the waiting attr instead of spinning forever on EIO.
+func TestSettleAttrDropsWaitingChangeAfterTeammateEdit(t *testing.T) {
+	eachEngine(t, func(t *testing.T, a *offlineApp) {
+		a.openOld("x")
+		a.uploads(false)
+		a.ok("save over open", a.c.save("/x.tmp", stayNew) && a.c.rename("/x", "/"+linuxHidden) && a.c.rename("/x.tmp", "/x"))
+		a.offline()
+		a.setDate(linuxHidden, time.Unix(1_600_000_000, 0))
+		if n := a.store.CountWaitingAttrs(); n != 1 {
+			t.Fatalf("expected 1 waiting attr, got %d", n)
+		}
+		peer := patternedPayload(len(stayOld), 39)
+		if a.cl == nil {
+			a.behindTheLink(func() error { peerEditInPlace(t, a, "x", peer, false); return nil })
+		} else {
+			peerEditInPlace(t, a, "x", peer, false)
+		}
+		a.online()
+		untilTrue(t, "waiting attr dropped after teammate edit", func() bool {
+			a.drainer.wakeNonBlocking()
+			return a.store.CountWaitingAttrs() == 0
+		})
+		a.uploads(true)
+		if st := a.c.remove("/" + linuxHidden); st != stOK {
+			t.Errorf("close old file: %d", st)
+		}
+		a.uploadsAll()
+		assertServerHasBytes(t, a, peer)
+	})
+}

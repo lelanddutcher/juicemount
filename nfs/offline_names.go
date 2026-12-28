@@ -234,6 +234,14 @@ func (h *JuiceMountHandler) knownBase(e *metadata.Entry, save localSave) metadat
 				heard = f
 			}
 		}
+	} else if opened := h.store.OpenedAt(); !opened.IsZero() {
+		// A row loaded from SQLite at boot has no live ObservedAt: use the prior
+		// run's persisted HeardUntil when following a server, or boot time otherwise.
+		if h.store.Followed() {
+			heard = h.store.HeardUntil(ino, time.Now())
+		} else {
+			heard = opened
+		}
 	}
 	fromRow := metadata.SpoolBase{Kind: metadata.SpoolBaseReplace, Ino: ino, MtimeNs: rowMtimeNs(e), Len: e.Size, CtimeNs: -heard.UnixNano()}
 	if save.waits {

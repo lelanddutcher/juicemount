@@ -346,7 +346,11 @@ func (h *JuiceMountHandler) setServerDate(op *namespaceOperation, rel string, mt
 		return nil
 	}
 	op.mutated = true
-	h.store.NoteOwnChange(h.numberOnServer(row)) // the date moved its change time
+	ino := h.numberOnServer(row)
+	h.store.NoteOwnChange(ino) // the date moved its change time
+	if ino != 0 && !syntheticInode(ino) {
+		ownNames.set(ino, time.Now())
+	}
 	if !listed {
 		return nil // the feed brings the row of this file
 	}
