@@ -243,7 +243,10 @@ type whoWatch struct {
 	atCommit   atomic.Int64 // questions of COMMITs that run
 	commitRest atomic.Int64 // UnixNano: no COMMIT asks before this
 	commitLate atomic.Int64 // COMMITs that waited for whoCommitWait in vain
-	commitPaid atomic.Int64 // UnixNano: when the walks of COMMITs are down to 1/whoShare of the time
+	// paid is the one budget of every look, of the goroutine and of COMMITs (UnixNano): when
+	// the looks so far are down to 1/whoShare of the time. Up to whoBank of look time ahead
+	// of now is allowed (bankAt).
+	paid       atomic.Int64
 	missedSaid atomic.Bool
 
 	// awake counts the time in which the sweeper ran: a Mac that sleeps in the middle
@@ -252,10 +255,9 @@ type whoWatch struct {
 	ticked atomic.Int64 // UnixNano of the sweeper's last tick
 
 	// Only the goroutine uses these.
-	bank   time.Duration
-	banked time.Time
-	pause  time.Duration // after a question without an answer
-	until  time.Time
+	bank  time.Duration // bankAt of the last turn
+	pause time.Duration // after a question without an answer
+	until time.Time
 
 	looks, shorts atomic.Int64 // how many walks and short questions
 	spent         atomic.Int64 // ns in them
@@ -279,7 +281,7 @@ func (s *SpoolStore) SetOpenFiles(ask func() OpenFiles) {
 		if w.stop == nil {
 			return // a store that NewSpoolStore did not make asks nobody
 		}
-		w.bank, w.banked = whoBank, time.Now()
+		w.bank = whoBank
 		go s.whoLoop()
 	})
 	s.whoWake()
@@ -515,7 +517,7 @@ func (e *SpoolEntry) askAtCommit() *commitAsk {
 	counts := !e.who.seen.IsZero() && !e.who.hidden && e.whoCountsLocked()
 	e.mu.RUnlock()
 	now := time.Now()
-	if !counts || now.UnixNano() < w.commitRest.Load() || len(holders) == 0 && w.commitPaid.Load() > now.Add(whoBank*whoShare).UnixNano() {
+	if !counts || now.UnixNano() < w.commitRest.Load() || len(holders) == 0 && w.bankAt(now) < 0 {
 		return nil
 	}
 	if w.atCommit.Add(1) > whoCommitAsks {
@@ -546,9 +548,9 @@ func (e *SpoolEntry) askAtCommit() *commitAsk {
 }
 
 // whoNobody is the question of a COMMIT when no program is known to have the save open: a
-// walk. It reports whether that saw nobody. Its time is counted by itself, because the
-// goroutine alone uses the bank: a COMMIT asks no walk while those before it are not
-// paid for, and counts as a flush then.
+// walk. It reports whether that saw nobody. It pays from the same budget as the goroutine:
+// a COMMIT asks no walk while the looks before it are not paid for, and counts as a flush
+// then.
 func (s *SpoolStore) whoNobody(e *SpoolEntry, files OpenFiles, mount whoMount) bool {
 	w := &s.who
 	done := whoTimed("a walk over all programs, for a COMMIT")
@@ -557,12 +559,7 @@ func (s *SpoolStore) whoNobody(e *SpoolEntry, files OpenFiles, mount whoMount) b
 	took := time.Since(look.Began)
 	w.looks.Add(1)
 	w.spent.Add(int64(took))
-	for {
-		paid := w.commitPaid.Load()
-		if w.commitPaid.CompareAndSwap(paid, max(paid, time.Now().UnixNano())+int64(took)*whoShare) {
-			break
-		}
-	}
+	w.pay(took)
 	if err != nil {
 		if errors.Is(err, openfiles.ErrNoVolume) {
 			s.whoNoVolume([]*SpoolEntry{e})
@@ -730,8 +727,7 @@ func (s *SpoolStore) whoStep(now time.Time) (next time.Duration) {
 		return 0
 	}
 	w.waitsSince = now
-	w.bank = min(w.bank+now.Sub(w.banked)/whoShare, whoBank)
-	w.banked = now
+	w.bank = w.bankAt(now)
 	poll := whoPoll
 	if w.bank < 0 {
 		poll = whoPoor
@@ -811,6 +807,7 @@ func (s *SpoolStore) whoStep(now time.Time) (next time.Duration) {
 	look, err := files.Writers()
 	done()
 	took := time.Since(look.Began)
+	w.pay(took)
 	w.bank -= took
 	w.looks.Add(1)
 	w.spent.Add(int64(took))
@@ -912,7 +909,7 @@ func (s *SpoolStore) whoShort(files OpenFiles, want whoWant) (more bool) {
 		ended = all && err == nil
 	}
 	took := time.Since(began)
-	s.who.bank -= took
+	s.who.pay(took)
 	s.who.shorts.Add(1)
 	s.who.spent.Add(int64(took))
 	if answer == holdsNoVolume {
@@ -1073,4 +1070,20 @@ func (e *SpoolEntry) whyWaiting() string {
 	}
 	return fmt.Sprintf("%q has this file open. It goes to the server when that program closes it, or after %s without a change.",
 		e.who.holders[0].Program, limit)
+}
+
+// pay counts took against the one budget of all looks.
+func (w *whoWatch) pay(took time.Duration) {
+	for {
+		paid := w.paid.Load()
+		if w.paid.CompareAndSwap(paid, max(paid, time.Now().UnixNano())+int64(took)*whoShare) {
+			return
+		}
+	}
+}
+
+// bankAt is the look time that may be spent at now: whoBank after a long quiet, below 0
+// while the looks before are not paid for.
+func (w *whoWatch) bankAt(now time.Time) time.Duration {
+	return min(whoBank, time.Duration(now.Add(whoBank*whoShare).UnixNano()-w.paid.Load())/whoShare)
 }

@@ -725,9 +725,10 @@ func TestLooksTakeOnePercentAtMost(t *testing.T) {
 	}
 	over := time.Since(began)
 	looks, _, spent, _ := a.spool.WhoCost()
-	// The last look of each kind may begin just before its share is used up. A look takes
-	// longer than k.takes when the computer is busy, so what it really took counts.
-	allowed := whoBank + over/whoShare + 2*max(k.takes, spent/time.Duration(max(looks, 1)))
+	// One budget for every look. The last ones may begin just before it is used up: the
+	// goroutine's and those of COMMITs that run beside it. A look takes longer than k.takes
+	// when the computer is busy, so what it really took counts.
+	allowed := whoBank + over/whoShare + 3*max(k.takes, spent/time.Duration(max(looks, 1)))
 	if spent > allowed {
 		t.Errorf("%d looks took %v in %v; allowed are %v (what was saved, and 1 %%)", looks, spent, over, allowed)
 	}

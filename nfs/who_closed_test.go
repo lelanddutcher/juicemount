@@ -327,7 +327,7 @@ func TestWalksOfCommitsAreLimited(t *testing.T) {
 	fh, e, p := a.begun(k, "x.mov", patternedPayload(testLarge, 1))
 	p.closes()
 	untilTrue(t, "a question finds the file closed", func() bool { _, s := whoOf(e); return !s.left.IsZero() })
-	a.spool.who.commitPaid.Store(time.Now().Add(whoBank*whoShare + time.Minute).UnixNano())
+	a.spool.who.paid.Store(time.Now().Add(whoBank*whoShare + time.Minute).UnixNano())
 	if e.askAtCommit() != nil {
 		t.Error("a COMMIT asks for a walk that is not paid for")
 	}
@@ -335,12 +335,12 @@ func TestWalksOfCommitsAreLimited(t *testing.T) {
 	if _, s := whoOf(e); s.ofClose {
 		t.Error("a COMMIT that asked nobody counts as the one of a close")
 	}
-	a.spool.who.commitPaid.Store(0)
+	a.spool.who.paid.Store(0)
 	a.c.commit(fh)
 	if _, s := whoOf(e); !s.ofClose {
 		t.Errorf("the COMMIT of the close does not count: %+v", s)
 	}
-	if a.spool.who.commitPaid.Load() == 0 {
+	if a.spool.who.paid.Load() == 0 {
 		t.Error("the walk of a COMMIT is not counted")
 	}
 }
