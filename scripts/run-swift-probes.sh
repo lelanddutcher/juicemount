@@ -59,8 +59,8 @@ SWIFT
 
 only PermissionCheckProbe PermissionChecks.swift
 only ShutdownOutcomeProbe ShutdownOutcome.swift
-only SpoolStatusDecisionProbe SpoolStatus.swift
-only ReplacementDispositionProbe SpoolStatus.swift
+only SpoolStatusDecisionProbe SpoolStatus.swift TwoVersions.swift
+only ReplacementDispositionProbe SpoolStatus.swift TwoVersions.swift
 only QuitEjectCountdownProbe QuitEjectCountdown.swift
 only QuitCountdownTerminateLaterHarness QuitEjectCountdown.swift QuitCountdownDriver.swift
 only QuitFromAClickHarness QuitStart.swift

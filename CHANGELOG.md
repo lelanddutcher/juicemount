@@ -4,6 +4,10 @@
 
 ### App
 
+- The menu says when a file has two versions. When somebody else saved a file while you
+  worked on it, your save goes to a file of its own beside it, and the open window still
+  showed the old name. Now the menu-bar icon gets an orange mark, and the menu names the
+  file and shows both versions in Finder. This goes away when you open the other version.
 - A file that a teammate has just saved opens at once on another Mac. Before, a
   new file was "no such file" there for about two seconds after it had reached
   the server, and a file that was saved the way TextEdit does it for about one
