@@ -13,6 +13,8 @@ import (
 	"time"
 
 	"github.com/juicedata/juicefs/pkg/jmengine/wire"
+
+	"github.com/lelanddutcher/juicemount/internal/metrics"
 )
 
 // A program has the old version of a file open, and another one saves the file by
@@ -297,5 +299,36 @@ func TestATeammateSavesOverTheNameOfADeletedOpenFile(t *testing.T) {
 		if names := a.serverNames(""); !slices.Equal(names, []string{"x"}) {
 			t.Errorf("the server has %q", names)
 		}
+	})
+}
+
+// A look at the name between the two renames brings the server's file back into this
+// Mac's list, as a folder read does. The save still replaces it, and the close of the
+// old version before the upload does not make it a teammate's.
+func TestTheNameIsListedAgainBetweenTheTwoRenames(t *testing.T) {
+	eachEngine(t, func(t *testing.T, a *offlineApp) {
+		fh := a.openOld("x")
+		a.uploads(false)
+		if !a.c.save("/x.tmp", stayNew) || !a.c.rename("/x", "/"+macHidden) {
+			t.Fatal(a.c.log)
+		}
+		h := a.srv.Handler()
+		fi, ok := h.lstatRel(metrics.FUSESrcForeground, "x", 2*time.Second)
+		if !ok || fi == nil {
+			t.Fatal("the server has no x")
+		}
+		if applied, err := h.store.InsertFromFeed(h.volumeEntry("x", fi)); !applied || err != nil {
+			t.Fatalf("x is not listed again: %v %v", applied, err)
+		}
+		if !a.c.rename("/x.tmp", "/x") {
+			t.Fatal(a.c.log)
+		}
+		a.serverAt("before the upload", "x", stayOld)
+		a.readsOld("before the close", fh)
+		if st := a.c.remove("/" + macHidden); st != stOK {
+			t.Errorf("the close of the old file: %d", st)
+		}
+		a.uploads(true)
+		a.ends(map[string][]byte{"x": stayNew})
 	})
 }

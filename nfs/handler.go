@@ -5805,10 +5805,14 @@ func (jfs *juiceFS) rename(oldpath, newpath string, op *namespaceOperation) erro
 	// The file of the server that got a hidden name a moment ago has this name there
 	// still (hidden_names.go): the save replaces it.
 	held := jfs.handler.takesHeld(oldpath, newpath)
-	if held != nil && destEntry == nil && alone == nil {
+	// A folder read can have brought the name back meanwhile: the same file.
+	if held != nil && alone == nil && (destEntry == nil || destEntry.Mode.IsRegular() && jfs.handler.numberOnServer(destEntry) == held.file) {
 		if row := jfs.handler.store.LookupByPath(held.hidden); row != nil && jfs.handler.numberOnServer(row) == held.file {
 			known = jfs.handler.knownFile(newpath, row, offline)
 			known.held = true
+			if known.base.Kind == metadata.SpoolBaseReplace {
+				known.base.CtimeNs = heldCtime
+			}
 		}
 	}
 	if known == nil || !known.held {
@@ -6213,8 +6217,11 @@ func (jfs *juiceFS) rename(oldpath, newpath string, op *namespaceOperation) erro
 		if alone != nil || beside {
 			return nil // it has not happened for anybody else yet
 		}
-		if linked != 0 {
-			return nil // the server has both names: a rename event would take the first one from teammates
+		if linked != 0 { // the server has both names: a rename event would take the first one from teammates
+			if spool := jfs.handler.spool.Load(); spool != nil {
+				spool.noteRecentMove(oldpath, newpath)
+			}
+			return nil
 		}
 		jfs.handler.publishEvent(metadata.MetadataEvent{
 			Op: "rename", Path: newpath, OldPath: oldpath,
@@ -6260,16 +6267,8 @@ func (jfs *juiceFS) removeAs(proc, filename string) error {
 	if err := jfs.handler.afterMoves(filename); err != nil {
 		return err
 	}
-	names := []string{filename}
-	if name, ok := jfs.handler.handedName(filename); ok {
-		names = append(names, name) // hidden_names.go
-	}
-	return jfs.namespaceMutation(names, func(op *namespaceOperation) error {
-		err := jfs.removeOnce(proc, filename, op)
-		if err == nil && len(names) == 2 {
-			jfs.handler.closeHanded(filename)
-		}
-		return err
+	return jfs.namespaceMutation([]string{filename}, func(op *namespaceOperation) error {
+		return jfs.removeOnce(proc, filename, op)
 	})
 }
 

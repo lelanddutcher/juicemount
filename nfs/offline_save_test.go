@@ -513,7 +513,7 @@ func (a *offlineApp) waiting() (n int) {
  (SELECT count(*) FROM spool_completion_holds) + (SELECT count(*) FROM waiting_moves)`).Scan(&n); err != nil {
 		a.t.Fatal(err)
 	}
-	return n
+	return n + int(a.srv.Handler().hidden.n.Load()) // names that the server keeps for a moment (hidden_names.go)
 }
 
 func (a *offlineApp) rows() string {

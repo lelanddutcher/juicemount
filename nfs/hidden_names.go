@@ -2,6 +2,7 @@ package nfs
 
 import (
 	"errors"
+	"math"
 	"os"
 	"path"
 	"regexp"
@@ -48,6 +49,12 @@ import (
 // The hidden name is on the server the whole time, so the program reads the old
 // bytes through it, also after the upload, and its close removes it as before.
 //
+// Each change of a name of a file moves its change time on the server: the link, the
+// close of the old version before the upload, a teammate's change of the hidden file.
+// So the change time of this file says nothing, and the save does not compare it
+// (heldCtime). Its number, its length and its date still have to be what this Mac
+// showed, and its blocks when this Mac knows them.
+//
 // Nothing in the first rename tells a save from the delete of an open file: only the
 // next call does. That is why the server keeps both names for this short time, and
 // not just one of them.
@@ -55,6 +62,9 @@ import (
 // hiddenHoldFor is how long x stays on the server when no save takes it. The NFS
 // client sends the second rename as soon as the first one is answered.
 const hiddenHoldFor = time.Second
+
+// heldCtime is the change time of the base of a save that takes a held name: any.
+const heldCtime = -math.MaxInt64
 
 // hiddenTries bounds the tries to remove x when the server does not answer (no link):
 // then x stays, a second name of the old file, never a lost one.
@@ -80,10 +90,6 @@ type hiddenHolds struct {
 	by      map[string]*hiddenHold // by name
 	n       atomic.Int32
 	stopped bool
-	// handed: the holds that a save took, by the hidden name. The close of the old
-	// file removes the hidden name, and that moves the change time of the file that the
-	// save replaces (closeHanded).
-	handed map[string]*hiddenHold
 }
 
 // heldName reports a file that keeps name on the server for the save that takes it.
@@ -222,49 +228,6 @@ func (h *JuiceMountHandler) takeHidden(k *hiddenHold) {
 		delete(h.hidden.by, k.name)
 		h.hidden.n.Add(-1)
 		k.timer.Stop()
-		if h.hidden.handed == nil || len(h.hidden.handed) >= 1024 {
-			h.hidden.handed = make(map[string]*hiddenHold) // thousands of saves of open files in a row are no saves
-		}
-		h.hidden.handed[k.hidden] = k
-	}
-}
-
-// handedName is the name whose save took the hold of the file at hidden: its close
-// holds that name too.
-func (h *JuiceMountHandler) handedName(hidden string) (string, bool) {
-	h.hidden.mu.Lock()
-	defer h.hidden.mu.Unlock()
-	k := h.hidden.handed[hidden]
-	if k == nil {
-		return "", false
-	}
-	return k.name, true
-}
-
-// closeHanded is the end of the hidden name of a file that a waiting save replaces: the
-// program closed the old version. The server moved the change time of the file, as for
-// any removed name, and that change is this Mac's own: the save may still replace it.
-// The caller holds both names, so no upload of the save compares meanwhile.
-func (h *JuiceMountHandler) closeHanded(hidden string) {
-	h.hidden.mu.Lock()
-	k := h.hidden.handed[hidden]
-	delete(h.hidden.handed, hidden)
-	h.hidden.mu.Unlock()
-	spool := h.spool.Load()
-	if k == nil || spool == nil {
-		return
-	}
-	row, err := spool.Meta().LookupByPath(k.name)
-	if err != nil || row == nil {
-		return
-	}
-	base, _, err := spool.Meta().DrainBase(row.ID)
-	if err != nil || base.Kind != metadata.SpoolBaseReplace || base.Ino != k.file || base.CtimeNs > 0 {
-		return
-	}
-	base.CtimeNs = -time.Now().UnixNano()
-	if err := spool.Meta().SetWaitingBase(row.ID, base); err != nil {
-		jmlog.Warn("rename: the save over an open file may become a conflict copy", "path", k.name, "error", err.Error())
 	}
 }
 
@@ -280,8 +243,11 @@ func (h *JuiceMountHandler) takesHeld(oldpath, newpath string) *hiddenHold {
 
 // hiddenFirst ends each hold that a change of names needs: one at a name, or under a
 // folder, of names. A rename of a save to a held name takes the hold instead (rename).
+//
+// Without a link nothing is ended: the change is done on this Mac alone, and the hold
+// ends when the link is back (endHidden).
 func (h *JuiceMountHandler) hiddenFirst(names ...string) {
-	if h.hidden.n.Load() == 0 {
+	if h.hidden.n.Load() == 0 || pin.IsOffline() {
 		return
 	}
 	var ends []*hiddenHold
@@ -314,6 +280,13 @@ func (h *JuiceMountHandler) endHidden(k *hiddenHold) {
 		return
 	}
 	k.timer.Stop()
+	if pin.IsOffline() { // the server cannot answer; tried again when it can
+		if !h.hidden.stopped {
+			k.timer = time.AfterFunc(hiddenHoldFor, func() { h.endHidden(k) })
+		}
+		h.hidden.mu.Unlock()
+		return
+	}
 	h.hidden.mu.Unlock()
 	_, err := runNamespaceOperation(h, []string{k.name, k.hidden}, func(op *namespaceOperation) (struct{}, error) {
 		h.hidden.mu.Lock()

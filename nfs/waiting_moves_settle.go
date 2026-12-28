@@ -669,6 +669,18 @@ func (d *Drainer) settleDelete(rt drainRoute, f foundMove, leave bool) (again bo
 		jmlog.Info("offline change: deleted on the server too", "path", f.Home, "was", f.Shown)
 		return false, nil
 	}
+	// The hidden name of an open file whose server file kept the name that this Mac
+	// showed (hidden_names.go): that name has every byte of the change. The save there
+	// becomes a conflict copy beside it; the hidden name goes.
+	if sillyName(f.at) && f.Shown != f.at {
+		if st, err := settleLook(d, rt, f.Shown); err == nil && st.Ino == f.st.Ino && st.Mode&unix.S_IFMT == unix.S_IFREG {
+			if err := settleUnlink(d, rt, f.at); err != nil && !errors.Is(err, os.ErrNotExist) {
+				return false, err
+			}
+			jmlog.Info("offline change: a hidden name goes; the file keeps its own name with a teammate's change", "path", f.Shown, "hidden_name", path.Base(f.at))
+			return false, d.endMove(f.WaitingMove, 0)
+		}
+	}
 	// A teammate changed the file, and nobody here has seen that. It stays, under a
 	// name that says what it is when the program had given it one of its own and took
 	// the change along. A change after that was made under the new name, which stays.
