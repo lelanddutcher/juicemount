@@ -207,7 +207,7 @@ func (jfs *juiceFS) startOver(op *namespaceOperation, filename string, cut bool)
 			return nil, nil // the row is behind: the file has bytes, and they stay
 		}
 	}
-	save, err := spool.openOver(filename, base, epoch)
+	save, err := spool.openOverOrdered(filename, base, epoch)
 	if err != nil {
 		return nil, err
 	}
@@ -309,6 +309,17 @@ func savedWhole(base metadata.SpoolBase) bool {
 
 // openOver is OpenWrite for a save of the whole file that base describes.
 func (s *SpoolStore) openOver(nfsPath string, base metadata.SpoolBase, epoch uint64) (*SpoolEntry, error) {
+	return s.openOverWith(nfsPath, base, epoch, false)
+}
+
+// openOverOrdered is openOver for a whole-file in-place WRITE without O_TRUNC;
+// follow-up WRITEs to the entry keep taking writeTurns so overlapping writes stay
+// strictly ordered.
+func (s *SpoolStore) openOverOrdered(nfsPath string, base metadata.SpoolBase, epoch uint64) (*SpoolEntry, error) {
+	return s.openOverWith(nfsPath, base, epoch, true)
+}
+
+func (s *SpoolStore) openOverWith(nfsPath string, base metadata.SpoolBase, epoch uint64, ordered bool) (*SpoolEntry, error) {
 	shard := s.pathShard(nfsPath)
 	shard.Lock()
 	defer shard.Unlock()
@@ -321,7 +332,7 @@ func (s *SpoolStore) openOver(nfsPath string, base metadata.SpoolBase, epoch uin
 	if _, active := s.index.Lookup(nfsPath); active {
 		return nil, ErrSpoolBusy
 	}
-	return s.newEntryLocked(nfsPath, base, epoch, true)
+	return s.newEntryLocked(nfsPath, base, epoch, true, ordered)
 }
 
 // AN UNFINISHED SAVE OVER A FILE: the disk of this Mac is full, the program got "no
@@ -611,7 +622,7 @@ func (jfs *juiceFS) writesWholeFile(filename string, flag int, cohort *continuat
 		return false
 	}
 	h := jfs.handler
-	if h.spool.Load() == nil {
+	if h.spool.Load() == nil || h.writeTurns.hasWriteWaiters(filename) {
 		return false
 	}
 	e := h.store.LookupByPath(filename)
@@ -703,7 +714,7 @@ func (f *wholeOverFile) fallback(p []byte, off int64, newest func() bool) (int, 
 func (jfs *juiceFS) startOverWithBytes(op *namespaceOperation, filename string, p []byte, newest func() bool) (ok bool, before nfslib.Heard, err error) {
 	h := jfs.handler
 	spool := h.spool.Load()
-	if spool == nil || pin.IsOffline() {
+	if spool == nil || pin.IsOffline() || h.writeTurns.hasWriteWaiters(filename) {
 		return false, before, nil
 	}
 	if _, active := spool.LookupActive(filename); active {
@@ -729,7 +740,7 @@ func (jfs *juiceFS) startOverWithBytes(op *namespaceOperation, filename string, 
 	if base.Kind != metadata.SpoolBaseAtomicConflict && base.Len > int64(len(p)) {
 		return false, before, nil // untouched tail bytes remain on the server
 	}
-	save, err := spool.openOver(filename, base, epoch)
+	save, err := spool.openOverOrdered(filename, base, epoch)
 	if err != nil {
 		return false, before, err
 	}

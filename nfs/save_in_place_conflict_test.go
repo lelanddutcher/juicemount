@@ -598,3 +598,87 @@ func TestConcurrentTwoAppsKeepBothVersions(t *testing.T) {
 		})
 	}
 }
+
+// A whole-file WRITE from offset 0 that arrives as part of a concurrent in-place write
+// stream must never break FIFO ordering of overlapping writes: when other WRITEs are
+// already queued in writeTurns it stays on the direct in-place path, and if follow-up
+// WRITEs arrive against a whole-file spool entry they remain serialized in writeTurns.
+func TestWholeFileInPlaceWritePreservesFIFOOrderOfOverlappingWrites(t *testing.T) {
+	initial := patternedPayload(1063, 1)
+	head := patternedPayload(4064, 2)
+	early := bytes.Repeat([]byte{0xAA}, 1730)
+	late := bytes.Repeat([]byte{0xBB}, 9175)
+
+	t.Run("queued batch stays on direct write path in FIFO order", func(t *testing.T) {
+		eachEngine(t, func(t *testing.T, a *offlineApp) {
+			a.onServer("/x", initial)
+			_, fh := a.c.lookup("/x")
+			free := a.holdLine("x")
+			w0 := a.inLine(a.c, fh, 0, head)
+			w1 := a.inLine(a.c, fh, 57571, early)
+			w2 := a.inLine(a.c, fh, 55803, late)
+			free()
+			for i, ch := range []chan uint32{w0, w1, w2} {
+				if st := <-ch; st != stOK {
+					t.Fatalf("write %d: status %d", i, st)
+				}
+			}
+			if _, active := a.spool.LookupActive("x"); active {
+				t.Fatal("queued multi-write batch opened a spool entry instead of staying on writeTurns")
+			}
+			if a.waiting() != 0 {
+				t.Fatalf("waiting = %d, want 0", a.waiting())
+			}
+			got, _ := a.serverFile("x")
+			want := make([]byte, 55803+len(late))
+			copy(want[0:], head)
+			copy(want[57571:], early)
+			copy(want[55803:], late)
+			if !bytes.Equal(got, want) {
+				t.Fatalf("server bytes mismatch: got %d bytes, first diff at %d", len(got), firstOther(got, want))
+			}
+		})
+	})
+
+	t.Run("follow-up overlapping writes stay ordered in writeTurns", func(t *testing.T) {
+		eachEngine(t, func(t *testing.T, a *offlineApp) {
+			a.onServer("/x", initial)
+			_, fh := a.c.lookup("/x")
+			if st := a.c.writeOnceAt(fh, 0, head); st != stOK {
+				t.Fatalf("whole-file write: status %d", st)
+			}
+			if _, active := a.spool.LookupActive("x"); !active {
+				t.Fatal("standalone whole-file write did not open a spool entry")
+			}
+			free := a.holdLine("x")
+			before := a.entered()
+			w1 := a.inLine(a.c, fh, 57571, early)
+			w2 := a.inLine(a.c, fh, 55803, late)
+			after := a.entered()
+			if after-before != 2 {
+				free()
+				t.Fatalf("follow-up writes bypassed writeTurns (entered delta = %d, want 2)", after-before)
+			}
+			select {
+			case st := <-w1:
+				free()
+				t.Fatalf("write 1 completed while writeTurns was held (status %d)", st)
+			default:
+			}
+			free()
+			for i, ch := range []chan uint32{w1, w2} {
+				if st := <-ch; st != stOK {
+					t.Fatalf("write %d: status %d", i+1, st)
+				}
+			}
+			if st := a.c.commit(fh); st != stOK {
+				t.Fatalf("commit: status %d", st)
+			}
+			want := make([]byte, 55803+len(late))
+			copy(want[0:], head)
+			copy(want[57571:], early)
+			copy(want[55803:], late)
+			a.ends(map[string][]byte{"x": want})
+		})
+	})
+}

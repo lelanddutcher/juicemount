@@ -57,6 +57,24 @@ func (g *continuationGate) leftLocked(w *continuationWaiter) {
 	}
 }
 
+// hasWriteWaiters reports whether another WRITE is already queued behind the current
+// holder for path. Look waiters (GETATTR/READ/COMMIT) do not count.
+func (g *continuationGate) hasWriteWaiters(path string) bool {
+	name := cleanNamespaceName(path)
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	lane := g.lanes[name]
+	if lane == nil {
+		return false
+	}
+	for _, w := range lane.queue {
+		if !w.look {
+			return true
+		}
+	}
+	return false
+}
+
 // lookEnters counts a look that is going to wait, also one that is the first at
 // its name. false: enough of them wait.
 func (g *continuationGate) lookEnters() bool {
