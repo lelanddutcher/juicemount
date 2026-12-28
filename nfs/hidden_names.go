@@ -61,7 +61,7 @@ import (
 
 // hiddenHoldFor is how long x stays on the server when no save takes it. The NFS
 // client sends the second rename as soon as the first one is answered.
-const hiddenHoldFor = time.Second
+const hiddenHoldFor = 500 * time.Millisecond
 
 // heldCtime is the change time of the base of a save that takes a held name: any.
 const heldCtime = -math.MaxInt64
