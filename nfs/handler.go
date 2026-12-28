@@ -3872,7 +3872,8 @@ func (jfs *juiceFS) readDir(dirname string) ([]os.FileInfo, error) {
 				// A save that waits for its upload has the spool's size, not
 				// the 0 bytes of its create, and the date that a GETATTR of
 				// it gives.
-				if active, ok := spool.LookupActive(e.Path); ok {
+				// LookupShown: in the middle of a rename the former save keeps the name (spool_index.go).
+				if active, ok := spool.index.LookupShown(e.Path); ok {
 					saved := *e
 					saved.Size, saved.Mtime = active.WrittenEnd(), active.ShownDate()
 					saved.ResetGetAttrCache()
