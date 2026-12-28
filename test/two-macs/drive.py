@@ -356,7 +356,7 @@ class Run:
                     saving.append((at + k * pace, {"op": "edit", "path": p, "id": self.sid("a"), "how": way}))
                     off = pick.uniform(lo, hi)
                     if self.o.lead:
-                        deleting.append((at + k * pace - self.o.lead, {"op": "rmseen", "path": p, "think": off + self.o.lead}))
+                        deleting.append((at + k * pace - self.o.lead, {"op": "rmseen", "path": p, "think": off + self.o.lead, "again": self.o.again}))
                     else:
                         deleting.append((at + k * pace + off, {"op": "rmseen", "path": p}))
                 deleting.sort(key=lambda x: x[0])
@@ -369,7 +369,8 @@ class Run:
                 s = self.settle(folder)
                 there = {os.path.join(folder, k): v for k, v in s["files"].items()}
                 where = {v[0]: p for p, v in there.items() if v}
-                seen = {r.get("saw") for r in gone if "err" not in r}
+                # What b showed: what it read, and with --again what it read just before the delete.
+                seen = {r.get(k) for r in gone if "err" not in r for k in ("saw", "last")}
                 c = totals
                 for sv in saves:
                     c["saves"] += 1
@@ -388,6 +389,8 @@ class Run:
                     c["deletes"] += 1
                     c["delete_err"] += 1 if r.get("err") else 0
                     c["delete_saw_" + ("base" if r.get("saw") in files.values() else "gone" if r.get("saw") == "gone" else "save")] += 1
+                    if r.get("last") is not None:  # read again just before the delete
+                        c["at_delete_shows_" + ("base" if r["last"] in files.values() else "gone" if r["last"] == "gone" else "save")] += 1
                 if s["settled_s"] is None:
                     c["not_settled"] += 1
                 c["damaged"] += sum(1 for v in there.values() if v and v[2])
@@ -425,10 +428,10 @@ class Run:
             jobs.append([{"op": "save", "path": p, "id": self.sid("b"), "how": "new", "size": 9000}, {"op": "unlink", "path": p}])
         started = [self.b.start(*ops, worker="mine%d" % (k % 4)) for k, ops in enumerate(jobs)]
         pick, at = random.Random(self.o.seed), now() + 0.5
-        for n in range(each):
+        for n in range(each):  # the delete follows its own save, when the upload has just ended
             p, t = "%s/up%04d" % (folder, n), at + n * self.o.pace
-            started.append(self.b.start({"op": "save", "path": p, "id": self.sid("b"), "how": "new", "size": 9000}, worker="up", at=t))
-            started.append(self.b.start({"op": "unlink", "path": p}, worker="updel%d" % (n % 8), at=t + pick.uniform(4, 10)))
+            started.append(self.b.start({"op": "save", "path": p, "id": self.sid("b"), "how": "new", "size": 9000, "must": True},
+                                        {"op": "sleep", "s": pick.uniform(4, 10)}, {"op": "unlink", "path": p}, worker="up%d" % (n % 128), at=t))
         errors = collections.Counter()
         for s in started:
             for r in wait(s, 3600):
@@ -930,6 +933,7 @@ def main():
     a.add_argument("--pace", type=float, default=0.1, help="gone: seconds from one save to the next")
     a.add_argument("--window", default="4,10", help="gone: a delete comes this many seconds (from,to) after its save")
     a.add_argument("--lead", type=float, default=0, help="gone: b reads the file this many seconds before the save")
+    a.add_argument("--again", action="store_true", help="gone with --lead: b reads the file again just before the delete")
     a.add_argument("--counter", default="", help="cost: a command that prints the server's count of requests")
     a.add_argument("--minutes", type=float, default=10)
     a.add_argument("--settle", type=float, default=240, help="most seconds until all show the same")
