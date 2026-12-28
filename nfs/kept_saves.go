@@ -117,7 +117,8 @@ func (s *SpoolStore) keptComesBack(m *metadata.WaitingMove) (listed []string, _ 
 		if err != nil && !errors.Is(err, sql.ErrNoRows) {
 			return nil, err
 		}
-		if err != nil || row.RetiredBy != 0 { // no newer save has the name
+		// A failed save at the name is older: it has not got the name (held_names.go).
+		if err != nil || row.RetiredBy != 0 || row.DrainState == metadata.DrainFailed { // no newer save has the name
 			listed, m.Kept = m.Kept, nil
 			return listed, nil
 		}

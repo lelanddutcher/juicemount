@@ -497,6 +497,7 @@ func (h *JuiceMountHandler) afterFailedRename(oldpath, newpath string, source, d
 		}
 		if old.File.Ino != file.File.Ino {
 			old.To = ""
+			passKept(&old, &file) // as the offline way does
 			put = append(put, old)
 		}
 	}
