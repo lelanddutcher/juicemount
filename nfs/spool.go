@@ -1579,6 +1579,18 @@ func (s *SpoolStore) RecoverOnBoot(ctx context.Context) (RecoveryReport, error) 
 		expectedFiles[r.SpoolFile] = struct{}{}
 	}
 
+	// Saves behind a waiting move: no row, and no fault either (kept_saves.go).
+	moves, err := s.meta.WaitingMoves()
+	if err != nil {
+		return report, fmt.Errorf("recover: %w", err)
+	}
+	kept := make(map[string]bool)
+	for _, m := range moves {
+		for _, file := range m.Kept {
+			kept[file] = true
+		}
+	}
+
 	// Scan the files dir. We deliberately do NOT recurse — the
 	// quarantine subdir (sibling under spool_root) is left alone, and
 	// the files dir is flat.
@@ -1592,7 +1604,7 @@ func (s *SpoolStore) RecoverOnBoot(ctx context.Context) (RecoveryReport, error) 
 			}
 			full := filepath.Join(filesDir, d.Name())
 			if _, ok := expectedFiles[full]; !ok {
-				if osLitter[d.Name()] {
+				if osLitter[d.Name()] || kept[full] {
 					continue
 				}
 				// Spool names are one-way hashes, so the volume path is unknown,
@@ -1640,6 +1652,7 @@ func (s *SpoolStore) RecoverOnBoot(ctx context.Context) (RecoveryReport, error) 
 	// orphan refusal must preserve the in-memory reservation too.
 	s.used.Store(0)
 	s.replacementCleanupCharges.Clear()
+	s.countKept(moves)
 
 	// Reconcile per-row.
 	for _, r := range rows {
@@ -2396,14 +2409,14 @@ func (s *SpoolStore) cancelSave(nfsPath string) (had bool, remove func() error, 
 		return true, nil, err
 	}
 	e, _ := s.index.Lookup(nfsPath)
-	had, remove = s.canceled(nfsPath, e, rows)
+	had, remove = s.canceled(nfsPath, e, rows, rows)
 	return had, remove, nil
 }
 
 // canceled takes the save of nfsPath out of memory, after its rows are deleted. e is its
-// open save, or nil. had: there was a save. remove then removes the local copies. The
-// caller holds the shard.
-func (s *SpoolStore) canceled(nfsPath string, e *SpoolEntry, rows []*metadata.SpoolRow) (had bool, remove func() error) {
+// open save, or nil. had: there was a save. remove then removes the local copies of gone.
+// The caller holds the shard.
+func (s *SpoolStore) canceled(nfsPath string, e *SpoolEntry, rows, gone []*metadata.SpoolRow) (had bool, remove func() error) {
 	// Evict the index entry first so concurrent reads/opens miss the spool
 	// and fall through to FUSE.
 	indexed := e != nil
@@ -2429,7 +2442,7 @@ func (s *SpoolStore) canceled(nfsPath string, e *SpoolEntry, rows []*metadata.Sp
 		s.clearReadFault(nfsPath, canceledMax)
 	}
 	return indexed || len(rows) > 0, func() (err error) {
-		for _, r := range rows {
+		for _, r := range gone {
 			s.releaseLocal(r.SpoolFile, r.Size)
 			if rmErr := os.Remove(r.SpoolFile); rmErr != nil && !os.IsNotExist(rmErr) {
 				log.Printf("spool: cancel-for-delete remove %s: %v", r.SpoolFile, rmErr)
@@ -2567,7 +2580,7 @@ func (s *SpoolStore) renameOver(oldPath, newPath string, known *knownFile) (move
 	}
 	// The new save has the name already. In the other order, a program that opens the
 	// file meanwhile finds no save, and the volume has no such file yet.
-	had, remove = s.canceled(newPath, replaced, rows)
+	had, remove = s.canceled(newPath, replaced, rows, rows)
 	// NOTE (2026-08-03): we deliberately do NOT wake the drainer here, and
 	// return the need-to-signal to the caller instead.
 	//

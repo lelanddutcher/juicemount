@@ -5843,7 +5843,8 @@ func (jfs *juiceFS) rename(oldpath, newpath string, op *namespaceOperation) erro
 		}
 	}
 	migrated := 0
-	var source uint64 // see settleRename
+	stays := func() {} // the names stay: the server must not follow
+	var source uint64  // see settleRename
 	var known *knownFile
 	if save.waits && destEntry != nil && destEntry.Mode.IsRegular() {
 		known = jfs.handler.knownFile(newpath, destEntry, offline)
@@ -5853,7 +5854,6 @@ func (jfs *juiceFS) rename(oldpath, newpath string, op *namespaceOperation) erro
 		known = &knownFile{base: metadata.SpoolBase{Kind: metadata.SpoolBaseAbsent}, epoch: save.epoch, waits: true, offline: true, own: alone.own}
 	}
 	if spool := jfs.handler.spool.Load(); spool != nil {
-		stays := func() {} // the names stay: the server must not follow
 		if alone != nil {
 			written, undo, err := alone.record(newpath)
 			if err != nil {
@@ -6092,7 +6092,13 @@ func (jfs *juiceFS) rename(oldpath, newpath string, op *namespaceOperation) erro
 	if oldEntry != nil && !oldEntry.IsDir && !skipFUSERename {
 		jfs.handler.store.NoteOwnChange(jfs.handler.numberOnServer(oldEntry)) // the new name moved its change time
 	}
-	if migrated == 0 {
+	if migrated == 0 && alone != nil {
+		if err := jfs.handler.keepReplaced(newpath); err != nil {
+			op.mutated = !offline // then the record is of a rename that the server can have made
+			stays()
+			return err
+		}
+	} else if migrated == 0 {
 		if err := jfs.handler.endReplaced(newpath); err != nil {
 			return err
 		}
