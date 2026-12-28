@@ -150,8 +150,17 @@ func TestADeleteLeavesATeammatesNewVersion(t *testing.T) {
 					a.writeInto("x.json", teamTheirs)
 				}
 				before := deletesKept.Load()
+				var told []metadata.MetadataEvent
+				hear := func(evt metadata.MetadataEvent) { told = append(told, evt) }
+				a.srv.Handler().hearEvent.Store(&hear)
 				if st := a.c.remove("/x.json"); st != stOK {
 					t.Fatalf("remove: status %d", st)
+				}
+				a.srv.Handler().hearEvent.Store(nil)
+				for _, evt := range told {
+					if evt.Op == "delete" { // it goes by the name, and would take their version from the lists of others
+						t.Errorf("teammates are told of a delete: %+v", evt)
+					}
 				}
 				if compared() == 0 && a.cl == nil { // the helper's look before the unlink can see it already
 					t.Error("the delete did not say which file it removes")
@@ -176,6 +185,13 @@ func TestADeleteOfThisMacsOwnChange(t *testing.T) {
 	}{
 		{"its own upload", func(a *offlineApp, name string) {}},
 		{"its own upload, the row with this Mac's number", nil},
+		{"its own upload, a row without nanoseconds", func(a *offlineApp, name string) {
+			row := *a.store.LookupByPath(name)
+			row.MtimeNsecKnown = false
+			if err := a.store.Insert(&row); err != nil {
+				a.t.Fatal(err)
+			}
+		}},
 		{"a date", func(a *offlineApp, name string) {
 			_, fh := a.c.lookup("/" + name)
 			when := time.Date(2020, 3, 4, 5, 6, 7, 891011, time.UTC)
@@ -372,4 +388,29 @@ func TestADeleteAfterAMoveAwayRemovesTheFileThatWasLookedAt(t *testing.T) {
 	if !found {
 		t.Error("the file that came between the look and the delete is gone")
 	}
+}
+
+// The list does not say enough (a row without nanoseconds), so the app looks first, and
+// the look finds the file that this Mac shows. A teammate replaces it between the look
+// and the unlink. The unlink refuses, and the teammate's version stays.
+func TestADeleteAfterALookThatAChangeOvertakes(t *testing.T) {
+	eachEngine(t, func(t *testing.T, a *offlineApp) {
+		a.volumeCompares()
+		a.onServer("/x.json", teamOld)
+		a.known("x.json")
+		row := *a.store.LookupByPath("x.json")
+		row.MtimeNsecKnown = false
+		if err := a.store.Insert(&row); err != nil {
+			t.Fatal(err)
+		}
+		betweenLookAndUnlink = func(name string, _ metadata.FileNow) {
+			betweenLookAndUnlink = nil
+			a.teammate(name, teamTheirs)
+		}
+		t.Cleanup(func() { betweenLookAndUnlink = nil })
+		if st := a.c.remove("/x.json"); st != stOK {
+			t.Fatalf("remove: status %d", st)
+		}
+		a.ends(map[string][]byte{"x.json": teamTheirs})
+	})
 }

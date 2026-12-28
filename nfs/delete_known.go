@@ -77,9 +77,8 @@ func (h *JuiceMountHandler) removeShown(name string, dest shownFile) error {
 		deletesUnchecked.Add(1)
 		return h.fsRemove(name)
 	}
-	if spool := h.spool.Load(); spool != nil && !dest.save.waits && spool.conflicts.unseen(name, h) != nil {
-		return errTheirs // a save here went beside a version that nobody here has read
-	}
+	// A version that nobody here has read, but that the list shows, is what the person
+	// deletes: unlike a rename, a delete takes no bytes of this Mac over it.
 	over, known := dest.shown(h)
 	for looked := false; ; {
 		if !known {
