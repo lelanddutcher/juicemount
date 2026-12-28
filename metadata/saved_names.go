@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"maps"
 	"path"
 	"slices"
@@ -271,6 +272,10 @@ func (s *Store) standInKnown(dir string) bool {
 // yet. Online it has its later number already.
 func waitingFolder(e *Entry) bool { return e.IsDir && e.LocalOnly }
 
+// waitingLink reports a symlink that a program made here and that is not on the volume
+// yet. It stays with its folder until the link or its pending parent follows the rename.
+func waitingLink(e *Entry) bool { return e.LocalOnly && e.Mode&fs.ModeSymlink != 0 }
+
 // standIn runs before the folder old gets its new name here. It keeps a folder
 // at old, and below it, for every save and running operation of this client, so
 // that these are listed at every moment. The real folders go to the new name;
@@ -292,7 +297,7 @@ func (rc *RedisClient) standIn(old, new string, inode uint64) (former []*Entry) 
 			// before the folder is read again under its new name.
 			rc.store.noteSavedOver(e)
 		}
-		if save || waitingFolder(e) || rc.store.ForegroundOwned(e.Path) {
+		if save || waitingFolder(e) || waitingLink(e) || rc.store.ForegroundOwned(e.Path) {
 			for d := path.Dir(e.Path); pathWithin(d, old); d = path.Dir(d) {
 				want[d] = struct{}{}
 			}
@@ -638,7 +643,7 @@ func (rc *RedisClient) staysBelow(m leftoverMove, e *Entry, work bool) bool {
 	if rc.store.spoolPending.Load() == nil && e.LocalOnly && !e.IsDir {
 		return true // the start has not reached the saves yet
 	}
-	return work || (waitingFolder(e) && !slices.Contains(m.StandIns, e.Path))
+	return work || (waitingFolder(e) && !slices.Contains(m.StandIns, e.Path)) || waitingLink(e)
 }
 
 // childInode asks Redis which inode folder dir has at name; 0 for none.

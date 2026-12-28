@@ -271,7 +271,7 @@ func (s *Store) moveSubtreeChunk(m *subtreeMove, pending func(string) bool) (end
 		// A save stays even if its upload has ended since the last pass: the
 		// volume has it under the old name.
 		_, save := m.saves[e.Path]
-		return path || inode || owned || save || waitingFolder(e)
+		return path || inode || owned || save || waitingFolder(e) || waitingLink(e)
 	}
 	// Rows already below the new path: a create that overtook the rename, or a
 	// local upload. The moved row replaces the former and yields to the latter.

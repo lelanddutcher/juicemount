@@ -919,3 +919,284 @@ func TestAnEndedUploadFollowsItsFolder(t *testing.T) {
 		}
 	}
 }
+
+// An ended upload whose confirmation retries must keep the local copy aside and leave
+// the teammate's timestamp alone when the teammate replaced the bytes with same-length
+// content after renaming the parent folder or moving only the file.
+func TestAnEndedUploadKeepsLocalCopyAfterSameLengthPeerEdit(t *testing.T) {
+	for _, kind := range []string{"parent renamed", "file moved"} {
+		t.Run(kind, func(t *testing.T) {
+			onFollowApps(t, func(t *testing.T, a *followApp) {
+				if kind == "file moved" {
+					a.folders("in", "out")
+				} else {
+					a.folders("in")
+				}
+				mine, peer := patternedPayload(smallFile, 1), patternedPayload(smallFile, 2)
+				var once sync.Once
+				defer func() { testUploadStep = nil }()
+				done := make(chan struct{})
+				stamp := time.Unix(1700000000, 0)
+				var local string
+				testUploadStep = func(at string, r *metadata.SpoolRow) {
+					if at != "done" {
+						return
+					}
+					once.Do(func() {
+						local = r.SpoolFile
+						row := *a.store.LookupByPath("in/f")
+						row.Mode ^= 0o100
+						if err := a.store.Insert(&row); err != nil {
+							t.Error(err)
+						}
+						if kind == "file moved" {
+							a.rename("in/f", "out/f")
+						} else {
+							a.rename("in", "out")
+						}
+						if err := os.WriteFile(a.volume("out/f"), peer, 0o644); err != nil {
+							t.Error(err)
+						}
+						if err := os.Chtimes(a.volume("out/f"), stamp, stamp); err != nil {
+							t.Error(err)
+						}
+						close(done)
+					})
+				}
+				a.put("in/f", mine)
+				select {
+				case <-done:
+				case <-time.After(10 * time.Second):
+					t.Fatal("upload hook")
+				}
+				want := map[string][]byte{"out/": nil, "out/f": peer}
+				if kind == "file moved" {
+					want["in/"] = nil
+				}
+				a.serverIs(want)
+				a.drainer.Stop(5 * time.Second)
+				fi, err := os.Stat(a.volume("out/f"))
+				if err != nil {
+					t.Fatal(err)
+				}
+				_, err = os.Stat(local)
+				if n := setAsideCount(t, a.spool); n != 1 || !fi.ModTime().Equal(stamp) || !os.IsNotExist(err) {
+					t.Errorf("peer mtime preserved=%v, spool removed=%v, recovery copies=%d, want true, true, 1",
+						fi.ModTime().Equal(stamp), os.IsNotExist(err), n)
+				}
+			})
+		})
+	}
+}
+
+// A new offline subfolder must follow its renamed parent rather than uploading into an
+// unrelated replacement folder that took the old name before the feed arrived.
+func TestANewOfflineFolderDoesNotUploadIntoAReplacementFolder(t *testing.T) {
+	onFollowApps(t, func(t *testing.T, a *followApp) {
+		a.folders("in")
+		j := &juiceFS{handler: a.srv.Handler()}
+		mine := []byte("mine")
+		pin.SetOffline(true)
+		if err := j.MkdirAll("in/sub", 0o755); err != nil {
+			t.Fatal(err)
+		}
+		a.put("in/sub/f", mine)
+		a.rename("in", "out")
+		if err := os.Mkdir(a.volume("in"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		a.goesOn()
+		a.serverIs(map[string][]byte{"in/": nil, "out/": nil, "out/sub/": nil, "out/sub/f": mine})
+	})
+}
+
+// A symlink created inside a new offline folder must follow its renamed parent together
+// with the folder and files instead of stranding the subtree.
+func TestALinkInsideANewOfflineFolderFollowsItsRenamedParent(t *testing.T) {
+	onFollowApps(t, func(t *testing.T, a *followApp) {
+		a.folders("in")
+		j := &juiceFS{handler: a.srv.Handler()}
+		mine := []byte("mine")
+		pin.SetOffline(true)
+		if err := j.MkdirAll("in/sub", 0o755); err != nil {
+			t.Fatal(err)
+		}
+		a.put("in/sub/f", mine)
+		if err := j.Symlink("f", "in/sub/link"); err != nil {
+			t.Fatal(err)
+		}
+		a.rename("in", "out")
+		a.goesOn()
+		untilTrue(t, "link drained", func() bool {
+			n, err := a.spool.Meta().CountPendingSymlinks()
+			return err == nil && n == 0
+		})
+		untilTrue(t, "file drained", func() bool {
+			var n int
+			err := a.store.DB().QueryRow(`SELECT (SELECT count(*) FROM spool_entries WHERE drain_state<>'done')+(SELECT count(*) FROM pending_dirs)`).Scan(&n)
+			return err == nil && n == 0
+		})
+		got, err := os.ReadFile(a.volume("out/sub/f"))
+		if err != nil || !bytes.Equal(got, mine) {
+			t.Errorf("out/sub/f=%q (%v), want %q", got, err, mine)
+		}
+		p, err := os.Readlink(a.volume("out/sub/link"))
+		old, _ := os.Readlink(a.volume("in/sub/link"))
+		if err != nil || p != "f" || old != "" {
+			t.Errorf("out/sub/link=%q (%v) in/sub/link=%q", p, err, old)
+		}
+	})
+}
+
+// Two folders swapped on the server while both hold queued files with the same name must
+// rotate cleanly instead of deadlocking on each other's destination path.
+func TestSwappedFoldersWithSameFilenameDoNotDeadlock(t *testing.T) {
+	t.Run("full app", func(t *testing.T) {
+		onFollowApps(t, func(t *testing.T, a *followApp) {
+			a.folders("in", "out")
+			mine := []byte("mine")
+			other := []byte("other")
+			pin.SetOffline(true)
+			a.put("in/f", mine)
+			a.put("out/f", other)
+			a.rename("out", "tmp")
+			a.rename("in", "out")
+			a.rename("tmp", "in")
+			a.goesOn()
+			a.serverIs(map[string][]byte{"in/": nil, "out/": nil, "out/f": mine, "in/f": other})
+		})
+	})
+	t.Run("follow rig", func(t *testing.T) {
+		r := newFollowRig(t, "in", "out")
+		r.save("in/f", []byte("mine"))
+		r.save("out/f", []byte("other"))
+		r.teammate("in", "tmp")
+		r.teammate("out", "in")
+		r.teammate("tmp", "out")
+		for i := 0; i < 12; i++ {
+			drainAllForTest(t, r.d)
+			time.Sleep(270 * time.Millisecond)
+		}
+		r.has("out/f", []byte("mine"))
+		r.has("in/f", []byte("other"))
+	})
+}
+
+// Deleting a child folder after renaming its parent must recreate only the deleted child
+// beneath the surviving renamed parent rather than recreating the old parent tree.
+func TestDeletedChildUnderRenamedFolderRecreatesUnderNewParent(t *testing.T) {
+	onFollowApps(t, func(t *testing.T, a *followApp) {
+		a.folders("in", "in/sub")
+		pin.SetOffline(true)
+		a.put("in/sub/f", []byte("nested"))
+		a.put("in/g", []byte("top"))
+		a.rename("in", "out")
+		if err := os.Remove(a.volume("out/sub")); err != nil {
+			t.Fatal(err)
+		}
+		a.news("in", "out")
+		a.goesOn()
+		a.serverIs(map[string][]byte{"out/": nil, "out/g": []byte("top"), "out/sub/": nil, "out/sub/f": []byte("nested")})
+	})
+}
+
+// Transient server lookup errors must not consume the grace window for nameless answers.
+func TestFolderLookupErrorsDoNotConsumeMissingNameGrace(t *testing.T) {
+	old := folderNonsenseFor
+	folderNonsenseFor = time.Second
+	defer func() { folderNonsenseFor = old }()
+	onFollowApps(t, func(t *testing.T, a *followApp) {
+		a.folders("in")
+		pin.SetOffline(true)
+		a.put("in/f", []byte("mine"))
+		a.rename("in", "out")
+		says := func(w string) { a.redis.mu.Lock(); a.redis.wrong = w; a.redis.mu.Unlock() }
+		says("error")
+		a.goesOn()
+		untilTrue(t, "first error", func() bool {
+			a.drainer.places.mu.Lock()
+			defer a.drainer.places.mu.Unlock()
+			return len(a.drainer.places.last) > 0
+		})
+		time.Sleep(1200 * time.Millisecond)
+		says("nothing")
+		time.Sleep(500 * time.Millisecond)
+		says("")
+		a.serverIs(map[string][]byte{"out/": nil, "out/f": []byte("mine")})
+	})
+}
+
+// Repeated lookups of a nonexistent child under a stand-in folder must not keep the old
+// folder name alive indefinitely.
+func TestFailedLookupsDoNotKeepStandInFolderAlive(t *testing.T) {
+	onFollowApps(t, func(t *testing.T, a *followApp) {
+		metadata.StandInQuiet = 500 * time.Millisecond
+		a.folders("in")
+		pin.SetOffline(true)
+		a.put("in/f", []byte("mine"))
+		a.rename("in", "out")
+		a.news("in", "out")
+		a.goesOn()
+		a.serverIs(map[string][]byte{"out/": nil, "out/f": []byte("mine")})
+		for i := 0; i < 30; i++ {
+			if _, _, err := a.c.v.Lookup("/in/absent"); err == nil {
+				t.Fatal("unexpected hit")
+			}
+			time.Sleep(100 * time.Millisecond)
+		}
+		ghost := a.store.LookupByPath("in") != nil
+		time.Sleep(2 * time.Second)
+		if ghost {
+			t.Errorf("old name after 30 misses in 3s: present, after polling stops: present=%v", a.store.LookupByPath("in") != nil)
+		}
+	})
+}
+
+// A deleted stage directory with no waiting rows must not cause unbounded retention of
+// subsequent temporary upload stage names after the startup sweep finishes.
+func TestDeletedStageDirDoesNotRetainFutureStageNames(t *testing.T) {
+	spool, d := newTestDrainer(t, DrainerConfig{})
+	if err := spool.Meta().NoteStageDir("deleted", 1); err != nil {
+		t.Fatal(err)
+	}
+	d.noteLeft()
+	d.Start()
+	defer d.Stop(5 * time.Second)
+	untilTrue(t, "sweep done", func() bool { return d.sweep.done.Load() })
+	for i := 1; i <= 1000; i++ {
+		p, err := drainStagePath(fmt.Sprintf("%s/clip%d", d.fuseRoot, i), "0123456789abcdef", int64(i))
+		if err != nil {
+			t.Fatal(err)
+		}
+		d.noteStage(drainRoute{}, p)
+	}
+	n := 0
+	d.sweep.own.Range(func(_, _ any) bool { n++; return true })
+	if n != 0 {
+		t.Errorf("completed sweep with no waiting rows retained %d subsequent stage names, want 0", n)
+	}
+}
+
+// Ordinary saves into a folder that was not renamed make zero folder-location queries on
+// either engine.
+func TestOrdinarySavesIntoUnrenamedFolderAskNothing(t *testing.T) {
+	onFollowApps(t, func(t *testing.T, a *followApp) {
+		a.folders("in")
+		want := map[string][]byte{"in/": nil}
+		for i := 0; i < 21; i++ {
+			name := fmt.Sprintf("in/f%d", i)
+			size := smallFile
+			if i == 20 {
+				size = largeFile
+			}
+			want[name] = patternedPayload(size, byte(i))
+			a.put(name, want[name])
+		}
+		a.serverIs(want)
+		a.drainer.places.mu.Lock()
+		defer a.drainer.places.mu.Unlock()
+		if len(a.drainer.places.last) != 0 {
+			t.Errorf("21 saves made folder location queries for %d inodes, want 0", len(a.drainer.places.last))
+		}
+	})
+}

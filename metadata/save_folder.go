@@ -31,6 +31,15 @@ import (
 // not known: the folder is not on the volume yet. A stand-in has the number of the folder
 // that it stands for (saved_names.go). It is 0 for the volume itself, which cannot move.
 func (s *Store) FolderNumber(dir string) uint64 {
+	return s.folderNumber(dir, true)
+}
+
+// FolderNumberQuiet is FolderNumber without refreshing a stand-in's recent-use time.
+func (s *Store) FolderNumberQuiet(dir string) uint64 {
+	return s.folderNumber(dir, false)
+}
+
+func (s *Store) folderNumber(dir string, touch bool) uint64 {
 	if s == nil || dir == "" || dir == "." || dir == "/" {
 		return 0
 	}
@@ -39,14 +48,24 @@ func (s *Store) FolderNumber(dir string) uint64 {
 		return 0
 	}
 	if syntheticInode(e.Inode) {
-		return s.folderOfStandIn(e.Inode, true)
+		return s.folderOfStandIn(e.Inode, touch)
 	}
 	return e.Inode
 }
 
 // FolderBehindStandIn is the number of the renamed folder that the stand-in dir stands for,
-// or 0 when dir is no stand-in.
+// or 0 when dir is no stand-in. It does not refresh the stand-in's expiry timer.
 func (s *Store) FolderBehindStandIn(dir string) uint64 {
+	return s.folderBehindStandIn(dir, false)
+}
+
+// TouchStandIn records recent activity on the stand-in dir so it stays alive while a
+// program continues working through the old name.
+func (s *Store) TouchStandIn(dir string) {
+	s.folderBehindStandIn(dir, true)
+}
+
+func (s *Store) folderBehindStandIn(dir string, touch bool) uint64 {
 	none := true
 	s.standsFor.Range(func(_, _ any) bool { none = false; return false })
 	if none { // nearly always
@@ -56,7 +75,7 @@ func (s *Store) FolderBehindStandIn(dir string) uint64 {
 	if e == nil || !e.IsDir {
 		return 0
 	}
-	return s.folderOfStandIn(e.Inode, true)
+	return s.folderOfStandIn(e.Inode, touch)
 }
 
 // FolderNumberOf is the number of the folder that name is in, or 0.
@@ -93,8 +112,8 @@ func setFolderTx(tx *sql.Tx, id int64, name string, folder uint64) error {
 	return nil
 }
 
-// FolderMade tells the saves directly in dir that dir is on the volume now, with the
-// number inode. They can have been made before the folder had one.
+// FolderMade tells the saves, folders, and links directly in dir that dir is on the volume
+// now, with the number inode. They can have been made before the folder had one.
 func (s *SpoolStore) FolderMade(dir string, inode uint64) error {
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
@@ -102,12 +121,256 @@ func (s *SpoolStore) FolderMade(dir string, inode uint64) error {
 		`UPDATE spool_entries SET folder_ino=?, folder_path=? WHERE nfs_path>? AND nfs_path<? AND instr(substr(nfs_path,length(?)+2),'/')=0
  AND drain_state IN ('writing','ready','draining','failed')`,
 		`UPDATE pending_dirs SET folder_ino=?, folder_path=? WHERE dir_path>? AND dir_path<? AND instr(substr(dir_path,length(?)+2),'/')=0`,
+		`UPDATE pending_symlinks SET folder_ino=?, folder_path=? WHERE link_path>? AND link_path<? AND instr(substr(link_path,length(?)+2),'/')=0`,
 	} {
 		if _, err := s.db.Exec(q, int64(inode), dir, dir+"/", dir+"0", dir); err != nil { //nolint:gosec // two's complement in the table
 			return fmt.Errorf("the saves in a new folder: %w", err)
 		}
 	}
 	return nil
+}
+
+// HasUnresolvedInDir reports whether any non-done, non-retired spool row lives directly
+// inside dir ("" for the volume root).
+func (s *SpoolStore) HasUnresolvedInDir(dir string) (bool, error) {
+	var exists bool
+	var err error
+	if dir == "" || dir == "." {
+		err = s.db.QueryRow(`SELECT EXISTS(SELECT 1 FROM spool_entries WHERE instr(nfs_path,'/')=0
+ AND drain_state<>'done' AND retired_by=0)`).Scan(&exists)
+	} else {
+		err = s.db.QueryRow(`SELECT EXISTS(SELECT 1 FROM spool_entries WHERE nfs_path>? AND nfs_path<?
+ AND instr(substr(nfs_path,length(?)+2),'/')=0 AND drain_state<>'done' AND retired_by=0)`,
+			dir+"/", dir+"0", dir).Scan(&exists)
+	}
+	if err != nil {
+		return false, fmt.Errorf("unresolved rows in %q: %w", dir, err)
+	}
+	return exists, nil
+}
+
+// FollowedSaveMove describes one save participating in an atomic cyclic folder follow
+// (for example when two folders were swapped while both held queued files of the same name).
+type FollowedSaveMove struct {
+	ID     int64
+	From   string
+	To     string
+	Folder uint64
+	Epoch  uint64
+}
+
+// RotateFollowedSaves atomically rotates a cycle of active saves to their followed paths in
+// a single transaction while preserving each save's original folder number and base metadata.
+func (s *SpoolStore) RotateFollowedSaves(moves []FollowedSaveMove) ([]SpoolPathMigration, error) {
+	if len(moves) < 2 {
+		return nil, ErrMirrorConflict
+	}
+	fromSet := make(map[string]int64, len(moves))
+	toSet := make(map[string]bool, len(moves))
+	cycleIDs := make(map[int64]bool, len(moves))
+	paths := make([]string, 0, len(moves))
+	for _, mv := range moves {
+		if mv.ID <= 0 || mv.From == "" || mv.To == "" || mv.From == mv.To {
+			return nil, ErrMirrorConflict
+		}
+		if _, dup := fromSet[mv.From]; dup || toSet[mv.To] || cycleIDs[mv.ID] {
+			return nil, ErrMirrorConflict
+		}
+		fromSet[mv.From] = mv.ID
+		toSet[mv.To] = true
+		cycleIDs[mv.ID] = true
+		paths = append(paths, mv.From)
+	}
+	for p := range toSet {
+		if _, ok := fromSet[p]; !ok {
+			return nil, ErrMirrorConflict
+		}
+	}
+
+	now := time.Now().Unix()
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+	if err := s.checkReplacementLocked(0, paths...); err != nil {
+		return nil, err
+	}
+	for _, p := range paths {
+		if err := s.refuseLatestFailedUnder(p, true); err != nil {
+			return nil, err
+		}
+		if err := rejectCompletionPath(s.db, p, true); err != nil {
+			return nil, err
+		}
+	}
+
+	tx, err := s.db.Begin()
+	if err != nil {
+		return nil, fmt.Errorf("spool rotate-followed begin: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	type rowSnap struct {
+		mv                                    FollowedSaveMove
+		row                                   *SpoolRow
+		bound                                 bool
+		bIno, bMt, bCt, bLen                  int64
+		claimCt, claimSize, claimDone         int64
+		hold                                  string
+		claimSHA, claimEarlier, blocks        []byte
+	}
+	snaps := make([]rowSnap, 0, len(moves))
+	for _, mv := range moves {
+		r, err := scanSpoolRow(tx.QueryRow(
+			`SELECT id, nfs_path, spool_file, size, sha256, drain_state, drain_attempts, last_error, suspect_zero_tail, punched_end, created_at, updated_at, pause_since_ns, retry_after_ns, qualification_hold, retired_by
+			 FROM spool_entries
+			 WHERE id=? AND nfs_path=? AND drain_state IN ('writing','ready','draining') AND retired_by=0`,
+			mv.ID, mv.From,
+		).Scan)
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, fmt.Errorf("save %d is not waiting at %q: %w", mv.ID, mv.From, sql.ErrNoRows)
+		}
+		if err != nil {
+			return nil, err
+		}
+		var birthMarked int
+		if err := tx.QueryRow(`SELECT count(*) FROM spool_bindings WHERE spool_id=?
+		 AND (birth_id<>'' OR birth_path<>'' OR birth_file<>'' OR birth_identity<>'')`, r.ID).Scan(&birthMarked); err != nil {
+			return nil, err
+		}
+		if birthMarked != 0 {
+			return nil, ErrMirrorConflict
+		}
+		var phase string
+		bindingErr := tx.QueryRow(`SELECT phase FROM spool_bindings WHERE spool_id=?`, r.ID).Scan(&phase)
+		if bindingErr != nil && !errors.Is(bindingErr, sql.ErrNoRows) {
+			return nil, bindingErr
+		}
+		if bindingErr == nil && phase != "bound" {
+			return nil, ErrMirrorConflict
+		}
+		// Any other active row at mv.To must be the cycle member already verified in fromSet.
+		var extraActive bool
+		if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM spool_entries WHERE nfs_path=?
+		 AND retired_by=0 AND drain_state IN ('writing','ready','draining') AND id<>?)`,
+			mv.To, fromSet[mv.To]).Scan(&extraActive); err != nil {
+			return nil, err
+		}
+		if extraActive {
+			return nil, ErrMirrorConflict
+		}
+		snap := rowSnap{mv: mv, row: r, bound: bindingErr == nil}
+		if err := tx.QueryRow(`SELECT base_ino, base_mtime_ns, base_ctime_ns, base_len, clone_hold,
+		 claim_ctime_ns, claim_sha256, claim_size, claim_done, claim_earlier, base_blocks FROM spool_entries WHERE id=?`, r.ID).
+			Scan(&snap.bIno, &snap.bMt, &snap.bCt, &snap.bLen, &snap.hold,
+				&snap.claimCt, &snap.claimSHA, &snap.claimSize, &snap.claimDone, &snap.claimEarlier, &snap.blocks); err != nil {
+			return nil, fmt.Errorf("spool rotate-followed base %d: %w", r.ID, err)
+		}
+		snaps = append(snaps, snap)
+	}
+
+	// Retire non-cycle retained histories at each cycle path before moving.
+	for _, snap := range snaps {
+		if _, err := tx.Exec(`UPDATE spool_entries SET retired_by=? WHERE retired_by=0
+		 AND nfs_path=? AND id<>? AND id<>?`,
+			snap.row.ID, snap.mv.To, snap.row.ID, fromSet[snap.mv.To]); err != nil {
+			return nil, err
+		}
+	}
+
+	// Phase 1: move every cycle row off its original nfs_path before any DELETE or INSERT
+	// so spool_entries retirement triggers (which match rows by nfs_path) cannot retire
+	// another member of the cycle while paths are being rotated.
+	for i, snap := range snaps {
+		tmpPath := fmt.Sprintf(".jm-rotate-%d-%d-%d", now, i, snap.row.ID)
+		res, err := tx.Exec(`UPDATE spool_entries SET nfs_path=? WHERE id=?`, tmpPath, snap.row.ID)
+		if err != nil {
+			return nil, fmt.Errorf("spool rotate-followed park %d: %w", snap.row.ID, err)
+		}
+		if err := exactlyOneRow(res); err != nil {
+			return nil, err
+		}
+		if snap.row.DrainState == DrainDraining {
+			deleted, err := tx.Exec(`DELETE FROM spool_entries WHERE id=?`, snap.row.ID)
+			if err != nil {
+				return nil, fmt.Errorf("spool rotate-followed cancel draining %d: %w", snap.row.ID, err)
+			}
+			if err := exactlyOneRow(deleted); err != nil {
+				return nil, err
+			}
+		}
+	}
+
+	// Phase 2: place every cycle row at its final destination path.
+	out := make([]SpoolPathMigration, 0, len(snaps))
+	for _, snap := range snaps {
+		r, mv := snap.row, snap.mv
+		m := SpoolPathMigration{OldID: r.ID, NewID: r.ID, OldPath: mv.From, NewPath: mv.To}
+		switch r.DrainState {
+		case DrainDraining:
+			var pauseNS int64
+			if !r.PauseSince.IsZero() {
+				pauseNS = r.PauseSince.UnixNano()
+			}
+			res, err := tx.Exec(
+				`INSERT INTO spool_entries (nfs_path, spool_file, size, sha256, drain_state, drain_attempts, last_error, suspect_zero_tail, punched_end, created_at, updated_at,
+				 base_ino, base_mtime_ns, base_ctime_ns, base_len, accepted_epoch, clone_hold, pause_since_ns, retry_after_ns, qualification_hold, retired_by,
+				 claim_ctime_ns, claim_sha256, claim_size, claim_done, claim_earlier, base_blocks, followed_from, folder_ino, folder_path, waiting_folder)
+				 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)`,
+				mv.To, r.SpoolFile, r.Size, r.SHA256, DrainReady, r.DrainAttempts, r.LastError, r.SuspectZeroTail, r.PunchedEnd, r.CreatedAt.Unix(), now,
+				snap.bIno, snap.bMt, snap.bCt, snap.bLen, int64(mv.Epoch), snap.hold, pauseNS, r.QualificationHold, r.RetiredBy, //nolint:gosec // epoch non-negative
+				snap.claimCt, snap.claimSHA, snap.claimSize, snap.claimDone, snap.claimEarlier, snap.blocks, mv.From, int64(mv.Folder), path.Dir(mv.To), //nolint:gosec // two's complement in the table
+			)
+			if err != nil {
+				return nil, fmt.Errorf("spool rotate-followed requeue %d: %w", r.ID, err)
+			}
+			if err := exactlyOneRow(res); err != nil {
+				return nil, err
+			}
+			newID, err := res.LastInsertId()
+			if err != nil {
+				return nil, fmt.Errorf("spool rotate-followed lastid %d: %w", r.ID, err)
+			}
+			m.NewID = newID
+			m.Requeued = true
+			if snap.bound {
+				res, err := tx.Exec(`INSERT INTO spool_bindings(spool_id,incarnation)
+ SELECT ?,incarnation FROM spool_bindings WHERE spool_id=? AND phase='bound'`, newID, r.ID)
+				if err != nil {
+					return nil, err
+				}
+				if err := exactlyOneRow(res); err != nil {
+					return nil, err
+				}
+				res, err = tx.Exec(`UPDATE spool_bindings SET phase='retired' WHERE spool_id=? AND phase='bound'`, r.ID)
+				if err != nil {
+					return nil, err
+				}
+				if err := exactlyOneRow(res); err != nil {
+					return nil, err
+				}
+			}
+		default:
+			res, err := tx.Exec(
+				`UPDATE spool_entries SET nfs_path=?, updated_at=?, accepted_epoch=?, retry_after_ns=0, wait_project='',
+				 followed_from=?, folder_ino=?, folder_path=?, waiting_folder=0 WHERE id=?`,
+				mv.To, now, int64(mv.Epoch), mv.From, int64(mv.Folder), path.Dir(mv.To), r.ID, //nolint:gosec // two's complement in the table
+			)
+			if err != nil {
+				return nil, fmt.Errorf("spool rotate-followed update %d: %w", r.ID, err)
+			}
+			if err := exactlyOneRow(res); err != nil {
+				return nil, err
+			}
+		}
+		if _, err := tx.Exec(`INSERT INTO drain_stage_dirs(dir,noted_ns) SELECT ?,noted_ns FROM drain_stage_dirs WHERE dir=?
+ ON CONFLICT(dir) DO UPDATE SET noted_ns=MAX(noted_ns,excluded.noted_ns)`, path.Dir(mv.To), path.Dir(mv.From)); err != nil {
+			return nil, err
+		}
+		out = append(out, m)
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, fmt.Errorf("spool rotate-followed commit: %w", err)
+	}
+	return out, nil
 }
 
 // SaveFollows gives the save id, which waits or is being sent at from, the name to in the
@@ -283,4 +546,44 @@ func (rc *RedisClient) ShowFolderAt(p FolderPlace) bool {
 	last := p.steps[len(p.steps)-1]
 	_, settled := rc.store.AwaitSubtreeMove(last.path, 0, WaitName, 2*time.Second)
 	return settled
+}
+
+// ShowFoldersAt brings the mirror to every place in places, moving any colliding
+// participating folder out to a temporary name first so swapped folders do not overwrite
+// each other in the mirror.
+func (rc *RedisClient) ShowFoldersAt(places []FolderPlace) bool {
+	inodes := make(map[uint64]bool, len(places))
+	for _, p := range places {
+		for _, step := range p.steps {
+			inodes[step.inode] = true
+		}
+	}
+	now := time.Now().UnixNano()
+	movedTmp := make(map[uint64]bool)
+	for _, p := range places {
+		for _, step := range p.steps {
+			if at := rc.store.ownerOf(step.inode); at != nil && at.Path == step.path {
+				continue
+			}
+			existing := rc.store.LookupByPath(step.path)
+			if existing == nil || !existing.IsDir || syntheticInode(existing.Inode) || existing.Inode == step.inode || !inodes[existing.Inode] || movedTmp[existing.Inode] {
+				continue
+			}
+			tmp := path.Join(path.Dir(existing.Path), fmt.Sprintf(".jm-swap-%d-%d", existing.Inode, now))
+			if dir := path.Dir(existing.Path); dir == "." || dir == "" {
+				tmp = fmt.Sprintf(".jm-swap-%d-%d", existing.Inode, now)
+			}
+			rc.applyEvent(MetadataEvent{Op: "rename", OldPath: existing.Path, Path: tmp, Inode: existing.Inode, IsDir: true,
+				Mtime: existing.Mtime.Unix(), MtimeNsec: uint32(existing.Mtime.Nanosecond())}) //nolint:gosec // below 1e9
+			_, _ = rc.store.AwaitSubtreeMove(tmp, 0, WaitName, 2*time.Second)
+			movedTmp[existing.Inode] = true
+		}
+	}
+	all := true
+	for _, p := range places {
+		if !rc.ShowFolderAt(p) {
+			all = false
+		}
+	}
+	return all
 }

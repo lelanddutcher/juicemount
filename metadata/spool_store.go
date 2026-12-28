@@ -635,12 +635,19 @@ func (s *SpoolStore) migrateActive(oldPath, newPath string, only int64, resolve 
 	}
 	if len(active) == 0 {
 		// No file rows, but an empty pending folder (or one holding only
-		// pending folders) still moves: its rows are the whole rename.
-		n, err := movePendingDirsTx(tx, oldPath, newPath, newFolder)
+		// pending folders or pending symlinks) still moves: its rows are the whole rename.
+		nDirs, err := movePendingDirsTx(tx, oldPath, newPath, newFolder)
 		if err != nil {
 			return nil, err
 		}
-		if n > 0 {
+		var nLinks int
+		if only == 0 {
+			nLinks, err = movePendingSymlinksTx(tx, oldPath, newPath, newFolder, replaced != nil)
+			if err != nil {
+				return nil, err
+			}
+		}
+		if nDirs > 0 || nLinks > 0 {
 			if err := tx.Commit(); err != nil {
 				return nil, fmt.Errorf("spool migrate-paths commit: %w", err)
 			}
@@ -811,11 +818,16 @@ func (s *SpoolStore) migrateActive(oldPath, newPath string, only int64, resolve 
 		}
 		out = append(out, m)
 	}
-	// Pending folders move in the same transaction as the files inside them:
-	// a drain must never see a file at its new path without its pending
-	// folder, or it would create that folder with a new inode.
+	// Pending folders and pending symlinks move in the same transaction as the
+	// files inside them: a drain must never see a file or link at its new path
+	// without its pending folder, or vice versa.
 	if _, err := movePendingDirsTx(tx, oldPath, newPath, newFolder); err != nil {
 		return nil, err
+	}
+	if only == 0 {
+		if _, err := movePendingSymlinksTx(tx, oldPath, newPath, newFolder, replaced != nil); err != nil {
+			return nil, err
+		}
 	}
 	if also != nil {
 		for _, m := range out {
@@ -1664,14 +1676,68 @@ func (s *SpoolStore) CountPendingSymlinks() (int, error) {
 }
 
 // MovePendingSymlink gives the link the path to: a teammate renamed its folder.
-func (s *SpoolStore) MovePendingSymlink(id int64, to string) error {
+func (s *SpoolStore) MovePendingSymlink(id int64, to string, folder uint64) error {
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
-	res, err := s.db.Exec(`UPDATE pending_symlinks SET link_path=?, folder_path=? WHERE id=?`, to, path.Dir(to), id)
+	res, err := s.db.Exec(`UPDATE pending_symlinks SET link_path=?, folder_ino=?, folder_path=? WHERE id=?`,
+		to, int64(folder), path.Dir(to), id) //nolint:gosec // two's complement in the table
 	if err != nil {
 		return fmt.Errorf("move pending symlink to %q: %w", to, err)
 	}
 	return exactlyOneRow(res)
+}
+
+// movePendingSymlinksTx moves pending symlinks at or beneath oldPath to newPath
+// inside the caller's transaction. newFolder is the server folder number of
+// path.Dir(newPath); symlinks deeper in a moved folder keep their own folder.
+func movePendingSymlinksTx(tx *sql.Tx, oldPath, newPath string, newFolder uint64, replaceDest bool) (int, error) {
+	if oldPath == newPath {
+		return 0, nil
+	}
+	rows, err := tx.Query(`SELECT id, link_path FROM pending_symlinks`)
+	if err != nil {
+		return 0, err
+	}
+	type move struct {
+		id   int64
+		path string
+	}
+	var moves []move
+	for rows.Next() {
+		var m move
+		if err := rows.Scan(&m.id, &m.path); err != nil {
+			rows.Close()
+			return 0, err
+		}
+		if PathAtOrUnder(m.path, oldPath) {
+			moves = append(moves, m)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return 0, err
+	}
+	rows.Close()
+	if len(moves) == 0 {
+		return 0, nil
+	}
+	for _, m := range moves {
+		to := newPath + m.path[len(oldPath):]
+		if replaceDest && m.path == oldPath {
+			if _, err := tx.Exec(`DELETE FROM pending_symlinks WHERE link_path=? AND id<>?`, to, m.id); err != nil {
+				return 0, fmt.Errorf("replace pending symlink %q: %w", to, err)
+			}
+		}
+		_, err := tx.Exec(`UPDATE pending_symlinks SET folder_path=CASE WHEN folder_path=? THEN ? ELSE '' END, link_path=? WHERE id=?`,
+			path.Dir(m.path), path.Dir(to), to, m.id)
+		if err == nil && m.path == oldPath && path.Dir(oldPath) != path.Dir(newPath) {
+			_, err = tx.Exec(`UPDATE pending_symlinks SET folder_ino=?, folder_path=? WHERE id=?`, int64(newFolder), path.Dir(to), m.id) //nolint:gosec // two's complement in the table
+		}
+		if err != nil {
+			return 0, fmt.Errorf("move pending symlink %q -> %q: %w", oldPath, newPath, err)
+		}
+	}
+	return len(moves), nil
 }
 
 // DeletePendingSymlink removes the row for linkPath once it has been

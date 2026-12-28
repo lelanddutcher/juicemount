@@ -257,7 +257,8 @@ func (d *Drainer) bytesNow(rt drainRoute, row *metadata.SpoolRow, dest string, i
 		return "", nil // a folder that stands for the volume (tests)
 	}
 	err := dropCachedBytes(d.ns, ino, d.backendPath(dest))
-	if err != nil && !errors.Is(err, errControlUnsupported) && !errors.Is(err, os.ErrNotExist) {
+	if err != nil && !errors.Is(err, errControlUnsupported) && !errors.Is(err, os.ErrNotExist) &&
+		!errors.Is(err, syscall.ENOSYS) && !controlFileMissing(err) {
 		if row.DrainAttempts < directUnknownTries {
 			return "", fmt.Errorf("drop the cached bytes of the destination: %w", err)
 		}

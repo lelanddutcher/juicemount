@@ -983,7 +983,7 @@ func (d *Drainer) materializeDirOwned(rt drainRoute, p metadata.PendingDir, op *
 	if !ok || cur.ID != p.ID {
 		return nil // removed or renamed meanwhile: nothing to create here
 	}
-	if err := d.folderFollows(cur, false); err != nil {
+	if err := d.folderFollows(rt, cur, false); err != nil {
 		return err
 	}
 	if err := d.spool.noteAsked(cur); err != nil {
@@ -1043,6 +1043,23 @@ func (d *Drainer) materializeDirOwned(rt drainRoute, p metadata.PendingDir, op *
 		p.Inode |= localFolder
 	}
 	if errors.Is(err, syscall.ESRCH) || errors.Is(err, errControlUnsupported) {
+		// On the path-based fallback, verify the server parent folder's inode before
+		// creating the child so a stale mirror listing cannot direct a new offline
+		// subtree into an unrelated replacement folder with the old name.
+		if cur.Folder != 0 {
+			if dir := path.Dir(p.Path); dir != "." && dir != "" && !d.spool.pendingAncestor(p.Path) {
+				fi, serr := d.nsStat(rt, dir, true)
+				switch {
+				case serr == nil && fi.IsDir() && statInode(fi) == cur.Folder:
+				case serr == nil || missing(serr) || errors.Is(serr, syscall.ENOTDIR):
+					if ferr := d.folderFollows(rt, cur, true); ferr != nil {
+						return ferr
+					}
+				default:
+					return serr
+				}
+			}
+		}
 		if err := d.spool.noteTried(p, true); err != nil {
 			return err
 		}
@@ -1051,7 +1068,7 @@ func (d *Drainer) materializeDirOwned(rt drainRoute, p metadata.PendingDir, op *
 			if d.spool.pendingAncestor(p.Path) {
 				return errPendingParent
 			}
-			if ferr := d.folderFollows(cur, true); ferr != nil {
+			if ferr := d.folderFollows(rt, cur, true); ferr != nil {
 				return errors.Join(ferr, d.spool.noteTried(p, false))
 			}
 			if dir := path.Dir(p.Path); dir != "." && dir != "" {

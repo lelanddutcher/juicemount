@@ -6,6 +6,7 @@ import (
 	"database/sql/driver"
 	"errors"
 	"fmt"
+	"path"
 	"time"
 )
 
@@ -16,6 +17,7 @@ func (s *Store) InsertBoundSpool(expected MirrorToken, spoolFile string) (int64,
 	if expected.Incarnation == "" || s.spoolStore == nil || spoolFile == "" {
 		return 0, ErrMirrorConflict
 	}
+	folder := s.FolderNumber(path.Dir(expected.Path))
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
 	s.spoolStore.writeMu.Lock()
@@ -29,11 +31,11 @@ func (s *Store) InsertBoundSpool(expected MirrorToken, spoolFile string) (int64,
 		return 0, err
 	}
 	now := time.Now().Unix()
-	res, err := tx.Exec(`INSERT INTO spool_entries(nfs_path,spool_file,size,drain_state,drain_attempts,created_at,updated_at)
- SELECT ?,?,0,'writing',0,?,? WHERE NOT EXISTS
+	res, err := tx.Exec(`INSERT INTO spool_entries(nfs_path,spool_file,size,drain_state,drain_attempts,created_at,updated_at,folder_ino,folder_path)
+ SELECT ?,?,0,'writing',0,?,?,?,? WHERE NOT EXISTS
  (SELECT 1 FROM spool_entries WHERE nfs_path=? AND drain_state IN ('writing','ready','draining'))
  AND NOT EXISTS (SELECT 1 FROM spool_bindings WHERE publish_path=? AND phase='publishing')`,
-		expected.Path, spoolFile, now, now, expected.Path, expected.Path)
+		expected.Path, spoolFile, now, now, int64(folder), path.Dir(expected.Path), expected.Path, expected.Path) //nolint:gosec // two's complement in the table
 	if err != nil {
 		return 0, err
 	}

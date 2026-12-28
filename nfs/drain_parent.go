@@ -58,7 +58,7 @@ func (d *Drainer) makeParentOfSave(rt drainRoute, e *SpoolEntry) (bool, error) {
 		_, err := d.followFolder(rt, savedAt{id: id, name: name, still: func() (bool, error) {
 			at, ok := d.spool.LookupActive(name)
 			return ok && at == e && e.ID() == id, nil
-		}}, nil, folder, moved)
+		}}, nil, moved)
 		return false, err // the next piece goes there
 	}
 	if d.onDrainAdmission != nil {

@@ -222,3 +222,35 @@ func TestAFollowedSaveExpectsTheSameFile(t *testing.T) {
 		t.Errorf("it expects %+v (%v), want its own stage 88", got, err)
 	}
 }
+
+// Bound spool insert paths record the parent folder number alongside the new row.
+func TestBoundSpoolInsertsRecordSaveFolder(t *testing.T) {
+	s, q := newFolderStore(t)
+	if err := s.Insert(MakeEntry("in", true, 0, time.Now(), 33)); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Insert(MakeEntry("in/f", false, 0, time.Now(), 34)); err != nil {
+		t.Fatal(err)
+	}
+	token, err := s.CaptureMirror("in/f")
+	if err != nil {
+		t.Fatal(err)
+	}
+	id, err := s.InsertBoundSpool(token, filepath.Join(t.TempDir(), "spool"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	born, _, err := birthRequest(t, s, MakeEntry("in/g", false, 0, time.Now(), 35), filepath.Join(t.TempDir(), "seed"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, key := range []int64{id, born.SpoolID} {
+		n, err := q.SaveFolder(key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if n != 33 {
+			t.Errorf("%s stored parent %d, want 33", []string{"InsertBoundSpool", "InsertBoundSpoolBirth"}[i], n)
+		}
+	}
+}

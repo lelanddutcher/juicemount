@@ -334,7 +334,7 @@ func (d *Drainer) finishHeldCompletion(rt drainRoute, id int64, h heldCompletion
 			return true, err
 		}
 	}
-	if proven && (h.unproved || row.LastError == metadata.HeldCopyUnproved) {
+	if proven && (followed || h.unproved || row.LastError == metadata.HeldCopyUnproved) {
 		var decided bool
 		if proven, decided, err = d.heldCopyIsWhole(rt, at, h, dest, &st); err != nil || !decided {
 			return true, err
@@ -419,17 +419,23 @@ func (d *Drainer) finishHeldCompletion(rt drainRoute, id int64, h heldCompletion
 		if err := d.ns.settleName(at.NFSPath); err != nil {
 			jmlog.Info("an uploaded file is not listed in its renamed folder yet", "path", at.NFSPath, "error", err.Error())
 		}
-		if waits && save.ID() == id && there != nil {
-			if err := d.ns.setDate(there, at.NFSPath, save.ModTime(), uint64(st.Ino)); err != nil { //nolint:unconvert // int types differ on Darwin
-				jmlog.Warn("the date of a held upload was not set", "path", at.NFSPath, "error", err.Error())
+		if proven {
+			if waits && save.ID() == id && there != nil {
+				if err := d.ns.setDate(there, at.NFSPath, save.ModTime(), uint64(st.Ino)); err != nil { //nolint:unconvert // int types differ on Darwin
+					jmlog.Warn("the date of a held upload was not set", "path", at.NFSPath, "error", err.Error())
+				}
 			}
+			jmlog.Info("drain: an uploaded file went along with its renamed folder; its upload is complete", "was", row.NFSPath, "now", at.NFSPath)
 		}
-		jmlog.Info("drain: an uploaded file went along with its renamed folder; its upload is complete", "was", row.NFSPath, "now", at.NFSPath)
 	}
 	d.metrics.DrainsSucceeded.Add(1)
 	d.lastDrainSuccessNanos.Store(time.Now().UnixNano())
 	if d.onDrainSucceeded != nil {
-		d.onDrainSucceeded(at.NFSPath)
+		succeededAt := row.NFSPath
+		if proven {
+			succeededAt = at.NFSPath
+		}
+		d.onDrainSucceeded(succeededAt)
 	}
 	return false, nil
 }
@@ -455,6 +461,10 @@ func (d *Drainer) heldCopyIsWhole(rt drainRoute, row *metadata.SpoolRow, h heldC
 	}
 	d.noteHeld(row.ID, func(h *heldCompletion) { h.comparing = true })
 	examined := *st
+	checkRow := *row
+	if h.tries > checkRow.DrainAttempts {
+		checkRow.DrainAttempts = h.tries
+	}
 	d.inFlight.Add(1)
 	go func() {
 		defer d.inFlight.Done()
@@ -462,7 +472,7 @@ func (d *Drainer) heldCopyIsWhole(rt drainRoute, row *metadata.SpoolRow, h heldC
 		var err error
 		release, admitted := d.acquireDrainFUSESlotFor(false)
 		if admitted {
-			own, err = d.proveOwnBytes(rt, row, metadata.SpoolBase{Kind: metadata.SpoolBaseClaimed}, dest, examined)
+			own, err = d.proveOwnBytes(rt, &checkRow, metadata.SpoolBase{Kind: metadata.SpoolBaseClaimed}, dest, examined)
 			release()
 		}
 		if err != nil {
