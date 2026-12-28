@@ -687,6 +687,85 @@ func (s *SpoolStore) RotatePendingCycle(moves []PendingCycleMove, rotateMirror b
 		}
 	}
 
+	// Verify all final destination paths (roots AND collected descendants) against all three
+	// queues before parking any rows, excluding only exact participating IDs, so no cycle can
+	// retire an unrelated active save or create two live claims at the same path.
+	partDirIDs := make(map[int64]bool, len(dirItems))
+	partLinkIDs := make(map[int64]bool, len(linkItems))
+	partSpoolIDs := make(map[int64]bool, len(spoolItems))
+	finalIsDir := make(map[string]bool, len(dirItems)+len(linkItems)+len(spoolItems))
+	for _, it := range dirItems {
+		partDirIDs[it.p.ID] = true
+		if _, dup := finalIsDir[it.to]; dup {
+			return nil, nil, ErrMirrorConflict
+		}
+		finalIsDir[it.to] = true
+	}
+	for _, it := range linkItems {
+		partLinkIDs[it.id] = true
+		if _, dup := finalIsDir[it.to]; dup {
+			return nil, nil, ErrMirrorConflict
+		}
+		finalIsDir[it.to] = false
+	}
+	for _, it := range spoolItems {
+		partSpoolIDs[it.row.ID] = true
+		if _, dup := finalIsDir[it.to]; dup {
+			return nil, nil, ErrMirrorConflict
+		}
+		finalIsDir[it.to] = false
+	}
+	finalAncestors := make(map[string]bool)
+	for p := range finalIsDir {
+		for a := path.Dir(p); a != "." && a != "/" && a != ""; a = path.Dir(a) {
+			if isDir, ok := finalIsDir[a]; ok && !isDir {
+				return nil, nil, ErrMirrorConflict
+			}
+			finalAncestors[a] = true
+		}
+	}
+	hasLeafFinalAncestor := func(p string) bool {
+		for a := path.Dir(p); a != "." && a != "/" && a != ""; a = path.Dir(a) {
+			if isDir, ok := finalIsDir[a]; ok && !isDir {
+				return true
+			}
+		}
+		return false
+	}
+	checkQueueOverlap := func(query string, partIDs map[int64]bool, isLeafQueue bool) error {
+		rows, qerr := tx.Query(query)
+		if qerr != nil {
+			return qerr
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var id int64
+			var p string
+			if serr := rows.Scan(&id, &p); serr != nil {
+				return serr
+			}
+			if partIDs[id] {
+				continue
+			}
+			if _, clash := finalIsDir[p]; clash || hasLeafFinalAncestor(p) {
+				return ErrMirrorConflict
+			}
+			if isLeafQueue && finalAncestors[p] {
+				return ErrMirrorConflict
+			}
+		}
+		return rows.Err()
+	}
+	if err := checkQueueOverlap(`SELECT id, dir_path FROM pending_dirs`, partDirIDs, false); err != nil {
+		return nil, nil, err
+	}
+	if err := checkQueueOverlap(`SELECT id, link_path FROM pending_symlinks`, partLinkIDs, true); err != nil {
+		return nil, nil, err
+	}
+	if err := checkQueueOverlap(`SELECT id, nfs_path FROM spool_entries WHERE retired_by=0 AND drain_state IN ('writing','ready','draining')`, partSpoolIDs, true); err != nil {
+		return nil, nil, err
+	}
+
 	// Phase 1: park all pending_dirs, pending_symlinks, and spool_entries onto verified-unused temp paths
 	// before any DELETE or INSERT so unique constraints and retirement triggers cannot collide or retire
 	// another cycle participant.
@@ -881,11 +960,27 @@ func (s *SpoolStore) RotatePendingCycle(moves []PendingCycleMove, rotateMirror b
 		mirrorMoves := make([]MirrorRotateMove, 0, len(moves))
 		for _, mv := range moves {
 			if mv.Kind == PendingCycleDir {
-				mirrorMoves = append(mirrorMoves, MirrorRotateMove{
-					OldPath:        mv.From,
-					NewPath:        mv.To,
-					IncludeSubtree: true,
-				})
+				var isDir bool
+				err := tx.QueryRow(`SELECT is_dir FROM entries WHERE path=?`, mv.From).Scan(&isDir)
+				switch {
+				case err == nil:
+					if !isDir {
+						return nil, nil, ErrMirrorConflict
+					}
+					mirrorMoves = append(mirrorMoves, MirrorRotateMove{
+						OldPath:        mv.From,
+						NewPath:        mv.To,
+						IncludeSubtree: true,
+					})
+				case errors.Is(err, sql.ErrNoRows):
+					mirrorMoves = append(mirrorMoves, MirrorRotateMove{
+						OldPath:        mv.From,
+						NewPath:        mv.To,
+						IncludeSubtree: true,
+					})
+				default:
+					return nil, nil, err
+				}
 				continue
 			}
 			var isDir bool
@@ -969,6 +1064,118 @@ func (s *SpoolStore) RotatePendingSymlinks(moves []FollowedSymlinkMove) error {
 	}
 	_, _, err := s.RotatePendingCycle(cycle, false)
 	return err
+}
+
+// MovePendingSymlinkWithMirror moves a single pending symlink and updates its mirror
+// row (moving from -> to, or deleting from when to already exists) inside one SQLite
+// transaction under canonical lock order so a transient mirror failure rolls back the
+// queue move cleanly without leaving a phantom local link behind.
+func (s *SpoolStore) MovePendingSymlinkWithMirror(id int64, from, to, target string, folder uint64, ancestors ...uint64) error {
+	if id <= 0 || from == "" || to == "" || from == to {
+		return ErrMirrorConflict
+	}
+	encAnc := ""
+	if len(ancestors) == pathDepth(path.Dir(to)) {
+		encAnc = EncodeFolderAncestors(ancestors)
+	}
+	owner := s.owner.Load()
+	var committedMirrorPlan *mirrorRotatePlan
+	if owner != nil {
+		defer func() {
+			if committedMirrorPlan != nil {
+				owner.notifyMirrorRotate(committedMirrorPlan)
+			}
+		}()
+		owner.writeMu.Lock()
+		defer owner.writeMu.Unlock()
+		owner.cachePublicationMu.Lock()
+		defer owner.cachePublicationMu.Unlock()
+	}
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+
+	tx, err := s.db.Begin()
+	if err != nil {
+		return fmt.Errorf("move pending symlink begin: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var curPath, curTarget string
+	err = tx.QueryRow(`SELECT link_path, target FROM pending_symlinks WHERE id=?`, id).Scan(&curPath, &curTarget)
+	if err != nil {
+		return err
+	}
+	if curPath != from || (target != "" && curTarget != target) {
+		return ErrMirrorConflict
+	}
+	res, err := tx.Exec(`UPDATE pending_symlinks SET link_path=?, folder_ino=?, folder_path=?, folder_ancestors=? WHERE id=?`,
+		to, int64(folder), path.Dir(to), encAnc, id) //nolint:gosec // two's complement in the table
+	if err != nil {
+		return fmt.Errorf("move pending symlink to %q: %w", to, err)
+	}
+	if err := exactlyOneRow(res); err != nil {
+		return err
+	}
+
+	var mirrorPlan *mirrorRotatePlan
+	var deletedFrom bool
+	if owner != nil {
+		var srcIsDir bool
+		serr := tx.QueryRow(`SELECT is_dir FROM entries WHERE path=?`, from).Scan(&srcIsDir)
+		switch {
+		case serr == nil:
+			if srcIsDir {
+				return ErrMirrorConflict
+			}
+			var destExists bool
+			if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM entries WHERE path=?)`, to).Scan(&destExists); err != nil {
+				return err
+			}
+			if !destExists {
+				mirrorPlan, err = owner.rotateSubtreesTx(tx, []MirrorRotateMove{{
+					OldPath:        from,
+					NewPath:        to,
+					IncludeSubtree: false,
+				}})
+				if err != nil {
+					return err
+				}
+			} else {
+				if err := deleteMirrorRow(tx, from, owner.ftsDefer); err != nil {
+					return err
+				}
+				deletedFrom = true
+			}
+		case errors.Is(serr, sql.ErrNoRows):
+		default:
+			return serr
+		}
+	}
+
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("move pending symlink commit: %w", err)
+	}
+	if owner != nil {
+		if mirrorPlan != nil {
+			owner.publishMirrorRotate(mirrorPlan)
+			committedMirrorPlan = mirrorPlan
+		} else if deletedFrom {
+			owner.mu.Lock()
+			if e := owner.pathCache[from]; e != nil {
+				owner.removeFromChildrenIdx(e)
+				owner.subtreeRemoveLocked(e)
+				if owner.inodeCache[e.Inode] == e {
+					delete(owner.inodeCache, e.Inode)
+				}
+				delete(owner.pathCache, from)
+			}
+			delete(owner.dirVisibilityMtime, from)
+			owner.recomputeSubtreeAggregatesLocked()
+			owner.mu.Unlock()
+			owner.wakeFTSCompactor()
+		}
+	}
+	return nil
 }
 
 // FollowedDirMove describes one pending directory subtree participating in an atomic cyclic folder follow.

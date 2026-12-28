@@ -1824,16 +1824,15 @@ func TestMkdirInFolderChmodDoesNotFollowSymlinkOrHitReplacedFile(t *testing.T) {
 		if serr != nil {
 			t.Fatal(serr)
 		}
+		keptIno := inodeOfPath(t, a.volume("in/kept"))
 		if fi.Mode().Perm() != 0o600 {
 			t.Errorf("peer mode 0600 became %04o (res=%+v keptDir=%d err=%v)",
-				fi.Mode().Perm(), res, inodeOfPath(t, a.volume("in/kept")), err)
+				fi.Mode().Perm(), res, keptIno, err)
 		}
-		if !rt.active() {
-			if err == nil {
-				t.Errorf("mount accepted replaced symlink leaf without error: res=%+v", res)
-			}
-		} else if err != nil {
-			t.Errorf("direct chmod on created NodeRef returned unexpected error: %v", err)
+		if err != nil {
+			t.Errorf("chmod on created dir returned unexpected error: %v", err)
+		} else if res.ino != keptIno {
+			t.Errorf("returned ino=%d, want keptDir=%d", res.ino, keptIno)
 		}
 	})
 }
@@ -2281,5 +2280,217 @@ func TestSpoolIndexRotatePublishesPathAndKeyAtomically(t *testing.T) {
 	case err := <-errCh:
 		t.Fatal(err)
 	default:
+	}
+}
+
+// Round-4 regression (#1): nsMkdirInFolder must keep the created directory's identity
+// through publication so a peer directory moved into the same name is never chmodded
+// and its inode is never returned to waiting saves.
+func TestMkdirInFolderPublishesCreatedDirectoryWithoutTouchingPeer(t *testing.T) {
+	onFollowApps(t, func(t *testing.T, a *followApp) {
+		a.folders("in", "peer")
+		if err := os.Chmod(a.volume("peer"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		p := inodeOfPath(t, a.volume("in"))
+		hit := false
+		followHook = func(step, from, to string) {
+			if step == "before-mkdir-chmod" && from == "in/sub" {
+				hit = true
+				a.rename(from, "in/kept")
+				a.rename("peer", from)
+			}
+		}
+		defer func() { followHook = nil }()
+		d := a.drainer
+		res, err := d.nsMkdirInFolder(d.nsRoute(), "in/sub", p, 0o777, true, false)
+		if !hit {
+			t.Fatal("before-mkdir-chmod hook missed")
+		}
+		st, e := os.Stat(a.volume("in/sub"))
+		if e != nil {
+			t.Fatal(e)
+		}
+		kept := inodeOfPath(t, a.volume("in/kept"))
+		if st.Mode().Perm() != 0o700 || (err == nil && res.ino != kept) {
+			t.Errorf("peer 0700 -> %04o peer=%d kept=%d returned=%d err=%v", st.Mode().Perm(), inodeOf(st), kept, res.ino, err)
+		}
+	})
+}
+
+// Round-4 regression (#1 delivery): end-to-end queued subdir + file delivery must preserve
+// a concurrently swapped-in peer directory's permissions and deliver the queued file into
+// the moved created directory on both mount and direct engines.
+func TestMkdirInFolderDeliveryPreservesPeerModeAndRoutesSavesToKeptDir(t *testing.T) {
+	onFollowApps(t, func(t *testing.T, a *followApp) {
+		a.folders("in", "peer")
+		if err := os.Chmod(a.volume("peer"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		pin.SetOffline(true)
+		j := &juiceFS{handler: a.srv.Handler()}
+		if err := j.MkdirAll("in/sub", 0o777); err != nil {
+			t.Fatal(err)
+		}
+		a.put("in/sub/f", []byte("mine"))
+		var once sync.Once
+		hit := make(chan struct{})
+		followHook = func(step, from, to string) {
+			if step == "before-mkdir-chmod" && from == "in/sub" {
+				once.Do(func() {
+					a.rename(from, "in/kept")
+					a.rename("peer", from)
+					close(hit)
+				})
+			}
+		}
+		defer func() { followHook = nil }()
+		a.goesOn()
+		select {
+		case <-hit:
+		case <-time.After(5 * time.Second):
+			t.Fatal("before-mkdir-chmod hook did not fire")
+		}
+		untilTrue(t, "drained", func() bool {
+			var n int
+			e := a.store.DB().QueryRow("SELECT (SELECT count(*) FROM pending_dirs)+(SELECT count(*) FROM spool_entries WHERE drain_state<>'done')").Scan(&n)
+			return e == nil && n == 0
+		})
+		st, e := os.Stat(a.volume("in/sub"))
+		if e != nil {
+			t.Fatal(e)
+		}
+		good, _ := os.ReadFile(a.volume("in/kept/f"))
+		bad, _ := os.ReadFile(a.volume("in/sub/f"))
+		if st.Mode().Perm() != 0o700 || string(good) != "mine" || bad != nil {
+			t.Errorf("peer mode 0700 now %04o kept/f=%q peer/f=%q", st.Mode().Perm(), good, bad)
+		}
+	})
+}
+
+// Round-4 regression (#4): a one-time mirror failure during non-cycle pending symlink
+// follow must roll back the queue move atomically so retry and restart do not leave a
+// phantom local link and stand-in parent behind.
+func TestPendingSymlinkFollowCommitsMirrorAtomicallyAcrossRestart(t *testing.T) {
+	onFollowApps(t, func(t *testing.T, a *followApp) {
+		a.folders("in")
+		pin.SetOffline(true)
+		j := &juiceFS{handler: a.srv.Handler()}
+		if e := j.Symlink("target", "in/l"); e != nil {
+			t.Fatal(e)
+		}
+		a.rename("in", "out")
+		a.heard("rename", "in", "out")
+		untilTrue(t, "listed out", func() bool { return a.store.LookupByPath("out") != nil })
+		if _, e := a.store.DB().Exec("CREATE TRIGGER rejectlink BEFORE DELETE ON entries WHEN OLD.path='in/l' BEGIN SELECT RAISE(ABORT,'test link failure'); END"); e != nil {
+			t.Fatal(e)
+		}
+		a.goesOn()
+		// Wait briefly for the first follow attempt to hit the trigger, then drop it.
+		time.Sleep(350 * time.Millisecond)
+		if _, e := a.store.DB().Exec("DROP TRIGGER rejectlink"); e != nil {
+			t.Fatal(e)
+		}
+		untilTrue(t, "queue empty", func() bool { n, e := a.spool.Meta().CountPendingSymlinks(); return e == nil && n == 0 })
+		a.restart()
+		for i := 0; i < 4; i++ {
+			a.redis.changed("d", "/")
+			a.redis.changed("d", "out")
+			time.Sleep(250 * time.Millisecond)
+		}
+		dest, err := os.Readlink(a.volume("out/l"))
+		if err != nil || dest != "target" {
+			t.Errorf("server out/l = %q (%v), want target", dest, err)
+		}
+		if old := a.store.LookupByPath("in/l"); old != nil {
+			t.Errorf("empty queue after restart out/l=%q stale in/l local=%v in remains=%v", dest, old.LocalOnly, a.store.LookupByPath("in") != nil)
+		}
+	})
+}
+
+// Round-4 regression (#6): a stage opened between NewDrainer and Start must not be
+// swept as an orphan when Start launches the startup sweep.
+func TestStageSweepPreservesOpenStageCreatedBeforeStart(t *testing.T) {
+	for _, before := range []bool{true, false} {
+		t.Run(map[bool]string{true: "before", false: "after"}[before], func(t *testing.T) {
+			s, d := newTestDrainer(t, DrainerConfig{PollFallback: 50 * time.Millisecond})
+			e := writeSpoolEntry(t, s, "/proj/clip.mov", []byte("x"))
+			dir := filepath.Join(d.fuseRoot, "proj")
+			if err := os.MkdirAll(dir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			inst, _ := d.instanceID()
+			old := leaveStage(t, d, "proj", e.ID(), 99)
+			if err := s.Meta().NoteStageDir("proj", 1); err != nil {
+				t.Fatal(err)
+			}
+			if !before {
+				d.Start()
+				defer d.Stop(2 * time.Second)
+			}
+			stage, err := d.createDrainStageRoute(drainRoute{}, filepath.Join(dir, "clip.mov"), inst, e.ID())
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer stage.f.Close()
+			if before {
+				d.Start()
+				defer d.Stop(2 * time.Second)
+			}
+			untilTrue(t, "swept", func() bool { return d.sweep.done.Load() })
+			_, ferr := stage.f.Stat()
+			if exists(old) || !exists(stage.path) {
+				t.Errorf("old exists=%v live path exists=%v open handle stat=%v", exists(old), exists(stage.path), ferr)
+			}
+		})
+	}
+}
+
+// Round-4 regression (#7): restarting between a sweep and folder follow must retain
+// rescan eligibility so an orphan stage in the renamed destination is still removed.
+func TestStageSweepRetainsRescanAcrossRestartBeforeFollow(t *testing.T) {
+	r := newFollowRig(t, "in")
+	r.save("in/f", []byte("mine"))
+	d := r.d
+	row, e := r.spool.Meta().LookupByPath("in/f")
+	if e != nil {
+		t.Fatal(e)
+	}
+	old := leaveStage(t, d, "in", row.ID, 1)
+	r.teammate("in", "out")
+	r.mkdir("in")
+	if e := r.spool.Meta().NoteStageDir("in", 1); e != nil {
+		t.Fatal(e)
+	}
+	for i := 0; i < 2; i++ {
+		if i == 1 {
+			d, e = NewDrainer(r.spool, DrainerConfig{FuseRoot: r.root})
+			if e != nil {
+				t.Fatal(e)
+			}
+			d.ns = r.d.ns
+			d.onDrainCommit = r.d.onDrainCommit
+			d.onDrainAdmission = r.d.onDrainAdmission
+			d.onDrainEffects = r.d.onDrainEffects
+			r.d = d
+			r.jfs.handler.drainer.Store(d)
+		}
+		d.noteLeft()
+		n, done, e := d.sweepDrainStages(d.sweep.started)
+		if e != nil || !done {
+			t.Fatal(n, done, e)
+		}
+		d.sweep.done.Store(true)
+		d.keepsStageNames()
+	}
+	r.upload()
+	r.has("out/f", []byte("mine"))
+	if !d.sweep.done.Load() {
+		if _, _, err := d.sweepDrainStages(d.sweep.started); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if exists(r.at("out/" + filepath.Base(old))) {
+		t.Errorf("orphan at out survived process restart before follow, done=%v", d.sweep.done.Load())
 	}
 }

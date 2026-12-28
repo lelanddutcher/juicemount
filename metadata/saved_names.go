@@ -209,7 +209,10 @@ type leftoverMove struct {
 	StandIns []string `json:"stand_ins"`
 	// Folders are the numbers of the folders that the stand-ins stand for.
 	Folders map[string]uint64 `json:"folders,omitempty"`
-	saves   []string          // that waited when the stand-ins were made
+	// StandInInodes records each stand-in's own synthetic inode at creation time
+	// so a recreated local directory at the same path cannot inherit an old stand-in.
+	StandInInodes map[string]uint64 `json:"stand_in_inodes,omitempty"`
+	saves         []string          // that waited when the stand-ins were made
 }
 
 // standIn is what a stand-in stands for. A program can still know only the old name and
@@ -225,10 +228,31 @@ type standIn struct {
 // copy of many files has short breaks between two of them.
 var StandInQuiet = 5 * time.Second
 
+func (s *Store) isPendingDir(dir string) bool {
+	if s == nil || s.spoolStore == nil || s.db == nil {
+		return false
+	}
+	var exists bool
+	if err := s.db.QueryRow(`SELECT EXISTS(SELECT 1 FROM pending_dirs WHERE dir_path=?)`, dir).Scan(&exists); err != nil {
+		return false
+	}
+	return exists
+}
+
 // standsForFolder notes that the row at dir is a stand-in for the folder inode.
 func (s *Store) standsForFolder(dir string, inode uint64) {
+	s.standsForFolderWithInode(dir, 0, inode)
+}
+
+func (s *Store) standsForFolderWithInode(dir string, standInIno, inode uint64) {
 	e := s.LookupByPath(dir)
 	if e == nil || !e.IsDir || !e.LocalOnly || !syntheticInode(e.Inode) || inode <= 1 || syntheticInode(inode) {
+		return
+	}
+	if standInIno != 0 && e.Inode != standInIno {
+		return
+	}
+	if s.isPendingDir(dir) {
 		return
 	}
 	if _, there := s.standsFor.Load(e.Inode); !there {
@@ -236,6 +260,19 @@ func (s *Store) standsForFolder(dir string, inode uint64) {
 		at.used.Store(time.Now().UnixNano())
 		s.standsFor.Store(e.Inode, at)
 	}
+}
+
+func (rc *RedisClient) isStandInEntry(m leftoverMove, d string, e *Entry) bool {
+	if e == nil || !e.IsDir || !e.LocalOnly || !syntheticInode(e.Inode) {
+		return false
+	}
+	if !slices.Contains(m.StandIns, d) {
+		return false
+	}
+	if wantIno, ok := m.StandInInodes[d]; ok && wantIno != 0 && e.Inode != wantIno {
+		return false
+	}
+	return !rc.store.isPendingDir(d)
 }
 
 // folderOfStandIn is the folder that the stand-in with the temporary number inode stands
@@ -308,6 +345,7 @@ func (rc *RedisClient) standIn(old, new string, inode uint64) (former []*Entry) 
 	}
 	var made []string
 	folders := make(map[string]uint64)
+	standInInodes := make(map[string]uint64)
 	for _, d := range slices.Sorted(maps.Keys(want)) {
 		at := rc.store.LookupByPath(d)
 		if at == nil || !at.IsDir {
@@ -321,6 +359,7 @@ func (rc *RedisClient) standIn(old, new string, inode uint64) (former []*Entry) 
 			if folder := rc.store.folderOfStandIn(at.Inode, false); folder != 0 {
 				made = append(made, d)
 				folders[d] = folder
+				standInInodes[d] = at.Inode
 			}
 			continue
 		}
@@ -331,7 +370,8 @@ func (rc *RedisClient) standIn(old, new string, inode uint64) (former []*Entry) 
 		}
 		made, former = append(made, d), append(former, at.snapshot())
 		folders[d] = at.Inode
-		rc.store.standsForFolder(d, at.Inode)
+		standInInodes[d] = e.Inode
+		rc.store.standsForFolderWithInode(d, e.Inode, at.Inode)
 		if d != old { // second: a name that loses its inode is dropped
 			n := MakeEntry(new+d[len(old):], true, at.Size, at.Mtime, at.Inode)
 			n.Mode = at.Mode
@@ -342,7 +382,7 @@ func (rc *RedisClient) standIn(old, new string, inode uint64) (former []*Entry) 
 	}
 	if len(made) > 0 {
 		rc.publicationGeneration++
-		rc.keepLeftover(leftoverMove{Old: old, Inode: inode, StandIns: made, Folders: folders, saves: saves})
+		rc.keepLeftover(leftoverMove{Old: old, Inode: inode, StandIns: made, Folders: folders, StandInInodes: standInInodes, saves: saves})
 	}
 	return former
 }
@@ -355,9 +395,11 @@ func (rc *RedisClient) undoStandIn(old, new string, former []*Entry) {
 		return
 	}
 	for _, was := range former {
-		if at := rc.store.LookupByPath(was.Path); at == nil || !at.LocalOnly || !syntheticInode(at.Inode) {
+		at := rc.store.LookupByPath(was.Path)
+		if at == nil || !at.LocalOnly || !syntheticInode(at.Inode) {
 			continue
 		}
+		retiredIno := at.Inode
 		if was.Path != old {
 			p := new + was.Path[len(old):]
 			rc.store.DeleteFromCache(p)
@@ -369,6 +411,7 @@ func (rc *RedisClient) undoStandIn(old, new string, former []*Entry) {
 			jmlog.Warn("folder rename: the folder's row is not back", "old", was.Path, "error", err.Error())
 			return // its leftover stays recorded
 		}
+		rc.store.standsFor.Delete(retiredIno)
 	}
 	rc.publicationGeneration++
 	l := &rc.leftovers
@@ -405,11 +448,24 @@ func (rc *RedisClient) keepLeftover(m leftoverMove) {
 					m.Folders[d] = inode
 				}
 			}
+			for d, oldIno := range l.list[i].StandInInodes {
+				if curIno, newer := m.StandInInodes[d]; newer {
+					if oldIno != 0 && oldIno != curIno {
+						rc.store.standsFor.Delete(oldIno)
+					}
+				} else {
+					if m.StandInInodes == nil {
+						m.StandInInodes = make(map[string]uint64)
+					}
+					m.StandInInodes[d] = oldIno
+				}
+			}
 			l.list = append(l.list[:i], l.list[i+1:]...)
 			break
 		}
 	}
 	slices.Sort(m.StandIns)
+	m.StandIns = slices.Compact(m.StandIns)
 	l.list = append(l.list, m)
 	rc.saveLeftoversLocked()
 	rc.armLeftoversLocked()
@@ -446,7 +502,7 @@ func (rc *RedisClient) loadLeftoversLocked() {
 	}
 	for _, m := range l.list {
 		for d, inode := range m.Folders {
-			rc.store.standsForFolder(d, inode)
+			rc.store.standsForFolderWithInode(d, m.StandInInodes[d], inode)
 		}
 	}
 }
@@ -522,8 +578,14 @@ func (rc *RedisClient) settleLeftover(m leftoverMove) bool {
 	done, above := true, ""
 	for _, d := range m.StandIns { // sorted: a folder comes before its contents
 		at := rc.store.LookupByPath(d)
-		if at == nil || !at.LocalOnly || !syntheticInode(at.Inode) || (above != "" && pathWithin(d, above)) {
-			continue // gone, or a folder of the volume, or part of the one above
+		if !rc.isStandInEntry(m, d, at) {
+			if oldIno := m.StandInInodes[d]; oldIno != 0 {
+				rc.store.standsFor.Delete(oldIno)
+			}
+			continue // gone, superseded by a real/new folder, or pending_dir
+		}
+		if above != "" && pathWithin(d, above) {
+			continue // part of the stand-in above
 		}
 		above = d
 		done = rc.settleStandIn(m, d) && done
@@ -584,6 +646,12 @@ func (rc *RedisClient) settleStandIn(m leftoverMove, dir string) bool {
 	if err != nil || rc.store.Moving(dir) || now.mark != asked.mark {
 		return false
 	}
+	if !rc.isStandInEntry(m, dir, now.at) {
+		if oldIno := m.StandInInodes[dir]; oldIno != 0 {
+			rc.store.standsFor.Delete(oldIno)
+		}
+		return false
+	}
 	folder := rc.store.ownerOf(m.Inode)
 	if folder != nil && (!folder.IsDir || folder.Path == m.Old) {
 		return false
@@ -594,7 +662,7 @@ func (rc *RedisClient) settleStandIn(m leftoverMove, dir string) bool {
 	}
 	gone, stay := []*Entry{at}, now.work[dir]
 	for _, d := range m.StandIns {
-		if e := rc.store.LookupByPath(d); e != nil && pathWithin(d, dir) && (rc.store.standInUsed(e.Inode) || rc.store.standInKnown(d)) {
+		if e := rc.store.LookupByPath(d); rc.isStandInEntry(m, d, e) && pathWithin(d, dir) && (rc.store.standInUsed(e.Inode) || rc.store.standInKnown(d)) {
 			return false // the next file of a copy can come in a moment
 		}
 	}
@@ -639,6 +707,13 @@ func (rc *RedisClient) settleStandIn(m leftoverMove, dir string) bool {
 			rc.store.standsFor.Delete(e.Inode)
 		}
 	}
+	for _, d := range m.StandIns {
+		if pathWithin(d, dir) {
+			if oldIno := m.StandInInodes[d]; oldIno != 0 {
+				rc.store.standsFor.Delete(oldIno)
+			}
+		}
+	}
 	rc.publicationGeneration++
 	rc.store.NotifyPathInvalidated(dir, true)
 	rc.store.NoteDirectoryChanged(path.Dir(dir))
@@ -657,7 +732,7 @@ func (rc *RedisClient) staysBelow(m leftoverMove, e *Entry, work bool) bool {
 	if rc.store.spoolPending.Load() == nil && e.LocalOnly && !e.IsDir {
 		return true // the start has not reached the saves yet
 	}
-	return work || (waitingFolder(e) && !slices.Contains(m.StandIns, e.Path)) || waitingLink(e)
+	return work || (waitingFolder(e) && !rc.isStandInEntry(m, e.Path, e)) || waitingLink(e)
 }
 
 // childInode asks Redis which inode folder dir has at name; 0 for none.

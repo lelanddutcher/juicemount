@@ -499,8 +499,11 @@ func (d *Drainer) Start() {
 	// the waits so those changes drain the pre-lease way.
 	d.releaseHoldsWithoutLeases()
 	// H-8: the dispatcher sweeps the stages that an earlier process left
-	// (stage_sweep.go). Only stages made before this instant can be swept.
-	d.sweep.started = time.Now()
+	// (stage_sweep.go). Keep the constructor's cutoff so any stage created
+	// between NewDrainer and Start is never treated as a pre-startup orphan.
+	if d.sweep.started.IsZero() {
+		d.sweep.started = time.Now()
+	}
 	d.noteLeft()
 	d.inFlight.Add(1)
 	go func() {

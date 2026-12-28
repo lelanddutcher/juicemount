@@ -85,9 +85,10 @@ type subtreeMove struct {
 	kept      map[string]struct{} // source paths that stay
 	saves     map[string]struct{} // those with a save that waited in any pass
 	owned     map[string]struct{} // those that a running local operation owns
-	standIns  []string            // folders made for the kept rows
-	folders   map[string]uint64   // the folders that those stand for
-	dirs      []string            // moved folders, new paths
+	standIns      []string          // folders made for the kept rows
+	folders       map[string]uint64 // the folders that those stand for
+	standInInodes map[string]uint64 // synthetic inodes of those stand-ins
+	dirs          []string          // moved folders, new paths
 	started   time.Time
 	rowsDone  atomic.Bool // each file has its final path; done waits for more
 	done      chan struct{}
@@ -456,9 +457,13 @@ func (s *Store) keepFoldersOf(m *subtreeMove, pending func(string) bool) error {
 			return err
 		}
 		m.standIns = append(m.standIns, d)
+		if m.standInInodes == nil {
+			m.standInInodes = make(map[string]uint64)
+		}
+		m.standInInodes[d] = e.Inode
 		if at := s.LookupByPath(m.new + d[len(m.old):]); at != nil && at.IsDir && !syntheticInode(at.Inode) {
 			m.folders[d] = at.Inode
-			s.standsForFolder(d, at.Inode)
+			s.standsForFolderWithInode(d, e.Inode, at.Inode)
 		}
 	}
 	return nil
@@ -599,8 +604,8 @@ func (rc *RedisClient) announceFolderMoveLocked(old, new string, reread uint64) 
 		return nil
 	}
 	m := &subtreeMove{old: old, new: new, reread: reread, passes: 1,
-		folders: make(map[string]uint64),
-		kept:    make(map[string]struct{}), owned: make(map[string]struct{}), started: time.Now(), done: make(chan struct{})}
+		folders: make(map[string]uint64), standInInodes: make(map[string]uint64),
+		kept: make(map[string]struct{}), owned: make(map[string]struct{}), started: time.Now(), done: make(chan struct{})}
 	rc.store.announceMove(m)
 	return m
 }
@@ -686,7 +691,7 @@ func (rc *RedisClient) stepFolderMoveLocked(m *subtreeMove) bool {
 		if e := rc.store.LookupByPath(m.new); e != nil {
 			folder = e.Inode
 		}
-		rc.keepLeftover(leftoverMove{Old: m.old, Inode: folder, StandIns: m.standIns, Folders: m.folders})
+		rc.keepLeftover(leftoverMove{Old: m.old, Inode: folder, StandIns: m.standIns, Folders: m.folders, StandInInodes: m.standInInodes})
 	}
 	if fn := rc.store.onPeerSubtreeMoved.Load(); fn != nil && *fn != nil {
 		(*fn)(m.old, m.new)

@@ -337,7 +337,9 @@ func (d *Drainer) sweepDrainStages(cutoff time.Time) (removed int, done bool, er
 		removed += n
 		if dirErr == nil {
 			d.sweep.left.Delete(dir)
-			dirErr = meta.ForgetStageDir(dir, d.sweep.started.UnixNano())
+			if !waitingDirs[dir] {
+				dirErr = meta.ForgetStageDir(dir, d.sweep.started.UnixNano())
+			}
 		}
 		if dirErr != nil {
 			done = false

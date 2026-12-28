@@ -432,3 +432,132 @@ func TestRotatePendingCycleRollsBackOnMirrorFailure(t *testing.T) {
 		t.Fatalf("mirror did not rotate atomically: b/sub/f=%v a/sub=%+v", store.LookupByPath("b/sub/f"), store.LookupByPath("a/sub"))
 	}
 }
+
+// Round-4 regression (#2, #5): RotatePendingCycle must reject any live overlap between
+// rotated descendants and non-participating rows across all three queues, and must reject
+// rotating a pending directory root whose mirror entry is a non-directory leaf, leaving
+// SQLite and RAM completely unchanged.
+func TestRotatePendingCycleRejectsDescendantQueueOverlapAndLeafAtDir(t *testing.T) {
+	for _, kind := range []string{"leafAtDir", "leafAtDirNoMirrorChild", "extraActive", "extraLink", "extraDir", "clean"} {
+		t.Run(kind, func(t *testing.T) {
+			st, q := newFolderStore(t)
+			for i, p := range []string{"a", "b", "a/p", "a/p/f", "b/p"} {
+				if kind == "leafAtDirNoMirrorChild" && p == "a/p/f" {
+					continue
+				}
+				e := MakeEntry(p, i < 2 || (i == 2 && kind != "leafAtDir" && kind != "leafAtDirNoMirrorChild"), 0, time.Now(), uint64(20+i))
+				e.LocalOnly = i >= 2
+				if err := st.Insert(e); err != nil {
+					t.Fatal(err)
+				}
+			}
+			dir, err := q.PutPendingDir("a/p", 22, false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			add := func(p string) int64 {
+				id, e := q.Insert(p, "spool-"+p)
+				if e != nil {
+					t.Fatal(e)
+				}
+				if e = q.MarkReady(id, 1, nil); e != nil {
+					t.Fatal(e)
+				}
+				return id
+			}
+			fileInDir := add("a/p/f")
+			if err = q.PutPendingSymlink("b/p", "where"); err != nil {
+				t.Fatal(err)
+			}
+			l, err := q.LookupPendingSymlink("b/p")
+			if err != nil {
+				t.Fatal(err)
+			}
+			var victim int64
+			switch kind {
+			case "extraActive":
+				victim = add("b/p/f")
+			case "extraLink":
+				if err := q.PutPendingSymlink("b/p/f", "original"); err != nil {
+					t.Fatal(err)
+				}
+			case "extraDir":
+				if _, err := q.PutPendingDir("b/p/f", 45, false); err != nil {
+					t.Fatal(err)
+				}
+			}
+			moves := []PendingCycleMove{
+				{Kind: PendingCycleDir, ID: dir, From: "a/p", To: "b/p", Folder: 20, Ancestors: []uint64{20}},
+				{Kind: PendingCycleLink, ID: l.ID, From: "b/p", To: "a/p", Target: "where", Folder: 21, Ancestors: []uint64{21}},
+			}
+			_, _, err = q.RotatePendingCycle(moves, true)
+			if kind == "clean" {
+				if err != nil {
+					t.Fatal(err)
+				}
+				if got := st.LookupByPath("b/p"); got == nil || !got.IsDir {
+					t.Fatalf("clean: b/p = %+v, want dir", got)
+				}
+				if got := st.LookupByPath("b/p/f"); got == nil {
+					t.Fatalf("clean: b/p/f missing")
+				}
+				return
+			}
+			if !errors.Is(err, ErrMirrorConflict) {
+				var n int
+				_ = st.DB().QueryRow("SELECT (SELECT count(*) FROM pending_dirs WHERE dir_path='b/p/f')+(SELECT count(*) FROM pending_symlinks WHERE link_path='b/p/f')+(SELECT count(*) FROM spool_entries WHERE nfs_path='b/p/f' AND retired_by=0)").Scan(&n)
+				var retired int64
+				if victim != 0 {
+					if r, e := q.Get(victim); e == nil {
+						retired = r.RetiredBy
+					}
+				}
+				t.Fatalf("err=%v (want ErrMirrorConflict) b/p dir=%v b/p/f present=%v live claims at b/p/f=%d victim=%d retiredBy=%d",
+					err, st.LookupByPath("b/p") != nil && st.LookupByPath("b/p").IsDir, st.LookupByPath("b/p/f") != nil, n, victim, retired)
+			}
+			// Assert SQLite and RAM remain completely unchanged after conflict rejection.
+			if got, e := q.Get(fileInDir); e != nil || got.NFSPath != "a/p/f" || got.RetiredBy != 0 {
+				t.Errorf("participant spool row mutated on conflict: %+v %v", got, e)
+			}
+			if victim != 0 {
+				if got, e := q.Get(victim); e != nil || got.NFSPath != "b/p/f" || got.RetiredBy != 0 {
+					t.Errorf("unrelated spool row mutated on conflict: %+v %v", got, e)
+				}
+			}
+			if got, e := q.LookupPendingSymlink("b/p"); e != nil || got.ID != l.ID {
+				t.Errorf("participant link mutated on conflict: %+v %v", got, e)
+			}
+			if kind != "leafAtDirNoMirrorChild" {
+				if got := st.LookupByPath("a/p/f"); got == nil {
+					t.Errorf("mirror RAM a/p/f lost on conflict")
+				}
+			}
+			if got := st.LookupByPath("b/p/f"); got != nil {
+				t.Errorf("mirror RAM b/p/f unexpectedly created on conflict: %+v", got)
+			}
+		})
+	}
+}
+
+// Round-4 regression (#5): Store.RotateSubtrees must validate resulting ancestry so no
+// rotated entry can land beneath a regular file (including a file moved in the same batch).
+func TestRotateSubtreesRejectsChildUnderFile(t *testing.T) {
+	st, _ := newFolderStore(t)
+	for i, p := range []string{"a", "b"} {
+		if e := st.Insert(MakeEntry(p, false, 0, time.Now(), uint64(i+20))); e != nil {
+			t.Fatal(e)
+		}
+	}
+	n, err := st.RotateSubtrees([]MirrorRotateMove{
+		{OldPath: "a", NewPath: "c"},
+		{OldPath: "b", NewPath: "c/child"},
+	})
+	if !errors.Is(err, ErrMirrorConflict) {
+		t.Fatalf("RotateSubtrees = (%d, %v), want ErrMirrorConflict (c=%+v c/child=%+v)",
+			n, err, st.LookupByPath("c"), st.LookupByPath("c/child"))
+	}
+	if st.LookupByPath("a") == nil || st.LookupByPath("b") == nil || st.LookupByPath("c") != nil || st.LookupByPath("c/child") != nil {
+		t.Errorf("mirror mutated after conflict: a=%v b=%v c=%v c/child=%v",
+			st.LookupByPath("a"), st.LookupByPath("b"), st.LookupByPath("c"), st.LookupByPath("c/child"))
+	}
+}

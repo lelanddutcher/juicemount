@@ -359,7 +359,7 @@ func (s *Store) rotateSubtreesTx(tx *sql.Tx, moves []MirrorRotateMove) (*mirrorR
 	}
 	var moved []mirrorMovedRow
 	oldSet := make(map[string]bool)
-	newSet := make(map[string]bool)
+	newIsDir := make(map[string]bool)
 	invalidateSubtree := false
 	for _, mv := range moves {
 		var rows *sql.Rows
@@ -383,12 +383,12 @@ func (s *Store) rotateSubtreesTx(tx *sql.Tx, moves []MirrorRotateMove) (*mirrorR
 				return nil, ErrMirrorConflict
 			}
 			np := mv.NewPath + e.Path[len(mv.OldPath):]
-			if oldSet[e.Path] || newSet[np] {
+			if _, dup := newIsDir[np]; oldSet[e.Path] || dup {
 				rows.Close()
 				return nil, ErrMirrorConflict
 			}
 			oldSet[e.Path] = true
-			newSet[np] = true
+			newIsDir[np] = e.IsDir
 			if e.Path != mv.OldPath || e.IsDir {
 				invalidateSubtree = true
 			}
@@ -404,11 +404,56 @@ func (s *Store) rotateSubtreesTx(tx *sql.Tx, moves []MirrorRotateMove) (*mirrorR
 		return &mirrorRotatePlan{moves: moves}, nil
 	}
 
-	// Verify destination paths BEFORE deleting any row so type conflicts (e.g. a leaf
-	// rotation targeting a directory or an entry with non-rotating descendants) leave
-	// SQLite and RAM completely untouched.
+	// Verify destination paths and resulting ancestry BEFORE deleting any row so type
+	// conflicts (e.g. a leaf targeting a directory, an entry landing under a regular file,
+	// or a leaf ending above non-rotating descendants) leave SQLite and RAM untouched.
 	var replacedPaths []string
 	for _, m := range moved {
+		for a := path.Dir(m.newPath); a != "." && a != "/" && a != ""; a = path.Dir(a) {
+			if isDir, inNew := newIsDir[a]; inNew {
+				if !isDir {
+					return nil, ErrMirrorConflict
+				}
+				continue
+			}
+			if oldSet[a] {
+				continue
+			}
+			var ancIsDir bool
+			err := tx.QueryRow(`SELECT is_dir FROM entries WHERE path=?`, a).Scan(&ancIsDir)
+			if err == nil && !ancIsDir {
+				return nil, ErrMirrorConflict
+			}
+			if err != nil && !errors.Is(err, sql.ErrNoRows) {
+				return nil, err
+			}
+		}
+		if !m.e.IsDir {
+			descRows, err := tx.Query(`SELECT path FROM entries WHERE instr(path,?)=1`, m.newPath+"/")
+			if err != nil {
+				return nil, err
+			}
+			hasStays := false
+			for descRows.Next() {
+				var dp string
+				if err := descRows.Scan(&dp); err != nil {
+					descRows.Close()
+					return nil, err
+				}
+				if !oldSet[dp] {
+					hasStays = true
+					break
+				}
+			}
+			rerr := descRows.Err()
+			descRows.Close()
+			if rerr != nil {
+				return nil, rerr
+			}
+			if hasStays {
+				return nil, ErrMirrorConflict
+			}
+		}
 		if oldSet[m.newPath] {
 			continue
 		}
@@ -419,24 +464,8 @@ func (s *Store) rotateSubtreesTx(tx *sql.Tx, moves []MirrorRotateMove) (*mirrorR
 			if destIsDir || m.e.IsDir {
 				return nil, ErrMirrorConflict
 			}
-			var hasDesc bool
-			if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM entries WHERE instr(path,?)=1)`, m.newPath+"/").Scan(&hasDesc); err != nil {
-				return nil, err
-			}
-			if hasDesc {
-				return nil, ErrMirrorConflict
-			}
 			replacedPaths = append(replacedPaths, m.newPath)
 		case errors.Is(err, sql.ErrNoRows):
-			if !m.e.IsDir {
-				var hasDesc bool
-				if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM entries WHERE instr(path,?)=1)`, m.newPath+"/").Scan(&hasDesc); err != nil {
-					return nil, err
-				}
-				if hasDesc {
-					return nil, ErrMirrorConflict
-				}
-			}
 		default:
 			return nil, err
 		}

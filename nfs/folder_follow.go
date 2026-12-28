@@ -1171,28 +1171,15 @@ func (d *Drainer) linkFollows(rt drainRoute, p metadata.PendingSymlink) (bool, e
 	if op != nil {
 		defer op.finish(nil)
 	}
-	cur, err := d.spool.Meta().GetPendingSymlinkByID(p.ID)
+	err = d.spool.Meta().MovePendingSymlinkWithMirror(p.ID, p.LinkPath, to, p.Target, moved.folder, moved.ancestors...)
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, nil
 	}
-	if err != nil {
-		return false, err
-	}
-	if cur.LinkPath != p.LinkPath || cur.Target != p.Target {
+	if errors.Is(err, metadata.ErrMirrorConflict) {
 		return false, errNameInUse
 	}
-	if err := d.spool.Meta().MovePendingSymlink(p.ID, to, moved.folder, moved.ancestors...); err != nil {
+	if err != nil {
 		return false, err
-	}
-	if d.ns.store.LookupByPath(p.LinkPath) != nil {
-		if d.ns.store.LookupByPath(to) == nil {
-			err = d.ns.moveRow(p.LinkPath, to)
-		} else {
-			err = d.ns.store.Delete(p.LinkPath)
-		}
-		if err != nil {
-			return false, err
-		}
 	}
 	d.ns.dropNameCaches(p.LinkPath)
 	d.ns.dropNameCaches(to)
