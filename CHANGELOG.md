@@ -4,6 +4,14 @@
 
 ### App
 
+- Both versions are kept when a teammate saves a document while you have it open for
+  longer, even after this Mac's file list already shows the teammate's version. Until
+  now, as soon as the list updated, your next save replaced the teammate's version
+  without a conflict copy—whether you saved by rename, by moving the old file away, or
+  by writing over the file in place, and whether the teammate replaced the file or
+  edited it in place. Now, as long as nobody on this Mac has read the teammate's
+  version, both versions stay. Exporting or copying over a file that nobody on this Mac
+  opened before still replaces it without a conflict copy.
 - The menu says when a file has two versions. When somebody else saved a file while you
   worked on it, your save goes to a file of its own beside it, and the open window still
   showed the old name. Now the menu-bar icon gets an orange mark, and the menu names the

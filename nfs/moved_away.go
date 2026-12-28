@@ -4,6 +4,7 @@ import (
 	"errors"
 	"os"
 	"path"
+	"strings"
 	"sync"
 	"time"
 
@@ -29,6 +30,15 @@ import (
 // file that it is about to remove. Another one than that goes to a conflict copy of
 // NAME, and the program gets its answer.
 //
+// The list can also show the teammate's version already, seconds or hours before the
+// program saves, and the program still has the one that it read. So this Mac
+// remembers the server file version (inode, size and mtime) that was read or saved
+// here last at a name (lastUsed). When the name has another version that nobody here
+// read — whether replaced with a new inode or edited in place — that is a teammate's
+// too, across every save path (unopened). Any READ counts: some programs read only
+// parts of what they open. Without a memory of the name, after a start or for a fresh
+// export over a never-opened file, the file that the list shows counts.
+//
 // The look costs one question to the server, for a save of this kind only: the file
 // was renamed at this Mac a moment ago, and its former name has a file again.
 
@@ -51,6 +61,284 @@ type movedFile struct {
 	// theirs: the file with this number got the name with a teammate's change in it
 	// that this Mac had not shown.
 	theirs uint64
+}
+
+const lastUsedMax = 8192
+
+// usedFile identifies the server file version last read or saved at this Mac.
+type usedFile struct {
+	file    uint64 // server inode (non-zero, non-synthetic)
+	size    int64  // file size in bytes
+	mtimeNs int64  // mtime in nanoseconds (or whole seconds*1e9 when !exact)
+	exact   bool   // true when mtimeNs carries sub-second precision
+}
+
+type usedEntry struct {
+	name       string
+	val        usedFile
+	seq        uint64
+	prev, next *usedEntry // LRU list: head is newest, tail is oldest
+}
+
+// lastUsed tracks the server file version read or saved at this Mac last,
+// per relative path, bounded by an LRU cap.
+type lastUsed struct {
+	mu    sync.RWMutex
+	files map[string]*usedEntry
+	head  *usedEntry
+	tail  *usedEntry
+	clock uint64
+	max   int // 0 uses lastUsedMax; overridable in tests
+}
+
+func (l *lastUsed) limit() int {
+	if l.max > 0 {
+		return l.max
+	}
+	return lastUsedMax
+}
+
+func cleanUsedPath(name string) string {
+	return strings.TrimPrefix(name, "/")
+}
+
+func (l *lastUsed) at(name string) (usedFile, bool) {
+	name = cleanUsedPath(name)
+	l.mu.RLock()
+	e := l.files[name]
+	if e == nil {
+		l.mu.RUnlock()
+		return usedFile{}, false
+	}
+	v := e.val
+	l.mu.RUnlock()
+	return v, true
+}
+
+func (l *lastUsed) linkFrontLocked(e *usedEntry) {
+	e.prev = nil
+	e.next = l.head
+	if l.head != nil {
+		l.head.prev = e
+	} else {
+		l.tail = e
+	}
+	l.head = e
+}
+
+func (l *lastUsed) unlinkLocked(e *usedEntry) {
+	if e.prev != nil {
+		e.prev.next = e.next
+	} else {
+		l.head = e.next
+	}
+	if e.next != nil {
+		e.next.prev = e.prev
+	} else {
+		l.tail = e.prev
+	}
+	e.prev, e.next = nil, nil
+}
+
+func (l *lastUsed) removeEntryLocked(e *usedEntry) {
+	l.unlinkLocked(e)
+	delete(l.files, e.name)
+}
+
+// is records v at name; a zero or synthetic inode forgets the name.
+func (l *lastUsed) is(name string, v usedFile) {
+	name = cleanUsedPath(name)
+	if v.file == 0 || syntheticInode(v.file) {
+		l.forget(name, false)
+		return
+	}
+	capLimit := l.limit()
+	l.mu.RLock()
+	if e := l.files[name]; e != nil && e.val == v && l.clock-e.seq < uint64(max(capLimit/4, 1)) {
+		l.mu.RUnlock()
+		return
+	}
+	l.mu.RUnlock()
+
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.files == nil {
+		l.files = make(map[string]*usedEntry)
+	}
+	l.clock++
+	if e := l.files[name]; e != nil {
+		e.val = v
+		e.seq = l.clock
+		l.unlinkLocked(e)
+		l.linkFrontLocked(e)
+		return
+	}
+	for len(l.files) >= capLimit && l.tail != nil {
+		l.removeEntryLocked(l.tail)
+	}
+	e := &usedEntry{name: name, val: v, seq: l.clock}
+	l.files[name] = e
+	l.linkFrontLocked(e)
+}
+
+// retag updates the recorded mtime when this Mac explicitly updates the mtime
+// of a file version it already knows (Chtimes or deferred in-place date reveal).
+func (l *lastUsed) retag(name string, file uint64, size, mtimeNs int64) {
+	if file == 0 || syntheticInode(file) {
+		return
+	}
+	name = cleanUsedPath(name)
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if e := l.files[name]; e != nil && e.val.file == file && e.val.size == size {
+		e.val.mtimeNs = mtimeNs
+		e.val.exact = true
+	}
+}
+
+// forget drops name, and when below is true also every entry below name/.
+func (l *lastUsed) forget(name string, below bool) {
+	name = cleanUsedPath(name)
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if len(l.files) == 0 {
+		return
+	}
+	if e := l.files[name]; e != nil {
+		l.removeEntryLocked(e)
+	}
+	if !below {
+		return
+	}
+	prefix := name + "/"
+	for k, e := range l.files {
+		if strings.HasPrefix(k, prefix) {
+			l.removeEntryLocked(e)
+		}
+	}
+}
+
+// renamed follows a rename at this Mac. When dir is true, entries below from/
+// move to to/ as well. A destination overwritten by an untracked file is
+// forgotten so fresh renames do not inherit stale memory.
+func (l *lastUsed) renamed(from, to string, dir bool) {
+	from, to = cleanUsedPath(from), cleanUsedPath(to)
+	if from == to {
+		return
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if len(l.files) == 0 {
+		return
+	}
+	if e := l.files[from]; e != nil {
+		delete(l.files, from)
+		if old := l.files[to]; old != nil {
+			l.removeEntryLocked(old)
+		}
+		e.name = to
+		l.files[to] = e
+		l.clock++
+		e.seq = l.clock
+		l.unlinkLocked(e)
+		l.linkFrontLocked(e)
+	} else if old := l.files[to]; old != nil {
+		l.removeEntryLocked(old)
+	}
+	if !dir {
+		return
+	}
+	fromPrefix, toPrefix := from+"/", to+"/"
+	var moved []*usedEntry
+	for k, e := range l.files {
+		if strings.HasPrefix(k, fromPrefix) {
+			moved = append(moved, e)
+		}
+	}
+	for k, e := range l.files {
+		if strings.HasPrefix(k, toPrefix) && !strings.HasPrefix(k, fromPrefix) {
+			l.removeEntryLocked(e)
+		}
+	}
+	for _, e := range moved {
+		delete(l.files, e.name)
+	}
+	for _, e := range moved {
+		dst := to + e.name[len(from):]
+		if old := l.files[dst]; old != nil && old != e {
+			l.removeEntryLocked(old)
+		}
+		e.name = dst
+		l.files[dst] = e
+	}
+}
+
+func sameUsedMtime(used usedFile, mtimeNs int64, exact bool) bool {
+	if used.exact && exact {
+		return used.mtimeNs == mtimeNs
+	}
+	return time.Duration(mtimeNs-used.mtimeNs).Abs() <= 2*time.Second
+}
+
+func (h *JuiceMountHandler) usedMatchesEntry(used usedFile, file uint64, e *metadata.Entry) bool {
+	if used.file != file {
+		return false
+	}
+	if used.size == e.Size && sameUsedMtime(used, e.Mtime.UnixNano(), e.MtimeNsecKnown) {
+		return true
+	}
+	return h.store != nil && h.store.OwnBytesMarked(e.Path, e.Size, e.Mtime)
+}
+
+func (h *JuiceMountHandler) usedMatchesNow(was string, used usedFile, there metadata.FileNow) bool {
+	if used.file != there.Inode {
+		return false
+	}
+	if used.size == there.Size && sameUsedMtime(used, there.MtimeNs, true) {
+		return true
+	}
+	return h.store != nil && h.store.OwnBytesMarked(was, there.Size, time.Unix(0, there.MtimeNs))
+}
+
+// unopened reports that the list shows a teammate's file version at a name,
+// that this Mac read or saved another version there before, and that nobody
+// here has read this one. A program can still have the earlier version open.
+func (h *JuiceMountHandler) unopened(e *metadata.Entry) bool {
+	if h == nil || e == nil || !e.Mode.IsRegular() || e.LocalOnly || e.Size == 0 {
+		return false
+	}
+	used, ok := h.used.at(e.Path)
+	if !ok {
+		return false
+	}
+	file := h.fileOf(e.Inode)
+	if file == 0 || syntheticInode(file) {
+		return false
+	}
+	return !h.usedMatchesEntry(used, file, e)
+}
+
+// noteSaveSent records the server file version of a finished upload so this
+// Mac's own sequential saves do not conflict with themselves.
+func (d *Drainer) noteSaveSent(p *pendingDrain, result metadata.DrainCommitResult) {
+	if d.ns == nil {
+		return
+	}
+	name := cleanUsedPath(p.row.NFSPath)
+	file, ok := serverFileOf(p.backingIdentity)
+	if !ok {
+		file, ok = serverFileOf(result.BackingIdentity)
+	}
+	if !ok {
+		d.ns.used.forget(name, false)
+		return
+	}
+	mtime, exact := p.mtime, p.exact
+	if mtime.IsZero() {
+		mtime = result.Mtime
+		exact = false
+	}
+	d.ns.used.is(name, usedFile{file: file, size: p.row.Size, mtimeNs: mtime.UnixNano(), exact: exact})
 }
 
 // noteTheirsMoved records that a rename of from, done without a link, took a file along
@@ -181,6 +469,9 @@ func (h *JuiceMountHandler) isMoved(f movedFile, name string, save localSave, no
 	}
 	e := f.shown.entry
 	if e == nil {
+		return false
+	}
+	if used, ok := h.used.at(name); ok && !h.usedMatchesNow(f.was, used, there) {
 		return false
 	}
 	if over, known := f.shown.shown(h); known {

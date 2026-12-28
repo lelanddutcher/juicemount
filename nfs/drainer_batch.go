@@ -334,6 +334,7 @@ func (b *drainBatcher) commitAndDisposeLegacy(batch []pendingDrain) {
 			d.retryCompletionLater(p.row.ID, err)
 			continue
 		}
+		d.noteSaveSent(&p, result)
 		d.metrics.DrainsSucceeded.Add(1)
 		d.metrics.BytesDrained.Add(p.n)
 		d.lastDrainSuccessNanos.Store(time.Now().UnixNano())
@@ -423,6 +424,7 @@ func (d *Drainer) completeInline(p pendingDrain) {
 		d.retryCompletionLater(p.row.ID, err)
 		return
 	}
+	d.noteSaveSent(&p, result)
 	d.metrics.DrainsSucceeded.Add(1)
 	d.metrics.BytesDrained.Add(p.n)
 	d.lastDrainSuccessNanos.Store(time.Now().UnixNano())
@@ -485,6 +487,7 @@ func (d *Drainer) finishAcknowledged(p *pendingDrain, result metadata.DrainCommi
 		d.retryCompletionLater(p.row.ID, err)
 		return
 	}
+	d.noteSaveSent(p, result)
 	d.noteConflictCopySent(p)
 	d.metrics.DrainsSucceeded.Add(1)
 	d.metrics.BytesDrained.Add(p.n)

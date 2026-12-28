@@ -353,6 +353,7 @@ func (h *JuiceMountHandler) setServerDate(op *namespaceOperation, rel string, mt
 	if err := h.store.SetOwnMtime(rel, row.Inode, got); err != nil {
 		return err
 	}
+	h.used.retag(rel, h.fileOf(row.Inode), row.Size, got.UnixNano())
 	h.sidecar.retag(rel, got.UnixNano(), row.Size)
 	return nil
 }

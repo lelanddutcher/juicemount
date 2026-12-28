@@ -380,6 +380,9 @@ func (d *Drainer) finishHeldCompletion(rt drainRoute, id int64, h heldCompletion
 		// As applyLegacyDrainEffects, which did not run when it is this row's
 		// first end: the mark was only for the time before the upload.
 		d.ns.clearWriteSize(row.NFSPath)
+		if current && proven {
+			d.ns.used.is(row.NFSPath, usedFile{file: uint64(st.Ino), size: st.Size, mtimeNs: st.Mtim.Nano(), exact: true}) //nolint:unconvert // int types differ on Darwin
+		}
 	}
 	if waits && save.ID() == id && current && d.ns != nil && op != nil {
 		// The date an application set while the end of the upload was held.

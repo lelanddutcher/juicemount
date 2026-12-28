@@ -110,5 +110,9 @@ func (h *JuiceMountHandler) showInPlaceDate(name string) error {
 	row, at := f.row, f.at
 	f.row.Mtime = at
 	d.mu.Unlock()
-	return h.store.ShowOwnMtime(&row, at)
+	err := h.store.ShowOwnMtime(&row, at)
+	if err == nil {
+		h.used.retag(name, h.fileOf(row.Inode), row.Size, at.UnixNano())
+	}
+	return err
 }

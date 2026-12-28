@@ -381,6 +381,9 @@ func (h *JuiceMountHandler) moveAlone(oldpath, newpath string, source, dest *met
 			}
 		case old.File.Ino != file.File.Ino:
 			old.To = ""
+			if !there.waits && h.unopened(dest) {
+				old.File.CtimeNs = -1
+			}
 			c.put = append(c.put, old)
 		}
 	} else if file.File.Ino == 0 {
@@ -463,6 +466,9 @@ func (h *JuiceMountHandler) afterFailedRename(oldpath, newpath string, source, d
 		}
 		if old.File.Ino != file.File.Ino {
 			old.To = ""
+			if h.unopened(dest) {
+				old.File.CtimeNs = -1
+			}
 			put = append(put, old)
 		}
 	}
@@ -497,6 +503,9 @@ func (h *JuiceMountHandler) deleteAlone(name string, row *metadata.Entry, save l
 		return false, undo, nil
 	}
 	file.To = ""
+	if !save.waits && h.unopened(row) {
+		file.File.CtimeNs = -1
+	}
 	if m, ok := h.recentMove(name); ok {
 		file.Shown, file.MovedNs = m.was, m.at.UnixNano()
 	}
@@ -673,7 +682,7 @@ func (h *JuiceMountHandler) movedResident(name string, row *metadata.Entry) bool
 // time since.
 func isAsKnown(m metadata.WaitingMove, at string, st *unix.Stat_t) bool {
 	want := expectOf(m.File)
-	if at != m.Places[0] {
+	if at != m.Places[0] && want.ctimeNs != -1 {
 		want.ctimeNs = min(-m.EndedNs, -1)
 	}
 	return want.matches(st)

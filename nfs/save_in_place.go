@@ -226,7 +226,7 @@ func (h *JuiceMountHandler) baseOver(name string, e *metadata.Entry) (base metad
 	leases := d.ProjectLeases()
 	epoch = leases.EpochFor(name)
 	leases.Touch(name)
-	if d.spool.conflicts.unseen(name, h) != nil {
+	if d.spool.conflicts.unseen(name, h) != nil || h.unopened(e) {
 		return metadata.SpoolBase{Kind: metadata.SpoolBaseAtomicConflict, Keep: true}, epoch, true, nil
 	}
 	offline := pin.IsOffline()

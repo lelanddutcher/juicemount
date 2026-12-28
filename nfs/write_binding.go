@@ -14,6 +14,25 @@ import (
 	"github.com/lelanddutcher/juicemount/metadata"
 )
 
+func (f *writeFile) noteRead(n int, readErr error) {
+	if f == nil || f.handler == nil {
+		return
+	}
+	if n <= 0 && !errors.Is(readErr, io.EOF) {
+		return
+	}
+	info, err := f.fileInfo()
+	if err != nil || !info.Mode().IsRegular() {
+		return
+	}
+	if n == 0 && info.Size() != 0 {
+		return
+	}
+	if ino := statInode(info); ino != 0 && !syntheticInode(ino) {
+		f.handler.used.is(f.name, usedFile{file: ino, size: info.Size(), mtimeNs: info.ModTime().UnixNano(), exact: true})
+	}
+}
+
 func (f *writeFile) ReadAt(p []byte, off int64) (int, error) {
 	r, err := f.handler.beginReadAdmission(f.name)
 	if err != nil {
@@ -27,6 +46,7 @@ func (f *writeFile) ReadAt(p []byte, off int64) (int, error) {
 		n, readErr = f.File.ReadAt(p, off)
 	}
 	r.finishBytes(p, &n, &readErr)
+	f.noteRead(n, readErr)
 	return n, readErr
 }
 
@@ -44,6 +64,7 @@ func (f *writeFile) Read(p []byte) (int, error) {
 		n, readErr = f.File.Read(p)
 	}
 	r.finishBytes(p, &n, &readErr)
+	f.noteRead(n, readErr)
 	return n, readErr
 }
 
@@ -411,6 +432,11 @@ func (f *writeFile) publishMutation(m metadata.OnlineMutation, from, to time.Tim
 		return err
 	}
 	f.handler.inPlaceDates.wrote(e, at)
+	ino, ok := serverFileOf(m.BackingIdentity)
+	if !ok {
+		ino = f.handler.fileOf(e.Inode)
+	}
+	f.handler.used.is(f.name, usedFile{file: ino, size: e.Size, mtimeNs: e.Mtime.UnixNano(), exact: e.MtimeNsecKnown})
 	f.handler.setInPlaceSize(f.name, e.Size, e.Inode)
 	f.handler.invalidateReadCaches(f.name)
 	f.handler.publishEvent(metadata.MetadataEvent{Op: "create", Path: f.name, Size: e.Size, Mtime: at.Unix(), MtimeNsec: uint32(at.Nanosecond()), Inode: e.Inode})
