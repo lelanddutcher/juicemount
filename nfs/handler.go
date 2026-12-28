@@ -136,6 +136,7 @@ type JuiceMountHandler struct {
 	namespace              namespaceCoordinator
 	volumeDev              atomic.Uint64 // see onVolume
 	completedMutations     completedMutations
+	firstTries             firstTries      // late_rename.go
 	existingCreates        existingCreates // create_existing.go
 	heldUploads            heldUploads     // namespace_settle.go
 	continuations          continuationGate
@@ -5558,8 +5559,10 @@ func (jfs *juiceFS) create(filename string, how nfslib.CreateHow, op *namespaceO
 func (jfs *juiceFS) Rename(oldpath, newpath string) error {
 	oldpath = strings.TrimPrefix(oldpath, "/")
 	newpath = strings.TrimPrefix(newpath, "/")
-	return jfs.namespaceMutation([]string{oldpath, newpath}, func(op *namespaceOperation) error {
-		return jfs.renameOnce(oldpath, newpath, op)
+	return jfs.tries(oldpath, newpath, func() error {
+		return jfs.namespaceMutation([]string{oldpath, newpath}, func(op *namespaceOperation) error {
+			return jfs.renameOnce(oldpath, newpath, op)
+		})
 	})
 }
 
@@ -5636,11 +5639,14 @@ func (jfs *juiceFS) rename(oldpath, newpath string, op *namespaceOperation) erro
 	}
 	save, offline := jfs.handler.localSave(oldpath), pin.IsOffline()
 	destSave := jfs.handler.localSave(newpath) // it ends below
+	// late: a teammate's version came to the new name after the program asked (late_rename.go).
+	late := false
 	// alone: files of the server take part, and the server follows later.
 	var alone *serverChange
 	if offline && oldpath != newpath {
 		var err error
-		if alone, err = jfs.handler.renameOffline(oldpath, newpath, save); err != nil {
+		_, late = jfs.teammateSince(oldpath, newpath, newpath)
+		if alone, err = jfs.handler.renameOffline(oldpath, newpath, save, late); err != nil {
 			return err
 		}
 	}
@@ -5689,6 +5695,9 @@ func (jfs *juiceFS) rename(oldpath, newpath string, op *namespaceOperation) erro
 		return err
 	}
 	sourceToken, destinationToken, destinationParentToken := tokens.source, tokens.destination, tokens.destinationParent
+	if alone == nil {
+		_, late = jfs.teammateSince(oldpath, newpath, newpath) // settleNames can have brought it
+	}
 
 	if alone == nil && keepAcceptedImages {
 		if handled, err := jfs.acceptOfflineReplacement(oldEntry, destEntry, op); handled {
@@ -5794,6 +5803,9 @@ func (jfs *juiceFS) rename(oldpath, newpath string, op *namespaceOperation) erro
 	var known *knownFile
 	if save.waits && destEntry != nil && destEntry.Mode.IsRegular() {
 		known = jfs.handler.knownFile(newpath, destEntry, offline)
+		if late {
+			known = &knownFile{base: metadata.SpoolBase{Kind: metadata.SpoolBaseAtomicConflict}, epoch: save.epoch, waits: true, offline: offline}
+		}
 	}
 	if alone != nil && save.waits {
 		// The server has no file at the new name, or one that goes away first.
@@ -5909,7 +5921,7 @@ func (jfs *juiceFS) rename(oldpath, newpath string, op *namespaceOperation) erro
 	if oldEntry != nil && oldEntry.Mode.IsRegular() && (destEntry == nil || destEntry.Mode.IsRegular()) && oldpath != newpath {
 		move = func(from, to string) error {
 			asked()
-			return jfs.handler.renameKnown(from, to, shownFile{entry: destEntry, save: destSave}, guess)
+			return jfs.handler.renameKnown(from, to, shownFile{entry: destEntry, save: destSave, late: late}, guess)
 		}
 	}
 	if migrated > 0 && oldEntry != nil && !oldEntry.IsDir && oldEntry.LocalOnly && destEntry == nil {
@@ -5946,7 +5958,7 @@ func (jfs *juiceFS) rename(oldpath, newpath string, op *namespaceOperation) erro
 	// moved there now, also when its upload began (sent_files.go).
 	here := save.onlyHere(offline) || (offline && save.waits) || alone != nil
 	// A save that goes beside a version that it did not see: that version keeps the name.
-	beside := save.waits && save.base.Kind == metadata.SpoolBaseAtomicConflict && uploaded == nil && migrated > 0
+	beside := save.waits && (late || save.base.Kind == metadata.SpoolBaseAtomicConflict) && uploaded == nil && migrated > 0
 	skipFUSERename = skipFUSERename || alone != nil || beside
 	if migrated > 0 && uploaded == nil && here {
 		// The save made the name. A file that the server has there is a teammate's: it
@@ -5961,7 +5973,11 @@ func (jfs *juiceFS) rename(oldpath, newpath string, op *namespaceOperation) erro
 			uploaded.beforeMove(oldpath)
 		}
 		if oldEntry != nil && oldEntry.Mode.IsRegular() && destEntry == nil {
-			jfs.handler.noteMovedAway(oldpath, newpath, shownFile{entry: oldEntry, save: save})
+			shown := shownFile{entry: oldEntry, save: save}
+			if first, theirs := jfs.teammateSince(oldpath, newpath, oldpath); theirs {
+				shown = shownFile{entry: first}
+			}
+			jfs.handler.noteMovedAway(oldpath, newpath, shown)
 		}
 		var file uint64 // set when the server is asked what became of the rename
 		done := jfs.handler.ownChange(oldpath, newpath)
@@ -5980,7 +5996,7 @@ func (jfs *juiceFS) rename(oldpath, newpath string, op *namespaceOperation) erro
 			if err = jfs.handler.leaveUploaded(oldpath, newpath, save); err != nil {
 				return err
 			}
-			uploaded, skipFUSERename = nil, true
+			uploaded, skipFUSERename, beside = nil, true, true
 		}
 		if migrated > 0 && uploaded == nil && save.doneAlone(gone, err) {
 			here, skipFUSERename, err = true, true, os.ErrNotExist // as when the volume says that it has no such file
@@ -6033,7 +6049,7 @@ func (jfs *juiceFS) rename(oldpath, newpath string, op *namespaceOperation) erro
 	if oldEntry != nil && !oldEntry.IsDir && !skipFUSERename {
 		jfs.handler.store.NoteOwnChange(jfs.handler.numberOnServer(oldEntry)) // the new name moved its change time
 	}
-	if oldEntry == nil || (destEntry != nil && !jfs.handler.store.SameFile(oldEntry.Inode, destEntry.Inode)) {
+	if !late && (oldEntry == nil || (destEntry != nil && !jfs.handler.store.SameFile(oldEntry.Inode, destEntry.Inode))) {
 		jfs.handler.noteEnded(destEntry)
 		jfs.handler.dropAttrs(destEntry) // the file that is there now came with its own
 	}
