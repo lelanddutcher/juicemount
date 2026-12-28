@@ -46,11 +46,11 @@ func (d *Drainer) makeParentOfRow(rt drainRoute, row *metadata.SpoolRow) bool {
 func (d *Drainer) makeParentOfSave(rt drainRoute, e *SpoolEntry) (bool, error) {
 	name := e.NFSPath()
 	id := e.ID()
-	folder, err := d.spool.Meta().SaveFolder(id)
+	folder, ancestors, err := d.spool.Meta().SaveFolderRef(id)
 	if err != nil {
 		return false, err
 	}
-	there, moved, err := d.folderOf(rt, name, folder)
+	there, moved, err := d.folderOf(rt, name, folder, ancestors)
 	if there || err != nil {
 		return there, err
 	}

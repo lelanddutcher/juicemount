@@ -97,6 +97,40 @@ func (idx *SpoolIndex) Move(oldPath, newPath string, want *SpoolEntry) bool {
 	return true
 }
 
+// spoolIndexRotate describes one entry participating in an atomic multi-key index rotation.
+type spoolIndexRotate struct {
+	oldPath string
+	newPath string
+	entry   *SpoolEntry
+	drop    bool
+}
+
+// Rotate atomically re-keys a set of entries under a single lock acquisition so concurrent
+// Lookups and Len never observe a partial gap while a cycle rotates.
+func (idx *SpoolIndex) Rotate(moves []spoolIndexRotate) {
+	if len(moves) == 0 {
+		return
+	}
+	idx.mu.Lock()
+	defer idx.mu.Unlock()
+	kept := make([]bool, len(moves))
+	for i, mv := range moves {
+		if mv.entry == nil {
+			continue
+		}
+		if cur, ok := idx.byPath[mv.oldPath]; ok && cur == mv.entry {
+			delete(idx.byPath, mv.oldPath)
+			kept[i] = true
+		}
+	}
+	for i, mv := range moves {
+		if !kept[i] || mv.drop {
+			continue
+		}
+		idx.byPath[mv.newPath] = mv.entry
+	}
+}
+
 // Len returns the current number of entries. O(1).
 func (idx *SpoolIndex) Len() int {
 	idx.mu.RLock()

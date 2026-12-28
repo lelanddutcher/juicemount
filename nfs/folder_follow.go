@@ -9,6 +9,8 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"slices"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -128,19 +130,74 @@ func (d *Drainer) whereIsFolder(folder uint64, notAt string) (folderAnswer, erro
 // movedFolder describes where a save's folder lives now. When the immediate parent
 // folder itself was deleted beneath a surviving renamed ancestor, at holds the server
 // answer for that surviving ancestor, dir holds the full target directory path including
-// the deleted suffix, and folder is 0 so only the deleted suffix is recreated there.
+// the deleted suffix, folder is 0 so only the deleted suffix is recreated there, and
+// ancestors retains the surviving ancestor inodes followed by 0s for the deleted suffix.
 type movedFolder struct {
-	at     folderAnswer
-	dir    string
-	folder uint64
+	at        folderAnswer
+	dir       string
+	folder    uint64
+	ancestors []uint64
 }
 
-// ancestorMoved walks upward from a deleted directory dir to find its nearest surviving
-// ancestor. If that ancestor moved on the server, it returns a movedFolder targeting the
-// deleted suffix beneath the ancestor's new path; if the nearest surviving ancestor is
-// still at its original path (or none is known), it returns (nil, nil).
-func (d *Drainer) ancestorMoved(rt drainRoute, dir string) (*movedFolder, error) {
-	if d.ns == nil || d.ns.store == nil {
+func hasAnyInode(inos []uint64) bool {
+	for _, n := range inos {
+		if n != 0 {
+			return true
+		}
+	}
+	return false
+}
+
+// ancestorMoved walks upward from dir to find its nearest surviving ancestor using the
+// durably persisted ancestor inode chain (falling back to the mirror only for legacy rows
+// that predate folder_ancestors). When skipSelf is true, the immediate directory dir was
+// already confirmed deleted and the walk starts at its parent.
+func (d *Drainer) ancestorMoved(rt drainRoute, dir string, ancestors []uint64, skipSelf bool) (*movedFolder, error) {
+	if dir == "" || dir == "." || dir == "/" {
+		return nil, nil
+	}
+	parts := strings.Split(strings.Trim(dir, "/"), "/")
+	if len(ancestors) == len(parts) {
+		start := len(parts) - 1
+		if skipSelf {
+			start--
+		}
+		for i := start; i >= 0; i-- {
+			ancIno := ancestors[i]
+			if ancIno == 0 {
+				continue
+			}
+			anc := strings.Join(parts[:i+1], "/")
+			fi, err := d.nsStat(rt, anc, true)
+			if err == nil && fi.IsDir() && statInode(fi) == ancIno {
+				return nil, nil // nearest surviving ancestor did not move
+			}
+			if err != nil && !missing(err) && !errors.Is(err, syscall.ENOTDIR) {
+				return nil, nil
+			}
+			at, err := d.whereIsFolder(ancIno, anc)
+			switch {
+			case errors.Is(err, fs.ErrNotExist):
+				continue // this ancestor was deleted too; check higher up
+			case err != nil:
+				return nil, fmt.Errorf("ask where ancestor folder %q of %q is now: %w", anc, dir, err)
+			case at.place.Path == anc:
+				return nil, errFolderElsewhere
+			}
+			targetDir := at.place.Path
+			targetFolder := ancIno
+			targetAnc := at.place.AncestorInodes()
+			if i+1 < len(parts) {
+				suffix := strings.Join(parts[i+1:], "/")
+				targetDir = path.Join(at.place.Path, suffix)
+				targetFolder = 0
+				targetAnc = append(targetAnc, make([]uint64, len(parts)-(i+1))...)
+			}
+			return &movedFolder{at: at, dir: targetDir, folder: targetFolder, ancestors: targetAnc}, nil
+		}
+		return nil, nil
+	}
+	if !skipSelf || d.ns == nil || d.ns.store == nil {
 		return nil, nil
 	}
 	for anc := path.Dir(dir); anc != "." && anc != "" && anc != "/"; anc = path.Dir(anc) {
@@ -165,21 +222,39 @@ func (d *Drainer) ancestorMoved(rt drainRoute, dir string) (*movedFolder, error)
 			return nil, errFolderElsewhere
 		}
 		suffix := dir[len(anc)+1:]
-		return &movedFolder{at: at, dir: path.Join(at.place.Path, suffix), folder: 0}, nil
+		suffixCount := strings.Count(suffix, "/") + 1
+		targetAnc := append(at.place.AncestorInodes(), make([]uint64, suffixCount)...)
+		return &movedFolder{at: at, dir: path.Join(at.place.Path, suffix), folder: 0, ancestors: targetAnc}, nil
 	}
 	return nil, nil
 }
 
-// folderOf looks at the folder of name, whose number was folder when the save was
-// accepted, or 0. there: a folder is at the path, and it is the right one as far as anybody
-// knows. moved: the folder of the save (or its nearest surviving ancestor) has another
-// path now. An error: nobody can say.
-func (d *Drainer) folderOf(rt drainRoute, name string, folder uint64) (there bool, moved *movedFolder, _ error) {
+// folderOf looks at the folder of name, whose number was folder (and ancestor chain
+// ancestors) when the save was accepted, or 0. there: a folder is at the path, and it is
+// the right one as far as anybody knows. moved: the folder of the save (or its nearest
+// surviving ancestor) has another path now. An error: nobody can say.
+func (d *Drainer) folderOf(rt drainRoute, name string, folder uint64, ancestors []uint64) (there bool, moved *movedFolder, _ error) {
 	dir := dirRelFromNFSPath(name)
 	fi, err := d.nsStat(rt, dir, true)
 	there = err == nil && fi.IsDir()
-	if folder == 0 || dir == "" || there && statInode(fi) == folder {
+	if dir == "" {
 		return there, nil, nil
+	}
+	if folder == 0 {
+		if !hasAnyInode(ancestors) {
+			return there, nil, nil
+		}
+		anc, ancErr := d.ancestorMoved(rt, dir, ancestors, false)
+		if ancErr != nil {
+			return false, nil, ancErr
+		}
+		if anc != nil {
+			return false, anc, nil
+		}
+		return there, nil, nil
+	}
+	if there && statInode(fi) == folder {
+		return true, nil, nil
 	}
 	if err != nil && !missing(err) && !errors.Is(err, syscall.ENOTDIR) {
 		return false, nil, nil // as before: the next step fails with the same error
@@ -187,7 +262,7 @@ func (d *Drainer) folderOf(rt drainRoute, name string, folder uint64) (there boo
 	at, err := d.whereIsFolder(folder, dir)
 	switch {
 	case errors.Is(err, fs.ErrNotExist):
-		anc, ancErr := d.ancestorMoved(rt, dir)
+		anc, ancErr := d.ancestorMoved(rt, dir, ancestors, true)
 		if ancErr != nil {
 			return false, nil, ancErr
 		}
@@ -200,28 +275,28 @@ func (d *Drainer) folderOf(rt drainRoute, name string, folder uint64) (there boo
 	case at.place.Path == dir:
 		return false, nil, errFolderElsewhere // it came back between the two looks
 	}
-	return false, &movedFolder{at: at, dir: at.place.Path, folder: folder}, nil
+	return false, &movedFolder{at: at, dir: at.place.Path, folder: folder, ancestors: at.place.AncestorInodes()}, nil
 }
 
 // uploadFollows moves the save of row when its folder has another path now. Then, or when
 // the server does not say it, the row is in other hands and the result is true. stage is
 // the complete upload of the save, or nil. The caller holds no lease of the name.
 func (d *Drainer) uploadFollows(rt drainRoute, row *metadata.SpoolRow, stage *drainStage) (gone, there bool) {
-	folder, err := d.spool.Meta().SaveFolder(row.ID)
+	folder, ancestors, err := d.spool.Meta().SaveFolderRef(row.ID)
 	if err != nil {
 		stage.discard()
 		d.failTransient(row, err)
 		return true, false
 	}
-	if folder == 0 {
-		// SaveFolder returns 0 when the row was already rotated, renamed, or canceled;
+	if folder == 0 && !hasAnyInode(ancestors) {
+		// SaveFolderRef returns 0/nil when the row was already rotated, renamed, or canceled;
 		// stop here so a stale worker never uploads a row that is no longer claimed.
 		if still, serr := d.drainStillClaimed(row); serr == nil && !still {
 			stage.discard()
 			return true, false
 		}
 	}
-	there, moved, err := d.folderOf(rt, row.NFSPath, folder)
+	there, moved, err := d.folderOf(rt, row.NFSPath, folder, ancestors)
 	if err == nil && moved == nil {
 		return false, there
 	}
@@ -278,15 +353,18 @@ func followStep(step, from, to string) {
 	}
 }
 
-// listFoldersAt brings the file list of this Mac to all folders in a cycle without
+// listFoldersAt brings the file list of this Mac to all folders in answers without
 // letting swapped folders overwrite each other in the mirror.
-func (h *JuiceMountHandler) listFoldersAt(steps []cycleStep) error {
-	places := make([]metadata.FolderPlace, len(steps))
-	earliest := steps[0].at.first
-	for i, s := range steps {
-		places[i] = s.at.place
-		if s.at.first.Before(earliest) {
-			earliest = s.at.first
+func (h *JuiceMountHandler) listFoldersAt(answers []folderAnswer) error {
+	if len(answers) == 0 {
+		return nil
+	}
+	places := make([]metadata.FolderPlace, len(answers))
+	earliest := answers[0].first
+	for i, a := range answers {
+		places[i] = a.place
+		if a.first.Before(earliest) {
+			earliest = a.first
 		}
 	}
 	if !h.redisClient.Load().ShowFoldersAt(places) && time.Since(earliest) < folderListWait {
@@ -296,22 +374,24 @@ func (h *JuiceMountHandler) listFoldersAt(steps []cycleStep) error {
 }
 
 type cycleStep struct {
-	id     int64
-	from   string
-	to     string
-	folder uint64
-	at     folderAnswer
+	id        int64
+	from      string
+	to        string
+	folder    uint64
+	ancestors []uint64
+	at        folderAnswer
 }
 
 // detectFollowCycle checks whether save's destination is occupied by another waiting save
 // that is itself blocked in a rename cycle back to save.name (e.g. swapped folders in <-> out).
+// Cycle closure is detected with a visited set rather than an artificial fixed ceiling.
 func (d *Drainer) detectFollowCycle(rt drainRoute, save savedAt, first *movedFolder) ([]cycleStep, error) {
-	const maxCycle = 64
 	firstTo := path.Join(first.dir, path.Base(save.name))
-	steps := []cycleStep{{id: save.id, from: save.name, to: firstTo, folder: first.folder, at: first.at}}
+	steps := []cycleStep{{id: save.id, from: save.name, to: firstTo, folder: first.folder, ancestors: first.ancestors, at: first.at}}
 	seen := map[string]bool{save.name: true}
 	cur := firstTo
-	for len(steps) < maxCycle {
+	for !seen[cur] {
+		seen[cur] = true
 		row, err := d.spool.Meta().LookupByPath(cur)
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, nil
@@ -319,14 +399,14 @@ func (d *Drainer) detectFollowCycle(rt drainRoute, save savedAt, first *movedFol
 		if err != nil {
 			return nil, err
 		}
-		nextFolder, err := d.spool.Meta().SaveFolder(row.ID)
+		nextFolder, nextAnc, err := d.spool.Meta().SaveFolderRef(row.ID)
 		if err != nil {
 			return nil, err
 		}
-		if nextFolder == 0 {
+		if nextFolder == 0 && !hasAnyInode(nextAnc) {
 			return nil, nil
 		}
-		_, nextMoved, err := d.folderOf(rt, row.NFSPath, nextFolder)
+		_, nextMoved, err := d.folderOf(rt, row.NFSPath, nextFolder, nextAnc)
 		if err != nil {
 			return nil, err
 		}
@@ -334,14 +414,13 @@ func (d *Drainer) detectFollowCycle(rt drainRoute, save savedAt, first *movedFol
 			return nil, nil
 		}
 		nextTo := path.Join(nextMoved.dir, path.Base(row.NFSPath))
-		steps = append(steps, cycleStep{id: row.ID, from: row.NFSPath, to: nextTo, folder: nextMoved.folder, at: nextMoved.at})
+		steps = append(steps, cycleStep{id: row.ID, from: row.NFSPath, to: nextTo, folder: nextMoved.folder, ancestors: nextMoved.ancestors, at: nextMoved.at})
 		if nextTo == save.name {
 			return steps, nil
 		}
 		if seen[nextTo] {
 			return nil, nil
 		}
-		seen[cur] = true
 		cur = nextTo
 	}
 	return nil, nil
@@ -366,12 +445,16 @@ func (d *Drainer) reserveMany(paths []string) (*namespaceOperation, bool) {
 // followFolderCycle rotates a cycle of queued saves atomically while preserving each save's
 // original folder number.
 func (d *Drainer) followFolderCycle(rt drainRoute, save savedAt, stage *drainStage, steps []cycleStep) (int64, error) {
-	if err := d.ns.listFoldersAt(steps); err != nil {
-		return 0, err
-	}
+	answers := make([]folderAnswer, len(steps))
 	paths := make([]string, len(steps))
+	fromDirs := make([]string, len(steps))
 	for i, s := range steps {
+		answers[i] = s.at
 		paths[i] = s.from
+		fromDirs[i] = path.Dir(s.from)
+	}
+	if err := d.ns.listFoldersAt(answers); err != nil {
+		return 0, err
 	}
 	op, ok := d.reserveMany(paths)
 	if !ok {
@@ -396,14 +479,17 @@ func (d *Drainer) followFolderCycle(rt drainRoute, save savedAt, stage *drainSta
 			epoch = 0
 		}
 		moves[i] = metadata.FollowedSaveMove{
-			ID:     s.id,
-			From:   s.from,
-			To:     s.to,
-			Folder: s.folder,
-			Epoch:  epoch,
+			ID:        s.id,
+			From:      s.from,
+			To:        s.to,
+			Folder:    s.folder,
+			Ancestors: s.ancestors,
+			Epoch:     epoch,
 		}
 	}
 	stage.discard()
+	endFollow := d.beginStageFollow(fromDirs...)
+	defer endFollow()
 	entries, migs, err := d.spool.rotateAlong(moves)
 	if err != nil {
 		return 0, err
@@ -416,6 +502,7 @@ func (d *Drainer) followFolderCycle(rt drainRoute, save savedAt, stage *drainSta
 		d.stagesFollow(path.Dir(m.OldPath), path.Dir(m.NewPath))
 		jmlog.Debug("drain: a save rotates with its renamed folder", "was", m.OldPath, "now", m.NewPath)
 	}
+	followStep("before-show-cycle", migs[0].OldPath, migs[0].NewPath)
 	show := func() error { return d.ns.showFollowedCycle(migs, entries) }
 	if op != nil {
 		op.mutated = true
@@ -470,7 +557,9 @@ func (d *Drainer) followFolder(rt drainRoute, save savedAt, stage *drainStage, m
 	if stage != nil && stage.replace == nil && moved.folder != 0 {
 		staged = stage.ino
 	}
-	entry, nextID, err := d.spool.moveAlong(save, to, moved.folder, staged, epoch)
+	endFollow := d.beginStageFollow(path.Dir(save.name))
+	defer endFollow()
+	entry, nextID, err := d.spool.moveAlong(save, to, moved.folder, staged, epoch, moved.ancestors)
 	if err != nil {
 		return 0, err
 	}
@@ -535,37 +624,78 @@ func (s *SpoolStore) rotateAlong(moves []metadata.FollowedSaveMove) ([]*SpoolEnt
 
 func (s *SpoolStore) rotateFollowMigrations(migs []metadata.SpoolPathMigration) []*SpoolEntry {
 	entries := make([]*SpoolEntry, len(migs))
+	rot := make([]spoolIndexRotate, 0, len(migs))
 	for i, m := range migs {
 		s.clearReadFault(m.OldPath, m.OldID)
 		s.clearReadFault(m.NewPath, m.NewID)
 		if e, ok := s.index.Lookup(m.OldPath); ok && e.ID() == m.OldID {
-			s.index.DeleteIfMatches(m.OldPath, e)
 			entries[i] = e
 		}
 	}
+	// Adopt the new path/ID on each entry BEFORE mutating the index so acquiring an
+	// entry mutex can never leave a partial gap in s.index.
 	for i, m := range migs {
 		e := entries[i]
 		if e == nil {
 			continue
 		}
 		e.adoptRename(m.NewPath, m.NewID)
-		s.index.Insert(m.NewPath, e)
+		drop := false
 		if row, gerr := s.meta.Get(m.NewID); gerr == nil && row != nil &&
 			(row.DrainState == metadata.DrainDone || row.DrainState == metadata.DrainFailed) {
-			s.index.DeleteIfMatches(m.NewPath, e)
+			drop = true
 		}
+		rot = append(rot, spoolIndexRotate{
+			oldPath: m.OldPath,
+			newPath: m.NewPath,
+			entry:   e,
+			drop:    drop,
+		})
 	}
+	s.index.Rotate(rot)
 	return entries
 }
 
+// rotatePendingSubtrees atomically rotates a cycle of pending directory subtrees in SQLite,
+// the in-memory pending directory map, and the in-memory spool index.
+func (s *SpoolStore) rotatePendingSubtrees(moves []metadata.FollowedDirMove) ([]*SpoolEntry, []metadata.SpoolPathMigration, error) {
+	s.lockAllShards()
+	defer s.unlockAllShards()
+	for _, mv := range moves {
+		if s.hasPendingBoundContinuationUnder(mv.From, mv.To) {
+			return nil, nil, &metadata.PendingSpoolContinuation{Cause: metadata.ErrSpoolContinuationConflict}
+		}
+	}
+	migs, updatedDirs, err := s.meta.RotatePendingSubtrees(moves)
+	if err != nil {
+		return nil, nil, err
+	}
+	s.dirs.mu.Lock()
+	if s.dirs.byPath != nil {
+		for d := range s.dirs.byPath {
+			for _, mv := range moves {
+				if metadata.PathAtOrUnder(d, mv.From) {
+					delete(s.dirs.byPath, d)
+					break
+				}
+			}
+		}
+		for _, p := range updatedDirs {
+			s.dirs.byPath[p.Path] = p
+		}
+	}
+	s.dirs.mu.Unlock()
+	return s.rotateFollowMigrations(migs), migs, nil
+}
+
 // moveAlong gives the save its new path in the queue, on this Mac only.
-func (s *SpoolStore) moveAlong(save savedAt, to string, folder, staged, epoch uint64) (*SpoolEntry, int64, error) {
+func (s *SpoolStore) moveAlong(save savedAt, to string, folder, staged, epoch uint64, ancestors []uint64) (*SpoolEntry, int64, error) {
 	s.lockAllShards()
 	defer s.unlockAllShards()
 	if s.hasPendingBoundContinuationUnder(save.name, to) {
 		return nil, 0, &metadata.PendingSpoolContinuation{Cause: metadata.ErrSpoolContinuationConflict}
 	}
-	m, err := s.meta.SaveFollows(save.id, save.name, to, folder, staged, epoch)
+	m, err := s.meta.SaveFollows(save.id, save.name, to, folder, staged, epoch, ancestors...)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -617,32 +747,19 @@ func (h *JuiceMountHandler) showFollowed(from, to string, entry *SpoolEntry, ove
 	return h.settleName(to)
 }
 
-// showFollowedCycle rotates mirror rows for a cyclic folder follow via a temporary path so
-// no row overwrites another participant's entry.
+// showFollowedCycle rotates mirror rows for a cyclic folder follow atomically in a single
+// metadata transaction so no temporary visible row ever exists on disk or in memory.
 func (h *JuiceMountHandler) showFollowedCycle(migs []metadata.SpoolPathMigration, entries []*SpoolEntry) error {
-	hasRow := make([]bool, len(migs))
+	moves := make([]metadata.MirrorRotateMove, 0, len(migs))
 	for i, m := range migs {
 		if row := h.store.LookupByPath(m.OldPath); row != nil && !row.IsDir {
-			hasRow[i] = true
+			moves = append(moves, metadata.MirrorRotateMove{OldPath: m.OldPath, NewPath: m.NewPath})
 		} else if entries[i] != nil && entries[i].Inode() == 0 {
 			entries[i].inode.Store(h.nextSyntheticInode())
 		}
 	}
-	tmp := path.Join(path.Dir(migs[0].OldPath), fmt.Sprintf(".jm-rotate-%d-%s", time.Now().UnixNano(), path.Base(migs[0].OldPath)))
-	if hasRow[0] {
-		if err := h.moveRowOver(migs[0].OldPath, tmp, false); err != nil {
-			return err
-		}
-	}
-	for i := len(migs) - 1; i >= 1; i-- {
-		if hasRow[i] {
-			if err := h.moveRowOver(migs[i].OldPath, migs[i].NewPath, false); err != nil {
-				return err
-			}
-		}
-	}
-	if hasRow[0] {
-		if err := h.moveRowOver(tmp, migs[0].NewPath, false); err != nil {
+	if len(moves) > 0 {
+		if _, err := h.store.RotateSubtrees(moves); err != nil {
 			return err
 		}
 	}
@@ -737,8 +854,10 @@ func (d *Drainer) uploadedElsewhere(rt drainRoute, row *metadata.SpoolRow, resul
 
 // folderElsewhere: the folder that a new folder is in has another path now.
 type folderElsewhere struct {
-	to string
-	at folderAnswer
+	to        string
+	at        folderAnswer
+	folder    uint64
+	ancestors []uint64
 }
 
 func (e *folderElsewhere) Error() string {
@@ -751,7 +870,17 @@ func (e *folderElsewhere) Error() string {
 // (or has a different folder inode there).
 func (d *Drainer) folderFollows(rt drainRoute, p metadata.PendingDir, missing bool) error {
 	dir := path.Dir(p.Path)
-	if p.Folder == 0 || dir == "." || d.spool.pendingAncestor(p.Path) {
+	if (p.Folder == 0 && !hasAnyInode(p.Ancestors)) || dir == "." || d.spool.pendingAncestor(p.Path) {
+		return nil
+	}
+	if p.Folder == 0 {
+		anc, ancErr := d.ancestorMoved(rt, dir, p.Ancestors, false)
+		if ancErr != nil {
+			return ancErr
+		}
+		if anc != nil {
+			return &folderElsewhere{to: path.Join(anc.dir, path.Base(p.Path)), at: anc.at, folder: anc.folder, ancestors: anc.ancestors}
+		}
 		return nil
 	}
 	if owner := d.spool.Meta().Owner(); owner != nil && !missing {
@@ -762,12 +891,12 @@ func (d *Drainer) folderFollows(rt drainRoute, p metadata.PendingDir, missing bo
 	at, err := d.whereIsFolder(p.Folder, dir)
 	switch {
 	case errors.Is(err, fs.ErrNotExist):
-		anc, ancErr := d.ancestorMoved(rt, dir)
+		anc, ancErr := d.ancestorMoved(rt, dir, p.Ancestors, true)
 		if ancErr != nil {
 			return ancErr
 		}
 		if anc != nil {
-			return &folderElsewhere{path.Join(anc.dir, path.Base(p.Path)), anc.at}
+			return &folderElsewhere{to: path.Join(anc.dir, path.Base(p.Path)), at: anc.at, folder: anc.folder, ancestors: anc.ancestors}
 		}
 		return nil // deleted: it is made again
 	case err != nil:
@@ -775,22 +904,152 @@ func (d *Drainer) folderFollows(rt drainRoute, p metadata.PendingDir, missing bo
 	case at.place.Path == dir:
 		return nil
 	}
-	return &folderElsewhere{path.Join(at.place.Path, path.Base(p.Path)), at}
+	return &folderElsewhere{to: path.Join(at.place.Path, path.Base(p.Path)), at: at, folder: p.Folder, ancestors: at.place.AncestorInodes()}
+}
+
+type pendingDirCycleStep struct {
+	p         metadata.PendingDir
+	to        string
+	folder    uint64
+	ancestors []uint64
+	at        folderAnswer
+}
+
+// detectPendingDirCycle checks whether p's target path is occupied by another pending
+// directory participating in a rename cycle back to p.Path.
+func (d *Drainer) detectPendingDirCycle(rt drainRoute, p metadata.PendingDir, first *folderElsewhere) ([]pendingDirCycleStep, bool, error) {
+	steps := []pendingDirCycleStep{{p: p, to: first.to, folder: first.folder, ancestors: first.ancestors, at: first.at}}
+	seen := map[string]bool{p.Path: true}
+	cur := first.to
+	targetMoves := false
+	for !seen[cur] {
+		seen[cur] = true
+		other, ok := d.spool.pendingDir(cur)
+		if !ok {
+			return nil, targetMoves, nil
+		}
+		err := d.folderFollows(rt, other, true)
+		if err == nil {
+			return nil, targetMoves, nil
+		}
+		var nextMoved *folderElsewhere
+		if !errors.As(err, &nextMoved) {
+			return nil, false, err
+		}
+		targetMoves = true
+		steps = append(steps, pendingDirCycleStep{p: other, to: nextMoved.to, folder: nextMoved.folder, ancestors: nextMoved.ancestors, at: nextMoved.at})
+		if nextMoved.to == p.Path {
+			return steps, true, nil
+		}
+		if seen[nextMoved.to] {
+			return nil, true, nil
+		}
+		cur = nextMoved.to
+	}
+	return nil, targetMoves, nil
+}
+
+// rotateWaitingFolders atomically rotates a cycle of pending directory subtrees (pending
+// dirs, pending symlinks, active spool entries, and mirror subtrees) without assigning
+// conflict names or creating temporary mirror rows.
+func (h *JuiceMountHandler) rotateWaitingFolders(d *Drainer, steps []pendingDirCycleStep) error {
+	answers := make([]folderAnswer, len(steps))
+	paths := make([]string, len(steps))
+	fromDirs := make([]string, len(steps))
+	for i, s := range steps {
+		answers[i] = s.at
+		paths[i] = s.p.Path
+		fromDirs[i] = path.Dir(s.p.Path)
+	}
+	if err := h.listFoldersAt(answers); err != nil {
+		return err
+	}
+	op, ok := d.reserveMany(paths)
+	if !ok {
+		return errNameInUse
+	}
+	var ended error
+	defer func() {
+		if op != nil {
+			op.finish(ended)
+		}
+	}()
+	moves := make([]metadata.FollowedDirMove, len(steps))
+	mirrorMoves := make([]metadata.MirrorRotateMove, len(steps))
+	for i, s := range steps {
+		cur, ok := d.spool.pendingDir(s.p.Path)
+		if !ok || cur.ID != s.p.ID {
+			return errNameInUse
+		}
+		moves[i] = metadata.FollowedDirMove{
+			ID:        s.p.ID,
+			From:      s.p.Path,
+			To:        s.to,
+			Folder:    s.folder,
+			Ancestors: s.ancestors,
+		}
+		mirrorMoves[i] = metadata.MirrorRotateMove{
+			OldPath:        s.p.Path,
+			NewPath:        s.to,
+			IncludeSubtree: true,
+		}
+	}
+	endFollow := d.beginStageFollow(fromDirs...)
+	defer endFollow()
+	entries, migs, err := d.spool.rotatePendingSubtrees(moves)
+	if err != nil {
+		return err
+	}
+	if _, err := h.store.RotateSubtrees(mirrorMoves); err != nil {
+		return err
+	}
+	if op != nil {
+		op.mutated = true
+	}
+	for i, m := range migs {
+		h.store.TouchStandIn(path.Dir(m.OldPath))
+		if entries[i] != nil && entries[i].writing.Load() {
+			d.places.written.LoadOrStore(entries[i], path.Dir(m.OldPath))
+		}
+		d.stagesFollow(path.Dir(m.OldPath), path.Dir(m.NewPath))
+		h.dropNameCaches(m.OldPath)
+		h.dropNameCaches(m.NewPath)
+	}
+	for _, s := range steps {
+		h.store.TouchStandIn(path.Dir(s.p.Path))
+		d.stagesFollow(path.Dir(s.p.Path), path.Dir(s.to))
+		h.dropNameCaches(s.p.Path)
+		h.dropNameCaches(s.to)
+	}
+	return nil
 }
 
 // moveWaitingFolder gives the new folder p, with everything in it, its path in the renamed
 // folder, as if a program had renamed it here. The caller holds no name: the list moves the
 // renamed folder only when nobody holds one inside.
 func (h *JuiceMountHandler) moveWaitingFolder(d *Drainer, p metadata.PendingDir, moved *folderElsewhere) error {
+	rt := d.nsRoute()
+	to := moved.to
+	if _, isPending := d.spool.pendingDir(to); isPending {
+		cycle, targetMoves, err := d.detectPendingDirCycle(rt, p, moved)
+		if err != nil {
+			return err
+		}
+		if len(cycle) >= 2 {
+			return h.rotateWaitingFolders(d, cycle)
+		}
+		if targetMoves {
+			return errNameInUse // destination pending folder is moving out first
+		}
+	}
 	if err := h.listFolderAt(&moved.at); err != nil {
 		return err
 	}
-	to := moved.to
 	there := h.store.LookupByPath(to)
 	if there == nil {
 		return (&juiceFS{handler: h}).Rename(p.Path, to)
 	}
-	if !there.IsDir || syntheticInode(there.Inode) {
+	if _, isPending := d.spool.pendingDir(to); isPending || !there.IsDir || syntheticInode(there.Inode) {
 		_, err := h.resolvePendingDirNameTaken(p.Path) // and it follows under that name
 		return err
 	}
@@ -812,25 +1071,143 @@ func (s *SpoolStore) folderMade(dir string, inode uint64) error {
 	if err := s.meta.FolderMade(dir, inode); err != nil {
 		return err
 	}
+	anc := s.meta.FolderAncestorsOf(dir + "/x")
+	if len(anc) > 0 {
+		anc[len(anc)-1] = inode
+	}
 	for at, p := range s.dirs.byPath {
 		if path.Dir(at) == dir {
 			p.Folder = inode
+			p.Ancestors = slices.Clone(anc)
 			s.dirs.byPath[at] = p
 		}
 	}
 	return nil
 }
 
+type linkCycleStep struct {
+	p         metadata.PendingSymlink
+	to        string
+	folder    uint64
+	ancestors []uint64
+	at        folderAnswer
+}
+
+// detectLinkFollowCycle checks whether p's target path is occupied by another pending
+// symlink participating in a rename cycle back to p.LinkPath.
+func (d *Drainer) detectLinkFollowCycle(rt drainRoute, p metadata.PendingSymlink, first *movedFolder) ([]linkCycleStep, error) {
+	firstTo := path.Join(first.dir, path.Base(p.LinkPath))
+	steps := []linkCycleStep{{p: p, to: firstTo, folder: first.folder, ancestors: first.ancestors, at: first.at}}
+	seen := map[string]bool{p.LinkPath: true}
+	cur := firstTo
+	for !seen[cur] {
+		seen[cur] = true
+		other, err := d.spool.Meta().LookupPendingSymlink(cur)
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, nil
+		}
+		if err != nil {
+			return nil, err
+		}
+		if other.Folder == 0 && !hasAnyInode(other.Ancestors) {
+			return nil, nil
+		}
+		_, nextMoved, err := d.folderOf(rt, other.LinkPath, other.Folder, other.Ancestors)
+		if err != nil {
+			return nil, err
+		}
+		if nextMoved == nil {
+			return nil, nil
+		}
+		nextTo := path.Join(nextMoved.dir, path.Base(other.LinkPath))
+		steps = append(steps, linkCycleStep{p: other, to: nextTo, folder: nextMoved.folder, ancestors: nextMoved.ancestors, at: nextMoved.at})
+		if nextTo == p.LinkPath {
+			return steps, nil
+		}
+		if seen[nextTo] {
+			return nil, nil
+		}
+		cur = nextTo
+	}
+	return nil, nil
+}
+
+// followLinkCycle atomically rotates a cycle of pending symlinks in SQLite before rotating
+// their mirror rows in one transaction.
+func (d *Drainer) followLinkCycle(steps []linkCycleStep) (bool, error) {
+	answers := make([]folderAnswer, len(steps))
+	paths := make([]string, len(steps))
+	for i, s := range steps {
+		answers[i] = s.at
+		paths[i] = s.p.LinkPath
+	}
+	if err := d.ns.listFoldersAt(answers); err != nil {
+		return false, err
+	}
+	op, ok := d.reserveMany(paths)
+	if !ok {
+		return false, errNameInUse
+	}
+	if op != nil {
+		defer op.finish(nil)
+	}
+	moves := make([]metadata.FollowedSymlinkMove, len(steps))
+	mirrorMoves := make([]metadata.MirrorRotateMove, 0, len(steps))
+	for i, s := range steps {
+		cur, err := d.spool.Meta().GetPendingSymlinkByID(s.p.ID)
+		if errors.Is(err, sql.ErrNoRows) || (err == nil && (cur.LinkPath != s.p.LinkPath || cur.Target != s.p.Target)) {
+			return false, errNameInUse
+		}
+		if err != nil {
+			return false, err
+		}
+		moves[i] = metadata.FollowedSymlinkMove{
+			ID:        s.p.ID,
+			From:      s.p.LinkPath,
+			To:        s.to,
+			Target:    s.p.Target,
+			Folder:    s.folder,
+			Ancestors: s.ancestors,
+		}
+		if d.ns.store.LookupByPath(s.p.LinkPath) != nil {
+			mirrorMoves = append(mirrorMoves, metadata.MirrorRotateMove{OldPath: s.p.LinkPath, NewPath: s.to})
+		}
+	}
+	if err := d.spool.Meta().RotatePendingSymlinks(moves); err != nil {
+		return false, err
+	}
+	if len(mirrorMoves) > 0 {
+		if _, err := d.ns.store.RotateSubtrees(mirrorMoves); err != nil {
+			return false, err
+		}
+	}
+	for _, s := range steps {
+		d.ns.dropNameCaches(s.p.LinkPath)
+		d.ns.dropNameCaches(s.to)
+	}
+	return true, nil
+}
+
 // linkFollows gives a link that waits its path in the renamed folder.
 func (d *Drainer) linkFollows(rt drainRoute, p metadata.PendingSymlink) (bool, error) {
-	_, moved, err := d.folderOf(rt, p.LinkPath, p.Folder)
+	_, moved, err := d.folderOf(rt, p.LinkPath, p.Folder, p.Ancestors)
 	if moved == nil || err != nil {
 		return false, err
+	}
+	to := path.Join(moved.dir, path.Base(p.LinkPath))
+	if _, err := d.spool.Meta().GetPendingSymlink(to); err == nil {
+		cycle, cerr := d.detectLinkFollowCycle(rt, p, moved)
+		if cerr != nil {
+			return false, cerr
+		}
+		if len(cycle) >= 2 {
+			return d.followLinkCycle(cycle)
+		}
+		return false, errNameInUse // destination pending link moves out first
 	}
 	if err := d.ns.listFolderAt(&moved.at); err != nil {
 		return false, err
 	}
-	to := path.Join(moved.dir, path.Base(p.LinkPath))
 	op, ok := d.reserveBoth(p.LinkPath, to)
 	if !ok {
 		return false, errNameInUse
@@ -838,9 +1215,19 @@ func (d *Drainer) linkFollows(rt drainRoute, p metadata.PendingSymlink) (bool, e
 	if op != nil {
 		defer op.finish(nil)
 	}
-	// The list first: after a stop between the two the link follows again. The renamed folder
-	// can have taken the row along. Of a teammate's file with this name nothing changes: the
-	// link then waits, as it does for any other name that is taken.
+	cur, err := d.spool.Meta().GetPendingSymlinkByID(p.ID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if cur.LinkPath != p.LinkPath || cur.Target != p.Target {
+		return false, errNameInUse
+	}
+	if err := d.spool.Meta().MovePendingSymlink(p.ID, to, moved.folder, moved.ancestors...); err != nil {
+		return false, err
+	}
 	if d.ns.store.LookupByPath(p.LinkPath) != nil {
 		if d.ns.store.LookupByPath(to) == nil {
 			err = d.ns.moveRow(p.LinkPath, to)
@@ -851,7 +1238,9 @@ func (d *Drainer) linkFollows(rt drainRoute, p metadata.PendingSymlink) (bool, e
 			return false, err
 		}
 	}
-	return true, d.spool.Meta().MovePendingSymlink(p.ID, to, moved.folder)
+	d.ns.dropNameCaches(p.LinkPath)
+	d.ns.dropNameCaches(to)
+	return true, nil
 }
 
 // ---- programs that know the old name -------------------------------------------------

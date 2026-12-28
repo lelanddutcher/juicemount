@@ -259,6 +259,179 @@ func (s *Store) renameMirrorParent(oldDir, newDir string, source, destination, d
 	return len(moved), nil
 }
 
+// MirrorRotateMove describes one entry or subtree participating in an atomic mirror rotation.
+type MirrorRotateMove struct {
+	OldPath        string
+	NewPath        string
+	IncludeSubtree bool
+}
+
+// RotateSubtrees atomically rotates a set of entries (and optionally their subtrees) in a
+// single SQLite transaction and cache publication, never creating temporary visible rows.
+func (s *Store) RotateSubtrees(moves []MirrorRotateMove) (int, error) {
+	if len(moves) == 0 {
+		return 0, nil
+	}
+	for i, mv := range moves {
+		if mv.OldPath == "" || mv.NewPath == "" || mv.OldPath == mv.NewPath {
+			return 0, ErrMirrorConflict
+		}
+		if mv.IncludeSubtree && strings.HasPrefix(mv.NewPath, mv.OldPath+"/") {
+			return 0, ErrMirrorConflict
+		}
+		for j := i + 1; j < len(moves); j++ {
+			if mv.OldPath == moves[j].OldPath || mv.NewPath == moves[j].NewPath {
+				return 0, ErrMirrorConflict
+			}
+			if mv.IncludeSubtree && (PathAtOrUnder(moves[j].OldPath, mv.OldPath) || PathAtOrUnder(mv.OldPath, moves[j].OldPath)) {
+				return 0, ErrMirrorConflict
+			}
+		}
+	}
+
+	committed := false
+	invalidateSubtree := false
+	defer func() {
+		if committed && invalidateSubtree {
+			for _, mv := range moves {
+				s.fireSubtreeRenamed(mv.OldPath, mv.NewPath)
+			}
+		}
+	}()
+
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+	s.cachePublicationMu.Lock()
+	defer s.cachePublicationMu.Unlock()
+
+	tx, err := s.db.Begin()
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback()
+
+	type movedRow struct {
+		e       *Entry
+		oldPath string
+		newPath string
+	}
+	var moved []movedRow
+	oldSet := make(map[string]bool)
+	newSet := make(map[string]bool)
+	for _, mv := range moves {
+		var rows *sql.Rows
+		if mv.IncludeSubtree {
+			rows, err = tx.Query(`SELECT `+serveColumns+` FROM entries WHERE path=? OR instr(path,?)=1`, mv.OldPath, mv.OldPath+"/")
+		} else {
+			rows, err = tx.Query(`SELECT `+serveColumns+` FROM entries WHERE path=?`, mv.OldPath)
+		}
+		if err != nil {
+			return 0, err
+		}
+		for rows.Next() {
+			e, err := scanEntry(rows)
+			if err != nil {
+				rows.Close()
+				return 0, err
+			}
+			if !mv.IncludeSubtree && e.IsDir {
+				continue
+			}
+			np := mv.NewPath + e.Path[len(mv.OldPath):]
+			if oldSet[e.Path] || newSet[np] {
+				rows.Close()
+				return 0, ErrMirrorConflict
+			}
+			oldSet[e.Path] = true
+			newSet[np] = true
+			if e.Path != mv.OldPath || e.IsDir {
+				invalidateSubtree = true
+			}
+			moved = append(moved, movedRow{e: e, oldPath: e.Path, newPath: np})
+		}
+		err = rows.Err()
+		rows.Close()
+		if err != nil {
+			return 0, err
+		}
+	}
+	if len(moved) == 0 {
+		return 0, nil
+	}
+	for _, m := range moved {
+		if err := deleteMirrorRow(tx, m.oldPath, s.ftsDefer); err != nil {
+			return 0, err
+		}
+	}
+	var replacedPaths []string
+	for _, m := range moved {
+		if oldSet[m.newPath] {
+			continue
+		}
+		var exists bool
+		if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM entries WHERE path=?)`, m.newPath).Scan(&exists); err != nil {
+			return 0, err
+		}
+		if exists {
+			if err := deleteMirrorRow(tx, m.newPath, s.ftsDefer); err != nil {
+				return 0, err
+			}
+			replacedPaths = append(replacedPaths, m.newPath)
+		}
+	}
+	for _, m := range moved {
+		e := m.e
+		identity := e.Version.Incarnation
+		revision := e.Version.Revision
+		e.Path = m.newPath
+		e.Name = path.Base(e.Path)
+		e.ParentPath = path.Dir(e.Path)
+		if err := ftsExternalUpsert(tx, e, s.ftsDefer); err != nil {
+			return 0, err
+		}
+		result, err := tx.Exec(`UPDATE entries SET incarnation=?, revision=? WHERE path=?`, identity, revision+1, e.Path)
+		if err != nil {
+			return 0, err
+		}
+		if err := exactlyOneRow(result); err != nil {
+			return 0, err
+		}
+		if err := loadEntryVersion(tx, e); err != nil {
+			return 0, err
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, err
+	}
+	committed = true
+
+	s.mu.Lock()
+	removeCache := func(p string) {
+		if e := s.pathCache[p]; e != nil {
+			s.removeFromChildrenIdx(e)
+			s.subtreeRemoveLocked(e)
+			if s.inodeCache[e.Inode] == e {
+				delete(s.inodeCache, e.Inode)
+			}
+			delete(s.pathCache, p)
+		}
+		delete(s.dirVisibilityMtime, p)
+	}
+	for _, m := range moved {
+		removeCache(m.oldPath)
+	}
+	for _, p := range replacedPaths {
+		removeCache(p)
+	}
+	for _, m := range moved {
+		s.publishEntryLocked(m.e)
+	}
+	s.recomputeSubtreeAggregatesLocked()
+	s.mu.Unlock()
+	s.wakeFTSCompactor()
+	return len(moved), nil
+}
+
 func deleteMirrorRow(tx *sql.Tx, name string, deferred bool) error {
 	var rowid int64
 	var oldName, oldPath string

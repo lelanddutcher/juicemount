@@ -53,11 +53,14 @@ import (
 	"fmt"
 	"os"
 	"path"
+	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
 	"syscall"
 	"time"
+
+	"golang.org/x/sys/unix"
 
 	"github.com/lelanddutcher/juicemount/internal/cache/pin"
 	"github.com/lelanddutcher/juicemount/internal/jmlog"
@@ -121,7 +124,7 @@ func (s *SpoolStore) addPendingDir(dirPath string, inode uint64) error {
 	if err != nil {
 		return err
 	}
-	m[dirPath] = metadata.PendingDir{ID: id, Path: dirPath, Inode: inode, CreatedAt: time.Now(), Noted: online, Folder: s.meta.FolderNumberOf(dirPath)}
+	m[dirPath] = metadata.PendingDir{ID: id, Path: dirPath, Inode: inode, CreatedAt: time.Now(), Noted: online, Folder: s.meta.FolderNumberOf(dirPath), Ancestors: s.meta.FolderAncestorsOf(dirPath)}
 	return nil
 }
 
@@ -305,12 +308,16 @@ func (s *SpoolStore) movePendingDirsInMemoryLocked(oldPath, newPath string) {
 	if oldPath == newPath || len(s.dirs.byPath) == 0 {
 		return
 	}
+	newParentAnc := s.meta.FolderAncestorsOf(newPath)
 	next := make(map[string]metadata.PendingDir, len(s.dirs.byPath))
 	for d, p := range s.dirs.byPath {
 		if metadata.PathAtOrUnder(d, oldPath) {
 			p.Path = newPath + d[len(oldPath):]
 			if d == oldPath && path.Dir(oldPath) != path.Dir(newPath) {
 				p.Folder = s.meta.FolderNumberOf(newPath)
+				p.Ancestors = newParentAnc
+			} else if d != oldPath && len(p.Ancestors) > 0 {
+				p.Ancestors = replaceDirAncestorsPrefix(oldPath, newPath, p.Ancestors, newParentAnc)
 			}
 		}
 		next[p.Path] = p
@@ -1046,52 +1053,104 @@ func (d *Drainer) materializeDirOwned(rt drainRoute, p metadata.PendingDir, op *
 		// On the path-based fallback, verify the server parent folder's inode before
 		// creating the child so a stale mirror listing cannot direct a new offline
 		// subtree into an unrelated replacement folder with the old name.
-		if cur.Folder != 0 {
-			if dir := path.Dir(p.Path); dir != "." && dir != "" && !d.spool.pendingAncestor(p.Path) {
-				fi, serr := d.nsStat(rt, dir, true)
-				switch {
-				case serr == nil && fi.IsDir() && statInode(fi) == cur.Folder:
-				case serr == nil || missing(serr) || errors.Is(serr, syscall.ENOTDIR):
-					if ferr := d.folderFollows(rt, cur, true); ferr != nil {
-						return ferr
-					}
-				default:
-					return serr
+		dir := path.Dir(p.Path)
+		bindParent := cur.Folder != 0 && dir != "." && dir != "" && !d.spool.pendingAncestor(p.Path)
+		if bindParent {
+			fi, serr := d.nsStat(rt, dir, true)
+			switch {
+			case serr == nil && fi.IsDir() && statInode(fi) == cur.Folder:
+			case serr == nil || missing(serr) || errors.Is(serr, syscall.ENOTDIR):
+				if ferr := d.folderFollows(rt, cur, true); ferr != nil {
+					return ferr
 				}
+				bindParent = false // parent was deleted with no rename
+			default:
+				return serr
 			}
 		}
 		if err := d.spool.noteTried(p, true); err != nil {
 			return err
 		}
-		err = d.nsMkdir(rt, p.Path, mode)
-		if errors.Is(err, os.ErrNotExist) {
+		needChmod := waits && wish.SetsMode || mode&0o022 != 0
+		followStep("before-mkdir", p.Path, "")
+		if bindParent {
+			mismatch, createdIno, merr := d.nsMkdirInFolder(rt, p.Path, cur.Folder, mode, needChmod)
+			if mismatch {
+				if ferr := d.folderFollows(rt, cur, true); ferr != nil {
+					return errors.Join(ferr, d.spool.noteTried(p, false))
+				}
+				bindParent = false
+			} else {
+				err = merr
+				if err == nil && createdIno != 0 {
+					p.Inode = createdIno
+				}
+			}
+		}
+		if !bindParent {
+			err = d.nsMkdir(rt, p.Path, mode)
+			if errors.Is(err, os.ErrNotExist) {
+				if d.spool.pendingAncestor(p.Path) {
+					return errPendingParent
+				}
+				if ferr := d.folderFollows(rt, cur, true); ferr != nil {
+					return errors.Join(ferr, d.spool.noteTried(p, false))
+				}
+				if dir != "." && dir != "" {
+					if mErr := d.nsMkdirAll(rt, dir, 0o755); mErr != nil {
+						return mErr
+					}
+				}
+				followStep("before-mkdir", p.Path, "")
+				err = d.nsMkdir(rt, p.Path, mode)
+			}
+			if err == nil && needChmod {
+				// The process's umask took a part of the mode.
+				err = d.nsChmodNoFollow(rt, p.Path, uint16(mode))
+			}
+			if err == nil {
+				if fi, lerr := d.nsLstat(rt, p.Path); lerr == nil {
+					if st, ok := fi.Sys().(*syscall.Stat_t); ok && st.Ino != 0 {
+						p.Inode = uint64(st.Ino) // onDirMaterialized records it
+					}
+				}
+			}
+		} else if errors.Is(err, os.ErrNotExist) {
 			if d.spool.pendingAncestor(p.Path) {
 				return errPendingParent
 			}
 			if ferr := d.folderFollows(rt, cur, true); ferr != nil {
 				return errors.Join(ferr, d.spool.noteTried(p, false))
 			}
-			if dir := path.Dir(p.Path); dir != "." && dir != "" {
+			if dir != "." && dir != "" {
 				if mErr := d.nsMkdirAll(rt, dir, 0o755); mErr != nil {
 					return mErr
 				}
 			}
 			err = d.nsMkdir(rt, p.Path, mode)
-		}
-		if err == nil && (waits && wish.SetsMode || mode&0o022 != 0) {
-			// The process's umask took a part of the mode.
-			err = d.nsChmodNoFollow(rt, p.Path, uint16(mode))
-		}
-		if err == nil {
-			if fi, lerr := d.nsLstat(rt, p.Path); lerr == nil {
-				if st, ok := fi.Sys().(*syscall.Stat_t); ok && st.Ino != 0 {
-					p.Inode = uint64(st.Ino) // onDirMaterialized records it
+			if err == nil && needChmod {
+				err = d.nsChmodNoFollow(rt, p.Path, uint16(mode))
+			}
+			if err == nil {
+				if fi, lerr := d.nsLstat(rt, p.Path); lerr == nil {
+					if st, ok := fi.Sys().(*syscall.Stat_t); ok && st.Ino != 0 {
+						p.Inode = uint64(st.Ino)
+					}
 				}
 			}
 		}
 	}
 	realIno, ours := p.Inode, true
 	if errors.Is(err, os.ErrExist) || errors.Is(err, syscall.EEXIST) {
+		if cur.Folder != 0 && !d.spool.pendingAncestor(p.Path) {
+			if dir := path.Dir(p.Path); dir != "." && dir != "" {
+				if fi, serr := d.nsStat(rt, dir, true); serr != nil || !fi.IsDir() || statInode(fi) != cur.Folder {
+					if ferr := d.folderFollows(rt, cur, true); ferr != nil {
+						return errors.Join(ferr, d.spool.noteTried(p, false))
+					}
+				}
+			}
+		}
 		fi, lerr := d.nsLstat(rt, p.Path)
 		if lerr != nil {
 			return lerr
@@ -1178,6 +1237,113 @@ func (d *Drainer) materializeDirOwned(rt drainRoute, p metadata.PendingDir, op *
 func madeWith(perm, mode os.FileMode) bool {
 	const umask = 0o022
 	return perm&^mode == 0 && perm&^umask == mode&^umask
+}
+
+// nsMkdirInFolder creates rel only inside the verified parent folder inode wantParent,
+// binding creation to the opened parent fd (mount) or resolved NodeRef (direct) and
+// re-verifying the parent path afterwards so a concurrent rename+replacement cannot
+// divert a new offline subtree into an unrelated replacement directory.
+func (d *Drainer) nsMkdirInFolder(rt drainRoute, rel string, wantParent uint64, perm os.FileMode, chmod bool) (parentMismatch bool, ino uint64, err error) {
+	dir, base := path.Dir(rel), path.Base(rel)
+	if rt.we != nil {
+		ctx, cancel := writeCtx()
+		defer cancel()
+		pa, pref, err := d.ns.metaResolve(ctx, rt.me, dir, true)
+		if err != nil {
+			if missing(err) || errors.Is(err, syscall.ENOTDIR) {
+				return true, 0, nil
+			}
+			return false, 0, err
+		}
+		if !pa.Mode.IsDir() || pa.Ino != wantParent {
+			return true, 0, nil
+		}
+		created, err := rt.we.Mkdir(ctx, pref, base, uint16(perm.Perm()))
+		if err != nil {
+			if errors.Is(err, os.ErrExist) || errors.Is(err, syscall.EEXIST) {
+				pa2, _, err2 := d.ns.metaResolve(ctx, rt.me, dir, true)
+				if err2 != nil || !pa2.Mode.IsDir() || pa2.Ino != wantParent {
+					return true, 0, nil
+				}
+			}
+			return false, 0, err
+		}
+		if chmod {
+			if cerr := d.nsChmodNoFollow(rt, rel, uint16(perm.Perm())); cerr != nil {
+				// Re-check parent before reporting chmod failure: parent may have moved.
+				pa2, _, err2 := d.ns.metaResolve(ctx, rt.me, dir, true)
+				if err2 != nil || !pa2.Mode.IsDir() || pa2.Ino != wantParent {
+					return true, 0, nil
+				}
+				return false, 0, cerr
+			}
+		}
+		pa2, _, err2 := d.ns.metaResolve(ctx, rt.me, dir, true)
+		if err2 != nil || !pa2.Mode.IsDir() || pa2.Ino != wantParent {
+			return true, 0, nil
+		}
+		return false, created.Ino, nil
+	}
+
+	parentPath := filepath.Join(d.fuseRoot, dir)
+	dirfd, err := unix.Open(parentPath, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+	if err != nil {
+		if missing(err) || errors.Is(err, syscall.ENOTDIR) {
+			return true, 0, nil
+		}
+		return false, 0, err
+	}
+	defer unix.Close(dirfd)
+	var pst unix.Stat_t
+	if err := unix.Fstat(dirfd, &pst); err != nil {
+		return false, 0, err
+	}
+	if uint64(pst.Ino) != wantParent { //nolint:unconvert // int types differ on Darwin
+		return true, 0, nil
+	}
+	if err := unix.Mkdirat(dirfd, base, uint32(perm.Perm())); err != nil {
+		if errors.Is(err, syscall.EEXIST) {
+			if fi, serr := os.Stat(parentPath); serr != nil || !fi.IsDir() || statInode(fi) != wantParent {
+				return true, 0, nil
+			}
+			return false, 0, os.ErrExist
+		}
+		return false, 0, err
+	}
+	if chmod {
+		if err := unix.Fchmodat(dirfd, base, uint32(perm.Perm()), 0); err != nil {
+			if fi, serr := os.Stat(parentPath); serr != nil || !fi.IsDir() || statInode(fi) != wantParent {
+				return true, 0, nil
+			}
+			return false, 0, err
+		}
+	}
+	if fi, serr := os.Stat(parentPath); serr != nil || !fi.IsDir() || statInode(fi) != wantParent {
+		return true, 0, nil
+	}
+	var cst unix.Stat_t
+	if err := unix.Fstatat(dirfd, base, &cst, unix.AT_SYMLINK_NOFOLLOW); err == nil {
+		ino = uint64(cst.Ino) //nolint:unconvert // int types differ on Darwin
+	}
+	return false, ino, nil
+}
+
+func replaceDirAncestorsPrefix(oldPath, newPath string, oldAnc, newParentAnc []uint64) []uint64 {
+	if len(oldAnc) == 0 {
+		return nil
+	}
+	oldParent := path.Dir(oldPath)
+	oldParentDepth := 0
+	if oldParent != "" && oldParent != "." && oldParent != "/" {
+		oldParentDepth = strings.Count(strings.Trim(oldParent, "/"), "/") + 1
+	}
+	if oldParentDepth > len(oldAnc) {
+		return nil
+	}
+	out := make([]uint64, 0, len(newParentAnc)+len(oldAnc)-oldParentDepth)
+	out = append(out, newParentAnc...)
+	out = append(out, oldAnc[oldParentDepth:]...)
+	return out
 }
 
 // localFolder marks a number that is not one of the volume (syntheticInode).

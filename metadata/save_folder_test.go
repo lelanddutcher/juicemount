@@ -3,8 +3,11 @@ package metadata
 import (
 	"context"
 	"crypto/sha256"
+	"database/sql"
 	"errors"
+	"fmt"
 	"io/fs"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -84,7 +87,7 @@ func TestASaveKnowsItsFolder(t *testing.T) {
 func TestRowsOfAnOlderAppHaveNoFolder(t *testing.T) {
 	store, s := newFolderStore(t)
 	for _, table := range []string{"spool_entries", "pending_dirs", "pending_symlinks"} {
-		for _, column := range []string{"folder_ino", "folder_path", "followed_from"} {
+		for _, column := range []string{"folder_ino", "folder_path", "folder_ancestors", "followed_from"} {
 			if column == "followed_from" && table != "spool_entries" {
 				continue
 			}
@@ -251,6 +254,73 @@ func TestBoundSpoolInsertsRecordSaveFolder(t *testing.T) {
 		}
 		if n != 33 {
 			t.Errorf("%s stored parent %d, want 33", []string{"InsertBoundSpool", "InsertBoundSpoolBirth"}[i], n)
+		}
+	}
+}
+
+// Rotating a cycle of draining saves must pick a verified-unused temporary path inside
+// the transaction so an unrelated queued save at a colliding path is never retired.
+func TestRotateFollowedSavesSkipsOccupiedTempPath(t *testing.T) {
+	_, s := newFolderStore(t)
+	add := func(p string) int64 {
+		local := filepath.Join(t.TempDir(), "local")
+		b := []byte(p)
+		digest := sha256.Sum256(b)
+		if err := os.WriteFile(local, b, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		id, err := s.Insert(p, local)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err = s.MarkReady(id, int64(len(b)), digest[:]); err != nil {
+			t.Fatal(err)
+		}
+		return id
+	}
+	for i, p := range []string{"a", "b"} {
+		if err := s.Owner().Insert(MakeEntry(p, true, 0, time.Now(), uint64(i+10))); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ts := time.Now().Unix()
+	var victims []int64
+	// Occupy both legacy (.jm-rotate-<sec>-0-<id>) and nonce-0 (.jm-rotate-<sec>-0-<id>-0)
+	// candidate names across three seconds so a collision is guaranteed without a DB check.
+	for k := int64(0); k < 3; k++ {
+		victims = append(victims, add(fmt.Sprintf(".jm-rotate-%d-0-7", ts+k)))
+		victims = append(victims, add(fmt.Sprintf(".jm-rotate-%d-0-7-0", ts+k)))
+	}
+	a, b := add("a/f"), add("b/f")
+	if a != 7 {
+		t.Fatalf("expected row id 7, got %d", a)
+	}
+	for _, id := range []int64{a, b} {
+		if ok, err := s.MarkDraining(id); !ok || err != nil {
+			t.Fatal(ok, err)
+		}
+	}
+	m, err := s.RotateFollowedSaves([]FollowedSaveMove{
+		{ID: a, From: "a/f", To: "b/f", Folder: 10},
+		{ID: b, From: "b/f", To: "a/f", Folder: 11},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, mv := range m {
+		if row, err := s.LookupByPath(mv.NewPath); err != nil || row.ID != mv.NewID || row.RetiredBy != 0 {
+			t.Fatalf("cycle member gone: %+v %v", row, err)
+		}
+	}
+	for _, id := range victims {
+		row, err := s.Get(id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = s.LookupByPath(row.NFSPath)
+		if row.RetiredBy != 0 || err != nil {
+			t.Errorf("unrelated %s row %d (%q) retired_by=%d, active lookup missing=%v",
+				row.DrainState, id, row.NFSPath, row.RetiredBy, errors.Is(err, sql.ErrNoRows))
 		}
 	}
 }

@@ -53,6 +53,7 @@ CREATE TABLE IF NOT EXISTS spool_entries (
     waiting_folder  INTEGER NOT NULL DEFAULT 0,
     folder_ino      INTEGER NOT NULL DEFAULT 0,
     folder_path     TEXT NOT NULL DEFAULT '',
+    folder_ancestors TEXT NOT NULL DEFAULT '',
     followed_from   TEXT NOT NULL DEFAULT '',
     created_at      INTEGER NOT NULL,
     updated_at      INTEGER NOT NULL
@@ -219,7 +220,8 @@ CREATE TABLE IF NOT EXISTS pending_symlinks (
     target      TEXT NOT NULL,
     created_at  INTEGER NOT NULL,
     folder_ino  INTEGER NOT NULL DEFAULT 0,
-    folder_path TEXT NOT NULL DEFAULT ''
+    folder_path TEXT NOT NULL DEFAULT '',
+    folder_ancestors TEXT NOT NULL DEFAULT ''
 );
 `
 
@@ -242,7 +244,8 @@ CREATE TABLE IF NOT EXISTS pending_dirs (
     created_at  INTEGER NOT NULL,
     tried       INTEGER NOT NULL DEFAULT 0,
     folder_ino  INTEGER NOT NULL DEFAULT 0,
-    folder_path TEXT NOT NULL DEFAULT ''
+    folder_path TEXT NOT NULL DEFAULT '',
+    folder_ancestors TEXT NOT NULL DEFAULT ''
 );
 -- waiting_folder is the pending_dirs id of the innermost folder, not on the
 -- volume yet, that a ready row was seen waiting for (ListReadySkipping); 0 =
@@ -352,6 +355,7 @@ func InitSpoolSchema(db *sql.DB) error {
 		// then (save_folder.go). 0 in the rows of an older app: not known.
 		`ALTER TABLE spool_entries ADD COLUMN folder_ino INTEGER NOT NULL DEFAULT 0`,
 		`ALTER TABLE spool_entries ADD COLUMN folder_path TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE spool_entries ADD COLUMN folder_ancestors TEXT NOT NULL DEFAULT ''`,
 		// The former path of a save that went after its folder (SaveFollows).
 		`ALTER TABLE spool_entries ADD COLUMN followed_from TEXT NOT NULL DEFAULT ''`,
 		// The block lists of the file that a save by rename replaces (SpoolBase.Blocks).
@@ -457,8 +461,10 @@ END;
 		`ALTER TABLE pending_dirs ADD COLUMN tried INTEGER NOT NULL DEFAULT 0`,
 		`ALTER TABLE pending_dirs ADD COLUMN folder_ino INTEGER NOT NULL DEFAULT 0`,
 		`ALTER TABLE pending_dirs ADD COLUMN folder_path TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE pending_dirs ADD COLUMN folder_ancestors TEXT NOT NULL DEFAULT ''`,
 		`ALTER TABLE pending_symlinks ADD COLUMN folder_ino INTEGER NOT NULL DEFAULT 0`,
 		`ALTER TABLE pending_symlinks ADD COLUMN folder_path TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE pending_symlinks ADD COLUMN folder_ancestors TEXT NOT NULL DEFAULT ''`,
 	} {
 		if _, err := db.Exec(migration); err != nil && !strings.Contains(err.Error(), "duplicate column") {
 			return fmt.Errorf("init spool schema (pending folders migration): %w", err)

@@ -11,8 +11,10 @@ import (
 	"path/filepath"
 	"runtime"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -152,6 +154,9 @@ func onFollowApp(t *testing.T, cell int, run func(t *testing.T, a *followApp)) {
 	t.Run(map[bool]string{false: "mount", true: "direct"}[direct], func(t *testing.T) {
 		onFolderHelper.Store(direct)
 		defer onFolderHelper.Store(false)
+		wasDrop := dropCachedBytes
+		dropCachedBytes = func(*JuiceMountHandler, uint64, string) error { return nil }
+		defer func() { dropCachedBytes = wasDrop }()
 		p := startPeerApp(t)
 		a := &followApp{peerApp: p, c: p.dial()}
 		defer func() { a.stop() }()
@@ -1199,4 +1204,584 @@ func TestOrdinarySavesIntoUnrenamedFolderAskNothing(t *testing.T) {
 			t.Errorf("21 saves made folder location queries for %d inodes, want 0", len(a.drainer.places.last))
 		}
 	})
+}
+
+// An upload that already followed its folder earlier must still verify held server bytes
+// before deleting its recovery copy or resetting a peer's timestamp on confirmation retry.
+func TestAlreadyFollowedHeldUploadKeepsRecoveryCopy(t *testing.T) {
+	for _, mode := range []string{"edit", "replace", "move-again-replace"} {
+		t.Run(mode, func(t *testing.T) {
+			onFollowApps(t, func(t *testing.T, a *followApp) {
+				a.folders("in")
+				pin.SetOffline(true)
+				mine, peer := patternedPayload(smallFile, 1), patternedPayload(smallFile, 2)
+				a.put("in/f", mine)
+				a.rename("in", "out")
+				dest := "out/f"
+				if mode == "move-again-replace" {
+					dest = "last/f"
+				}
+				var once sync.Once
+				defer func() { testUploadStep = nil }()
+				stamp := time.Unix(1700000000, 0)
+				done := make(chan struct{})
+				var local string
+				testUploadStep = func(at string, r *metadata.SpoolRow) {
+					if at != "done" {
+						return
+					}
+					once.Do(func() {
+						defer close(done)
+						local = r.SpoolFile
+						from, err := a.spool.Meta().FollowedFrom(r.ID)
+						if from != "in/f" || err != nil || r.NFSPath != "out/f" {
+							t.Errorf("unexpected move: %s to %s, %v", from, r.NFSPath, err)
+							return
+						}
+						row := *a.store.LookupByPath("out/f")
+						row.Mode ^= 0o100
+						if err := a.store.Insert(&row); err != nil {
+							t.Error(err)
+						}
+						if mode == "move-again-replace" {
+							a.rename("out", "last")
+						}
+						if mode != "edit" {
+							if err := os.WriteFile(a.volume("tmp"), peer, 0o644); err != nil {
+								t.Error(err)
+							}
+							a.rename("tmp", dest)
+						} else if err := os.WriteFile(a.volume(dest), peer, 0o644); err != nil {
+							t.Error(err)
+						}
+						if err := os.Chtimes(a.volume(dest), stamp, stamp); err != nil {
+							t.Error(err)
+						}
+					})
+				}
+				a.goesOn()
+				select {
+				case <-done:
+				case <-time.After(10 * time.Second):
+					t.Fatal("no upload done hook")
+				}
+				want := map[string][]byte{dest: peer}
+				if dest == "out/f" {
+					want["out/"] = nil
+				} else {
+					want["last/"] = nil
+				}
+				a.serverIs(want)
+				a.drainer.Stop(5 * time.Second)
+				fi, err := os.Stat(a.volume(dest))
+				if err != nil {
+					t.Fatal(err)
+				}
+				_, err = os.Stat(local)
+				if n := setAsideCount(t, a.spool); n != 1 || !fi.ModTime().Equal(stamp) {
+					t.Errorf("already followed: recovery copies=%d, peer date intact=%v, spool removed=%v",
+						n, fi.ModTime().Equal(stamp), os.IsNotExist(err))
+				}
+			})
+		})
+	}
+}
+
+// When cache invalidation fails (missing .control on mount or ENOSYS on a helper without
+// refresh support), bytesNow must treat cache freshness as unproved so a held completion
+// keeps the recovery copy aside and leaves the peer's timestamp intact.
+func TestFailedCacheRefreshDoesNotProveHeldBytes(t *testing.T) {
+	onFollowApps(t, func(t *testing.T, a *followApp) {
+		a.folders("in")
+		mine, peer := patternedPayload(smallFile, 1), patternedPayload(smallFile, 2)
+		var once sync.Once
+		done := make(chan struct{})
+		stamp := time.Unix(1700000000, 0)
+		var sawRefreshFail atomic.Bool
+		// Restore the production refreshContentNow so mount hits missing .control and
+		// direct hits folderHelper's ENOSYS.
+		dropCachedBytes = func(h *JuiceMountHandler, ino uint64, name string) error {
+			err := h.refreshContentNow(ino, name)
+			if strings.HasSuffix(name, "out/f") && (errors.Is(err, syscall.ENOSYS) || controlFileMissing(err)) {
+				sawRefreshFail.Store(true)
+			}
+			return err
+		}
+		defer func() { testUploadStep = nil }()
+		testUploadStep = func(at string, r *metadata.SpoolRow) {
+			if at != "done" {
+				return
+			}
+			once.Do(func() {
+				defer close(done)
+				row := *a.store.LookupByPath("in/f")
+				row.Mode ^= 0o100
+				if err := a.store.Insert(&row); err != nil {
+					t.Error(err)
+				}
+				a.rename("in", "out")
+				// Even if the file on disk still matched mine (simulating a stale cached read),
+				// a failed cache refresh must prevent proving a byte match and overwriting mtime.
+				if err := os.WriteFile(a.volume("out/f"), mine, 0o644); err != nil {
+					t.Error(err)
+				}
+				if err := os.Chtimes(a.volume("out/f"), stamp, stamp); err != nil {
+					t.Error(err)
+				}
+				_ = peer
+			})
+		}
+		a.put("in/f", mine)
+		select {
+		case <-done:
+		case <-time.After(10 * time.Second):
+			t.Fatal("upload done hook did not fire")
+		}
+		a.serverIs(map[string][]byte{"out/": nil, "out/f": mine})
+		a.drainer.Stop(5 * time.Second)
+		fi, err := os.Stat(a.volume("out/f"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !sawRefreshFail.Load() {
+			t.Fatal("expected real refreshContentNow to observe missing .control or ENOSYS")
+		}
+		if n := setAsideCount(t, a.spool); n != 1 || !fi.ModTime().Equal(stamp) {
+			t.Errorf("failed refresh must not prove match: recovery=%d peer date intact=%v",
+				n, fi.ModTime().Equal(stamp))
+		}
+	})
+}
+
+// A parent renamed and replaced immediately before the path-based mkdir fallback must
+// not receive the offline subfolder or its waiting files.
+func TestReplacementParentDuringMkdirFallbackFollowsMovedParent(t *testing.T) {
+	onFollowApps(t, func(t *testing.T, a *followApp) {
+		a.folders("in")
+		pin.SetOffline(true)
+		j := &juiceFS{handler: a.srv.Handler()}
+		if err := j.MkdirAll("in/sub", 0o755); err != nil {
+			t.Fatal(err)
+		}
+		a.put("in/sub/f", []byte("mine"))
+		var once sync.Once
+		hit := make(chan struct{})
+		followHook = func(at, from, to string) {
+			if at == "before-mkdir" && from == "in/sub" {
+				once.Do(func() {
+					a.rename("in", "out")
+					if err := os.Mkdir(a.volume("in"), 0o755); err != nil {
+						t.Error(err)
+					}
+					close(hit)
+				})
+			}
+		}
+		defer func() { followHook = nil }()
+		a.goesOn()
+		select {
+		case <-hit:
+		case <-time.After(10 * time.Second):
+			t.Fatal("before-mkdir hook did not fire")
+		}
+		a.serverIs(map[string][]byte{"in/": nil, "out/": nil, "out/sub/": nil, "out/sub/f": []byte("mine")})
+	})
+}
+
+// Reusing a deleted ancestor's name with new inodes, or renaming the surviving ancestor a
+// second time (with or without restart), must still follow the original surviving ancestor.
+func TestDeepDeletedAncestorReuseAndSecondRename(t *testing.T) {
+	for _, mode := range []string{"deep", "reuse", "again", "again-restart"} {
+		t.Run(mode, func(t *testing.T) {
+			onFollowApps(t, func(t *testing.T, a *followApp) {
+				a.folders("in", "in/a", "in/a/b", "in/a/b/c")
+				pin.SetOffline(true)
+				a.put("in/a/b/c/f", []byte("mine"))
+				a.rename("in", "out")
+				if err := os.RemoveAll(a.volume("out/a")); err != nil {
+					t.Fatal(err)
+				}
+				end := "out"
+				if mode == "again" || mode == "again-restart" {
+					end = "last"
+				}
+				if mode == "reuse" {
+					if err := os.MkdirAll(a.volume("in/a/b"), 0o755); err != nil {
+						t.Fatal(err)
+					}
+				}
+				var once sync.Once
+				moved := make(chan struct{})
+				followHook = func(at, from, to string) {
+					if at == "moved" && end == "last" {
+						once.Do(func() { a.rename("out", "last"); close(moved) })
+					}
+				}
+				defer func() { followHook = nil }()
+				a.goesOn()
+				if end == "last" {
+					select {
+					case <-moved:
+					case <-time.After(8 * time.Second):
+						t.Fatal("not moved")
+					}
+				}
+				if mode == "again-restart" {
+					a.restart()
+				}
+				want := map[string][]byte{
+					end + "/":        nil,
+					end + "/a/":      nil,
+					end + "/a/b/":    nil,
+					end + "/a/b/c/":  nil,
+					end + "/a/b/c/f": []byte("mine"),
+				}
+				if mode == "reuse" {
+					want["in/"] = nil
+					want["in/a/"] = nil
+					want["in/a/b/"] = nil
+				}
+				a.serverIs(want)
+			})
+		})
+	}
+}
+
+// A stale pending-symlink scan whose row was moved by the directory worker before
+// materialization must not recreate the old directory tree or a duplicate symlink.
+func TestStaleLinkScanDoesNotRestoreOldTree(t *testing.T) {
+	onFollowApps(t, func(t *testing.T, a *followApp) {
+		a.folders("in")
+		pin.SetOffline(true)
+		j := &juiceFS{handler: a.srv.Handler()}
+		if err := j.MkdirAll("in/sub", 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := j.Symlink("target", "in/sub/l"); err != nil {
+			t.Fatal(err)
+		}
+		a.rename("in", "out")
+		paused := make(chan struct{})
+		resume := make(chan struct{})
+		var once sync.Once
+		followHook = func(at, from, to string) {
+			if at == "listed-links" && from == "in/sub/l" {
+				once.Do(func() { close(paused); <-resume })
+			}
+		}
+		defer func() { followHook = nil }()
+		a.goesOn()
+		select {
+		case <-paused:
+		case <-time.After(5 * time.Second):
+			close(resume)
+			t.Fatal("listed-links hook did not pause on in/sub/l")
+		}
+		moved := false
+		for end := time.Now().Add(4 * time.Second); time.Now().Before(end); time.Sleep(10 * time.Millisecond) {
+			rows, _ := a.spool.Meta().ListPendingSymlinks()
+			if len(rows) == 1 && rows[0].LinkPath == "out/sub/l" {
+				moved = true
+				break
+			}
+		}
+		close(resume)
+		if !moved {
+			t.Fatal("directory worker did not move pending symlink while link scan was paused")
+		}
+		untilTrue(t, "end of links", func() bool { n, _ := a.spool.Meta().CountPendingSymlinks(); return n == 0 })
+		if link, _ := os.Readlink(a.volume("in/sub/l")); link != "" {
+			t.Errorf("duplicate link restored in/sub/l=%q", link)
+		}
+		if link, _ := os.Readlink(a.volume("out/sub/l")); link != "target" {
+			t.Errorf("out/sub/l=%q, want target", link)
+		}
+	})
+}
+
+// Three-way folder rotations must progress cleanly for files, nested subfolders, pending
+// symlinks (without UNIQUE constraint deadlock), and new offline subfolders (without
+// assigning unnecessary conflict names).
+func TestThreeWayFolderCycleWithLinksAndNewSubdirs(t *testing.T) {
+	for _, mode := range []string{"three", "nested", "links", "newdirs"} {
+		t.Run(mode, func(t *testing.T) {
+			onFollowApps(t, func(t *testing.T, a *followApp) {
+				a.folders("a", "b", "c")
+				suffix := "/f"
+				if mode == "nested" {
+					a.folders("a/sub", "b/sub", "c/sub")
+					suffix = "/sub/f"
+				}
+				pin.SetOffline(true)
+				j := &juiceFS{handler: a.srv.Handler()}
+				want := map[string][]byte{}
+				for i, key := range []string{"a", "b", "c"} {
+					dest := []string{"b", "c", "a"}[i]
+					want[dest+"/"] = nil
+					if mode == "newdirs" {
+						if err := j.MkdirAll(key+"/sub", 0o755); err != nil {
+							t.Fatal(err)
+						}
+						suffix = "/sub/f"
+					}
+					if suffix == "/sub/f" {
+						want[dest+"/sub/"] = nil
+					}
+					a.put(key+suffix, []byte(key))
+					want[dest+suffix] = []byte(key)
+					if mode == "links" {
+						if err := j.Symlink(key, key+"/l"); err != nil {
+							t.Fatal(err)
+						}
+					}
+				}
+				a.rename("c", "tmp")
+				a.rename("b", "c")
+				a.rename("a", "b")
+				a.rename("tmp", "a")
+				a.goesOn()
+				if mode == "links" {
+					untilTrue(t, "all rotated links materialized", func() bool {
+						n, err := a.spool.Meta().CountPendingSymlinks()
+						return err == nil && n == 0
+					})
+					for k, v := range map[string]string{"a": "c", "b": "a", "c": "b"} {
+						if got, err := os.Readlink(a.volume(k + "/l")); got != v || err != nil {
+							n, _ := a.spool.Meta().CountPendingSymlinks()
+							t.Errorf("pending=%d %s/l=%q want %q (%v)", n, k, got, v, err)
+						}
+					}
+					return
+				}
+				a.serverIs(want)
+				a.redis.changed("d", "/")
+				a.listsSame()
+			})
+		})
+	}
+}
+
+// File rename cycles longer than 64 directories must still close and rotate atomically.
+func TestLongFileFollowCycleExceeding64Folders(t *testing.T) {
+	var dirs []string
+	for i := 0; i < 65; i++ {
+		dirs = append(dirs, fmt.Sprintf("d%02d", i))
+	}
+	r := newFollowRig(t, dirs...)
+	for _, dir := range dirs {
+		r.save(dir+"/f", []byte(dir))
+	}
+	r.teammate(dirs[64], "tmp")
+	for i := 63; i >= 0; i-- {
+		r.teammate(dirs[i], dirs[i+1])
+	}
+	r.teammate("tmp", dirs[0])
+	for pass := 0; pass < 2; pass++ {
+		blocked := 0
+		for i, dir := range dirs {
+			row, err := r.spool.Meta().LookupByPath(dir + "/f")
+			if err != nil {
+				t.Fatal(err)
+			}
+			n, anc, err := r.spool.Meta().SaveFolderRef(row.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, m, err := r.d.folderOf(drainRoute{}, row.NFSPath, n, anc)
+			if err != nil || m == nil || m.dir != dirs[(i+1)%65] {
+				t.Fatal(i, m, err)
+			}
+			_, err = r.d.followFolder(drainRoute{}, savedAt{
+				id:    row.ID,
+				name:  row.NFSPath,
+				file:  row.SpoolFile,
+				still: func() (bool, error) { return true, nil },
+			}, nil, m)
+			if errors.Is(err, errNameInUse) {
+				blocked++
+			} else if err != nil {
+				t.Fatalf("pass %d dir %d: %v", pass+1, i, err)
+			} else {
+				r.upload()
+				for j, dname := range dirs {
+					r.has(dirs[(j+1)%65]+"/f", []byte(dname))
+				}
+				return
+			}
+		}
+		if blocked == 65 {
+			t.Errorf("pass %d: all 65 moves returned errNameInUse", pass+1)
+		}
+	}
+}
+
+// Interrupting a cyclic rotation between the spool transaction and mirror publication must
+// never leave any temporary .jm-rotate-* row visible after restart.
+func TestInterruptedCycleRotationLeavesNoTempRow(t *testing.T) {
+	onFollowApps(t, func(t *testing.T, a *followApp) {
+		a.folders("in", "out")
+		pin.SetOffline(true)
+		a.put("in/f", []byte("mine"))
+		a.put("out/f", []byte("another"))
+		a.rename("in", "tmp")
+		a.rename("out", "in")
+		a.rename("tmp", "out")
+		died := make(chan struct{}, 1)
+		var once sync.Once
+		followHook = func(at, from, to string) {
+			if at == "before-show-cycle" {
+				once.Do(func() {
+					died <- struct{}{}
+					runtime.Goexit()
+				})
+			}
+		}
+		defer func() { followHook = nil }()
+		a.goesOn()
+		select {
+		case <-died:
+		case <-time.After(12 * time.Second):
+			t.Fatal("cycle rotation hook did not fire")
+		}
+		a.restart()
+		a.serverIs(map[string][]byte{"in/": nil, "out/": nil, "out/f": []byte("mine"), "in/f": []byte("another")})
+		a.redis.changed("d", "in")
+		a.redis.changed("d", "out")
+		a.redis.changed("d", "/")
+		a.listsSame()
+		for _, dir := range []string{"", "in", "out"} {
+			children, err := a.store.ListChildren(dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, c := range children {
+				if strings.HasPrefix(c.Name, ".jm-rotate-") {
+					t.Errorf("after restart temporary mirror row persists: %q (localOnly=%t)", c.Path, c.LocalOnly)
+				}
+			}
+		}
+	})
+}
+
+// Active SpoolIndex lookups must never observe a missing entry while rotateAlong waits on
+// a participant entry mutex.
+func TestSpoolIndexHasNoGapDuringCycleRotation(t *testing.T) {
+	r := newFollowRig(t, "a", "b")
+	r.save("a/f", []byte("A"))
+	r.save("b/f", []byte("B"))
+	a, _ := r.spool.LookupActive("a/f")
+	b, _ := r.spool.LookupActive("b/f")
+	moves := []metadata.FollowedSaveMove{
+		{ID: a.ID(), From: "a/f", To: "b/f", Folder: inodeOfPath(t, r.at("a"))},
+		{ID: b.ID(), From: "b/f", To: "a/f", Folder: inodeOfPath(t, r.at("b"))},
+	}
+	b.mu.Lock()
+	done := make(chan error, 1)
+	go func() { _, _, err := r.spool.rotateAlong(moves); done <- err }()
+	// Give rotateAlong time to reach b.adoptRename while b.mu is held.
+	for end := time.Now().Add(150 * time.Millisecond); time.Now().Before(end); time.Sleep(time.Millisecond) {
+		if _, ok := r.spool.LookupActive("a/f"); !ok {
+			break
+		}
+	}
+	_, aok := r.spool.LookupActive("a/f")
+	_, bok := r.spool.LookupActive("b/f")
+	n := r.spool.index.Len()
+	b.mu.Unlock()
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if !aok || !bok || n != 2 {
+		t.Errorf("during rotation a/f=%t b/f=%t entries=%d, after=%d", aok, bok, n, r.spool.index.Len())
+	}
+	if gotA, ok := r.spool.LookupActive("b/f"); !ok || gotA != a {
+		t.Errorf("after rotation b/f=%v (%v), want entry a", gotA, ok)
+	}
+	if gotB, ok := r.spool.LookupActive("a/f"); !ok || gotB != b {
+		t.Errorf("after rotation a/f=%v (%v), want entry b", gotB, ok)
+	}
+}
+
+// A terminal failed row with no local file in a missing directory must not cause unbounded
+// retention of future unrelated stage names after startup sweep finishes.
+func TestFailedRowInMissingDirDoesNotRetainStageNames(t *testing.T) {
+	spool, d := newTestDrainer(t, DrainerConfig{})
+	q := spool.Meta()
+	id, err := q.Insert("gone/f", filepath.Join(t.TempDir(), "local"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = q.MarkReady(id, 4, nil); err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := q.MarkFailed(id, "no space"); err != nil || !ok {
+		t.Fatal(ok, err)
+	}
+	if err = q.NoteStageDir("gone", 1); err != nil {
+		t.Fatal(err)
+	}
+	d.noteLeft()
+	d.Start()
+	defer d.Stop(5 * time.Second)
+	untilTrue(t, "done", func() bool { return d.sweep.done.Load() })
+	for i := 1; i <= 1000; i++ {
+		p, err := drainStagePath(fmt.Sprintf("%s/clip%d", d.fuseRoot, i), "0123456789abcdef", int64(i))
+		if err != nil {
+			t.Fatal(err)
+		}
+		d.noteStage(drainRoute{}, p)
+	}
+	n := 0
+	d.sweep.own.Range(func(_, _ any) bool { n++; return true })
+	if n != 0 {
+		t.Errorf("one failed row retained %d unrelated names", n)
+	}
+}
+
+// A concurrent stage registration between moveAlong and stagesFollow must not erase the
+// missing-directory marker and cancel orphan stage cleanup.
+func TestConcurrentStageRegistrationDoesNotCancelFollowSweep(t *testing.T) {
+	for _, interleave := range []bool{false, true} {
+		t.Run(fmt.Sprint(interleave), func(t *testing.T) {
+			r := newFollowRig(t, "in")
+			r.save("in/f", []byte("mine"))
+			d := r.d
+			row, err := r.spool.Meta().LookupByPath("in/f")
+			if err != nil {
+				t.Fatal(err)
+			}
+			old := leaveStage(t, d, "in", row.ID, 1)
+			r.teammate("in", "out")
+			old = r.at("out/" + filepath.Base(old))
+			d.sweep.started = time.Now()
+			if err := r.spool.Meta().NoteStageDir("in", 1); err != nil {
+				t.Fatal(err)
+			}
+			d.noteLeft()
+			if _, done, err := d.sweepDrainStages(d.sweep.started); err != nil || !done {
+				t.Fatal(done, err)
+			}
+			d.sweep.done.Store(true)
+			if _, ok := d.sweep.gone.Load("in"); !ok {
+				t.Fatal("missing marker")
+			}
+			followHook = func(at, from, to string) {
+				if at == "moved" && interleave {
+					d.noteStage(drainRoute{}, r.at("other/stage"))
+				}
+			}
+			defer func() { followHook = nil }()
+			r.upload()
+			if !d.sweep.done.Load() {
+				if _, done, err := d.sweepDrainStages(d.sweep.started); err != nil || !done {
+					t.Fatal(err)
+				}
+			}
+			if exists(old) {
+				dirs, err := r.spool.Meta().StageDirs()
+				t.Errorf("old stage remains, sweep done=%v, remembered dirs=%q err=%v",
+					d.sweep.done.Load(), dirs, err)
+			}
+		})
+	}
 }

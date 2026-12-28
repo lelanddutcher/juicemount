@@ -328,13 +328,21 @@ func (d *Drainer) finishHeldCompletion(rt drainRoute, id int64, h heldCompletion
 		}
 	}
 	followed := at != row
+	followedEarlier := false
+	if proven && !followed && !h.unproved && row.LastError != metadata.HeldCopyUnproved {
+		from, ferr := meta.FollowedFrom(row.ID)
+		if ferr != nil {
+			return true, ferr
+		}
+		followedEarlier = from != ""
+	}
 	different := false // read, and not this save's bytes
 	if h.unproved && row.LastError != metadata.HeldCopyUnproved {
 		if err := meta.MarkHeldCopyUnproved(id); err != nil { // the next start must know it too
 			return true, err
 		}
 	}
-	if proven && (followed || h.unproved || row.LastError == metadata.HeldCopyUnproved) {
+	if proven && (followed || followedEarlier || h.unproved || row.LastError == metadata.HeldCopyUnproved) {
 		var decided bool
 		if proven, decided, err = d.heldCopyIsWhole(rt, at, h, dest, &st); err != nil || !decided {
 			return true, err

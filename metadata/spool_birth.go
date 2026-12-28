@@ -86,6 +86,7 @@ func (s *Store) insertBoundSpoolBirth(expected MirrorToken, entry *Entry, spoolF
 	e.Version = MirrorToken{}
 	e.ResetGetAttrCache()
 	folder := s.FolderNumber(path.Dir(e.Path))
+	ancestors := EncodeFolderAncestors(s.FolderAncestors(path.Dir(e.Path)))
 
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
@@ -155,8 +156,8 @@ func (s *Store) insertBoundSpoolBirth(expected MirrorToken, entry *Entry, spoolF
 	}
 	r.Revision = e.Version.Revision
 	now := time.Now().Unix()
-	res, err := tx.Exec(`INSERT INTO spool_entries(nfs_path,spool_file,size,drain_state,drain_attempts,created_at,updated_at,folder_ino,folder_path)
- VALUES (?, ?, ?, 'writing', 0, ?, ?, ?, ?)`, e.Path, spoolFile, e.Size, now, now, int64(folder), path.Dir(e.Path)) //nolint:gosec // two's complement in the table
+	res, err := tx.Exec(`INSERT INTO spool_entries(nfs_path,spool_file,size,drain_state,drain_attempts,created_at,updated_at,folder_ino,folder_path,folder_ancestors)
+ VALUES (?, ?, ?, 'writing', 0, ?, ?, ?, ?, ?)`, e.Path, spoolFile, e.Size, now, now, int64(folder), path.Dir(e.Path), ancestors) //nolint:gosec // two's complement in the table
 	if err != nil {
 		return r, nil, err
 	}
