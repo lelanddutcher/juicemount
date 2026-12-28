@@ -23,7 +23,10 @@ echo "$pkg part $part of $parts: $(wc -l <<<"$mine") of $(wc -l <<<"$all") tests
 log=$(mktemp)
 trap 'rm -f "$log"' EXIT
 status=0
-go test -count=1 -json "$@" -run "^($(paste -sd'|' <<<"$mine"))\$" "$pkg" >"$log" || status=$?
+# "-": BSD paste (macOS) reads no standard input without it, and the pattern would be empty.
+pattern=$(paste -sd'|' - <<<"$mine")
+[ -n "$pattern" ] || { echo "part $part of $parts of $pkg: no pattern" >&2; exit 1; }
+go test -count=1 -json "$@" -run "^($pattern)\$" "$pkg" >"$log" || status=$?
 # Everything that failed says, and what costs the time.
 python3 - "$log" <<'PY'
 import collections, json, sys
@@ -44,6 +47,11 @@ for line in open(sys.argv[1], errors="replace"):
 # Also of a test that a time-out ended: it neither passes nor fails.
 for name in [n for n in said if n and n not in passed] + [""]:
     print("".join(said[name][-3000:]), end="")
+ran = [n for n in took if "/" not in n]
+print(f"ran {len(ran)} tests")
+if not ran:
+    print("no test ran: the part proves nothing")
+    sys.exit(1)
 print("slowest:")
 for name in sorted(took, key=took.get, reverse=True)[:15]:
     print(f"  {took[name]:7.1f} s  {name}")
