@@ -142,7 +142,7 @@ func TestSaveInPlaceAnotherOwnerSpoolsAndKeepsConflict(t *testing.T) {
 	})
 
 	t.Run("unseen teammate edit in place before cp produces conflict copy", func(t *testing.T) {
-		eachEngine(t, func(t *testing.T, a *offlineApp) {
+		askingEngines(t, func(t *testing.T, a *offlineApp, _ func()) {
 			setOtherOwner(t)
 			a.onServer("/x.txt", old)
 			a.known("x.txt")
@@ -154,7 +154,7 @@ func TestSaveInPlaceAnotherOwnerSpoolsAndKeepsConflict(t *testing.T) {
 	})
 
 	t.Run("unseen teammate change before cp produces conflict copy", func(t *testing.T) {
-		eachEngine(t, func(t *testing.T, a *offlineApp) {
+		askingEngines(t, func(t *testing.T, a *offlineApp, _ func()) {
 			setOtherOwner(t)
 			a.onServer("/x.txt", old)
 			a.known("x.txt")
@@ -236,7 +236,7 @@ func TestWholeFileInPlaceWriteSpoolsAndKeepsConflict(t *testing.T) {
 			})
 
 			t.Run("unseen teammate edit before write produces conflict copy", func(t *testing.T) {
-				eachEngine(t, func(t *testing.T, a *offlineApp) {
+				askingEngines(t, func(t *testing.T, a *offlineApp, _ func()) {
 					if otherOwner {
 						setOtherOwner(t)
 					}
@@ -309,7 +309,7 @@ func TestWholeFileInPlaceFallbacksAndNoSpace(t *testing.T) {
 	})
 
 	t.Run("teammate grew file past mirror size keeps conflict copy", func(t *testing.T) {
-		eachEngine(t, func(t *testing.T, a *offlineApp) {
+		askingEngines(t, func(t *testing.T, a *offlineApp, _ func()) {
 			a.onServer("/x.txt", patch)
 			a.known("x.txt")
 			time.Sleep(20 * time.Millisecond)

@@ -1044,6 +1044,9 @@ func (d *Drainer) probeBase(nfsPath string) (metadata.SpoolBase, uint64) {
 	if err != nil {
 		return weak, epoch
 	}
+	if base.Kind == metadata.SpoolBasePresent && d.nsRoute().active() { // baseNow has done it for the mount
+		base, _ = d.shownBase(strings.TrimPrefix(nfsPath, "/"), e, metadata.FileNow{Inode: base.Ino, Size: base.Len, MtimeNs: base.MtimeNs}, base)
+	}
 	return base, epoch
 }
 
@@ -1073,10 +1076,8 @@ func (d *Drainer) baseOfRow(nfsPath string, e *metadata.Entry) (metadata.SpoolBa
 	case st.Mode&unix.S_IFMT != unix.S_IFREG:
 		return metadata.SpoolBase{}, st, nil
 	}
-	base := metadata.SpoolBase{Kind: metadata.SpoolBasePresent, Ino: uint64(st.Ino), //nolint:unconvert // int types differ on Darwin
-		MtimeNs: st.Mtim.Nano(), CtimeNs: st.Ctim.Nano(), Len: st.Size}
-	base, _ = d.shownBase(strings.TrimPrefix(nfsPath, "/"), e, metadata.FileNow{Inode: base.Ino, Size: base.Len, MtimeNs: base.MtimeNs}, base)
-	return base, st, nil
+	return metadata.SpoolBase{Kind: metadata.SpoolBasePresent, Ino: uint64(st.Ino), //nolint:unconvert // int types differ on Darwin
+		MtimeNs: st.Mtim.Nano(), CtimeNs: st.Ctim.Nano(), Len: st.Size}, st, nil
 }
 
 // drainBaseLstat is the probe's backend Lstat. A test seam (call counting);
