@@ -12,6 +12,10 @@
   A file of the teammate with the same name stays; yours is beside it as a conflict copy.
   A folder that the teammate deleted still comes back with your files, so that nothing
   is lost.
+- The menu says when a file has two versions. When somebody else saved a file while you
+  worked on it, your save goes to a file of its own beside it, and the open window still
+  showed the old name. Now the menu-bar icon gets an orange mark, and the menu names the
+  file and shows both versions in Finder. This goes away when you open the other version.
 - A save that you make without a link, over a file that this Mac had read before,
   now goes to the server when the link is back. Versions 0.5.0 to 0.5.2 kept it on
   this Mac without an end, and the next save over the same file failed. Saves that
