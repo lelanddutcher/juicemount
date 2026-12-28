@@ -227,7 +227,15 @@ func (l *lab) startApp(cacheMiB int) {
 	})
 	must(os.MkdirAll(state, 0o700), "state folder")
 	must(os.WriteFile(state+"/app.json", cfg, 0o600), "app configuration")
-	l.run(binDir+"/jmapp", nil, []string{"JM_LAB_APP_CONFIG=" + state + "/app.json", "JM_NET_FORCE_CLASS=" + l.class(), "JM_NFS_AUTOREMOUNT=0"})
+	class := []string{"JM_NET_FORCE_CLASS=" + l.class()}
+	if l.moved {
+		class = nil // the app finds out by itself, as on a Mac
+	}
+	bin := binDir
+	if l.bin != "" {
+		bin += "/" + l.bin
+	}
+	l.run(bin+"/jmapp", nil, append([]string{"JM_LAB_APP_CONFIG=" + state + "/app.json", "JM_NFS_AUTOREMOUNT=0"}, class...))
 	l.mount()
 	// The app lists what it pins through its own mount path.
 	must(os.MkdirAll(appVolume, 0o755), "mount folder")

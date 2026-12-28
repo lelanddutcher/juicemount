@@ -80,6 +80,7 @@ type options struct {
 	pause        time.Duration
 	later        bool   // openproject, opencold, farfolder: wait for another link before the server starts; farmove: while it runs
 	film         int    // farfolder: the film's Mbit/s
+	moved        bool   // besidefetch: the link changes while the fetch runs
 	over         bool   // longcopy: over a file that the server has
 	way          string // insidespeed: prepare, mac, dd or small
 	atOnce       int    // insidespeed: how many WRITEs wait for an answer at most
@@ -127,6 +128,7 @@ var cases = map[string]caseFunc{
 	"opencold":    caseOpenCold,
 	"farfolder":   caseFarFolder,
 	"farmove":     caseFarMove,
+	"besidefetch": caseBesideFetch,
 	"killread":    caseKillRead,
 
 	"largesave": caseLargeSave,
@@ -244,6 +246,7 @@ func runCase(args []string) int {
 	fs.DurationVar(&o.pause, "pause", 6500*time.Millisecond, "longcopy: for how long; farmove: from the change of the link to the first read")
 	fs.IntVar(&o.film, "film", 50, "farfolder: the Mbit/s of the film that plays beside the files (0: no film)")
 	fs.BoolVar(&o.later, "link-later", false, "openproject, opencold, farfolder, farmove, killread: make the files, then wait until the link was changed and /var/ed-link-changed is there")
+	fs.BoolVar(&o.moved, "moved", false, "besidefetch: start the app on the near link; the link changes while the fetch runs")
 	fs.BoolVar(&o.over, "over", false, "longcopy: write over a file that the server has")
 	fs.StringVar(&o.way, "way", "mac", "insidespeed: prepare (make -files files), mac (send the WRITEs as macOS does), dd (through the kernel's mount) or small (-rounds small writes)")
 	fs.StringVar(&o.bin, "bin", "", "run the jm5 and juicefs of this folder under /lab/bin, for example a build of before a change")
