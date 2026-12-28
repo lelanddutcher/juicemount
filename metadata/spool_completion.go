@@ -248,6 +248,5 @@ func (s *Store) ApplyLegacyDrainEffects(item DrainCommitItem, result DrainCommit
 	}
 	fn(result)
 	s.NoteUploaded(backingInode(item.BackingIdentity)) // again: setting its rights moved its change time
-	s.uploaded.note(backingInode(item.BackingIdentity), uploadedFile{name: item.NFSPath, size: item.Size, mtime: item.Mtime, exact: item.MtimeExact})
 	return nil
 }

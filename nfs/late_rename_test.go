@@ -647,32 +647,62 @@ func (a *offlineApp) asksOnce(from, to string) (free func()) {
 
 // Two programs rename two files to one name, and both hear "try later". A teammate's file
 // comes. The first rename puts its file beside it. That must not tell the second one that
-// this Mac put the teammate's file there.
+// this Mac put the teammate's file there. As with rename itself, the second file takes
+// the place of the first: one copy.
 func TestTwoLateRenamesToOneName(t *testing.T) {
 	other := patternedPayload(4100, 9)
-	askingApps(t, func(t *testing.T, a *offlineApp) {
-		a.onServer("/x", teamOld)
-		a.known("x")
-		a.onServer("/a.tmp", teamMine)
-		a.known("a.tmp")
-		a.onServer("/b.tmp", other)
-		a.known("b.tmp")
-		freeA := a.asksOnce("a.tmp", "x")
-		freeB := a.asksOnce("b.tmp", "x")
-		a.arrive("x", teamTheirs)
-		freeA()
-		freeB()
-		for _, from := range []string{"a.tmp", "b.tmp"} {
-			if err := a.asksAgain(func() error { return a.fs().Rename(from, "x") }); err != nil && !os.IsNotExist(err) {
-				t.Fatalf("%s: %v", from, err)
-			}
-		}
-		// As with rename itself, the second file takes the place of the first: one copy.
-		a.keeps(map[string][]byte{"x": teamTheirs}, other)
-		if a.srv.Handler().firstTries.none() == false {
-			t.Error("renames are still remembered")
-		}
-	})
+	const onServer, read, wait = 0, 1, 2
+	for what, how := range map[string]int{
+		"the files are on the server": onServer,
+		// A person opens the teammate's version after the first rename. The program of
+		// the second rename still has not seen it.
+		"the files are on the server, and the teammate's version is read between": read,
+		"the files wait": wait,
+	} {
+		sent := how != wait
+		t.Run(what, func(t *testing.T) {
+			askingApps(t, func(t *testing.T, a *offlineApp) {
+				a.onServer("/x", teamOld)
+				a.known("x")
+				if sent {
+					a.onServer("/a.tmp", teamMine)
+					a.known("a.tmp")
+					a.onServer("/b.tmp", other)
+					a.known("b.tmp")
+				} else {
+					a.uploads(false)
+					if !a.c.save("/a.tmp", teamMine) || !a.c.save("/b.tmp", other) {
+						t.Fatal(strings.Join(a.c.log, "\n"))
+					}
+				}
+				freeA := a.asksOnce("a.tmp", "x")
+				freeB := a.asksOnce("b.tmp", "x")
+				a.arrive("x", teamTheirs)
+				freeA()
+				freeB()
+				for _, from := range []string{"a.tmp", "b.tmp"} {
+					if err := a.asksAgain(func() error { return a.fs().Rename(from, "x") }); err != nil && !os.IsNotExist(err) {
+						t.Fatalf("%s: %v", from, err)
+					}
+					if how != read {
+						continue
+					}
+					if _, got, err := a.c.read("/x"); err != nil || !bytes.Equal(got, teamTheirs) {
+						t.Fatalf("x after the rename of %s: %d bytes, %v", from, len(got), err)
+					}
+				}
+				a.uploads(true)
+				if how == read {
+					a.keeps(map[string][]byte{"x": teamTheirs}, teamMine, other)
+					return
+				}
+				a.keeps(map[string][]byte{"x": teamTheirs}, other)
+				if !a.srv.Handler().firstTries.none() {
+					t.Error("renames are still remembered")
+				}
+			})
+		})
+	}
 }
 
 // A rename is remembered until its answer, or for a while after the last "try later".

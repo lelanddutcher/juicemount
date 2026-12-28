@@ -307,6 +307,7 @@ func (s *Store) completeDrains(items []DrainCommitItem, exactSize bool) ([]Drain
 			continue
 		}
 		s.NoteUploaded(backingInode(it.BackingIdentity))
+		// Here, before the row shows: a try of a rename that sees the row finds the note.
 		s.uploaded.note(backingInode(it.BackingIdentity), uploadedFile{name: it.NFSPath, size: it.Size, mtime: it.Mtime, exact: it.MtimeExact})
 		// Before a write can miss the save, and before the row shows.
 		e, ok := s.pathCache[it.NFSPath]

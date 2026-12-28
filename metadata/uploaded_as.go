@@ -28,20 +28,20 @@ type uploadedFile struct {
 	at    time.Time
 }
 
-type uploadedFiles struct {
+type uploadNotes struct {
 	mu  sync.Mutex
 	m   map[uint64]uploadedFile
 	now func() time.Time // tests only
 }
 
-func (u *uploadedFiles) clock() time.Time {
+func (u *uploadNotes) clock() time.Time {
 	if u.now != nil {
 		return u.now()
 	}
 	return time.Now()
 }
 
-func (u *uploadedFiles) note(inode uint64, f uploadedFile) {
+func (u *uploadNotes) note(inode uint64, f uploadedFile) {
 	if inode <= 1 {
 		return
 	}
