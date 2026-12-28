@@ -195,13 +195,16 @@ func dirEntries(userHandle Handler, lists *DirLists, fsHandle []byte, start bool
 	return read, id, nil
 }
 
-// readdirEntryLess keeps each macOS AppleDouble sidecar immediately after its
-// principal entry ("clip.mov", then "._clip.mov") instead of grouping every
-// sidecar at the front of a large directory. Real Finder enumeration of 5,000
-// principal+sidecar pairs otherwise issued ~5,000 redundant LOOKUPs plus ~1,700
-// GETATTRs after a fast READDIRPLUS, pushing a cached listing above 400ms even
-// though the server's READDIRPLUS itself stayed below 50ms. Pairing is applied
-// here, at the protocol layer's final authoritative sort; sorting in a backing
+// readdirEntryLess keeps each macOS AppleDouble sidecar immediately before its
+// principal entry ("._clip.mov", then "clip.mov") instead of grouping every
+// sidecar at the front of a large directory. Keeping each sidecar adjacent to
+// its principal preserves READDIRPLUS locality for large Finder listings
+// (otherwise ~5,000 redundant LOOKUPs plus ~1,700 GETATTRs), while putting the
+// sidecar before its principal prevents recursive-delete ENOENT on macOS: on
+// an NFS mount without native xattrs, XNU's xattrfile_remove unlinks "._x"
+// automatically when "x" is unlinked, so emitting "x" before "._x" makes
+// shutil.rmtree / rm -rf fail with ENOENT on "._x". Pairing is applied here,
+// at the protocol layer's final authoritative sort; sorting in a backing
 // Handler is insufficient because this function sorts the result again.
 //
 // Default-on with an explicit rollback switch. The set of names and stable
@@ -217,7 +220,7 @@ func readdirEntryLess(a, b string) bool {
 		return ka < kb
 	}
 	if sa != sb {
-		return !sa // principal before its sidecar
+		return sa // sidecar before its principal
 	}
 	return a < b
 }
@@ -280,7 +283,7 @@ func orderReadDirEntries(contents []fs.FileInfo) {
 			ordered = append(ordered, sidecars[si])
 			si++
 		default:
-			ordered = append(ordered, principals[pi], sidecars[si])
+			ordered = append(ordered, sidecars[si], principals[pi])
 			pi++
 			si++
 		}

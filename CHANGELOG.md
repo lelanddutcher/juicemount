@@ -4,6 +4,14 @@
 
 ### App
 
+- Deleting a folder that holds files with macOS `._` metadata sidecars (from another
+  Mac or Finder tags) no longer fails with "No such file or directory". Directory
+  listings now put each `._` sidecar immediately before its file, so recursive deletes
+  remove the sidecar before macOS removes it automatically alongside its file.
+- Changing the modification date of a folder through a FUSE mount now uses standard
+  directory timestamp calls with readback verification and safe fallbacks instead of
+  relying only on `fsetattrlist` on an open directory descriptor, so folder dates reach
+  the server reliably.
 - The menu says when a file has two versions. When somebody else saved a file while you
   worked on it, your save goes to a file of its own beside it, and the open window still
   showed the old name. Now the menu-bar icon gets an orange mark, and the menu names the

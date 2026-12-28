@@ -9,6 +9,8 @@ import (
 	"syscall"
 	"time"
 
+	"golang.org/x/sys/unix"
+
 	"github.com/juicedata/juicefs/pkg/jmengine/wire"
 	"github.com/lelanddutcher/juicemount/internal/cache/pin"
 	"github.com/lelanddutcher/juicemount/internal/jmlog"
@@ -437,6 +439,9 @@ func dateOpenedFile(name string, at time.Time, dir bool, before func(inode uint6
 	if testBeforeDate != nil {
 		testBeforeDate(name)
 	}
+	if dir {
+		return dateDir(f, name, fi, at)
+	}
 	return dateFile(f, at)
 }
 
@@ -454,6 +459,82 @@ func dateFile(f *os.File, at time.Time) (time.Time, error) {
 	}
 	return fi.ModTime(), nil
 }
+
+// dateDir gives the opened directory f the date at. On Darwin macFUSE,
+// fsetattrlist on a directory descriptor (replacementFDSetMtime) can fail or
+// leave the folder's mtime unchanged, so directories use FD-pinned POSIX
+// utimensat(fd, "."), falling back to FD-pinned futimes(fd) (bypassing
+// vfs_attrlist) and finally to an lstat-verified utimensat(AT_FDCWD, name,
+// AT_SYMLINK_NOFOLLOW) if both descriptor calls fail or do not move mtime.
+func dateDir(f *os.File, name string, pre os.FileInfo, at time.Time) (time.Time, error) {
+	ns := at.UnixNano()
+	var lastErr error
+	try := func(set func() error) (time.Time, bool, error) {
+		if err := set(); err != nil {
+			lastErr = err
+			return time.Time{}, false, nil
+		}
+		fi, err := testDateRead(f)
+		if err != nil {
+			return time.Time{}, false, err
+		}
+		got := fi.ModTime()
+		if dirDateApplied(got, at) {
+			return got, true, nil
+		}
+		return got, false, nil
+	}
+	if got, ok, err := try(func() error { return dirFDSetMtime(int(f.Fd()), ns) }); err != nil || ok {
+		return got, err
+	}
+	if got, ok, err := try(func() error { return dirFDSetMtimeFutimes(int(f.Fd()), ns) }); err != nil || ok {
+		return got, err
+	}
+	if got, ok, err := try(func() error { return dateDirByPinnedPath(name, pre, ns) }); err != nil || ok {
+		return got, err
+	}
+	if lastErr != nil {
+		return time.Time{}, lastErr
+	}
+	return time.Time{}, syscall.ENOTSUP
+}
+
+func dirDateApplied(got, want time.Time) bool {
+	return got.Equal(want) || got.Sub(want).Abs() < time.Second
+}
+
+func dateDirByPinnedPath(name string, pre os.FileInfo, ns int64) error {
+	preSt, ok := pre.Sys().(*syscall.Stat_t)
+	if !ok {
+		return syscall.ESTALE
+	}
+	var st unix.Stat_t
+	if err := unix.Lstat(name, &st); err != nil {
+		return err
+	}
+	if uint64(st.Ino) != uint64(preSt.Ino) || uint64(st.Dev) != uint64(preSt.Dev) || !fuseFileMode(uint32(st.Mode)).IsDir() { //nolint:unconvert // int types differ on Darwin
+		return syscall.ESTALE
+	}
+	if err := pin.FUSEIdentityCheckDev(uint64(st.Dev)); err != nil { //nolint:unconvert // int32 on Darwin
+		return err
+	}
+	return dirPathSetMtime(name, ns)
+}
+
+var (
+	dirFDSetMtime = func(fd int, ns int64) error {
+		stamp := unix.NsecToTimespec(ns)
+		return unix.UtimesNanoAt(fd, ".", []unix.Timespec{stamp, stamp}, 0)
+	}
+	dirFDSetMtimeFutimes = func(fd int, ns int64) error {
+		tv := unix.NsecToTimeval(ns)
+		return unix.Futimes(fd, []unix.Timeval{tv, tv})
+	}
+	dirPathSetMtime = func(name string, ns int64) error {
+		stamp := unix.NsecToTimespec(ns)
+		return unix.UtimesNanoAt(unix.AT_FDCWD, name, []unix.Timespec{stamp, stamp}, unix.AT_SYMLINK_NOFOLLOW)
+	}
+)
 
 var testDateRead = (*os.File).Stat // replaced by tests
 
