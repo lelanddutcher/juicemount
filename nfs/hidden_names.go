@@ -115,13 +115,7 @@ func (h *JuiceMountHandler) heldName(name string) *hiddenHold {
 // hidesAsLink reports that the rename of oldpath to newpath gives a file of the server a
 // hidden name, and that the file can keep oldpath meanwhile. file is its number.
 func (h *JuiceMountHandler) hidesAsLink(oldpath, newpath string, source, dest *metadata.Entry, save localSave) (file uint64, ok bool) {
-	if !sillyName(newpath) || sillyName(oldpath) || path.Dir(oldpath) != path.Dir(newpath) || pin.IsOffline() {
-		return 0, false
-	}
-	h.hidden.mu.Lock()
-	stopped := h.hidden.stopped
-	h.hidden.mu.Unlock()
-	if stopped {
+	if !h.hides(oldpath, newpath) {
 		return 0, false
 	}
 	if source == nil || !source.Mode.IsRegular() || source.LocalOnly || dest != nil || save.waits {
@@ -162,6 +156,17 @@ func (h *JuiceMountHandler) hidesSave(oldpath, newpath string, dest *metadata.En
 	}
 	over.Keep = false
 	return over, true
+}
+
+// hides reports that the rename of oldpath to newpath is the hidden name that an NFS
+// client gives an open file, and that a hold can begin now.
+func (h *JuiceMountHandler) hides(oldpath, newpath string) bool {
+	if !sillyName(newpath) || sillyName(oldpath) || path.Dir(oldpath) != path.Dir(newpath) || pin.IsOffline() {
+		return false
+	}
+	h.hidden.mu.Lock()
+	defer h.hidden.mu.Unlock()
+	return !h.hidden.stopped
 }
 
 // errNotThatFile: the server has another file than the one that this Mac shows at the
@@ -288,10 +293,25 @@ func (h *JuiceMountHandler) takesHeld(oldpath, newpath string) *hiddenHold {
 		}
 		return k
 	}
-	if e := h.store.LookupByPath(oldpath); e == nil || !e.Mode.IsRegular() || e.LocalOnly {
+	// Its row can still say "this Mac only" when the upload has just ended; the rename
+	// itself finds out whether the server has it.
+	if e := h.store.LookupByPath(oldpath); e == nil || !e.Mode.IsRegular() {
 		return nil
 	}
 	return k
+}
+
+// sourceState says for the log what kind of file a rename brings to a held name.
+func (h *JuiceMountHandler) sourceState(name string) string {
+	if s := h.localSave(name); s.waits {
+		return "a save that waits, base " + s.base.Kind.String()
+	}
+	if e := h.store.LookupByPath(name); e == nil {
+		return "no row"
+	} else if e.LocalOnly {
+		return "a row of this Mac only"
+	}
+	return "a file of the server"
 }
 
 // saveComes is the arrival of a rename of oldpath to newpath, before it waits for
@@ -357,6 +377,9 @@ func (h *JuiceMountHandler) hiddenFirst(names ...string) {
 		}
 		h.hidden.mu.Lock()
 		k.why = "a change needs the name: " + strings.Join(names, " ")
+		if len(names) == 2 {
+			k.why += " (" + h.sourceState(names[0]) + ")"
+		}
 		h.hidden.mu.Unlock()
 		h.endHidden(k)
 	}

@@ -15,6 +15,7 @@ import (
 
 	"github.com/juicedata/juicefs/pkg/jmengine/wire"
 
+	"github.com/lelanddutcher/juicemount/internal/cache/pin"
 	"github.com/lelanddutcher/juicemount/internal/metrics"
 )
 
@@ -432,5 +433,43 @@ func TestTheSaveIsUploadedBeforeItsRename(t *testing.T) {
 			t.Errorf("the close of the old file: %d", st)
 		}
 		a.ends(map[string][]byte{"x": stayNew})
+	})
+}
+
+// The upload of the save that the program holds has put its file at the name, and its
+// end is not recorded yet, when the program saves again. That file keeps the name.
+func TestTheSaveBeforeIsUploadedWithoutAWord(t *testing.T) {
+	second := patternedPayload(3500, 16)
+	eachEngine(t, func(t *testing.T, a *offlineApp) {
+		a.openOld("x")
+		if !a.c.save("/x.tmp", stayNew) || !a.c.rename("/x", "/"+macHidden) || !a.c.rename("/x.tmp", "/x") || a.c.remove("/"+macHidden) != stOK {
+			t.Fatal(a.c.log)
+		}
+		a.begunUpload("x", nil)
+		a.uploads(false)
+		a.link(true)
+		pin.SetOffline(false)
+		a.serverAt("after the upload without a word", "x", stayNew)
+		st, fh := a.c.lookup("/x") // the first save, open
+		if st != stOK {
+			t.Fatal(st)
+		}
+		const hidden2 = ".nfs.2005111f.4617"
+		if !a.c.save("/x.tmp", second) || !a.c.rename("/x", "/"+hidden2) {
+			t.Fatal(a.c.log)
+		}
+		a.serverAt("after the second hidden rename", "x", stayNew)
+		if !a.c.rename("/x.tmp", "/x") {
+			t.Fatal(a.c.log)
+		}
+		a.serverAt("after the second save", "x", stayNew)
+		if got, body := a.c.readBy(fh); got != stOK || !bytes.Equal(body, stayNew) {
+			t.Errorf("the program that holds the first save reads %d bytes, status %d", len(body), got)
+		}
+		if st := a.c.remove("/" + hidden2); st != stOK {
+			t.Errorf("the close of the first save: %d", st)
+		}
+		a.uploads(true)
+		a.ends(map[string][]byte{"x": second})
 	})
 }

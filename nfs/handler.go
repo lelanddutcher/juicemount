@@ -5993,6 +5993,23 @@ func (jfs *juiceFS) rename(oldpath, newpath string, op *namespaceOperation) erro
 	// keeps the name too, for a moment (hidden_names.go).
 	linked := uint64(0)
 	var linkedOver metadata.SpoolBase
+	// The save's own upload put its file at the name already, and the end was not heard
+	// yet: that file keeps the name too, as the server's file of an open file does.
+	if uploaded != nil && migrated > 0 && !skipFUSERename && destEntry == nil && jfs.handler.hides(oldpath, newpath) {
+		plain, file := move, uploaded.ino
+		over := metadata.SpoolBase{Kind: metadata.SpoolBaseReplace, Ino: file, MtimeNs: uploaded.st.Mtim.Nano(), Len: uploaded.st.Size}
+		move = func(from, to string) error {
+			asked()
+			if err := jfs.handler.linkHidden(from, to, file); !errors.Is(err, errNotThatFile) {
+				if err == nil {
+					linked, linkedOver = file, over
+				}
+				return err
+			}
+			linked = 0
+			return plain(from, to)
+		}
+	}
 	if file, ok := jfs.handler.hidesAsLink(oldpath, newpath, oldEntry, destEntry, save); ok && migrated == 0 && uploaded == nil {
 		linkedOver = jfs.handler.knownFile(oldpath, oldEntry, offline).base // what a save that comes to the name replaces
 		plain := move
