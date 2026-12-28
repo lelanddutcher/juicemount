@@ -60,7 +60,7 @@ func TestSavesByRenameWithFeedEventsAndFailures(t *testing.T) {
 		*n++
 		return true
 	}
-	unseen := &unseenFiles{last: map[string][]byte{}}
+	unseen := newUnseenFiles()
 	effects := drainer.onDrainEffects
 	drainer.onDrainEffects = func(i metadata.DrainCommitItem, r metadata.DrainCommitResult, f *os.File, b []byte) error {
 		failMu.Lock()
@@ -164,8 +164,30 @@ func TestSavesByRenameWithFeedEventsAndFailures(t *testing.T) {
 		if err := write(tmp, body); err != nil {
 			return err
 		}
+		beforeSeq := unseen.currentSeq(name)
 		if err := call(func() error { return jfs.Rename(tmp, name) }); err != nil {
 			return err
+		}
+		if ev, happened := unseen.complete(name, beforeSeq, body); happened {
+			// Verify BOTH versions survive on disk (peer at name, our save in a
+			// conflict copy) before any later save of name can supersede them.
+			var peerOK, mineOK bool
+			var gotLen int
+			for deadline := time.Now().Add(giveUp); time.Now().Before(deadline); {
+				got, err := os.ReadFile(filepath.Join(root, name))
+				gotLen = len(got)
+				peerOK = err == nil && (bytes.Equal(got, ev.peer) || bytes.Equal(got, unseen.latestPeer(name)))
+				_, copyBodies := stormCopiesOf(root, name)
+				mineOK = slices.ContainsFunc(copyBodies, func(b []byte) bool { return bytes.Equal(b, ev.mine) })
+				if peerOK && mineOK && !jfs.handler.waitsHere(name) {
+					break
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
+			if !peerOK || !mineOK {
+				t.Errorf("late rename of %s did not preserve both versions before next save: got=%d peerOK=%t (want %d) mineOK=%t (want %d)",
+					name, gotLen, peerOK, len(ev.peer), mineOK, len(ev.mine))
+			}
 		}
 		saved.Store(name, body)
 		feed.Add(1)
@@ -212,7 +234,7 @@ func TestSavesByRenameWithFeedEventsAndFailures(t *testing.T) {
 	taken := func() bool { failMu.Lock(); defer failMu.Unlock(); return sidecarsTaken > 0 }
 	for try := 0; try < 20 && !taken(); try++ {
 		for _, name := range []string{"d/f00.mov", "d/._f00.mov"} {
-			if err := save(name, patternedPayload(3000+try, byte(try))); err != nil {
+			if err := save(name, patternedPayload(3000+rounds+try, byte(100+try))); err != nil {
 				gaveUp.Store(name, err)
 			}
 			for end := time.Now().Add(giveUp); !taken() && jfs.handler.waitsHere(name) && time.Now().Before(end); {
@@ -237,49 +259,27 @@ func TestSavesByRenameWithFeedEventsAndFailures(t *testing.T) {
 	close(stop)
 	sweeper.Wait()
 
-	entries, _ := os.ReadDir(filepath.Join(root, "d"))
-	// copies are the conflict copies of name.
-	copies := func(name string) (of [][]byte) {
-		ext := filepath.Ext(name)
-		for _, e := range entries {
-			if strings.HasPrefix(e.Name(), strings.TrimSuffix(filepath.Base(name), ext)+" (conflict ") && filepath.Ext(e.Name()) == ext {
-				body, _ := os.ReadFile(filepath.Join(root, "d", e.Name()))
-				of = append(of, body)
-			}
-		}
-		return of
-	}
-	lost, wrong, hidden, beside := 0, 0, 0, 0
+	savedMap := map[string][]byte{}
+	hidden := 0
 	saved.Range(func(k, v any) bool {
 		name := k.(string)
-		got, err := os.ReadFile(filepath.Join(root, name))
-		theirs, late := unseen.last[name]
-		switch {
-		case err != nil:
-			lost++
-			t.Logf("lost: %s: %v", name, err)
-		case late && bytes.Equal(got, theirs) && slices.ContainsFunc(copies(name), func(b []byte) bool { return bytes.Equal(b, v.([]byte)) }):
-			t.Logf("beside: %s keeps the other Mac's %d bytes, and the save of %d bytes is in a conflict copy", name, len(got), len(v.([]byte)))
-		case !bytes.Equal(got, v.([]byte)):
-			wrong++
-			t.Logf("wrong: %s has %d bytes, want %d", name, len(got), len(v.([]byte)))
-		}
-		if late {
-			beside += len(copies(name)) // a later save replaces the file that this Mac shows by then
-		}
+		savedMap[name] = v.([]byte)
 		if _, ok := jfs.StatCacheOnly(name); !ok {
 			hidden++
 		}
 		return true
 	})
+	eventsSnapshot, late := unseen.snapshot()
+	check := checkStormFiles(root, savedMap, eventsSnapshot)
+	for _, msg := range check.problems {
+		t.Log(msg)
+	}
+	for _, msg := range check.besideNotes {
+		t.Log(msg)
+	}
+	lost, wrong, conflicts, beside := check.lost, check.wrong, check.badCopies, check.beside
 	refused := 0
 	gaveUp.Range(func(k, v any) bool { refused++; t.Logf("gave up: %s: %v", k, v); return true })
-	conflicts, late := -beside, unseen.times // the other copies are wrong
-	for _, e := range entries {
-		if bytes.Contains([]byte(e.Name()), []byte("conflict")) {
-			conflicts++
-		}
-	}
 	if beside > late {
 		t.Errorf("%d conflict copies for %d files of the other Mac that came while a rename waited", beside, late)
 	}
@@ -344,19 +344,234 @@ func anotherMacSavesTheMainFile(t *testing.T, h *JuiceMountHandler, root, name s
 		return false
 	}
 	if _, waits := h.firstTries.of((&juiceFS{handler: h}).mutationKey("rename", main+".tmp", main)); waits {
-		unseen.mu.Lock()
-		unseen.last[main], unseen.times = body, unseen.times+1
-		unseen.mu.Unlock()
+		unseen.record(main, body)
 	}
 	return os.Remove(filepath.Join(root, name)) == nil
 }
 
-// unseenFiles are the files of the other Mac that came while a rename of this Mac to their
-// name waited: the bytes of the last one, and how often.
+type unseenEvent struct {
+	peer []byte
+	mine []byte
+}
+
+// unseenFiles ties each peer file that arrived while a rename waited to the exact
+// local save that was waiting on that rename, so both byte strings and every
+// exempted conflict copy are verified strictly.
 type unseenFiles struct {
-	mu    sync.Mutex
-	last  map[string][]byte
-	times int
+	mu      sync.Mutex
+	seq     map[string]int
+	pending map[string][]byte
+	events  map[string][]unseenEvent
+	times   int
+}
+
+func newUnseenFiles() *unseenFiles {
+	return &unseenFiles{
+		seq:     map[string]int{},
+		pending: map[string][]byte{},
+		events:  map[string][]unseenEvent{},
+	}
+}
+
+func (u *unseenFiles) currentSeq(name string) int {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	return u.seq[name]
+}
+
+func (u *unseenFiles) record(name string, peer []byte) {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	u.seq[name]++
+	u.pending[name] = bytes.Clone(peer)
+}
+
+func (u *unseenFiles) latestPeer(name string) []byte {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	return u.pending[name]
+}
+
+func (u *unseenFiles) complete(name string, beforeSeq int, mine []byte) (unseenEvent, bool) {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	if u.seq[name] == beforeSeq {
+		return unseenEvent{}, false
+	}
+	peer := u.pending[name]
+	if bytes.Equal(peer, mine) {
+		return unseenEvent{}, false
+	}
+	ev := unseenEvent{peer: bytes.Clone(peer), mine: bytes.Clone(mine)}
+	u.events[name] = append(u.events[name], ev)
+	u.times++
+	return ev, true
+}
+
+func (u *unseenFiles) snapshot() (map[string][]unseenEvent, int) {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	out := make(map[string][]unseenEvent, len(u.events))
+	for k, v := range u.events {
+		out[k] = slices.Clone(v)
+	}
+	return out, u.times
+}
+
+func stormCopiesOf(root, name string) (names []string, bodies [][]byte) {
+	entries, _ := os.ReadDir(filepath.Join(root, "d"))
+	ext := filepath.Ext(name)
+	prefix := strings.TrimSuffix(filepath.Base(name), ext) + " (conflict "
+	for _, e := range entries {
+		if strings.HasPrefix(e.Name(), prefix) && filepath.Ext(e.Name()) == ext {
+			body, _ := os.ReadFile(filepath.Join(root, "d", e.Name()))
+			names = append(names, e.Name())
+			bodies = append(bodies, body)
+		}
+	}
+	return names, bodies
+}
+
+type stormCheckResult struct {
+	lost, wrong, badCopies, beside int
+	problems                       []string
+	besideNotes                    []string
+}
+
+func checkStormFiles(root string, saved map[string][]byte, events map[string][]unseenEvent) stormCheckResult {
+	var res stormCheckResult
+	entries, _ := os.ReadDir(filepath.Join(root, "d"))
+	matchedCopy := map[string]bool{}
+	for name, want := range saved {
+		got, err := os.ReadFile(filepath.Join(root, name))
+		if err != nil {
+			res.lost++
+			res.problems = append(res.problems, fmt.Sprintf("lost: %s: %v", name, err))
+			continue
+		}
+		evs := events[name]
+		copyNames, copyBodies := stormCopiesOf(root, name)
+
+		finalLate := len(evs) > 0 && bytes.Equal(evs[len(evs)-1].mine, want)
+		if finalLate {
+			ev := evs[len(evs)-1]
+			peerOK := bytes.Equal(got, ev.peer)
+			mineInCopy := slices.ContainsFunc(copyBodies, func(b []byte) bool { return bytes.Equal(b, ev.mine) })
+			if !peerOK || !mineInCopy {
+				res.wrong++
+				res.problems = append(res.problems, fmt.Sprintf("late save %s lost a version: got=%d peerOK=%t (want %d) mineInCopy=%t (want %d) copies=%v",
+					name, len(got), peerOK, len(ev.peer), mineInCopy, len(ev.mine), copyNames))
+			} else {
+				res.besideNotes = append(res.besideNotes, fmt.Sprintf("beside: %s keeps the other Mac's %d bytes, and the save of %d bytes is in a conflict copy",
+					name, len(got), len(ev.mine)))
+			}
+		} else if !bytes.Equal(got, want) {
+			res.wrong++
+			res.problems = append(res.problems, fmt.Sprintf("wrong: %s has %d bytes, want %d", name, len(got), len(want)))
+		}
+
+		usedEvent := make([]bool, len(evs))
+		for i, cn := range copyNames {
+			body := copyBodies[i]
+			idx := -1
+			for j, ev := range evs {
+				if !usedEvent[j] && bytes.Equal(body, ev.mine) {
+					idx = j
+					break
+				}
+			}
+			if idx < 0 {
+				res.badCopies++
+				res.problems = append(res.problems, fmt.Sprintf("unexpected conflict copy %s (%d bytes) for %s (%d late events)", cn, len(body), name, len(evs)))
+				continue
+			}
+			usedEvent[idx] = true
+			matchedCopy[cn] = true
+			res.beside++
+		}
+	}
+	for _, e := range entries {
+		if strings.Contains(e.Name(), "conflict") && !matchedCopy[e.Name()] {
+			res.badCopies++
+			res.problems = append(res.problems, fmt.Sprintf("unmatched conflict copy on disk: %s", e.Name()))
+		}
+	}
+	return res
+}
+
+// TestStormCheckRejectsPeerLossAndJunkCopy verifies that checkStormFiles fails
+// when simulated peer loss (moving the conflict copy over the peer) or a junk
+// conflict copy (4 junk bytes) is injected after a late rename event.
+func TestStormCheckRejectsPeerLossAndJunkCopy(t *testing.T) {
+	peer := patternedPayload(3111, 1)
+	mine := patternedPayload(3112, 2)
+	later := patternedPayload(3113, 3)
+
+	setup := func(t *testing.T) (string, string, string) {
+		t.Helper()
+		root := t.TempDir()
+		if err := os.Mkdir(filepath.Join(root, "d"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		mainPath := filepath.Join(root, "d/f03.mov")
+		copyPath := filepath.Join(root, "d/f03 (conflict agents 2026-12-28 160000).mov")
+		if err := os.WriteFile(mainPath, peer, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(copyPath, mine, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		return root, mainPath, copyPath
+	}
+
+	events := map[string][]unseenEvent{"d/f03.mov": {{peer: peer, mine: mine}}}
+
+	t.Run("healthy late event passes", func(t *testing.T) {
+		root, _, _ := setup(t)
+		res := checkStormFiles(root, map[string][]byte{"d/f03.mov": mine}, events)
+		if res.lost+res.wrong+res.badCopies != 0 || res.beside != 1 {
+			t.Fatalf("unexpected failure on healthy state: %+v", res)
+		}
+	})
+
+	t.Run("simulated peer loss fails", func(t *testing.T) {
+		root, mainPath, copyPath := setup(t)
+		if err := os.Rename(copyPath, mainPath); err != nil {
+			t.Fatal(err)
+		}
+		res := checkStormFiles(root, map[string][]byte{"d/f03.mov": mine}, events)
+		if res.wrong == 0 {
+			t.Fatalf("storm check accepted simulated peer loss: %+v", res)
+		}
+	})
+
+	t.Run("simulated peer loss with junk copy fails", func(t *testing.T) {
+		root, mainPath, copyPath := setup(t)
+		if err := os.Rename(copyPath, mainPath); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(copyPath, []byte("junk"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		res := checkStormFiles(root, map[string][]byte{"d/f03.mov": mine}, events)
+		if res.wrong == 0 || res.badCopies == 0 {
+			t.Fatalf("storm check accepted loss+junk copy: %+v", res)
+		}
+	})
+
+	t.Run("superseded main with junk copy fails", func(t *testing.T) {
+		root, mainPath, copyPath := setup(t)
+		if err := os.WriteFile(mainPath, later, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(copyPath, []byte("junk"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		res := checkStormFiles(root, map[string][]byte{"d/f03.mov": later}, events)
+		if res.badCopies == 0 {
+			t.Fatalf("storm check accepted junk copy after superseding save: %+v", res)
+		}
+	})
 }
 
 // lateRedisEvents wires the handler to a real change feed. The product

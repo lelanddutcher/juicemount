@@ -784,3 +784,471 @@ func TestARenameIsRememberedUntilItsAnswer(t *testing.T) {
 		t.Errorf("%d renames are remembered after their time", len(f.all))
 	}
 }
+
+// TestAbsentSource checks that a rename whose source first appears between the
+// initial "try later" and the retry does not panic in noteMovedAway and keeps
+// the teammate's version.
+func TestAbsentSource(t *testing.T) {
+	askingApps(t, func(t *testing.T, a *offlineApp) {
+		a.teammate("x", teamTheirs)
+		if a.store.LookupByPath("x") != nil {
+			t.Fatal("source visible early")
+		}
+		op := a.own("x.sb-old")
+		release := sync.OnceFunc(func() { op.finish(nil) })
+		t.Cleanup(release)
+		if err := a.fs().Rename("x", "x.sb-old"); !errors.Is(err, errFUSETimeout) {
+			t.Fatalf("first answer=%v", err)
+		}
+		a.hears("x")
+		release()
+		if err := a.asksAgain(func() error { return a.fs().Rename("x", "x.sb-old") }); err != nil {
+			t.Fatal(err)
+		}
+		if !a.serverKeeps(teamTheirs) {
+			t.Fatal("missing peer")
+		}
+	})
+}
+
+// TestWall verifies that a teammate's later same-length write (even within 2 s
+// after a local write or cut) and a racing teammate edit during a local cut are
+// never lost when a delayed rename retries.
+func TestWall(t *testing.T) {
+	for _, kind := range []string{"write", "cut", "between", "noPeer"} {
+		t.Run(kind, func(t *testing.T) {
+			askingApps(t, func(t *testing.T, a *offlineApp) {
+				a.onServer("/x", teamOld)
+				a.known("x")
+				a.hears("x")
+				a.onServer("/x.tmp", teamMine)
+				a.known("x.tmp")
+				h := a.srv.Handler()
+				st, fh := a.c.lookup("/x")
+				if st != stOK {
+					t.Fatal(st)
+				}
+				free := sync.OnceFunc(a.asksOnce("x.tmp", "x"))
+				t.Cleanup(free)
+				want := patternedPayload(len(teamOld), 7)
+				if kind == "between" {
+					want = want[:1000]
+					h.testAfterInPlaceMutation = func(name, op string) {
+						a.writtenInto("x", want)
+						a.dated("x", time.Now())
+					}
+				}
+				if kind == "write" || kind == "noPeer" {
+					if !a.c.fill(fh, patternedPayload(1000, 5)) {
+						t.Fatal("write")
+					}
+				} else {
+					if !a.c.cutAt(fh, 1000) {
+						t.Fatal("cut")
+					}
+					want = want[:1000]
+				}
+				h.testAfterInPlaceMutation = nil
+				if kind == "write" || kind == "cut" {
+					_, at, _ := a.has("x")
+					time.Sleep(250 * time.Millisecond)
+					a.writtenInto("x", want)
+					_, after, _ := a.has("x")
+					if !after.After(at) {
+						t.Fatal("teammate date did not advance")
+					}
+				}
+				a.hears("x")
+				if kind != "noPeer" && !a.serverKeeps(want) {
+					t.Fatal("peer never arrived")
+				}
+				free()
+				if err := a.asksAgain(func() error { return a.fs().Rename("x.tmp", "x") }); err != nil {
+					t.Fatal(err)
+				}
+				names, read := a.server()
+				if kind == "noPeer" {
+					if len(names) != 1 || !bytes.Equal(read("x"), teamMine) {
+						t.Error("control failed")
+					}
+					return
+				}
+				if !a.serverKeeps(want) || !a.serverKeeps(teamMine) {
+					t.Errorf("missing version: x=%d peer=%t mine=%t names=%v", len(read("x")), a.serverKeeps(want), a.serverKeeps(teamMine), names)
+				}
+			})
+		})
+	}
+}
+
+// TestSecond covers restored timestamps, latched divergence, stale upload notes,
+// racing in-place writes/cuts, and advancing waiting renames after own upload
+// followed by local touch, cut, or write.
+func TestSecond(t *testing.T) {
+	for _, what := range []string{
+		"newDate", "restore", "touchBack", "reuseNote",
+		"ownUpload", "ownTouch", "ownCut", "ownWrite", "ownTriple", "ownRename",
+		"failedCut", "failedWrite", "racingCut", "racingWrite", "storm",
+	} {
+		t.Run(what, func(t *testing.T) {
+			askingApps(t, func(t *testing.T, a *offlineApp) {
+				a.onServer("/x", teamOld)
+				a.known("x")
+				a.hears("x")
+				a.onServer("/x.tmp", teamMine)
+				a.known("x.tmp")
+				h := a.srv.Handler()
+				original := h.shownRow("x")
+				if what == "reuseNote" {
+					a.setDate("x", original.Mtime.Add(-time.Hour))
+					a.hears("x")
+				}
+				free := sync.OnceFunc(a.asksOnce("x.tmp", "x"))
+				t.Cleanup(free)
+				retry := func() {
+					if err := a.fs().Rename("x.tmp", "x"); !errors.Is(err, errFUSETimeout) {
+						t.Fatalf("retry = %v", err)
+					}
+				}
+				var want []byte
+				same := patternedPayload(len(teamOld), 7)
+				handle := func() []byte {
+					st, fh := a.c.lookup("/x")
+					if st != stOK {
+						t.Fatal("lookup")
+					}
+					return fh
+				}
+				cut := func() {
+					if !a.c.cutAt(handle(), 1000) {
+						t.Fatal("cut")
+					}
+				}
+				fill := func() {
+					if !a.c.fill(handle(), patternedPayload(1000, 3)) {
+						t.Fatal("write")
+					}
+				}
+				touch := func() { a.setDate("x", original.Mtime.Add(-2*time.Hour)) }
+				switch what {
+				case "newDate", "restore", "touchBack", "reuseNote":
+					want = same
+					a.writtenInto("x", same)
+					if what == "restore" || what == "reuseNote" {
+						a.dated("x", original.Mtime)
+					} else {
+						a.dated("x", original.Mtime.Add(time.Hour))
+					}
+					a.hears("x")
+					if what == "touchBack" {
+						retry()
+						if _, theirs := a.fs().teammateSince("x.tmp", "x", "x"); !theirs {
+							t.Fatal("edit not seen")
+						}
+						a.setDate("x", original.Mtime)
+						a.hears("x")
+					}
+				case "ownUpload", "ownTouch", "ownCut", "ownWrite", "ownTriple":
+					a.saveOver("x", patternedPayload(5500, 5))
+					untilTrue(t, "save sent", func() bool { a.send(); return a.waiting() == 0 && !a.spool.waitsForUpload("x") })
+					a.hears("x")
+					if _, theirs := a.fs().teammateSince("x.tmp", "x", "x"); theirs {
+						t.Fatal("upload not recognized")
+					}
+					switch what {
+					case "ownTouch":
+						touch()
+					case "ownCut":
+						cut()
+					case "ownWrite":
+						fill()
+					case "ownTriple":
+						touch()
+						cut()
+						fill()
+					}
+					a.hears("x")
+				case "ownRename":
+					a.onServer("/y", patternedPayload(5500, 5))
+					a.known("y")
+					a.move("y", "x")
+					touch()
+					cut()
+					fill()
+					a.hears("x")
+				case "failedCut", "failedWrite":
+					want = teamTheirs
+					a.arrive("x", want)
+					retry()
+					h.testBeforeInPlaceMutation = func(string, string) error { return syscall.EPERM }
+					ok := false
+					if what == "failedCut" {
+						ok = a.c.cutAt(handle(), 1000)
+					} else {
+						ok = a.c.fill(handle(), patternedPayload(500, 8))
+					}
+					h.testBeforeInPlaceMutation = nil
+					if ok {
+						t.Fatal("failure not injected")
+					}
+					a.hears("x")
+				case "racingCut", "racingWrite":
+					want = patternedPayload(1000, 8)
+					if what == "racingWrite" {
+						want = same
+					}
+					ran := false
+					h.testAfterInPlaceMutation = func(name, kind string) { ran = true; a.writtenInto("x", want) }
+					if what == "racingCut" {
+						cut()
+					} else {
+						fill()
+					}
+					h.testAfterInPlaceMutation = nil
+					if !ran {
+						t.Fatal("hook missed")
+					}
+					a.hears("x")
+				case "storm":
+					want = teamOld
+					a.teammate("x", teamOld)
+					a.dated("x", original.Mtime)
+					a.hears("x")
+					if h.shownRow("x").Inode == original.Inode {
+						t.Fatal("same inode")
+					}
+				}
+				free()
+				if err := a.asksAgain(func() error { return a.fs().Rename("x.tmp", "x") }); err != nil {
+					t.Fatal(err)
+				}
+				untilTrue(t, "drain", func() bool { a.send(); return a.waiting() == 0 })
+				names, read := a.server()
+				if want != nil {
+					if !a.serverKeeps(want) || !a.serverKeeps(teamMine) {
+						t.Fatalf("missing version: x=%d peer=%t mine=%t names=%v", len(read("x")), a.serverKeeps(want), a.serverKeeps(teamMine), names)
+					}
+					if !bytes.Equal(read("x"), want) || len(names) != 2 {
+						t.Fatalf("wrong x or copies: %v", names)
+					}
+				} else if !bytes.Equal(read("x"), teamMine) || len(names) != 1 {
+					t.Fatalf("own change: x=%d want=5000 extra=%d", len(read("x")), len(names)-1)
+				}
+			})
+		})
+	}
+}
+
+// TestSequential covers inexact upload dates on FUSE when date readback is
+// refused, as well as sequential in-place mutations, refused dates, swaps during
+// date changes, large uploads, and chmod/chown.
+func TestSequential(t *testing.T) {
+	for _, which := range []string{"write", "cut", "refusedDate", "swapDuringDate", "ownUploadRetry", "uploadLarge", "ownHandle", "modeOwner", "refusedUploadDate"} {
+		t.Run(which, func(t *testing.T) {
+			askingApps(t, func(t *testing.T, a *offlineApp) {
+				if which == "refusedUploadDate" && a.cl != nil {
+					return
+				}
+				if which == "refusedUploadDate" {
+					testDateRead = func(*os.File) (os.FileInfo, error) { return nil, syscall.EPERM }
+					t.Cleanup(func() { testDateRead = (*os.File).Stat })
+				}
+				a.onServer("/x", teamOld)
+				testDateRead = (*os.File).Stat
+				a.known("x")
+				a.hears("x")
+				a.onServer("/x.tmp", teamMine)
+				a.known("x.tmp")
+				h := a.srv.Handler()
+				st, fh := a.c.lookup("/x")
+				if st != stOK {
+					t.Fatal(st)
+				}
+				free := sync.OnceFunc(a.asksOnce("x.tmp", "x"))
+				t.Cleanup(free)
+				want := patternedPayload(len(teamOld), 7)
+				switch which {
+				case "write", "cut", "refusedUploadDate":
+					if which == "write" && !a.c.fill(fh, patternedPayload(1000, 5)) {
+						t.Fatal("write")
+					}
+					if which == "cut" {
+						if !a.c.cutAt(fh, 1000) {
+							t.Fatal("cut")
+						}
+						want = want[:1000]
+					}
+					_, at, _ := a.has("x")
+					a.writtenInto("x", want)
+					a.dated("x", at.Add(250*time.Millisecond))
+					a.hears("x")
+				case "refusedDate":
+					a.arrive("x", want)
+					if a.cl == nil {
+						testDateRead = func(*os.File) (os.FileInfo, error) { return nil, syscall.EPERM }
+					} else {
+						a.cl.mu.Lock()
+						a.cl.writeErr = syscall.EPERM
+						a.cl.mu.Unlock()
+					}
+					at := time.Now().Add(-time.Hour)
+					_ = h.Change(a.fs()).Chtimes("x", at, at)
+					if a.cl == nil {
+						testDateRead = (*os.File).Stat
+					} else {
+						a.cl.mu.Lock()
+						a.cl.writeErr = nil
+						a.cl.mu.Unlock()
+					}
+					a.hears("x")
+				case "swapDuringDate":
+					did := false
+					testBeforeDate = func(string) { a.teammate("x", want); did = true }
+					at := time.Now().Add(-time.Hour)
+					_ = h.Change(a.fs()).Chtimes("x", at, at)
+					testBeforeDate = nil
+					if !did {
+						t.Fatal("no swap")
+					}
+					a.hears("x")
+				case "ownUploadRetry", "uploadLarge":
+					size := 5500
+					if which == "uploadLarge" {
+						size = 9 << 20
+					}
+					a.saveOver("x", patternedPayload(size, 5))
+					untilTrue(t, "save sent", func() bool { a.send(); return a.waiting() == 0 && !a.spool.waitsForUpload("x") })
+					a.hears("x")
+					want = nil
+					e := h.shownRow("x")
+					if !a.store.UploadedAs("x", h.fileOf(e.Inode), e.Size, e.Mtime, e.MtimeNsecKnown) {
+						t.Fatal("note missing")
+					}
+					if which == "ownUploadRetry" {
+						if a.fs().Rename("x.tmp", "x") == nil {
+							t.Fatal("not held")
+						}
+						a.setDate("x", time.Now().Add(-time.Hour))
+						a.hears("x")
+					}
+				case "ownHandle":
+					want = nil
+					if !a.c.fill(fh, patternedPayload(1000, 5)) || !a.c.cutAt(fh, 1500) {
+						t.Fatal("old handle")
+					}
+					a.hears("x")
+				case "modeOwner":
+					want = nil
+					a.setMode("x", 0o600)
+					if err := h.Change(a.fs()).Chown("x", os.Getuid(), os.Getgid()); err != nil {
+						t.Fatal(err)
+					}
+					a.hears("x")
+				}
+				free()
+				if err := a.asksAgain(func() error { return a.fs().Rename("x.tmp", "x") }); err != nil {
+					t.Fatal(err)
+				}
+				names, read := a.server()
+				if want != nil {
+					if !a.serverKeeps(want) || !a.serverKeeps(teamMine) {
+						t.Errorf("missing version: x=%d peer=%t mine=%t names=%v", len(read("x")), a.serverKeeps(want), a.serverKeeps(teamMine), names)
+					}
+				} else if len(names) != 1 || !bytes.Equal(read("x"), teamMine) {
+					t.Error(fmt.Sprint(names))
+				}
+			})
+		})
+	}
+}
+
+// TestSourceReview verifies that moving x to x.sb-old after a teammate overwrote
+// x in place while preserving its timestamp still preserves the teammate's bytes
+// when x.sb-old is deleted.
+func TestSourceReview(t *testing.T) {
+	for _, which := range []string{"restore", "newDate"} {
+		t.Run(which, func(t *testing.T) {
+			askingApps(t, func(t *testing.T, a *offlineApp) {
+				a.onServer("/x", teamOld)
+				a.known("x")
+				a.hears("x")
+				if !a.c.save("/x.sb-new", teamMine) {
+					t.Fatal("save")
+				}
+				old := a.store.LookupByPath("x").Mtime
+				peer := patternedPayload(len(teamOld), 7)
+				free := sync.OnceFunc(a.asksOnce("x", "x.sb-old"))
+				t.Cleanup(free)
+				a.writtenInto("x", peer)
+				if which == "restore" {
+					a.dated("x", old)
+				} else {
+					a.dated("x", old.Add(time.Hour))
+				}
+				a.hears("x")
+				free()
+				if err := a.asksAgain(func() error { return a.fs().Rename("x", "x.sb-old") }); err != nil {
+					t.Fatal(err)
+				}
+				if !a.c.rename("/x.sb-new", "/x") || a.c.remove("/x.sb-old") != stOK {
+					t.Fatal("replace or delete")
+				}
+				untilTrue(t, "sent", func() bool { a.send(); return a.waiting() == 0 })
+				names, _ := a.server()
+				if !a.serverKeeps(peer) || !a.serverKeeps(teamMine) {
+					t.Errorf("after backup removal: peer=%t mine=%t names=%v", a.serverKeeps(peer), a.serverKeeps(teamMine), names)
+				}
+			})
+		})
+	}
+}
+
+// TestBackupDate verifies that touching x's date back to T after a retry already
+// observed a teammate edit on x still preserves the teammate's version when the
+// backup x.sb-old is deleted.
+func TestBackupDate(t *testing.T) {
+	for _, which := range []string{"touchBack"} {
+		t.Run(which, func(t *testing.T) {
+			askingApps(t, func(t *testing.T, a *offlineApp) {
+				a.onServer("/x", teamOld)
+				a.known("x")
+				a.hears("x")
+				if !a.c.save("/x.sb-new", teamMine) {
+					t.Fatal("save")
+				}
+				old := a.store.LookupByPath("x").Mtime
+				peer := patternedPayload(len(teamOld), 7)
+				op := a.own("x.sb-old")
+				free := sync.OnceFunc(func() { op.finish(nil) })
+				if !errors.Is(a.fs().Rename("x", "x.sb-old"), errFUSETimeout) {
+					free()
+					t.Fatal("first call")
+				}
+				t.Cleanup(free)
+				a.writtenInto("x", peer)
+				a.dated("x", old.Add(time.Hour))
+				a.hears("x")
+				if !errors.Is(a.fs().Rename("x", "x.sb-old"), errFUSETimeout) {
+					t.Fatal("retry")
+				}
+				if _, theirs := a.fs().teammateSince("x", "x.sb-old", "x"); !theirs {
+					t.Fatal("unseen")
+				}
+				a.setDate("x", old)
+				a.hears("x")
+				free()
+				if err := a.asksAgain(func() error { return a.fs().Rename("x", "x.sb-old") }); err != nil {
+					t.Fatal(err)
+				}
+				if !a.c.rename("/x.sb-new", "/x") || a.c.remove("/x.sb-old") != stOK {
+					t.Fatal("replace or delete")
+				}
+				untilTrue(t, "sent", func() bool { a.send(); return a.waiting() == 0 })
+				names, _ := a.server()
+				if !a.serverKeeps(peer) || !a.serverKeeps(teamMine) {
+					t.Errorf("after backup removal: peer=%t mine=%t names=%v", a.serverKeeps(peer), a.serverKeeps(teamMine), names)
+				}
+			})
+		})
+	}
+}
