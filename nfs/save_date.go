@@ -249,7 +249,12 @@ func (jc *juiceChange) Chtimes(name string, _, mtime time.Time) error {
 		if !pin.IsOffline() {
 			h.dropDate(rel)
 		}
-		return struct{}{}, h.setDate(op, rel, mtime, jc.file)
+		before := h.beforeChange(rel)
+		err := h.setDate(op, rel, mtime, jc.file)
+		if err == nil {
+			h.changedHere(rel, before, h.shownRow(rel)) // late_rename.go
+		}
+		return struct{}{}, err
 	}, nil)
 	if waiting != nil && errors.Is(err, errFUSETimeout) {
 		// The upload holds the name. The save shows the date, and the server's

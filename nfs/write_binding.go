@@ -406,10 +406,12 @@ func (f *writeFile) publishMutation(m metadata.OnlineMutation, from, to time.Tim
 	if exact {
 		shown = f.handler.inPlaceDates.shown(f.handler.store.LookupByPath(f.name), at, m.Kind == "truncate")
 	}
+	before := f.handler.beforeChange(f.name)
 	e, err := f.handler.store.CompleteOnlineMutationDated(m, shown, exact && shown.Equal(at))
 	if err != nil {
 		return err
 	}
+	f.handler.changedHere(f.name, before, e) // late_rename.go
 	f.handler.inPlaceDates.wrote(e, at)
 	f.handler.setInPlaceSize(f.name, e.Size, e.Inode)
 	f.handler.invalidateReadCaches(f.name)

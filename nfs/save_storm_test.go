@@ -9,6 +9,8 @@ import (
 	"math/rand"
 	"os"
 	"path/filepath"
+	"slices"
+	"strings"
 	"sync"
 	"syscall"
 	"testing"
@@ -26,6 +28,11 @@ import (
 // Mac saves some of the main files again, and its macOS then deletes the "._"
 // file that was just uploaded here. Every save that was answered "done" must be on the volume whole,
 // no name may stay held, and no call may be told to try later without end.
+//
+// The other Mac's file has a number of its own. When it comes while a rename of this Mac to
+// that name hears "try later", the program has not seen it: the same length and date do not
+// make it this Mac's upload (late_rename.go). It keeps the name then, and the save is in a
+// conflict copy beside it. Only then is a conflict copy right, and both versions are there.
 //
 // JM_SAVE_STORM makes the run longer. JM_SAVE_STORM_REDIS (a redis:// URL) sends the events through a real server;
 // without it the test applies them itself, as the feed does.
@@ -53,12 +60,13 @@ func TestSavesByRenameWithFeedEventsAndFailures(t *testing.T) {
 		*n++
 		return true
 	}
+	unseen := &unseenFiles{last: map[string][]byte{}}
 	effects := drainer.onDrainEffects
 	drainer.onDrainEffects = func(i metadata.DrainCommitItem, r metadata.DrainCommitResult, f *os.File, b []byte) error {
 		failMu.Lock()
 		take := sidecarsTaken == 0 || failures.Intn(100) < 10
 		failMu.Unlock()
-		if take && anotherMacSavesTheMainFile(t, jfs.handler, root, i.NFSPath) {
+		if take && anotherMacSavesTheMainFile(t, jfs.handler, root, i.NFSPath, unseen) {
 			failMu.Lock()
 			sidecarsTaken++
 			failMu.Unlock()
@@ -229,17 +237,35 @@ func TestSavesByRenameWithFeedEventsAndFailures(t *testing.T) {
 	close(stop)
 	sweeper.Wait()
 
-	lost, wrong, hidden := 0, 0, 0
+	entries, _ := os.ReadDir(filepath.Join(root, "d"))
+	// copies are the conflict copies of name.
+	copies := func(name string) (of [][]byte) {
+		ext := filepath.Ext(name)
+		for _, e := range entries {
+			if strings.HasPrefix(e.Name(), strings.TrimSuffix(filepath.Base(name), ext)+" (conflict ") && filepath.Ext(e.Name()) == ext {
+				body, _ := os.ReadFile(filepath.Join(root, "d", e.Name()))
+				of = append(of, body)
+			}
+		}
+		return of
+	}
+	lost, wrong, hidden, beside := 0, 0, 0, 0
 	saved.Range(func(k, v any) bool {
 		name := k.(string)
 		got, err := os.ReadFile(filepath.Join(root, name))
+		theirs, late := unseen.last[name]
 		switch {
 		case err != nil:
 			lost++
 			t.Logf("lost: %s: %v", name, err)
+		case late && bytes.Equal(got, theirs) && slices.ContainsFunc(copies(name), func(b []byte) bool { return bytes.Equal(b, v.([]byte)) }):
+			t.Logf("beside: %s keeps the other Mac's %d bytes, and the save of %d bytes is in a conflict copy", name, len(got), len(v.([]byte)))
 		case !bytes.Equal(got, v.([]byte)):
 			wrong++
 			t.Logf("wrong: %s has %d bytes, want %d", name, len(got), len(v.([]byte)))
+		}
+		if late {
+			beside += len(copies(name)) // a later save replaces the file that this Mac shows by then
 		}
 		if _, ok := jfs.StatCacheOnly(name); !ok {
 			hidden++
@@ -248,12 +274,14 @@ func TestSavesByRenameWithFeedEventsAndFailures(t *testing.T) {
 	})
 	refused := 0
 	gaveUp.Range(func(k, v any) bool { refused++; t.Logf("gave up: %s: %v", k, v); return true })
-	entries, _ := os.ReadDir(filepath.Join(root, "d"))
-	conflicts := 0
+	conflicts, late := -beside, unseen.times // the other copies are wrong
 	for _, e := range entries {
 		if bytes.Contains([]byte(e.Name()), []byte("conflict")) {
 			conflicts++
 		}
+	}
+	if beside > late {
+		t.Errorf("%d conflict copies for %d files of the other Mac that came while a rename waited", beside, late)
 	}
 	_, listErr := jfs.ReadDir("d")
 	used := counted()
@@ -263,8 +291,8 @@ func TestSavesByRenameWithFeedEventsAndFailures(t *testing.T) {
 		free = clear.Round(time.Millisecond).String()
 	}
 	aside := setAsideCount(t, spool)
-	t.Logf("STORM saves=%d uploads_failed=%d sidecars_taken=%d renames_failed=%d | set_aside=%d lost=%d wrong=%d not_found=%d gave_up=%d held=%d hung_calls=%d errors_to_app=%d conflict_copies=%d listing=%v pending=%d capacity_used=%d longest_call=%v held_names_free_after=%v",
-		2*files*rounds, uploadsHit, sidecarsTaken, renamesHit, aside, lost, wrong, hidden, refused, len(held), hung, errs, conflicts, listErr, pending(), used, longest.Round(time.Millisecond), free)
+	t.Logf("STORM saves=%d uploads_failed=%d sidecars_taken=%d renames_failed=%d unseen_by_a_rename=%d | set_aside=%d lost=%d wrong=%d not_found=%d gave_up=%d held=%d hung_calls=%d errors_to_app=%d conflict_copies=%d beside_unseen=%d listing=%v pending=%d capacity_used=%d longest_call=%v held_names_free_after=%v",
+		2*files*rounds, uploadsHit, sidecarsTaken, renamesHit, late, aside, lost, wrong, hidden, refused, len(held), hung, errs, conflicts, beside, listErr, pending(), used, longest.Round(time.Millisecond), free)
 	if aside+lost+wrong+hidden+refused+len(held)+hung+conflicts+pending() != 0 || listErr != nil || used != 0 {
 		t.Error("see the STORM line")
 	}
@@ -277,8 +305,10 @@ func TestSavesByRenameWithFeedEventsAndFailures(t *testing.T) {
 // file name, as a Mac on an older version does, and deletes the "._" file, as
 // its macOS then does. The list of this Mac hears of the new file, as from the feed:
 // without that, the next save here would rightly become a conflict. It reports false when name has no main file on the volume
-// that is free: a save of it on this Mac would then rightly become a conflict.
-func anotherMacSavesTheMainFile(t *testing.T, h *JuiceMountHandler, root, name string) bool {
+// that is free: a save of it on this Mac would then rightly become a conflict. unseen gets
+// the file's bytes when a rename of this Mac to the name has heard "try later" and comes
+// again: its program has not seen this file.
+func anotherMacSavesTheMainFile(t *testing.T, h *JuiceMountHandler, root, name string, unseen *unseenFiles) bool {
 	main, ok := mainFileOf(name)
 	if !ok {
 		return false
@@ -310,7 +340,23 @@ func anotherMacSavesTheMainFile(t *testing.T, h *JuiceMountHandler, root, name s
 	}
 	e := metadata.MakeEntry(main, false, fi.Size(), fi.ModTime(), statInode(fi))
 	e.MtimeNsecKnown = true
-	return h.store.Insert(e) == nil && os.Remove(filepath.Join(root, name)) == nil
+	if h.store.Insert(e) != nil {
+		return false
+	}
+	if _, waits := h.firstTries.of((&juiceFS{handler: h}).mutationKey("rename", main+".tmp", main)); waits {
+		unseen.mu.Lock()
+		unseen.last[main], unseen.times = body, unseen.times+1
+		unseen.mu.Unlock()
+	}
+	return os.Remove(filepath.Join(root, name)) == nil
+}
+
+// unseenFiles are the files of the other Mac that came while a rename of this Mac to their
+// name waited: the bytes of the last one, and how often.
+type unseenFiles struct {
+	mu    sync.Mutex
+	last  map[string][]byte
+	times int
 }
 
 // lateRedisEvents wires the handler to a real change feed. The product

@@ -2,6 +2,7 @@ package nfs
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -356,6 +357,20 @@ func TestALateRenameReplacesWhatThisMacPutThere(t *testing.T) {
 			}
 			a.hears("x")
 		},
+		// A change of the file where it is: the server has it at once.
+		"a cut": func(t *testing.T, a *offlineApp) {
+			if st, fh := a.c.lookup("/x"); st != stOK || !a.c.cutAt(fh, 1000) {
+				t.Error("cut")
+			}
+			a.hears("x")
+		},
+		"a write into it": func(t *testing.T, a *offlineApp) {
+			if st, fh := a.c.lookup("/x"); st != stOK || !a.c.fill(fh, patternedPayload(len(teamOld), 5)) {
+				t.Error("write")
+			}
+			a.hears("x")
+		},
+		"a date, and the feed is behind": func(_ *testing.T, a *offlineApp) { a.setDate("x", time.Now().Add(-time.Hour)) },
 	} {
 		t.Run(name, func(t *testing.T) {
 			askingApps(t, func(t *testing.T, a *offlineApp) {
@@ -372,42 +387,290 @@ func TestALateRenameReplacesWhatThisMacPutThere(t *testing.T) {
 	}
 }
 
-// macOS waits up to 30 s between two tries. A save of this Mac can begin and arrive in that
-// time, and no try has seen it wait.
-func TestASaveBetweenTwoTriesIsNoTeammates(t *testing.T) {
+// macOS waits up to 30 s between two tries. What this Mac does at the name in that time
+// is no teammate's, also when no try has seen it: a save that begins and arrives, and a
+// change of the file where it is. What a teammate puts there after it is one, and stays
+// one when this Mac changes that file where it is.
+func TestAChangeBetweenTwoTriesIsNoTeammates(t *testing.T) {
 	askingApps(t, func(t *testing.T, a *offlineApp) {
-		h := a.srv.Handler()
+		h, jfs := a.srv.Handler(), a.fs()
 		a.onServer("/x", teamOld)
 		a.known("x")
+		key := jfs.mutationKey("rename", "x.tmp", "x")
+		// asks: a program asks for the rename and hears "try later".
+		asks := func() { h.firstTries.put(key, firstTry{dest: h.shownRow("x")}, 0, true) }
+		theirs := func() bool { _, yes := jfs.teammateSince("x.tmp", "x", "x"); return yes }
 		arrived := func() {
 			untilTrue(t, "the save arrives", func() bool { a.send(); return a.waiting() == 0 && !a.spool.waitsForUpload("x") })
 			a.hears("x")
 		}
-		for what, save := range map[string]func(){
-			"over the file": func() { a.saveOver("x", teamMine) },
-			"its date":      func() { a.setDate("x", time.Now().Add(-time.Hour)) },
-			"by a rename":   func() { a.uploads(false); a.saveByRename("x", patternedPayload(3300, 6)); a.uploads(true) },
-		} {
-			first := h.shownRow("x")
-			save()
+		handle := func() []byte {
+			st, fh := a.c.lookup("/x")
+			if st != stOK {
+				t.Fatalf("lookup: %d", st)
+			}
+			return fh
+		}
+		did := func(what string, ok bool) {
+			if !ok {
+				t.Errorf("%s: %s", what, strings.Join(a.c.log[max(0, len(a.c.log)-6):], "\n"))
+			}
+		}
+		inPlace := []struct {
+			what string
+			do   func()
+		}{
+			{"its rights", func() { a.setMode("x", 0o600) }},
+			{"its date", func() { a.setDate("x", time.Now().Add(-time.Hour)) }},
+			{"its date, five times", func() {
+				for i := range 5 {
+					a.setDate("x", time.Now().Add(-time.Duration(i+2)*time.Hour))
+				}
+			}},
+			{"cut shorter", func() { did("cut", a.c.cutAt(handle(), 1000)) }},
+			{"written into, the same length", func() { did("write", a.c.fill(handle(), patternedPayload(1000, 5))) }},
+			{"written into, longer", func() { did("write", a.c.fill(handle(), patternedPayload(1500, 4))) }},
+		}
+		whole := []struct {
+			what string
+			do   func()
+		}{
+			{"saved over the file", func() { a.saveOver("x", teamMine) }},
+			{"saved over twice", func() { a.saveOver("x", teamMine); arrived(); a.saveOver("x", patternedPayload(5100, 8)) }},
+			{"cut to nothing", func() { did("cut", a.c.cut(handle())) }},
+			{"saved by a rename", func() { a.uploads(false); a.saveByRename("x", patternedPayload(3300, 6)); a.uploads(true) }},
+			{"saved by a rename, then its rights", func() {
+				a.saveByRename("x", patternedPayload(3400, 6))
+				arrived()
+				a.setMode("x", 0o640)
+			}},
+			{"deleted and made anew", func() { did("anew", a.c.remove("/x") == stOK && a.c.save("/x", patternedPayload(2000, 3))) }},
+			{"moved away and back", func() { did("moves", a.c.rename("/x", "/y") && a.c.rename("/y", "/x")) }},
+		}
+		for _, s := range append(inPlace, whole...) {
+			asks()
+			s.do()
 			arrived()
-			if now := h.shownRow("x"); h.byTeammate("x", first, now) || h.sinceFirst("x", first, now) != now {
-				t.Errorf("%s: the save of this Mac counts as a teammate's: %+v, before %+v", what, now, first)
+			if theirs() {
+				t.Errorf("%s: the change of this Mac counts as a teammate's: %+v", s.what, h.shownRow("x"))
 			}
-			first = h.shownRow("x")
+			asks()
 			a.arrive("x", teamTheirs)
-			if now := h.shownRow("x"); !h.byTeammate("x", first, now) || h.sinceFirst("x", first, now) != first {
-				t.Errorf("%s: the teammate's file counts as this Mac's", what)
+			if !theirs() {
+				t.Errorf("after %q: the teammate's file counts as this Mac's", s.what)
 			}
 		}
-		first := h.shownRow("x")
-		other := *first
-		other.Inode += 1000
-		if err := a.store.Insert(&other); err != nil {
-			t.Fatal(err)
+		// The program has not seen the teammate's version. A change of that file by another
+		// program of this Mac does not make it one that it has seen.
+		for _, s := range inPlace {
+			asks()
+			a.arrive("x", teamTheirs)
+			s.do()
+			arrived()
+			if !theirs() {
+				t.Errorf("%s, on a teammate's version: it counts as this Mac's: %+v", s.what, h.shownRow("x"))
+			}
 		}
-		if !h.byTeammate("x", first, h.shownRow("x")) {
-			t.Error("another file with the same length and date counts as the one that was there")
+		// A whole new file of this Mac ends that.
+		a.saveOver("x", teamMine)
+		arrived()
+		if theirs() {
+			t.Error("this Mac's save over the teammate's version counts as a teammate's")
+		}
+
+		a.arrive("x", teamTheirs)
+		first := h.shownRow("x")
+		for what, change := range map[string]func(*metadata.Entry){
+			"another file with the same length and date": func(e *metadata.Entry) { e.Inode += 1000 },
+			"the same file and date with another length": func(e *metadata.Entry) { e.Size++ },
+			"the same file and length, a millisecond later": func(e *metadata.Entry) {
+				e.Mtime = e.Mtime.Add(time.Millisecond)
+			},
+		} {
+			other := *first
+			change(&other)
+			if !first.MtimeNsecKnown || !h.byTeammate("x", first, &other) {
+				t.Errorf("%s counts as the version that was there", what)
+			}
+		}
+		note := *first // this Mac's note of a change, before the server's word about it
+		note.Mtime, note.MtimeNsecKnown = first.Mtime.Add(time.Second), false
+		if h.byTeammate("x", first, &note) {
+			t.Error("this Mac's note of the same version, a second off, counts as a teammate's")
+		}
+		local := *first
+		local.Inode, local.Size, local.LocalOnly = first.Inode+1000, 1, true
+		if h.byTeammate("x", first, &local) {
+			t.Error("a row that only this Mac has counts as a teammate's")
+		}
+		folder := *first
+		folder.Inode, folder.IsDir, folder.Mode = first.Inode+1000, true, os.ModeDir|0o755
+		if h.byTeammate("x", first, &folder) {
+			t.Error("a folder at the name counts as a teammate's version")
+		}
+	})
+}
+
+// A teammate writes into the document and keeps its length. This Mac uploaded that file
+// some minutes ago, so its number and its length are those of this Mac's upload. Only the
+// date says that it is another version.
+func TestALateRenameKeepsAChangeOfTheSameLength(t *testing.T) {
+	same := patternedPayload(len(teamOld), 7)
+	for state, sent := range fileStates {
+		t.Run(state, func(t *testing.T) {
+			askingApps(t, func(t *testing.T, a *offlineApp) {
+				a.onServer("/x", teamOld)
+				a.known("x")
+				free := a.newFile("x.tmp", teamMine, sent)
+				a.lateRename("x.tmp", "x", free, func() {
+					a.writtenInto("x", same)
+					a.dated("x", time.Now().Add(time.Hour))
+					a.hears("x")
+				})
+				a.uploads(true)
+				a.keeps(map[string][]byte{"x": same}, teamMine)
+			})
+		})
+	}
+}
+
+// The same at the old name: the first rename of TextEdit's save is the late one.
+func TestALateRenameTakesAChangeOfTheSameLengthAway(t *testing.T) {
+	same := patternedPayload(len(teamOld), 7)
+	askingApps(t, func(t *testing.T, a *offlineApp) {
+		a.onServer("/x", teamOld)
+		a.known("x")
+		if !a.c.save("/x.sb-new", teamMine) {
+			t.Fatal(strings.Join(a.c.log, "\n"))
+		}
+		op := a.own("x")
+		a.lateRename("x", "x.sb-old", func() { op.finish(nil) }, func() {
+			a.writtenInto("x", same)
+			a.dated("x", time.Now().Add(time.Hour))
+			a.hears("x")
+		})
+		if !a.c.rename("/x.sb-new", "/x") || a.c.remove("/x.sb-old") != stOK {
+			t.Fatal(strings.Join(a.c.log, "\n"))
+		}
+		names, _ := a.server()
+		for _, name := range names {
+			a.hears(name)
+		}
+		a.keeps(map[string][]byte{"x": teamMine}, same)
+	})
+}
+
+// dated gives the server's file another date, as a teammate's later write does.
+func (a *offlineApp) dated(name string, at time.Time) {
+	a.t.Helper()
+	if a.cl == nil {
+		if err := os.Chtimes(filepath.Join(a.nas, name), at, at); err != nil {
+			a.t.Fatal(err)
+		}
+		return
+	}
+	a.cl.mu.Lock()
+	defer a.cl.mu.Unlock()
+	ino, ok := a.cl.resolveInoLocked(name)
+	if !ok {
+		a.t.Fatalf("the server has no %s", name)
+	}
+	at3 := a.cl.attrs[ino]
+	at3.Mtime, at3.Ctime = at.UnixNano(), time.Now().UnixNano()
+	a.cl.attrs[ino] = at3
+}
+
+// The teammate's version came, and then a program of this Mac changes that file where it
+// is: touch, a sync tool, chmod, a cut. The bytes that the renaming program has never
+// seen are still there, so the version keeps the name. The table is small: the file
+// server's tests have little time left in CI.
+func TestALateRenameAfterThisMacChangedTheTeammatesFile(t *testing.T) {
+	date := func(a *offlineApp) { a.setDate("x", time.Now().Add(-time.Hour)) }
+	cut := func(a *offlineApp) {
+		if st, fh := a.c.lookup("/x"); st != stOK || !a.c.cutAt(fh, 1000) {
+			a.t.Error("cut")
+		}
+	}
+	for _, c := range []struct {
+		what string
+		own  func(a *offlineApp)
+		into bool // the teammate wrote into the old file
+		seen bool // a try came between the teammate's change and this Mac's
+		left int  // bytes of the teammate's version that are left
+	}{
+		{"nothing", func(*offlineApp) {}, false, true, len(teamTheirs)},
+		{"its rights", func(a *offlineApp) { a.setMode("x", 0o600) }, false, true, len(teamTheirs)},
+		{"its date", date, false, true, len(teamTheirs)},
+		{"its date", date, false, false, len(teamTheirs)},
+		{"its date", date, true, true, len(teamTheirs)},
+		{"its date", date, true, false, len(teamTheirs)},
+		{"a cut", cut, false, false, 1000},
+		{"a cut", cut, true, false, 1000},
+	} {
+		t.Run(fmt.Sprintf("%s, written into the old file %v, a try between %v", c.what, c.into, c.seen), func(t *testing.T) {
+			askingApps(t, func(t *testing.T, a *offlineApp) {
+				a.onServer("/x", teamOld)
+				a.known("x")
+				a.onServer("/x.tmp", teamMine)
+				a.known("x.tmp")
+				op := a.own("x.tmp")
+				a.lateRename("x.tmp", "x", func() { op.finish(nil) }, func() {
+					if c.into {
+						a.writtenInto("x", teamTheirs)
+						a.hears("x")
+					} else {
+						a.arrive("x", teamTheirs)
+					}
+					if c.seen {
+						time.Sleep(120 * time.Millisecond)
+					}
+					c.own(a)
+					a.hears("x")
+				})
+				a.uploads(true)
+				a.keeps(map[string][]byte{"x": teamTheirs[:c.left]}, teamMine)
+			})
+		})
+	}
+}
+
+// asksOnce asks once for the rename while something else has the name from: "try later".
+func (a *offlineApp) asksOnce(from, to string) (free func()) {
+	a.t.Helper()
+	op := a.own(from)
+	if err := a.fs().Rename(from, to); !errors.Is(err, errFUSETimeout) {
+		op.finish(nil)
+		a.t.Fatalf("the first try: %v, want try later", err)
+	}
+	return func() { op.finish(nil) }
+}
+
+// Two programs rename two files to one name, and both hear "try later". A teammate's file
+// comes. The first rename puts its file beside it. That must not tell the second one that
+// this Mac put the teammate's file there.
+func TestTwoLateRenamesToOneName(t *testing.T) {
+	other := patternedPayload(4100, 9)
+	askingApps(t, func(t *testing.T, a *offlineApp) {
+		a.onServer("/x", teamOld)
+		a.known("x")
+		a.onServer("/a.tmp", teamMine)
+		a.known("a.tmp")
+		a.onServer("/b.tmp", other)
+		a.known("b.tmp")
+		freeA := a.asksOnce("a.tmp", "x")
+		freeB := a.asksOnce("b.tmp", "x")
+		a.arrive("x", teamTheirs)
+		freeA()
+		freeB()
+		for _, from := range []string{"a.tmp", "b.tmp"} {
+			if err := a.asksAgain(func() error { return a.fs().Rename(from, "x") }); err != nil && !os.IsNotExist(err) {
+				t.Fatalf("%s: %v", from, err)
+			}
+		}
+		// As with rename itself, the second file takes the place of the first: one copy.
+		a.keeps(map[string][]byte{"x": teamTheirs}, other)
+		if a.srv.Handler().firstTries.none() == false {
+			t.Error("renames are still remembered")
 		}
 	})
 }
@@ -427,8 +690,8 @@ func TestARenameIsRememberedUntilItsAnswer(t *testing.T) {
 		}
 	}
 	a, b := key("a", "x"), key("b", "x")
-	f.put(a, firstTry{dest: row})
-	f.put(b, firstTry{dest: row})
+	f.put(a, firstTry{dest: row}, 0, true)
+	f.put(b, firstTry{dest: row}, 0, true)
 	for _, later := range []error{errFUSETimeout, errNotSent, nfslib.ErrBackendBlip, syscall.EAGAIN, fmt.Errorf("x: %w", errFUSETimeout)} {
 		now = now.Add(firstTryKept - time.Second)
 		f.answered(a, later)
@@ -437,11 +700,11 @@ func TestARenameIsRememberedUntilItsAnswer(t *testing.T) {
 	has(b, false)
 	f.answered(a, os.ErrNotExist)
 	has(a, false)
-	f.put(a, firstTry{dest: row})
+	f.put(a, firstTry{dest: row}, 0, true)
 	f.answered(a, nil)
 	has(a, false)
 
-	f.put(a, firstTry{dest: row})
+	f.put(a, firstTry{dest: row}, 0, true)
 	f.moved("x", "z", nil)
 	if was, _ := f.of(a); was.dest != nil {
 		t.Error("the file that this Mac moved away counts as there")
@@ -450,16 +713,43 @@ func TestARenameIsRememberedUntilItsAnswer(t *testing.T) {
 	if was, _ := f.of(a); was.dest != row {
 		t.Error("the file that this Mac put there is not known")
 	}
+	f.moved("y", "a", row)
+	if was, _ := f.of(a); was.source != row {
+		t.Error("the file that this Mac put at the old name is not known")
+	}
+	// A try that read the rows before this Mac told of its own change writes nothing down.
+	told := f.words()
+	f.moved("x", "z", nil)
+	if f.put(a, firstTry{dest: row}, told, false) {
+		t.Error("a row from before this Mac's own rename is written down")
+	}
+	if was, _ := f.of(a); was.dest != nil || !f.put(a, firstTry{source: row, dest: row}, f.words(), false) {
+		t.Error("the row of a new look is not written down")
+	}
+	other := metadata.MakeEntry("x", false, 6, now, 8)
+	f.follow("x", func(was *metadata.Entry) *metadata.Entry {
+		if was != row {
+			t.Errorf("follow got %+v", was)
+		}
+		return other
+	})
+	if was, _ := f.of(a); was.dest != other || was.source != row || f.words() == told+1 {
+		t.Errorf("after this Mac's change of the file: %+v", was)
+	}
+	f.follow("a", func(*metadata.Entry) *metadata.Entry { return nil })
+	if was, _ := f.of(a); was.dest != other || was.source != nil {
+		t.Errorf("after this Mac's change at the old name: %+v", was)
+	}
 
 	f = firstTries{now: f.now}
 	for i := range firstTryMax + 10 {
-		f.put(key(fmt.Sprint(i), "x"), firstTry{})
+		f.put(key(fmt.Sprint(i), "x"), firstTry{}, 0, true)
 	}
 	if len(f.all) != firstTryMax {
 		t.Errorf("%d renames are remembered", len(f.all))
 	}
 	now = now.Add(firstTryKept)
-	f.put(a, firstTry{})
+	f.put(a, firstTry{}, 0, true)
 	if len(f.all) != 1 {
 		t.Errorf("%d renames are remembered after their time", len(f.all))
 	}
