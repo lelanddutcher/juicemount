@@ -13,6 +13,7 @@ static int list_len = 1;  // how many descriptors it has; the file is the last o
 static int grows;     // its list is longer each time that it is asked for
 static int apple;     // it is a program of Apple
 static int csops_err; // the error of the question whether it is
+static int refused_fd; // when set: the descriptor whose attributes fail, after descriptor 5
 
 int proc_listallpids(void *buf, int size) { (void)buf; (void)size; return 1; }
 
@@ -34,13 +35,14 @@ int proc_pidinfo(int pid, int flavor, uint64_t arg, void *buf, int size) {
 	for (int i = 0; i < n; i++) {
 		fds[i].proc_fdtype = PROX_FDTYPE_VNODE;
 		fds[i].proc_fd = !grows && i == list_len - 1 ? 5 : 100 + i;
+		if (refused_fd) fds[i].proc_fd = i == 0 ? 5 : refused_fd;
 	}
 	return n * one;
 }
 
 int proc_pidfdinfo(int pid, int fd, int flavor, void *buf, int size) {
 	(void)pid; (void)flavor; (void)size;
-	if (fd == 5 && attr_err) { errno = attr_err; return 0; }
+	if (fd == (refused_fd ? refused_fd : 5) && attr_err) { errno = attr_err; return 0; }
 	struct vnode_fdinfo *v = buf;
 	memset(v, 0, sizeof(*v));
 	v->pfi.fi_openflags = FWRITE;
@@ -94,7 +96,17 @@ int main(void) {
 		list_err = 0;
 	}
 	apple = 1;
+	for (unsigned i = 1; i < sizeof(errs) / sizeof(*errs); i++) { // only EPERM is a secret file
+		snprintf(line, sizeof(line), "apple attributes %s", errs[i].what);
+		attr_err = errs[i].err;
+		say(line);
+	}
 	attr_err = EPERM;
+	refused_fd = 6; // the program has the file open, and a secret one after it
+	list_len = 2;
+	say("apple writer and secret");
+	refused_fd = 0;
+	list_len = 1;
 	say("apple secret");
 	list_len = 2; // the first one is another file, which is described
 	say("apple secret and another");

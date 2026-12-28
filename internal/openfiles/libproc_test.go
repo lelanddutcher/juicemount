@@ -20,7 +20,8 @@ import (
 //
 // One refusal is no miss: a file that macOS keeps secret, in a program of Apple. It is counted
 // apart. The same refusal in any other program, or for the whole list of a program of Apple,
-// counts as before.
+// counts as before; so does any other error of a file in a program of Apple. A program that
+// has the file open and a secret one keeps both, each as what it is.
 func TestLibprocErrorIsNotAClose(t *testing.T) {
 	cc, err := exec.LookPath("cc")
 	if err != nil {
@@ -54,8 +55,16 @@ func TestLibprocErrorIsNotAClose(t *testing.T) {
 		switch {
 		case what == "a list that always fills its room":
 			want = [5]int{0, 0, 1, 0, 1}
-		case what == "apple secret", what == "apple secret and another":
+		case what == "apple secret", what == "apple secret and another", what == "apple attributes EPERM":
 			want = [5]int{0, 1, 0, 0, -int(syscall.EPERM)}
+		case what == "apple writer and secret": // each one as what it is
+			want = [5]int{1, 1, 0, 0, 1}
+		case strings.HasPrefix(what, "apple attributes "): // any other error of a program of Apple is a miss
+			no = errs[strings.TrimPrefix(what, "apple attributes ")]
+			want = [5]int{0, 0, 1, int(no), -int(no)}
+			if no == syscall.EBADF || no == syscall.ESRCH {
+				want = [5]int{0, 0, 0, 0, 0}
+			}
 		case what == "apple unknown": // the kernel does not say whose program it is
 			want = [5]int{0, 0, 1, int(syscall.EPERM), -int(syscall.EPERM)}
 		case what == "apple silent":
@@ -76,7 +85,7 @@ func TestLibprocErrorIsNotAClose(t *testing.T) {
 			t.Errorf("%s: writers, skipped, missed, error, short question are %v, want %v", what, got, want)
 		}
 	}
-	if cases != 1+3*len(errs)+5+2 {
+	if cases != 1+3*len(errs)+len(errs)+6+2 {
 		t.Errorf("%d cases ran", cases)
 	}
 }

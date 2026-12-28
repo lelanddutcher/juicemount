@@ -327,7 +327,7 @@ func TestWalksOfCommitsAreLimited(t *testing.T) {
 	fh, e, p := a.begun(k, "x.mov", patternedPayload(testLarge, 1))
 	p.closes()
 	untilTrue(t, "a question finds the file closed", func() bool { _, s := whoOf(e); return !s.left.IsZero() })
-	a.spool.who.paid.Store(time.Now().Add(whoBank*whoShare + time.Minute).UnixNano())
+	a.spool.who.paid.Store(whoClock(time.Now().Add(whoBank*whoShare + time.Minute)))
 	if e.askAtCommit() != nil {
 		t.Error("a COMMIT asks for a walk that is not paid for")
 	}
@@ -335,13 +335,169 @@ func TestWalksOfCommitsAreLimited(t *testing.T) {
 	if _, s := whoOf(e); s.ofClose {
 		t.Error("a COMMIT that asked nobody counts as the one of a close")
 	}
+	// The walk of the COMMIT takes longer than it was booked at: what it took counts.
+	const takes = 300 * time.Millisecond
+	k.mu.Lock()
+	k.takes = takes
+	k.mu.Unlock()
 	a.spool.who.paid.Store(0)
+	before := whoClock(time.Now())
 	a.c.commit(fh)
 	if _, s := whoOf(e); !s.ofClose {
 		t.Errorf("the COMMIT of the close does not count: %+v", s)
 	}
-	if a.spool.who.paid.Load() == 0 {
-		t.Error("the walk of a COMMIT is not counted")
+	if moved := time.Duration(a.spool.who.paid.Load() - before); moved < takes*whoShare {
+		t.Errorf("a walk of %v for a COMMIT moved the budget by %v, not by %v", takes, moved, takes*whoShare)
+	}
+}
+
+// Each walk of a COMMIT books what it is likely to cost before it begins. Eight COMMITs at
+// once, with walks of 80 ms, may not book more than the bank holds and one walk: the look
+// at a new save would wait for that debt.
+func TestWalksOfCommitsAtOnceBookTheirCost(t *testing.T) {
+	a := pauseApp(t, true)
+	k := a.withKernel()
+	_, e, p := a.begun(k, "x.mov", patternedPayload(testLarge, 1))
+	p.closes()
+	untilTrue(t, "a question finds the file closed", func() bool { _, s := whoOf(e); return !s.left.IsZero() })
+	time.Sleep(300 * time.Millisecond) // the goroutine's walk after that is over
+	const takes = 80 * time.Millisecond
+	k.mu.Lock()
+	k.takes = takes
+	k.mu.Unlock()
+	w := &a.spool.who
+	w.walkTook.Store(int64(takes)) // the last walk took as long
+	w.paid.Store(0)
+	before, _ := k.counts()
+	var asks []*commitAsk
+	for range whoCommitAsks {
+		if q := e.askAtCommit(); q != nil {
+			asks = append(asks, q)
+		}
+	}
+	for _, q := range asks {
+		q.closedNow(a.spool)
+	}
+	walks, _ := k.counts()
+	bank := w.bankAt(time.Now())
+	t.Logf("%d of %d COMMITs walked, %d walks in all; the bank is %v", len(asks), whoCommitAsks, walks-before, bank.Round(time.Millisecond))
+	if want := int(whoBank/takes) + 1; len(asks) > want {
+		t.Errorf("%d COMMITs walked at once; the bank pays for %d", len(asks), want)
+	}
+	if bank < -2*takes {
+		t.Errorf("after the walks the bank is %v: more than one walk beyond it was booked", bank.Round(time.Millisecond))
+	}
+}
+
+// A walk of the goroutine books its cost when it begins: a COMMIT that comes while it runs
+// sees it, and the two together take no more than the bank holds and one walk.
+func TestWalkThatRunsIsBooked(t *testing.T) {
+	a := pauseApp(t, true)
+	k := a.withKernel()
+	_, e, p := a.begun(k, "x.mov", patternedPayload(testLarge, 1))
+	p.closes()
+	untilTrue(t, "a question finds the file closed", func() bool { _, s := whoOf(e); return !s.left.IsZero() })
+	time.Sleep(300 * time.Millisecond)
+	const takes = 150 * time.Millisecond
+	w := &a.spool.who
+	w.walkTook.Store(int64(takes))
+	w.paid.Store(0)
+	held, release := make(chan struct{}), make(chan struct{})
+	var once sync.Once
+	k.mu.Lock()
+	k.takes = takes
+	walks := k.walks
+	k.before = func(n int) {
+		if n == walks+1 { // the goroutine's walk, after the COMMIT below
+			once.Do(func() { close(held) })
+			<-release
+		}
+	}
+	k.mu.Unlock()
+	e.mu.Lock()
+	e.who.looked = time.Time{} // a walk is due
+	e.mu.Unlock()
+	a.spool.whoWake()
+	select {
+	case <-held:
+	case <-time.After(5 * time.Second):
+		close(release)
+		t.Fatal("the goroutine did not walk")
+	}
+	q := e.askAtCommit()
+	second := e.askAtCommit()
+	close(release)
+	if q != nil {
+		q.closedNow(a.spool)
+	}
+	if second != nil {
+		second.closedNow(a.spool)
+		t.Errorf("two COMMITs walked beside a walk of the goroutine of %v: the bank of %v pays for two walks", takes, whoBank)
+	}
+}
+
+// A short question costs microseconds, and it is paid for all the same.
+func TestShortQuestionsArePaid(t *testing.T) {
+	a := pauseApp(t, true)
+	k := a.withKernel()
+	_, e, _ := a.begun(k, "x.mov", patternedPayload(testLarge, 1)[:testHalf])
+	const takes = 50 * time.Millisecond
+	k.mu.Lock()
+	k.asked = func() error { time.Sleep(takes); return nil }
+	k.mu.Unlock()
+	w := &a.spool.who
+	w.paid.Store(0)
+	before := whoClock(time.Now())
+	e.mu.RLock()
+	want := whoWant{e: e, holders: e.who.holders}
+	e.mu.RUnlock()
+	a.spool.whoShort(k, want)
+	if moved := time.Duration(w.paid.Load() - before); moved < takes*whoShare {
+		t.Errorf("a short question of %v moved the budget by %v, not by %v", takes, moved, takes*whoShare)
+	}
+}
+
+// The looks of COMMITs have used up the budget for a minute. A program begins a new file,
+// flushes half of it and pauses with the file open. Its first look comes after whoFirstWait
+// all the same, and only one walk goes beyond the budget in that time.
+func TestFirstLookAtANewSaveWaitsTenSecondsAtMost(t *testing.T) {
+	a := pauseApp(t, true)
+	k := a.withKernel()
+	body := patternedPayload(testLarge, 1)
+	w := &a.spool.who
+	w.paid.Store(whoClock(time.Now().Add(whoBank*whoShare + time.Minute)))
+	before, _ := k.counts()
+	stop := a.teammateSees("next.mov", body)
+	fh := a.created("next.mov")
+	k.opens(a.fileOf(fh))
+	a.committed(fh, 0, body[:testHalf])
+	e := a.save("next.mov")
+	began := time.Now()
+	for time.Since(began) < whoFirstWait+3*time.Second {
+		if _, s := whoOf(e); !s.seen.IsZero() {
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	waited := time.Since(began)
+	_, s := whoOf(e)
+	if s.seen.IsZero() {
+		t.Fatalf("no look saw the program of the new save in %v", waited.Round(time.Second))
+	}
+	if waited < whoFirstWait-time.Second {
+		t.Errorf("the first look came after %v, with a minute of looks not paid for", waited.Round(time.Millisecond))
+	}
+	time.Sleep(2 * time.Second)
+	if walks, _ := k.counts(); walks-before > 1 {
+		t.Errorf("%d walks in %v with the budget used up; one is allowed", walks-before, time.Since(began).Round(time.Second))
+	}
+	silentFor(e, notYet)
+	a.spool.sweepOnce(usualIdle)
+	if e.IsClosed() {
+		t.Error("the save ended while its program has the file open")
+	}
+	if seen := stop(); len(seen) != 0 {
+		t.Errorf("a teammate saw a file of %v bytes", seen)
 	}
 }
 
@@ -589,7 +745,8 @@ func closedSave() *SpoolEntry {
 }
 
 // Every Mac has agents of macOS with files that it keeps secret. The look says so (Skipped, and
-// nothing missed), and a save still ends at its close. The log has it once.
+// nothing missed), and a save still ends at its close. The log names each program once,
+// however many looks see it.
 func TestSecretFilesOfMacOSDoNotHoldASave(t *testing.T) {
 	var lines questionLog
 	if err := jmlog.Init(jmlog.Config{Stderr: &lines}); err != nil {
@@ -611,11 +768,11 @@ func TestSecretFilesOfMacOSDoNotHoldASave(t *testing.T) {
 		endsSoon(t, e, "after the close, with secret files of macOS")
 		a.allSent(map[string][]byte{"x.mov": body})
 		stop()
-		if n := strings.Count(lines.String(), "of its own programs secret") - before; n != 1 {
-			t.Errorf("the log says %d times that macOS keeps files secret", n)
+		if n := strings.Count(lines.String(), "of its own programs secret") - before; n != len(k.secret) {
+			t.Errorf("the log says %d times that macOS keeps files secret, for %d programs", n, len(k.secret))
 		}
-		if !strings.Contains(lines.String(), "routined") {
-			t.Error("the log does not name the first program")
+		if !strings.Contains(lines.String(), "routined") || !strings.Contains(lines.String(), "lsd") {
+			t.Error("the log does not name each program")
 		}
 	})
 }

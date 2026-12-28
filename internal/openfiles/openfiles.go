@@ -72,6 +72,17 @@ type Look struct {
 	Skipped []Holder
 }
 
+// add puts a descriptor that a walk found into the look: one that macOS keeps secret into
+// Skipped, any other into Writers.
+func (l *Look) add(h Holder, secret bool) {
+	if secret {
+		h.File = 0
+		l.Skipped = append(l.Skipped, h)
+		return
+	}
+	l.Writers = append(l.Writers, h)
+}
+
 // Skips reports whether h is a descriptor of which the kernel did not say what it is now.
 func (l Look) Skips(h Holder) bool {
 	return slices.ContainsFunc(l.Skipped, func(s Holder) bool { return s.PID == h.PID && s.FD == h.FD })

@@ -97,6 +97,21 @@ import (
 // that, or the save would be "not known" in the meantime and could end by silence. It
 // costs some microseconds, and comes once a second for each such save then (whoPoor).
 //
+// The walks of COMMITs pay from the same budget (whoWatch.paid). Three rules keep them apart:
+//
+//   - Each walk books what it is likely to cost before it begins (whoWatch.book), and
+//     pays the rest when it is over. Eight COMMITs at once would otherwise all find the
+//     budget full and book their cost together afterwards: a minute without a look.
+//   - The goroutine leaves whoKeep of the saved time to the COMMITs. A copy of many files
+//     wants a walk for each new file, and would take every walk the moment it is paid for;
+//     the COMMIT of a close would then never get one, and count as a flush.
+//   - A save that no look has answered yet waits for its first walk whoFirstWait at most,
+//     paid or not. A program that flushed half of a new file and pauses with it open must
+//     be seen before the silence of front_early.go gives the half its name. This allows one
+//     walk in whoFirstWait beyond the share, and the next walks wait for it.
+//
+// The budget counts in Go's steady clock: a clock of the Mac that is set back stops no look.
+//
 // Nothing of this is written to disk. After a stop no save is known to be closed by it.
 
 const (
@@ -123,6 +138,14 @@ const (
 	// of look time can be saved for a moment in which several saves end.
 	whoShare = 100
 	whoBank  = 200 * time.Millisecond
+	// whoKeep of whoBank is for the walks of COMMITs: the goroutine walks only above it.
+	whoKeep = whoBank / 2
+	// whoWalkGuess is the least that a walk is booked at before it runs (whoWatch.walkCost).
+	whoWalkGuess = 30 * time.Millisecond
+	// whoFirstWait is the longest that a save which no look has answered yet waits for a walk.
+	whoFirstWait = 10 * time.Second
+	// whoSecretNames: so many programs with secret files are named in the log at most.
+	whoSecretNames = 64
 	// whoLookLimit: a look that took longer saw the first program and the last one at
 	// moments too far apart to say "nobody".
 	whoLookLimit = 2 * time.Second
@@ -243,14 +266,19 @@ type whoWatch struct {
 	settle     atomic.Int64 // whoSettle, unless a test changes it
 	gone       atomic.Int64 // how often the volume was not there
 	atCommit   atomic.Int64 // questions of COMMITs that run
-	commitRest atomic.Int64 // UnixNano: no COMMIT asks before this
+	commitRest atomic.Int64 // whoClock: no COMMIT asks before this
 	commitLate atomic.Int64 // COMMITs that waited for whoCommitWait in vain
-	// paid is the one budget of every look, of the goroutine and of COMMITs (UnixNano): when
-	// the looks so far are down to 1/whoShare of the time. Up to whoBank of look time ahead
-	// of now is allowed (bankAt).
+	// paid is the one budget of every look, of the goroutine and of COMMITs (whoClock): when
+	// the looks so far, and those that run and booked their cost, are down to 1/whoShare of
+	// the time. Up to whoBank of look time ahead of now is allowed (bankAt). payAt is the
+	// latest moment of a payment: a clock that reads earlier counts from there.
 	paid       atomic.Int64
+	payAt      atomic.Int64
+	walkTook   atomic.Int64 // ns of the last walk: what the next one books (walkCost)
 	missedSaid atomic.Bool
-	secretSaid atomic.Bool
+	// secretSaid names each program whose secret files the log told of (whoSaySecret).
+	secretMu   sync.Mutex
+	secretSaid map[string]bool
 
 	// awake counts the time in which the sweeper ran: a Mac that sleeps in the middle
 	// of an export has not been silent for that long.
@@ -258,9 +286,10 @@ type whoWatch struct {
 	ticked atomic.Int64 // UnixNano of the sweeper's last tick
 
 	// Only the goroutine uses these.
-	bank  time.Duration // bankAt of the last turn
+	bank  time.Duration // bankAt of the last turn, less whoKeep
 	pause time.Duration // after a question without an answer
 	until time.Time
+	first time.Time // since when a save that no look answered yet waits for a walk; zero: none
 
 	looks, shorts atomic.Int64 // how many walks and short questions
 	spent         atomic.Int64 // ns in them
@@ -520,10 +549,17 @@ func (e *SpoolEntry) askAtCommit() *commitAsk {
 	counts := !e.who.seen.IsZero() && !e.who.hidden && e.whoCountsLocked()
 	e.mu.RUnlock()
 	now := time.Now()
-	if !counts || now.UnixNano() < w.commitRest.Load() || len(holders) == 0 && w.bankAt(now) < 0 {
+	if !counts || whoClock(now) < w.commitRest.Load() {
 		return nil
 	}
 	if w.atCommit.Add(1) > whoCommitAsks {
+		w.atCommit.Add(-1)
+		return nil
+	}
+	// A walk books its cost now, so that the COMMITs beside it see it. Down to 0 of the bank
+	// is for COMMITs; the goroutine leaves them whoKeep.
+	booked := w.walkCost()
+	if len(holders) == 0 && !w.book(now, 0, booked, false) {
 		w.atCommit.Add(-1)
 		return nil
 	}
@@ -532,11 +568,14 @@ func (e *SpoolEntry) askAtCommit() *commitAsk {
 		defer w.atCommit.Add(-1)
 		files := (*ask)()
 		if files == nil || s.mountOf(files) != mount {
+			if len(holders) == 0 {
+				w.pay(-booked) // no walk ran
+			}
 			q.closed <- false // the goroutine finds that out too, and forgets the program
 			return
 		}
 		if len(holders) == 0 {
-			q.closed <- s.whoNobody(e, files, mount)
+			q.closed <- s.whoNobody(e, files, mount, booked)
 			return
 		}
 		holds := s.whoHolds(files, holders)
@@ -553,8 +592,8 @@ func (e *SpoolEntry) askAtCommit() *commitAsk {
 // whoNobody is the question of a COMMIT when no program is known to have the save open: a
 // walk. It reports whether that saw nobody. It pays from the same budget as the goroutine:
 // a COMMIT asks no walk while the looks before it are not paid for, and counts as a flush
-// then.
-func (s *SpoolStore) whoNobody(e *SpoolEntry, files OpenFiles, mount whoMount) bool {
+// then. booked is what askAtCommit booked for it.
+func (s *SpoolStore) whoNobody(e *SpoolEntry, files OpenFiles, mount whoMount, booked time.Duration) bool {
 	w := &s.who
 	done := whoTimed("a walk over all programs, for a COMMIT")
 	look, err := files.Writers()
@@ -562,7 +601,7 @@ func (s *SpoolStore) whoNobody(e *SpoolEntry, files OpenFiles, mount whoMount) b
 	took := time.Since(look.Began)
 	w.looks.Add(1)
 	w.spent.Add(int64(took))
-	w.pay(took)
+	w.walked(took, booked)
 	if err != nil {
 		if errors.Is(err, openfiles.ErrNoVolume) {
 			s.whoNoVolume([]*SpoolEntry{e})
@@ -592,7 +631,7 @@ func (q *commitAsk) closedNow(s *SpoolStore) bool {
 	case closed := <-q.closed:
 		return closed
 	case <-limit.C:
-		s.who.commitRest.Store(time.Now().Add(whoCommitRest).UnixNano())
+		s.who.commitRest.Store(whoClock(time.Now().Add(whoCommitRest)))
 		if s.who.commitLate.Add(1) == 1 {
 			jmlog.Info("spool: a COMMIT waited in vain for the answer who has its file open, and counts as a flush. The next lines about the cost have the number of these",
 				"waited_ms", time.Since(q.began).Milliseconds())
@@ -730,7 +769,7 @@ func (s *SpoolStore) whoStep(now time.Time) (next time.Duration) {
 		return 0
 	}
 	w.waitsSince = now
-	w.bank = w.bankAt(now)
+	w.bank = w.bankAt(now) - whoKeep
 	poll := whoPoll
 	if w.bank < 0 {
 		poll = whoPoor
@@ -741,7 +780,7 @@ func (s *SpoolStore) whoStep(now time.Time) (next time.Duration) {
 		}
 	}
 	var wants []whoWant
-	wantLook, left := false, 0
+	wantLook, first, left := false, false, 0
 	for _, e := range saves {
 		e.mu.Lock()
 		switch ask, in := e.whoNextLocked(now, poll); ask {
@@ -760,6 +799,7 @@ func (s *SpoolStore) whoStep(now time.Time) (next time.Duration) {
 			wants = append(wants, whoWant{e: e, pids: e.who.pids})
 		case whoAskAll:
 			wantLook = true
+			first = first || e.who.looked.IsZero()
 		}
 		left++
 		e.mu.Unlock()
@@ -788,11 +828,21 @@ func (s *SpoolStore) whoStep(now time.Time) (next time.Duration) {
 		e.mu.Lock()
 		if !e.who.seen.IsZero() && e.who.mount != mount {
 			e.whoForgetLocked()
-			wantLook = true
+			wantLook, first = true, true
 		}
 		e.mu.Unlock()
 	}
-	if !wantLook || w.bank < 0 {
+	// A save that no look has answered yet gets its first walk after whoFirstWait, paid or
+	// not: the looks of COMMITs beside it can have booked more than that.
+	switch {
+	case !wantLook || !first:
+		w.first = time.Time{}
+	case w.first.IsZero():
+		w.first = now
+	}
+	forced := !w.first.IsZero() && now.Sub(w.first) >= whoFirstWait
+	booked := w.walkCost()
+	if !wantLook || !(w.bank >= 0 || forced) || !w.book(time.Now(), whoKeep, booked, forced) {
 		// The short questions do not wait for a walk that waits: without them a save
 		// that is open would be "not known" after whoFresh, and could end by silence.
 		for _, want := range wants {
@@ -801,16 +851,20 @@ func (s *SpoolStore) whoStep(now time.Time) (next time.Duration) {
 			}
 		}
 		if wantLook {
-			sooner(-w.bank * whoShare) // the looks before took their share already
+			sooner(max(-w.bank*whoShare, time.Millisecond)) // the looks before took their share already
+			if !w.first.IsZero() {
+				sooner(w.first.Add(whoFirstWait).Sub(now))
+			}
 		}
 		sooner(whoPoll)
 		return next
 	}
+	w.first = time.Time{}
 	done := whoTimed("a walk over all programs")
 	look, err := files.Writers()
 	done()
 	took := time.Since(look.Began)
-	w.pay(took)
+	w.walked(took, booked)
 	w.bank -= took
 	w.looks.Add(1)
 	w.spent.Add(int64(took))
@@ -947,9 +1001,8 @@ func (s *SpoolStore) whoHeard(saves []*SpoolEntry, look openfiles.Look, took tim
 		jmlog.Info("spool: a look could not read every open file; while that is so, no save ends by the close of its program",
 			"programs_refused", look.Refused, "open_files_missed", look.Missed, "program", look.MissedBy, "error", look.MissedErr)
 	}
-	if len(look.Skipped) != 0 && !s.who.secretSaid.Swap(true) {
-		jmlog.Info("spool: macOS keeps some open files of its own programs secret; they are not files of this volume, and saves end by the close of their program all the same",
-			"open_files", len(look.Skipped), "program", look.Skipped[0].Program)
+	if len(look.Skipped) != 0 {
+		s.whoSaySecret(look.Skipped)
 	}
 	for _, e := range saves {
 		e.mu.Lock()
@@ -1079,18 +1132,83 @@ func (e *SpoolEntry) whyWaiting() string {
 		e.who.holders[0].Program, limit)
 }
 
-// pay counts took against the one budget of all looks.
+// whoSaySecret writes one line for each program that has secret files and was named in no
+// line before, with how many it has: a program that nobody expected there is the first sign
+// that the rule of the secret files skips one that it should not.
+func (s *SpoolStore) whoSaySecret(skipped []openfiles.Holder) {
+	w := &s.who
+	w.secretMu.Lock()
+	defer w.secretMu.Unlock()
+	for _, h := range skipped {
+		if w.secretSaid[h.Program] || len(w.secretSaid) >= whoSecretNames {
+			continue
+		}
+		if w.secretSaid == nil {
+			w.secretSaid = make(map[string]bool)
+		}
+		w.secretSaid[h.Program] = true
+		n := 0
+		for _, o := range skipped {
+			if o.Program == h.Program {
+				n++
+			}
+		}
+		jmlog.Info("spool: macOS keeps some open files of its own programs secret; they are not files of this volume, and saves end by the close of their program all the same",
+			"program", h.Program, "open_files", n, "open_files_of_all", len(skipped))
+	}
+}
+
+// whoEpoch: the budget counts from here, in Go's steady clock (whoClock).
+var whoEpoch = time.Now()
+
+// whoClock is t in the steady clock: a clock of the Mac that is set back or forward does
+// not move it.
+func whoClock(t time.Time) int64 { return int64(t.Sub(whoEpoch)) }
+
+// pay counts took against the one budget of all looks. Less than 0 gives back what a look
+// booked and did not use.
 func (w *whoWatch) pay(took time.Duration) {
+	w.charge(whoClock(time.Now()), 0, took, true)
+}
+
+// book books est for a look that begins at now, if the bank holds keep or more then, or if
+// force. It reports whether it did.
+func (w *whoWatch) book(now time.Time, keep, est time.Duration, force bool) bool {
+	return w.charge(whoClock(now), keep, est, force)
+}
+
+func (w *whoWatch) charge(at int64, keep, took time.Duration, force bool) bool {
 	for {
 		paid := w.paid.Load()
-		if w.paid.CompareAndSwap(paid, max(paid, time.Now().UnixNano())+int64(took)*whoShare) {
-			return
+		if !force && w.bankFrom(at, paid) < keep {
+			return false
+		}
+		if w.paid.CompareAndSwap(paid, max(paid, at)+int64(took)*whoShare) {
+			for last := w.payAt.Load(); at > last && !w.payAt.CompareAndSwap(last, at); last = w.payAt.Load() {
+			}
+			return true
 		}
 	}
 }
 
+// walked pays what a walk took, less what was booked for it, and notes its cost for the next.
+func (w *whoWatch) walked(took, booked time.Duration) {
+	w.pay(took - booked)
+	w.walkTook.Store(int64(took))
+}
+
+// walkCost is what the next walk is likely to take: the last one, whoWalkGuess at least.
+func (w *whoWatch) walkCost() time.Duration {
+	return max(time.Duration(w.walkTook.Load()), whoWalkGuess)
+}
+
 // bankAt is the look time that may be spent at now: whoBank after a long quiet, below 0
-// while the looks before are not paid for.
+// while the looks before, and those that run, are not paid for.
 func (w *whoWatch) bankAt(now time.Time) time.Duration {
-	return min(whoBank, time.Duration(now.Add(whoBank*whoShare).UnixNano()-w.paid.Load())/whoShare)
+	return w.bankFrom(whoClock(now), w.paid.Load())
+}
+
+func (w *whoWatch) bankFrom(at, paid int64) time.Duration {
+	at = max(at, w.payAt.Load()) // a clock that went back stands still
+	return min(whoBank, time.Duration(at+int64(whoBank*whoShare)-paid)/whoShare)
 }

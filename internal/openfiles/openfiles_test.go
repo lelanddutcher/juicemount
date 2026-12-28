@@ -275,3 +275,22 @@ func TestHowLongAWalkTakes(t *testing.T) {
 		t.Errorf("a walk took %v", longest)
 	}
 }
+
+// A walk puts each descriptor where it belongs: a secret one into Skipped, without a file,
+// and the writers into Writers. Skips finds a secret one by program and descriptor.
+func TestLookPutsSecretFilesApart(t *testing.T) {
+	var l Look
+	writer := Holder{PID: 9, FD: 4, File: 77, Program: "TextEdit"}
+	secret := Holder{PID: 9, FD: 5, File: 1, Program: "TextEdit"}
+	l.add(writer, false)
+	l.add(secret, true)
+	if len(l.Writers) != 1 || l.Writers[0] != writer || !l.Has(77) {
+		t.Errorf("the writers are %+v", l.Writers)
+	}
+	if len(l.Skipped) != 1 || l.Skipped[0].FD != 5 || l.Skipped[0].File != 0 || !l.Skips(Holder{PID: 9, FD: 5}) {
+		t.Errorf("the secret ones are %+v", l.Skipped)
+	}
+	if l.Skips(writer) || l.Has(1) {
+		t.Errorf("the writer counts as secret, or the secret one as a writer: %+v", l)
+	}
+}
