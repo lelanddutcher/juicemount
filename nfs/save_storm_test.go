@@ -275,9 +275,11 @@ func TestSavesByRenameWithFeedEventsAndFailures(t *testing.T) {
 
 // anotherMacSavesTheMainFile renames a new file over the main file of the "._"
 // file name, as a Mac on an older version does, and deletes the "._" file, as
-// its macOS then does. The list of this Mac hears of the new file, as from the feed:
-// without that, the next save here would rightly become a conflict. It reports false when name has no main file on the volume
-// that is free: a save of it on this Mac would then rightly become a conflict.
+// its macOS then does. The list of this Mac hears of the new file and marks it
+// as opened here, as when the app picks up the teammate's save: without that,
+// the next save here would rightly become a conflict. It reports false when
+// name has no main file on the volume that is free: a save of it on this Mac
+// would then rightly become a conflict.
 func anotherMacSavesTheMainFile(t *testing.T, h *JuiceMountHandler, root, name string) bool {
 	main, ok := mainFileOf(name)
 	if !ok {
@@ -310,7 +312,11 @@ func anotherMacSavesTheMainFile(t *testing.T, h *JuiceMountHandler, root, name s
 	}
 	e := metadata.MakeEntry(main, false, fi.Size(), fi.ModTime(), statInode(fi))
 	e.MtimeNsecKnown = true
-	return h.store.Insert(e) == nil && os.Remove(filepath.Join(root, name)) == nil
+	if h.store.Insert(e) != nil {
+		return false
+	}
+	h.used.is(main, usedFile{file: statInode(fi), size: fi.Size(), mtimeNs: fi.ModTime().UnixNano(), exact: true})
+	return os.Remove(filepath.Join(root, name)) == nil
 }
 
 // lateRedisEvents wires the handler to a real change feed. The product
