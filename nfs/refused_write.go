@@ -157,7 +157,12 @@ func (jfs *juiceFS) sendAgain(name string, err error) error {
 		return err
 	}
 	if same, known := jfs.holdsFile(name, 0); known && !same {
-		return err
+		if jfs.file == 0 {
+			return err
+		}
+		// A program put another file there while this request opened it. The client hears
+		// what it would have heard a moment later.
+		return jfs.refuseOtherFile(name, 0)
 	}
 	if !h.refusedWrites.again(jfs.file) {
 		jmlog.Warn("a write was refused for too long; the application gets an error, and the file keeps what it has",

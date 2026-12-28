@@ -3466,7 +3466,7 @@ func (jfs *juiceFS) Stat(filename string) (os.FileInfo, error) {
 	// writeSizes lock + metadata lookup keeps the hot path's
 	// per-RPC tax at a no-op when no writes are in flight.
 	if spool := jfs.handler.spool.Load(); spool != nil {
-		if e, ok := spool.LookupActive(filename); ok {
+		if e, ok := spool.index.LookupShown(filename); ok {
 			return jfs.savedInfo(filename, e), nil
 		}
 	}
@@ -3755,7 +3755,7 @@ func (jfs *juiceFS) Lstat(filename string) (os.FileInfo, error) {
 	// macOS-metadata filter so an in-flight file with one of those
 	// base names is still served from spool. (Unlikely but valid.)
 	if spool := jfs.handler.spool.Load(); spool != nil {
-		if e, ok := spool.LookupActive(filename); ok {
+		if e, ok := spool.index.LookupShown(filename); ok {
 			return jfs.savedInfo(filename, e), nil
 		}
 	}
@@ -4830,7 +4830,7 @@ func (jfs *juiceFS) openFileExpected(op *namespaceOperation, filename string, fl
 	// lookup keeps the read-OpenFile hot path's per-RPC overhead at
 	// a no-op when no writes are in flight.
 	if spool := jfs.handler.spool.Load(); !isWrite && spool != nil {
-		if sentry, ok := spool.LookupActive(filename); ok {
+		if sentry, ok := spool.index.LookupShown(filename); ok {
 			return &spoolReadFile{
 				name:  filename,
 				entry: sentry,
@@ -5885,6 +5885,11 @@ func (jfs *juiceFS) rename(oldpath, newpath string, op *namespaceOperation) erro
 		// copy of a text that the renamed file has too: a program reads it,
 		// writes a new file and renames that. In two steps, a crash or a full
 		// disk between them left that text under a temporary name.
+		// Until the mirror follows, a reader finds the save that the mirror's row is of:
+		// the one that moves, and the one that ends at the new name.
+		spool.index.keepFormer(newpath)
+		defer spool.index.dropFormer(newpath)
+		defer spool.index.dropFormer(oldpath)
 		n, needSignal, replaced, removeReplaced, err := spool.renameOver(oldpath, newpath, known)
 		rowMoved()
 		if err != nil {
