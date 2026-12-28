@@ -151,6 +151,9 @@ func TestGhostSidecarGoes(t *testing.T) {
 				defer func() { p.stop() }()
 				c := p.dial()
 				side, fh := p.sidecarOnVolume(t, c, "/shot.png")
+				// Before the event: a look at a folder that Redis reported a
+				// change of has it read, and that read is one of the cures.
+				before := c.dateOf(t, "/")
 				if lost == nil {
 					p.stop()
 				}
@@ -168,7 +171,6 @@ func TestGhostSidecarGoes(t *testing.T) {
 				if p.store.LookupByPath(side[1:]) == nil && how == "without an event" { // no READ here: it heals
 					t.Fatal("setup: the ghost went by itself")
 				}
-				before := c.dateOf(t, "/")
 				healed(t, p, c, side, fh)
 				a, b, d, e := c.sees(t, side, fh)
 				t.Logf("healed: LOOKUP %s, listing %s, GETATTR %s, READ %s", a, b, d, e)

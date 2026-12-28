@@ -43,7 +43,7 @@ and number in its kernel), `its server` (the same from its server, with the firs
 
 `longest` is how long the longest one lasted. All must be 0, except for:
 
-- `known: second client ...`: the second client can keep a deleted name in its list, because its mount remembers the name for a minute.
+- `known: second client ...`: the second client can keep a deleted name in its list for a while.
   This is not about the saving computer. `SS_STRICT=1` makes it fail the lab.
 - `stale once`: at the end of an upload a file gets its number on the volume. The Linux client calls a file "stale" once when its number
   changes; the lab opens it again. Apple's published NFS client takes the new number.
@@ -53,9 +53,11 @@ and number in its kernel), `its server` (the same from its server, with the firs
 After the last save each folder is looked at on the volume, through the server and on the second client, until it is right.
 A side has `SS_END` seconds (45). The look that begins after that time is the last one, and what is wrong in it fails the lab.
 
-One look at a folder of the second client can take a minute. The second client's own mount remembers a name for 60 seconds
-(`--entry-cache 60`). When a teammate's save takes the name in that time, the server does not read the old file: it answers
-"try again" until its mount shows the new one, and the Linux client waits. What the look read before that wait is old by then.
+With `SS_NAMES=60`, one look at a folder of the second client can take a minute. The mounts below the two servers keep no
+file names by default, as a Mac's mount does (juicefs mounts with `novncache` there). The Linux kernel would keep them for as
+long as `--entry-cache` says, 60 seconds with the app's settings, and `SS_NAMES=60` runs the lab that way. When a teammate's save
+takes the name in that time, the server does not read the old file: it answers "try again" until its mount shows the new one
+(41 to 62 seconds in the end check), and the Linux client waits. What the look read before that wait is old by then.
 A look that only ended after the time was the last one before, and a file that it had read just before the file's last save
 arrived counted as wrong. `probe.py --self-test` holds this rule; `run.sh` runs it first. Two lines of the result tell about it,
 and neither fails the lab:

@@ -18,6 +18,7 @@
 #   SS_WATCHERS=2               readers that ask the second client's server itself, in NFS calls
 #   SS_ENGINE=direct            both servers use the engine without a mount (fuse: over their mount)
 #   SS_ENV="JM_X=1"             extra settings for the server
+#   SS_NAMES=60                 seconds that the kernel keeps a file name; 0, as a Mac's mount does
 #   SS_OUT=DIR                  keep the report and the servers' logs there
 #   SS_LIMIT=600                seconds after which a lab that hangs says where, and ends
 #   SS_KEEP=1                   leave the containers up
@@ -89,9 +90,16 @@ mount() { # mount NAME FLAG...
   client sh -c 'm=$1; shift; mkdir -p /mnt/$m /var/jm/$m; exec juicefs mount -d "$@" >/dev/null' sh "$m" "$META" "/mnt/$m" \
     --cache-dir "/var/jm/$m/cache" --cache-size 1024 --free-space-ratio 0.01 --no-usage-report "$@" || die "mount $m failed"
 }
-# The flags of the app's own mount (health/fuse.go, health/volume_settings.go).
+# The flags of the app's own mount (health/fuse.go, health/volume_settings.go),
+# but for the names. On a Mac the mount keeps no names (juicefs mounts with
+# novncache), whatever --entry-cache says. The Linux kernel keeps them for that
+# time: with the app's 60 s, a file that a teammate replaced stays the old file
+# for a minute, and each read of it by the second client is told "try later"
+# until then. SS_NAMES=60 shows that.
+NAMES="${SS_NAMES:-0}"
 APP=(--no-bgjob --max-deletes 0 --heartbeat 60s --max-uploads 4 --max-readahead 1M --buffer-size 512 --prefetch 1
-  --demand-first --fast-statfs --attr-cache 10 --entry-cache 60 --dir-entry-cache 60 --negative-entry-cache 5)
+  --demand-first --fast-statfs --attr-cache 10 --entry-cache "$NAMES" --dir-entry-cache "$NAMES"
+  --negative-entry-cache "$([ "$NAMES" = 0 ] && echo 0 || echo 5)")
 mount a "${APP[@]}"
 mount b "${APP[@]}"
 mount t --attr-cache 0 --entry-cache 0 --dir-entry-cache 0 --negative-entry-cache 0
