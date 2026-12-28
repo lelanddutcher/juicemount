@@ -340,7 +340,7 @@ func (h *JuiceMountHandler) fsRemoveOver(rel string, over *metadata.FileNow) err
 		}
 		parent, ok := h.folderNumber(path.Dir(rel))
 		if !ok {
-			deletesUnchecked.Add(1)
+			uncheckedDelete(rel, "the server's number of the folder is not known")
 			return mountRemove(full)
 		}
 		return h.unlinkOver(parent, path.Base(rel), *over, func() error { return mountRemove(full) })

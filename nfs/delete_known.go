@@ -74,7 +74,11 @@ var (
 func (h *JuiceMountHandler) removeShown(name string, dest shownFile) error {
 	d := h.drainer.Load()
 	if d == nil || pin.IsOffline() || !dest.namesAFile() {
-		deletesUnchecked.Add(1)
+		if d != nil && !pin.IsOffline() && dest.entry != nil && dest.entry.Mode.IsRegular() {
+			uncheckedDelete(name, "the row is of this Mac only, or the save that waits has no known base")
+		} else {
+			deletesUnchecked.Add(1)
+		}
 		return h.fsRemove(name)
 	}
 	// A version that nobody here has read, but that the list shows, is what the person
@@ -98,7 +102,7 @@ func (h *JuiceMountHandler) removeShown(name string, dest shownFile) error {
 			if looked { // the server has nothing there by now
 				return &os.PathError{Op: "remove", Path: name, Err: syscall.ENOENT}
 			}
-			deletesUnchecked.Add(1) // this Mac shows nothing of the server there
+			uncheckedDelete(name, "this Mac shows nothing of the server there")
 			return h.fsRemove(name)
 		}
 		err := h.fsRemoveOver(name, &over)
@@ -183,6 +187,12 @@ func (h *JuiceMountHandler) tellUnlink(what byte, parent uint64, name string, fi
 		jmlog.Warn("this juicefs cannot compare the file that a delete removes inside the unlink (patch 0058); a delete in the moment of a teammate's save can remove that version")
 	}
 	return err
+}
+
+// uncheckedDelete counts a delete of a file that goes by the name, and says why.
+func uncheckedDelete(name, why string) {
+	deletesUnchecked.Add(1)
+	jmlog.Info("remove: the delete goes by the name", "path", name, "why", why)
 }
 
 // keptTheirs follows a delete that left a teammate's version at name: the list reads the
