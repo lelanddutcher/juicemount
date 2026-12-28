@@ -262,7 +262,8 @@ type JuiceMountHandler struct {
 	// reads until the drainer copies them to FUSE (documented
 	// limitation in docs/ROADMAP/option-2-spool.md).
 	spool            atomic.Pointer[SpoolStore]
-	moves            movedAway // moved_away.go
+	moves            movedAway   // moved_away.go
+	hidden           hiddenHolds // hidden_names.go
 	drainer          atomic.Pointer[Drainer]
 	spoolLifecycleMu sync.Mutex
 	spoolSweeperStop func()        // guarded by spoolLifecycleMu
@@ -2451,6 +2452,7 @@ func (h *JuiceMountHandler) stopHandlerWithDeadline(deadline time.Duration) bool
 	if h.stopDone {
 		return true
 	}
+	h.endHiddenAll()
 	previewDone := h.readahead.beginPreviewStop()
 	metadataDone := h.beginMetadataPreparationStop()
 	cacheDone := h.beginBoundCacheStop()
@@ -5341,6 +5343,7 @@ func (jfs *juiceFS) CreateMode(filename string, how nfslib.CreateHow) (billy.Fil
 	if err := jfs.handler.movesFirst(filename); err != nil {
 		return nil, err
 	}
+	jfs.handler.hiddenFirst(filename)
 	f, err := runNamespaceOperation(jfs.handler, []string{filename}, func(op *namespaceOperation) (billy.File, error) {
 		return jfs.createOnce(filename, how, op)
 	}, closeNamespaceFile)
@@ -5799,6 +5802,18 @@ func (jfs *juiceFS) rename(oldpath, newpath string, op *namespaceOperation) erro
 		// The server has no file at the new name, or one that goes away first.
 		known = &knownFile{base: metadata.SpoolBase{Kind: metadata.SpoolBaseAbsent}, epoch: save.epoch, waits: true, offline: true, own: alone.own}
 	}
+	// The file of the server that got a hidden name a moment ago has this name there
+	// still (hidden_names.go): the save replaces it.
+	held := jfs.handler.takesHeld(oldpath, newpath)
+	if held != nil && destEntry == nil && alone == nil {
+		if row := jfs.handler.store.LookupByPath(held.hidden); row != nil && jfs.handler.numberOnServer(row) == held.file {
+			known = jfs.handler.knownFile(newpath, row, offline)
+			known.held = true
+		}
+	}
+	if known == nil || !known.held {
+		held = nil
+	}
 	if spool := jfs.handler.spool.Load(); spool != nil {
 		stays := func() {} // the names stay: the server must not follow
 		if alone != nil {
@@ -5848,6 +5863,9 @@ func (jfs *juiceFS) rename(oldpath, newpath string, op *namespaceOperation) erro
 		}
 		migrated = n
 		op.mutated = op.mutated || n > 0
+		if held != nil && n > 0 {
+			jfs.handler.takeHidden(held)
+		}
 		if oldEntry == nil || !oldEntry.IsDir {
 			// The save has its new name on disk. The rest of the rename is not
 			// flushed: the start after a power cut ends it (settleRenamedSaves).
@@ -5941,6 +5959,23 @@ func (jfs *juiceFS) rename(oldpath, newpath string, op *namespaceOperation) erro
 	if pendingSource && destEntry == nil {
 		skipFUSERename = true
 	}
+	// An open file gets a hidden name before a save takes its name: on the server it
+	// keeps the name too, for a moment (hidden_names.go).
+	linked := uint64(0)
+	if file, ok := jfs.handler.hidesAsLink(oldpath, newpath, oldEntry, destEntry, save); ok && migrated == 0 && uploaded == nil {
+		plain := move
+		move = func(from, to string) error {
+			asked()
+			if err := jfs.handler.linkHidden(from, to, file); !errors.Is(err, errNotThatFile) {
+				if err == nil {
+					linked = file
+				}
+				return err
+			}
+			linked = 0
+			return plain(from, to)
+		}
+	}
 	// A save that was never sent takes the name of another file: the volume has
 	// nothing to rename, and the upload replaces that file. Without a link no save is
 	// moved there now, also when its upload began (sent_files.go).
@@ -6027,6 +6062,9 @@ func (jfs *juiceFS) rename(oldpath, newpath string, op *namespaceOperation) erro
 		}
 		if uploaded != nil && migrated > 0 {
 			uploaded.moved(newpath)
+		}
+		if linked != 0 && err == nil {
+			jfs.handler.holdHidden(oldpath, newpath, linked)
 		}
 	}
 	op.mutated = true
@@ -6175,6 +6213,9 @@ func (jfs *juiceFS) rename(oldpath, newpath string, op *namespaceOperation) erro
 		if alone != nil || beside {
 			return nil // it has not happened for anybody else yet
 		}
+		if linked != 0 {
+			return nil // the server has both names: a rename event would take the first one from teammates
+		}
 		jfs.handler.publishEvent(metadata.MetadataEvent{
 			Op: "rename", Path: newpath, OldPath: oldpath,
 			Size: oldEntry.Size, Mtime: oldEntry.Mtime.Unix(), MtimeNsec: uint32(oldEntry.Mtime.Nanosecond()),
@@ -6219,8 +6260,16 @@ func (jfs *juiceFS) removeAs(proc, filename string) error {
 	if err := jfs.handler.afterMoves(filename); err != nil {
 		return err
 	}
-	return jfs.namespaceMutation([]string{filename}, func(op *namespaceOperation) error {
-		return jfs.removeOnce(proc, filename, op)
+	names := []string{filename}
+	if name, ok := jfs.handler.handedName(filename); ok {
+		names = append(names, name) // hidden_names.go
+	}
+	return jfs.namespaceMutation(names, func(op *namespaceOperation) error {
+		err := jfs.removeOnce(proc, filename, op)
+		if err == nil && len(names) == 2 {
+			jfs.handler.closeHanded(filename)
+		}
+		return err
 	})
 }
 

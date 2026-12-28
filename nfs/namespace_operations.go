@@ -606,6 +606,7 @@ func (jfs *juiceFS) namespaceMutation(names []string, work func(*namespaceOperat
 	if err := jfs.handler.movesFirst(names...); err != nil {
 		return err
 	}
+	jfs.handler.hiddenFirst(names...)
 	_, err := runNamespaceOperation(jfs.handler, names, func(op *namespaceOperation) (struct{}, error) {
 		return struct{}{}, work(op)
 	}, nil)

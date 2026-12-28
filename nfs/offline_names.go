@@ -195,6 +195,9 @@ type knownFile struct {
 	offline bool
 	// own, when set, is the base of the save that moves, after the move.
 	own *metadata.SpoolBase
+	// held: the file has a hidden name on this Mac, and the server has it at this name
+	// still (hidden_names.go). Its base counts, as that of a waiting save does.
+	held bool
 }
 
 func (h *JuiceMountHandler) knownFile(name string, e *metadata.Entry, offline bool) *knownFile {
