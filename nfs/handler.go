@@ -5813,8 +5813,13 @@ func (jfs *juiceFS) rename(oldpath, newpath string, op *namespaceOperation) erro
 		held = nil
 	}
 	// A folder read can have brought the name back meanwhile: the same file.
+	var heldFile *hiddenHold // a file of the server replaces it, in one rename
 	if held != nil && alone == nil && (destEntry == nil || destEntry.Mode.IsRegular() && jfs.handler.numberOnServer(destEntry) == held.file) {
-		known = &knownFile{base: held.base, epoch: held.epoch, held: true}
+		if save.waits {
+			known = &knownFile{base: held.base, epoch: held.epoch, held: true}
+		} else {
+			heldFile, held = held, nil
+		}
 	} else {
 		held = nil
 	}
@@ -5943,9 +5948,13 @@ func (jfs *juiceFS) rename(oldpath, newpath string, op *namespaceOperation) erro
 		return jfs.handler.fsRenameGuessed(from, to, guess)
 	}
 	if oldEntry != nil && oldEntry.Mode.IsRegular() && (destEntry == nil || destEntry.Mode.IsRegular()) && oldpath != newpath {
+		shown := shownFile{entry: destEntry, save: destSave}
+		if heldFile != nil { // what the server has at the name: the held file, as an upload compares it
+			shown, guess.dst = shownFile{save: localSave{waits: true, base: heldFile.base}}, heldFile.file
+		}
 		move = func(from, to string) error {
 			asked()
-			return jfs.handler.renameKnown(from, to, shownFile{entry: destEntry, save: destSave}, guess)
+			return jfs.handler.renameKnown(from, to, shown, guess)
 		}
 	}
 	if migrated > 0 && oldEntry != nil && !oldEntry.IsDir && oldEntry.LocalOnly && destEntry == nil {
@@ -6088,6 +6097,9 @@ func (jfs *juiceFS) rename(oldpath, newpath string, op *namespaceOperation) erro
 		}
 		if linked != 0 && err == nil {
 			jfs.handler.holdHidden(oldpath, newpath, linkedOver, 0)
+		}
+		if heldFile != nil && err == nil {
+			jfs.handler.takeHidden(heldFile)
 		}
 	}
 	op.mutated = true

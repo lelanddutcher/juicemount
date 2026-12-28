@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -395,6 +396,41 @@ func TestTheSaveComesAfterATryLater(t *testing.T) {
 			t.Errorf("the close of the old file: %d", st)
 		}
 		a.uploads(true)
+		a.ends(map[string][]byte{"x": stayNew})
+	})
+}
+
+// The save is uploaded under its temporary name before its rename comes. Its rename
+// replaces the held file on the server in one step.
+func TestTheSaveIsUploadedBeforeItsRename(t *testing.T) {
+	eachEngine(t, func(t *testing.T, a *offlineApp) {
+		fh := a.openOld("x")
+		if !a.c.save("/x.tmp", stayNew) || !a.c.rename("/x", "/"+macHidden) {
+			t.Fatal(a.c.log)
+		}
+		a.srv.Handler().saveComes("x.tmp", "x") // its first try was told to come back
+		untilTrue(t, "x.tmp is uploaded", func() bool { a.send(); return a.waiting() <= 1 && a.onServerNow("x.tmp") != nil })
+		a.known("x.tmp")
+		a.serverAt("while the rename waits", "x", stayOld)
+		var removed atomic.Int32 // a delete of x first leaves the name empty for a moment
+		onRemove := func(name string) {
+			if name == "x" {
+				removed.Add(1)
+			}
+		}
+		a.onRemove.Store(&onRemove)
+		if !a.c.rename("/x.tmp", "/x") {
+			t.Fatal(a.c.log)
+		}
+		a.onRemove.Store(nil)
+		if n := removed.Load(); n != 0 {
+			t.Errorf("x was deleted on the server %d times before the rename", n)
+		}
+		a.serverAt("after the rename", "x", stayNew)
+		a.readsOld("after the rename", fh)
+		if st := a.c.remove("/" + macHidden); st != stOK {
+			t.Errorf("the close of the old file: %d", st)
+		}
 		a.ends(map[string][]byte{"x": stayNew})
 	})
 }

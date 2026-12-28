@@ -273,14 +273,22 @@ func (h *JuiceMountHandler) takeHidden(k *hiddenHold) {
 }
 
 // takesHeld returns the hold that a rename of oldpath to newpath takes: a save whose
-// row says that the server has nothing of it comes to the held name. An upload that
-// began without a word is found by the rename (uploadedAt), which ends the hold then.
+// row says that the server has nothing of it comes to the held name, or a file of the
+// server (a save that was uploaded under its temporary name while its rename waited).
+// An upload that began without a word is found by the rename (uploadedAt), which ends
+// the hold then.
 func (h *JuiceMountHandler) takesHeld(oldpath, newpath string) *hiddenHold {
 	k := h.heldName(newpath)
-	if k == nil || oldpath == newpath {
+	if k == nil || oldpath == newpath || sillyName(oldpath) { // the held file itself, or another open one
 		return nil
 	}
-	if s := h.localSave(oldpath); !s.waits || s.base.Kind != metadata.SpoolBaseAbsent {
+	if s := h.localSave(oldpath); s.waits {
+		if s.base.Kind != metadata.SpoolBaseAbsent {
+			return nil
+		}
+		return k
+	}
+	if e := h.store.LookupByPath(oldpath); e == nil || !e.Mode.IsRegular() || e.LocalOnly {
 		return nil
 	}
 	return k
