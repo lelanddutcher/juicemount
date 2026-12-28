@@ -192,7 +192,7 @@ func TestWhenTheDateOfASaveMoves(t *testing.T) {
 		t.Helper()
 		time.Sleep(12 * time.Millisecond) // a tick of the disk's clock
 		heard := shown()
-		got, before, err := e.writeAt(make([]byte, n), end, callerPlace{}, func() bool { return newest })
+		got, before, err := e.writeAt(make([]byte, n), end, callerPlace{}, writeSender{}, func() bool { return newest })
 		if got > 0 && (!before.Date.Equal(heard) || before.Size != end) {
 			t.Errorf("a WRITE at %d says %v and %d bytes were before, clients heard %v", end, before.Date, before.Size, heard)
 		}

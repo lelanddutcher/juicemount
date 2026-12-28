@@ -175,6 +175,7 @@ func (e *SpoolEntry) setDate(t time.Time, writingOnly bool) (done bool, err erro
 		e.noteDate(t)
 		e.still.Store(nil)
 		e.noteDateLocked(t)
+		e.who.signed = time.Now()
 	}
 	return true, err
 }

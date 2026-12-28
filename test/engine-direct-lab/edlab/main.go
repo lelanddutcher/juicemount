@@ -145,6 +145,8 @@ var cases = map[string]caseFunc{
 	"writeaftercut": caseWriteAfterCut,
 
 	"cutduringchanges": caseCutDuringChanges,
+
+	"closes": caseCloses,
 }
 
 func main() {
@@ -173,6 +175,11 @@ func main() {
 		}
 	case "mv":
 		mv(os.Args[2:])
+	case "program":
+		if err := runProgram(os.Args[2:]); err != nil {
+			fmt.Fprintln(os.Stderr, "edlab program:", err)
+			os.Exit(1)
+		}
 	case "case":
 		os.Exit(runCase(os.Args[2:]))
 	case "peer":
