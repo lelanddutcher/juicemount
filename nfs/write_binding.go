@@ -1,6 +1,7 @@
 package nfs
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"errors"
 	"fmt"
@@ -378,21 +379,25 @@ func (f *writeFile) verifyMutation(m metadata.OnlineMutation) error {
 // inPlaceProof holds the pre-operation snapshot needed to prove that an in-place
 // write or truncate produced the exact post-operation server state (no racing
 // teammate edited the file between the mutation and publication).
-// Populated only while a waiting rename in firstTries tracks f.name.
+// Full expected-file digests are computed only while a waiting rename in firstTries
+// already tracks f.name before the mutation starts; if a rename arrives while the
+// mutation is in flight, parts/setAttr allow verifying our own write/cut at publish.
 type inPlaceProof struct {
 	before      *metadata.Entry
 	expected    [32]byte
 	hasExpected bool
+	parts       []*gatherPart
 	setAttr     *EngineMetaAttr
+	lateCut     bool
 }
 
-func (f *writeFile) readPrefixForProof(size int64) ([]byte, error) {
+func (f *writeFile) readRangeForProof(off, size int64) ([]byte, error) {
 	if size == 0 {
 		return nil, nil
 	}
 	buf := make([]byte, size)
 	if f.inPlace != nil {
-		n, err := f.inPlace.ReadAt(buf, 0)
+		n, err := f.inPlace.ReadAt(buf, off)
 		if err != nil && !errors.Is(err, io.EOF) {
 			return nil, err
 		}
@@ -401,7 +406,7 @@ func (f *writeFile) readPrefixForProof(size int64) ([]byte, error) {
 		}
 		return buf, nil
 	}
-	n, err := f.File.ReadAt(buf, 0)
+	n, err := f.File.ReadAt(buf, off)
 	if err != nil && (errors.Is(err, syscall.EBADF) || errors.Is(err, os.ErrPermission)) {
 		rf, openErr := os.Open(f.fusePath)
 		if openErr != nil {
@@ -412,8 +417,14 @@ func (f *writeFile) readPrefixForProof(size int64) ([]byte, error) {
 		if statErr != nil || !os.SameFile(f.identity, fi) {
 			return nil, metadata.ErrMirrorConflict
 		}
-		_, err = io.ReadFull(rf, buf)
-		return buf, err
+		n, err = rf.ReadAt(buf, off)
+		if err != nil && !errors.Is(err, io.EOF) {
+			return nil, err
+		}
+		if int64(n) != size {
+			return nil, io.ErrUnexpectedEOF
+		}
+		return buf, nil
 	}
 	if err != nil && !errors.Is(err, io.EOF) {
 		return nil, err
@@ -422,6 +433,10 @@ func (f *writeFile) readPrefixForProof(size int64) ([]byte, error) {
 		return nil, io.ErrUnexpectedEOF
 	}
 	return buf, nil
+}
+
+func (f *writeFile) readPrefixForProof(size int64) ([]byte, error) {
+	return f.readRangeForProof(0, size)
 }
 
 func (f *writeFile) captureProofBefore(oldEOF int64) *metadata.Entry {
@@ -491,8 +506,17 @@ func (f *writeFile) prepareWriteProof(oldEOF, targetEOF int64, parts []*gatherPa
 	}
 }
 
-func (f *writeFile) verifyAndAdvanceLateRename(m metadata.OnlineMutation, e *metadata.Entry, proof *inPlaceProof) {
-	if proof == nil || proof.before == nil || !proof.hasExpected {
+func (f *writeFile) verifyAndAdvanceLateRename(m metadata.OnlineMutation, before, e *metadata.Entry, from, to time.Time, proof *inPlaceProof) {
+	if !f.handler.firstTries.tracks(f.name) {
+		return
+	}
+	var useBefore *metadata.Entry
+	if proof != nil && proof.before != nil {
+		useBefore = proof.before
+	} else {
+		useBefore = before
+	}
+	if useBefore == nil {
 		return
 	}
 	if f.inPlace != nil {
@@ -502,17 +526,66 @@ func (f *writeFile) verifyAndAdvanceLateRename(m metadata.OnlineMutation, e *met
 	if err != nil || !oneFile(f.identity, postInfo) || postInfo.Size() != m.TargetEOF {
 		return
 	}
-	if proof.setAttr != nil {
+	if proof != nil && proof.setAttr != nil {
 		if !postInfo.ModTime().Equal(proof.setAttr.Mtime) || fileCtimeNs(postInfo) != proof.setAttr.Ctime.UnixNano() {
 			return
 		}
 	}
-	got, err := f.readPrefixForProof(m.TargetEOF)
-	if err != nil {
-		return
-	}
-	actual := sha256.Sum256(got)
-	if actual != proof.expected {
+	var actual [32]byte
+	var hasHash bool
+	switch {
+	case proof != nil && proof.hasExpected:
+		got, err := f.readPrefixForProof(m.TargetEOF)
+		if err != nil {
+			return
+		}
+		actual = sha256.Sum256(got)
+		if actual != proof.expected {
+			f.handler.firstTries.latchTheirsAll(f.name)
+			return
+		}
+		hasHash = true
+	case proof != nil && len(proof.parts) > 0:
+		// A rename arrived while this in-place write was already in flight.
+		// Verify every written range and that the server's mtime falls within our op.
+		at := postInfo.ModTime()
+		if from.IsZero() || to.Before(from) || at.Before(from) || at.After(to) {
+			return
+		}
+		for _, part := range proof.parts {
+			got, err := f.readRangeForProof(part.off, int64(len(part.data)))
+			if err != nil || !bytes.Equal(got, part.data) {
+				return
+			}
+		}
+		if m.TargetEOF >= 0 && m.TargetEOF <= comparedInACall {
+			if full, err := f.readPrefixForProof(m.TargetEOF); err == nil {
+				actual = sha256.Sum256(full)
+				hasHash = true
+			}
+		}
+	case proof != nil && proof.setAttr != nil:
+		// Direct truncate where a rename arrived while SetAttr was in flight:
+		// setAttr already matched postInfo's exact Mtime and Ctime above.
+		if m.TargetEOF >= 0 && m.TargetEOF <= comparedInACall {
+			if full, err := f.readPrefixForProof(m.TargetEOF); err == nil {
+				actual = sha256.Sum256(full)
+				hasHash = true
+			}
+		}
+	case proof != nil && proof.lateCut:
+		// Mount truncate where a rename arrived while Truncate was in flight.
+		at := postInfo.ModTime()
+		if from.IsZero() || to.Before(from) || at.Before(from) || at.After(to) {
+			return
+		}
+		if m.TargetEOF >= 0 && m.TargetEOF <= comparedInACall {
+			if full, err := f.readPrefixForProof(m.TargetEOF); err == nil {
+				actual = sha256.Sum256(full)
+				hasHash = true
+			}
+		}
+	default:
 		return
 	}
 	if f.inPlace != nil {
@@ -526,7 +599,7 @@ func (f *writeFile) verifyAndAdvanceLateRename(m metadata.OnlineMutation, e *met
 	confirmed := *e
 	confirmed.Mtime = postInfo.ModTime()
 	confirmed.MtimeNsecKnown = true
-	f.handler.changedHereVerified(f.name, proof.before, &confirmed, fileCtimeNs(postInfo), actual, true)
+	f.handler.changedHereVerified(f.name, useBefore, &confirmed, fileCtimeNs(postInfo), actual, hasHash)
 }
 
 // publishMutation publishes an in-place WRITE or truncate. from and to
@@ -561,11 +634,12 @@ func (f *writeFile) publishMutation(m metadata.OnlineMutation, from, to time.Tim
 	if exact {
 		shown = f.handler.inPlaceDates.shown(f.handler.store.LookupByPath(f.name), at, m.Kind == "truncate")
 	}
+	before := f.handler.beforeChange(f.name)
 	e, err := f.handler.store.CompleteOnlineMutationDated(m, shown, exact && shown.Equal(at))
 	if err != nil {
 		return err
 	}
-	f.verifyAndAdvanceLateRename(m, e, proof) // late_rename.go
+	f.verifyAndAdvanceLateRename(m, before, e, from, to, proof) // late_rename.go
 	f.handler.inPlaceDates.wrote(e, at)
 	f.handler.setInPlaceSize(f.name, e.Size, e.Inode)
 	f.handler.invalidateReadCaches(f.name)
@@ -690,11 +764,14 @@ func (f *writeFile) truncateOwned(size int64, op *namespaceOperation) error {
 		if err != nil {
 			return err
 		}
-		if proof != nil {
-			proof.setAttr = &attr
+		if proof == nil {
+			proof = &inPlaceProof{}
 		}
+		proof.setAttr = &attr
 	} else if err := f.setLength(size); err != nil {
 		return err
+	} else if proof == nil {
+		proof = &inPlaceProof{lateCut: true}
 	}
 	op.mutated, op.cut = true, true
 	if hook := f.handler.testAfterInPlaceMutation; hook != nil {
@@ -862,6 +939,8 @@ func (f *writeFile) writeBound(p []byte, off int64, positioned bool) (n int, err
 	var proof *inPlaceProof
 	if f.handler.firstTries.tracks(f.name) {
 		proof = f.prepareWriteProof(oldEOF, m.TargetEOF, parts)
+	} else {
+		proof = &inPlaceProof{parts: parts}
 	}
 	wrote, err := f.put(parts, !positioned)
 	if n, err = f.noted(op, parts, wrote, own, err); err != nil {

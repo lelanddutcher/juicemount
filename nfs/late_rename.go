@@ -12,6 +12,7 @@ import (
 	"golang.org/x/sys/unix"
 
 	"github.com/lelanddutcher/juicemount/internal/cache/pin"
+	"github.com/lelanddutcher/juicemount/internal/liveness"
 	nfslib "github.com/lelanddutcher/juicemount/internal/nfs"
 	"github.com/lelanddutcher/juicemount/metadata"
 )
@@ -59,6 +60,9 @@ const (
 	// worst.
 	firstTryKept = 2 * time.Minute
 	firstTryMax  = 4096
+	// lateRenameProbeTimeout bounds opportunistic server stats in captureTracked and
+	// contentChangedOnServer so a dead or stalled link never holds an NFS RENAME RPC.
+	lateRenameProbeTimeout = 200 * time.Millisecond
 )
 
 // trackedInfo holds divergence and server-side content evidence for one side of a
@@ -241,6 +245,31 @@ func (f *firstTries) latchTheirs(key completedMutationKey, name string) {
 	}
 }
 
+func (f *firstTries) latchTheirsAll(name string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	now := f.clock()
+	for key, was := range f.all {
+		if now.Sub(was.at) >= firstTryKept {
+			delete(f.all, key)
+			continue
+		}
+		changed := false
+		if key.from == name && !was.sourceInfo.theirs {
+			was.sourceInfo.theirs = true
+			changed = true
+		}
+		if key.to == name && !was.destInfo.theirs {
+			was.destInfo.theirs = true
+			changed = true
+		}
+		if changed {
+			f.all[key] = was
+			f.told++
+		}
+	}
+}
+
 func (f *firstTries) attachEvidence(key completedMutationKey, srcRow *metadata.Entry, srcInfo trackedInfo, dstRow *metadata.Entry, dstInfo trackedInfo) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -378,8 +407,9 @@ func (jfs *juiceFS) tries(from, to string, try func() error) error {
 			break
 		}
 	}
+	tryStart := time.Now()
 	err := try()
-	if h.firstTries.answered(key, err) && firstTime {
+	if h.firstTries.answered(key, err) && firstTime && time.Since(tryStart) < 500*time.Millisecond && !liveness.InDoubt() {
 		h.captureTracked(key, from, to)
 	}
 	return err
@@ -387,7 +417,7 @@ func (jfs *juiceFS) tries(from, to string, try func() error) error {
 
 func (h *JuiceMountHandler) captureTracked(key completedMutationKey, from, to string) {
 	d := h.drainer.Load()
-	if d == nil || pin.IsOffline() {
+	if d == nil || pin.IsOffline() || liveness.InDoubt() {
 		return
 	}
 	was, ok := h.firstTries.of(key)
@@ -399,6 +429,20 @@ func (h *JuiceMountHandler) captureTracked(key completedMutationKey, from, to st
 	h.firstTries.attachEvidence(key, was.source, srcInfo, was.dest, dstInfo)
 }
 
+func (d *Drainer) lookNowBounded(rt drainRoute, name string, timeout time.Duration) (unix.Stat_t, error) {
+	if rt.active() {
+		return d.nsLstatUnixBounded(rt, name, timeout)
+	}
+	st, err, ok := lstatUnixWithTimeout(d.backendPath(name), timeout)
+	if !ok {
+		return st, errFUSETimeout
+	}
+	if err != nil || st.Mode&unix.S_IFMT != unix.S_IFREG {
+		return st, err
+	}
+	return d.askServer(name, st)
+}
+
 func (h *JuiceMountHandler) probeServerFile(d *Drainer, name string, row *metadata.Entry) trackedInfo {
 	if row == nil || !row.Mode.IsRegular() || row.LocalOnly {
 		return trackedInfo{}
@@ -407,7 +451,7 @@ func (h *JuiceMountHandler) probeServerFile(d *Drainer, name string, row *metada
 		return trackedInfo{}
 	}
 	rt := d.nsRoute()
-	st, err := d.lookNow(rt, d.backendPath(name))
+	st, err := d.lookNowBounded(rt, d.backendPath(name), lateRenameProbeTimeout)
 	if err != nil || st.Mode&unix.S_IFMT != unix.S_IFREG {
 		return trackedInfo{}
 	}
@@ -544,14 +588,14 @@ func (h *JuiceMountHandler) madeHere(name string, row *metadata.Entry) bool {
 
 func (h *JuiceMountHandler) contentChangedOnServer(name string, first *metadata.Entry, info trackedInfo) bool {
 	d := h.drainer.Load()
-	if d == nil || pin.IsOffline() || first.LocalOnly {
+	if d == nil || pin.IsOffline() || liveness.InDoubt() || first.LocalOnly {
 		return false
 	}
 	if spool := h.spool.Load(); spool != nil && spool.waitsForUpload(name) {
 		return false
 	}
 	rt := d.nsRoute()
-	st, err := d.lookNow(rt, d.backendPath(name))
+	st, err := d.lookNowBounded(rt, d.backendPath(name), lateRenameProbeTimeout)
 	if err != nil || st.Mode&unix.S_IFMT != unix.S_IFREG {
 		return false
 	}
