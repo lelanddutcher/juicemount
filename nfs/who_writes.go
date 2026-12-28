@@ -99,16 +99,18 @@ import (
 //
 // The walks of COMMITs pay from the same budget (whoWatch.paid). Three rules keep them apart:
 //
-//   - Each walk books what it is likely to cost before it begins (whoWatch.book), and
-//     pays the rest when it is over. Eight COMMITs at once would otherwise all find the
-//     budget full and book their cost together afterwards: a minute without a look.
+//   - Each walk reserves its likely cost in flight before it begins (whoWatch.book), and
+//     releases that reservation when it settles its real cost (whoWatch.walked) or aborts
+//     (whoWatch.unbook). At most one COMMIT walk runs at a time, so a burst of COMMITs
+//     during a walk-time spike cannot pile up concurrent walks and minutes of debt.
 //   - The goroutine leaves whoKeep of the saved time to the COMMITs. A copy of many files
 //     wants a walk for each new file, and would take every walk the moment it is paid for;
 //     the COMMIT of a close would then never get one, and count as a flush.
 //   - A save that no look has answered yet waits for its first walk whoFirstWait at most,
-//     paid or not. A program that flushed half of a new file and pauses with it open must
-//     be seen before the silence of front_early.go gives the half its name. This allows one
-//     walk in whoFirstWait beyond the share, and the next walks wait for it.
+//     paid or not. Well below smallSpoolFinalizeIdle (5 s), so a program that flushed half
+//     of a new 1–16 MiB file and pauses with it open is seen before silence gives the half
+//     its name. This allows one walk in whoFirstWait beyond the share, and the next walks
+//     wait for it.
 //
 // The budget counts in Go's steady clock: a clock of the Mac that is set back stops no look.
 //
@@ -143,7 +145,8 @@ const (
 	// whoWalkGuess is the least that a walk is booked at before it runs (whoWatch.walkCost).
 	whoWalkGuess = 30 * time.Millisecond
 	// whoFirstWait is the longest that a save which no look has answered yet waits for a walk.
-	whoFirstWait = 10 * time.Second
+	// Half of smallSpoolFinalizeIdle (5 s) so a 1–16 MiB save is seen before silence ends it.
+	whoFirstWait = smallSpoolFinalizeIdle / 2
 	// whoSecretNames: so many programs with secret files are named in the log at most.
 	whoSecretNames = 64
 	// whoLookLimit: a look that took longer saw the first program and the last one at
@@ -266,15 +269,18 @@ type whoWatch struct {
 	settle     atomic.Int64 // whoSettle, unless a test changes it
 	gone       atomic.Int64 // how often the volume was not there
 	atCommit   atomic.Int64 // questions of COMMITs that run
+	commitWalk atomic.Bool  // a walk for a COMMIT is in flight: at most one at a time
 	commitRest atomic.Int64 // whoClock: no COMMIT asks before this
 	commitLate atomic.Int64 // COMMITs that waited for whoCommitWait in vain
-	// paid is the one budget of every look, of the goroutine and of COMMITs (whoClock): when
-	// the looks so far, and those that run and booked their cost, are down to 1/whoShare of
-	// the time. Up to whoBank of look time ahead of now is allowed (bankAt). payAt is the
-	// latest moment of a payment: a clock that reads earlier counts from there.
+	// paid is the settled budget of every look, of the goroutine and of COMMITs (whoClock):
+	// when the completed looks so far are down to 1/whoShare of the time. Up to whoBank of
+	// look time ahead of now is allowed, less in-flight booked walks (bankAt). payAt is the
+	// latest moment of a payment or booking: a clock that reads earlier counts from there.
+	budgetMu   sync.Mutex
 	paid       atomic.Int64
 	payAt      atomic.Int64
-	walkTook   atomic.Int64 // ns of the last walk: what the next one books (walkCost)
+	booked     atomic.Int64 // ns of in-flight booked walk time
+	walkTook   atomic.Int64 // ns of the last completed walk: what the next one books (walkCost)
 	missedSaid atomic.Bool
 	// secretSaid names each program whose secret files the log told of (whoSaySecret).
 	secretMu   sync.Mutex
@@ -556,25 +562,40 @@ func (e *SpoolEntry) askAtCommit() *commitAsk {
 		w.atCommit.Add(-1)
 		return nil
 	}
-	// A walk books its cost now, so that the COMMITs beside it see it. Down to 0 of the bank
-	// is for COMMITs; the goroutine leaves them whoKeep.
-	booked := w.walkCost()
-	if len(holders) == 0 && !w.book(now, 0, booked, false) {
-		w.atCommit.Add(-1)
-		return nil
+	// At most one COMMIT walk runs at a time, and it reserves its cost now so the goroutine
+	// sees it. Down to 0 of the bank is for COMMITs; the goroutine leaves them whoKeep.
+	var booked time.Duration
+	if len(holders) == 0 {
+		if !w.commitWalk.CompareAndSwap(false, true) {
+			w.atCommit.Add(-1)
+			return nil
+		}
+		booked = w.walkCost()
+		if !w.book(now, 0, booked, false) {
+			w.commitWalk.Store(false)
+			w.atCommit.Add(-1)
+			return nil
+		}
 	}
 	q := &commitAsk{began: time.Now(), closed: make(chan bool, 1)}
 	go func() {
 		defer w.atCommit.Add(-1)
+		settled := false
+		if len(holders) == 0 {
+			defer func() {
+				if !settled {
+					w.unbook(booked)
+				}
+				w.commitWalk.Store(false)
+			}()
+		}
 		files := (*ask)()
 		if files == nil || s.mountOf(files) != mount {
-			if len(holders) == 0 {
-				w.pay(-booked) // no walk ran
-			}
 			q.closed <- false // the goroutine finds that out too, and forgets the program
 			return
 		}
 		if len(holders) == 0 {
+			settled = true
 			q.closed <- s.whoNobody(e, files, mount, booked)
 			return
 		}
@@ -595,13 +616,20 @@ func (e *SpoolEntry) askAtCommit() *commitAsk {
 // then. booked is what askAtCommit booked for it.
 func (s *SpoolStore) whoNobody(e *SpoolEntry, files OpenFiles, mount whoMount, booked time.Duration) bool {
 	w := &s.who
+	settled := false
+	defer func() {
+		if !settled {
+			w.unbook(booked)
+		}
+	}()
 	done := whoTimed("a walk over all programs, for a COMMIT")
 	look, err := files.Writers()
 	done()
 	took := time.Since(look.Began)
 	w.looks.Add(1)
 	w.spent.Add(int64(took))
-	w.walked(took, booked)
+	settled = true
+	w.walked(took, booked, err == nil)
 	if err != nil {
 		if errors.Is(err, openfiles.ErrNoVolume) {
 			s.whoNoVolume([]*SpoolEntry{e})
@@ -765,6 +793,7 @@ func (s *SpoolStore) whoStep(now time.Time) (next time.Duration) {
 		w.waitsSince = time.Time{}
 	}
 	if ask == nil || len(saves) == 0 {
+		w.first = time.Time{}
 		s.whoSayCost()
 		return 0
 	}
@@ -780,7 +809,7 @@ func (s *SpoolStore) whoStep(now time.Time) (next time.Duration) {
 		}
 	}
 	var wants []whoWant
-	wantLook, first, left := false, false, 0
+	wantLook, first, closing, left := false, false, false, 0
 	for _, e := range saves {
 		e.mu.Lock()
 		switch ask, in := e.whoNextLocked(now, poll); ask {
@@ -800,9 +829,13 @@ func (s *SpoolStore) whoStep(now time.Time) (next time.Duration) {
 		case whoAskAll:
 			wantLook = true
 			first = first || e.who.looked.IsZero()
+			closing = closing || (e.who.ofClose && e.who.sure.IsZero())
 		}
 		left++
 		e.mu.Unlock()
+	}
+	if !first {
+		w.first = time.Time{}
 	}
 	if left == 0 {
 		w.waited.Add(int64(time.Since(w.waitsSince)))
@@ -819,6 +852,7 @@ func (s *SpoolStore) whoStep(now time.Time) (next time.Duration) {
 	}
 	files := (*ask)()
 	if files == nil {
+		w.first = time.Time{}
 		s.whoNoVolume(saves)
 		sooner(s.whoNoAnswer(now))
 		return next
@@ -840,9 +874,14 @@ func (s *SpoolStore) whoStep(now time.Time) (next time.Duration) {
 	case w.first.IsZero():
 		w.first = now
 	}
+	keep := whoKeep
+	if closing {
+		keep = 0 // a save that already passed its close COMMIT does not wait for whoKeep
+	}
+	avail := w.bankAt(now) - keep
 	forced := !w.first.IsZero() && now.Sub(w.first) >= whoFirstWait
 	booked := w.walkCost()
-	if !wantLook || !(w.bank >= 0 || forced) || !w.book(time.Now(), whoKeep, booked, forced) {
+	if !wantLook || !(avail >= 0 || forced) || !w.book(time.Now(), keep, booked, forced) {
 		// The short questions do not wait for a walk that waits: without them a save
 		// that is open would be "not known" after whoFresh, and could end by silence.
 		for _, want := range wants {
@@ -851,7 +890,8 @@ func (s *SpoolStore) whoStep(now time.Time) (next time.Duration) {
 			}
 		}
 		if wantLook {
-			sooner(max(-w.bank*whoShare, time.Millisecond)) // the looks before took their share already
+			avail = w.bankAt(time.Now()) - keep
+			sooner(max(-avail*whoShare, time.Millisecond)) // the looks before took their share already
 			if !w.first.IsZero() {
 				sooner(w.first.Add(whoFirstWait).Sub(now))
 			}
@@ -860,11 +900,21 @@ func (s *SpoolStore) whoStep(now time.Time) (next time.Duration) {
 		return next
 	}
 	w.first = time.Time{}
-	done := whoTimed("a walk over all programs")
-	look, err := files.Writers()
-	done()
-	took := time.Since(look.Began)
-	w.walked(took, booked)
+	look, took, err := func() (openfiles.Look, time.Duration, error) {
+		settled := false
+		defer func() {
+			if !settled {
+				w.unbook(booked)
+			}
+		}()
+		done := whoTimed("a walk over all programs")
+		look, err := files.Writers()
+		done()
+		took := time.Since(look.Began)
+		settled = true
+		w.walked(took, booked, err == nil)
+		return look, took, err
+	}()
 	w.bank -= took
 	w.looks.Add(1)
 	w.spent.Add(int64(took))
@@ -1165,36 +1215,67 @@ var whoEpoch = time.Now()
 // not move it.
 func whoClock(t time.Time) int64 { return int64(t.Sub(whoEpoch)) }
 
-// pay counts took against the one budget of all looks. Less than 0 gives back what a look
-// booked and did not use.
+// pay counts took against the settled budget of all looks.
 func (w *whoWatch) pay(took time.Duration) {
-	w.charge(whoClock(time.Now()), 0, took, true)
+	if took <= 0 {
+		return
+	}
+	w.budgetMu.Lock()
+	defer w.budgetMu.Unlock()
+	w.payLocked(whoClock(time.Now()), took)
 }
 
-// book books est for a look that begins at now, if the bank holds keep or more then, or if
-// force. It reports whether it did.
+func (w *whoWatch) payLocked(at int64, took time.Duration) {
+	if took <= 0 {
+		return
+	}
+	at = max(at, w.payAt.Load())
+	paid := w.paid.Load()
+	w.paid.Store(max(paid, at) + int64(took)*whoShare)
+	w.payAt.Store(at)
+}
+
+// book reserves est for a look that begins at now, if the bank holds keep or more then, or
+// if force. It reports whether it did.
 func (w *whoWatch) book(now time.Time, keep, est time.Duration, force bool) bool {
-	return w.charge(whoClock(now), keep, est, force)
+	at := whoClock(now)
+	w.budgetMu.Lock()
+	defer w.budgetMu.Unlock()
+	if !force && w.bankFromLocked(at) < keep {
+		return false
+	}
+	w.booked.Add(int64(est))
+	if last := w.payAt.Load(); at > last {
+		w.payAt.Store(at)
+	}
+	return true
 }
 
-func (w *whoWatch) charge(at int64, keep, took time.Duration, force bool) bool {
-	for {
-		paid := w.paid.Load()
-		if !force && w.bankFrom(at, paid) < keep {
-			return false
-		}
-		if w.paid.CompareAndSwap(paid, max(paid, at)+int64(took)*whoShare) {
-			for last := w.payAt.Load(); at > last && !w.payAt.CompareAndSwap(last, at); last = w.payAt.Load() {
-			}
-			return true
-		}
+// unbook releases an in-flight booking for a walk that did not run.
+func (w *whoWatch) unbook(est time.Duration) {
+	w.budgetMu.Lock()
+	defer w.budgetMu.Unlock()
+	if rem := w.booked.Load() - int64(est); rem > 0 {
+		w.booked.Store(rem)
+	} else {
+		w.booked.Store(0)
 	}
 }
 
-// walked pays what a walk took, less what was booked for it, and notes its cost for the next.
-func (w *whoWatch) walked(took, booked time.Duration) {
-	w.pay(took - booked)
-	w.walkTook.Store(int64(took))
+// walked releases the walk's booking, pays what it took, and when ok notes its cost for the
+// next walk.
+func (w *whoWatch) walked(took, booked time.Duration, ok bool) {
+	w.budgetMu.Lock()
+	if rem := w.booked.Load() - int64(booked); rem > 0 {
+		w.booked.Store(rem)
+	} else {
+		w.booked.Store(0)
+	}
+	w.payLocked(whoClock(time.Now()), took)
+	w.budgetMu.Unlock()
+	if ok {
+		w.walkTook.Store(int64(took))
+	}
 }
 
 // walkCost is what the next walk is likely to take: the last one, whoWalkGuess at least.
@@ -1205,10 +1286,14 @@ func (w *whoWatch) walkCost() time.Duration {
 // bankAt is the look time that may be spent at now: whoBank after a long quiet, below 0
 // while the looks before, and those that run, are not paid for.
 func (w *whoWatch) bankAt(now time.Time) time.Duration {
-	return w.bankFrom(whoClock(now), w.paid.Load())
+	at := whoClock(now)
+	w.budgetMu.Lock()
+	defer w.budgetMu.Unlock()
+	return w.bankFromLocked(at)
 }
 
-func (w *whoWatch) bankFrom(at, paid int64) time.Duration {
+func (w *whoWatch) bankFromLocked(at int64) time.Duration {
 	at = max(at, w.payAt.Load()) // a clock that went back stands still
-	return min(whoBank, time.Duration(at+int64(whoBank*whoShare)-paid)/whoShare)
+	settled := min(whoBank, time.Duration(at+int64(whoBank*whoShare)-w.paid.Load())/whoShare)
+	return settled - time.Duration(w.booked.Load())
 }
