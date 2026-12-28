@@ -568,7 +568,8 @@ func TestAFolderThatNobodyAsksForIsReadInALongCopy(t *testing.T) {
 	if reads[quiet] < 5 || reads[1] < 5 {
 		t.Errorf("in 3 s the folder that nobody asked for was read %d times, one that a program looks at %d times", reads[quiet], reads[1])
 	}
-	if most > 10 {
+	// Without the rule there are more than 600. A busy computer under the race detector had 21.
+	if most > 100 {
 		t.Errorf("%d goroutines more than before: a flush waits for each event", most)
 	}
 }
