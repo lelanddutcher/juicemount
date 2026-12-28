@@ -1398,17 +1398,19 @@ func TestDeepDeletedAncestorReuseAndSecondRename(t *testing.T) {
 				pin.SetOffline(true)
 				a.put("in/a/b/c/f", []byte("mine"))
 				a.rename("in", "out")
+				if mode == "reuse" {
+					// Create the replacement tree BEFORE removing out/a so ext4 cannot
+					// immediately recycle the deleted out/a/b/c inodes onto in/a/b.
+					if err := os.MkdirAll(a.volume("in/a/b"), 0o755); err != nil {
+						t.Fatal(err)
+					}
+				}
 				if err := os.RemoveAll(a.volume("out/a")); err != nil {
 					t.Fatal(err)
 				}
 				end := "out"
 				if mode == "again" || mode == "again-restart" {
 					end = "last"
-				}
-				if mode == "reuse" {
-					if err := os.MkdirAll(a.volume("in/a/b"), 0o755); err != nil {
-						t.Fatal(err)
-					}
 				}
 				var once sync.Once
 				moved := make(chan struct{})
@@ -1783,5 +1785,501 @@ func TestConcurrentStageRegistrationDoesNotCancelFollowSweep(t *testing.T) {
 					d.sweep.done.Load(), dirs, err)
 			}
 		})
+	}
+}
+
+// Round-3 regression (#1): chmod inside nsMkdirInFolder must never follow a leaf symlink
+// on mount or re-resolve a replaced leaf path on direct.
+func TestMkdirInFolderChmodDoesNotFollowSymlinkOrHitReplacedFile(t *testing.T) {
+	onFollowApps(t, func(t *testing.T, a *followApp) {
+		a.folders("in")
+		d := a.drainer
+		rt := d.nsRoute()
+		parent := inodeOfPath(t, a.volume("in"))
+		victim := a.volume("unrelated")
+		if err := os.WriteFile(victim, []byte("peer"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		hit := false
+		followHook = func(step, from, to string) {
+			if step == "before-mkdir-chmod" && from == "in/sub" {
+				hit = true
+				a.rename("in/sub", "in/kept")
+				if rt.active() {
+					a.rename("unrelated", "in/sub")
+					victim = a.volume("in/sub")
+				} else {
+					if err := os.Symlink("../unrelated", a.volume("in/sub")); err != nil {
+						t.Error(err)
+					}
+				}
+			}
+		}
+		defer func() { followHook = nil }()
+		res, err := d.nsMkdirInFolder(rt, "in/sub", parent, 0o777, true, false)
+		if !hit {
+			t.Fatalf("chmod hook did not fire: res=%+v err=%v", res, err)
+		}
+		fi, serr := os.Stat(victim)
+		if serr != nil {
+			t.Fatal(serr)
+		}
+		if fi.Mode().Perm() != 0o600 {
+			t.Errorf("peer mode 0600 became %04o (res=%+v keptDir=%d err=%v)",
+				fi.Mode().Perm(), res, inodeOfPath(t, a.volume("in/kept")), err)
+		}
+		if !rt.active() {
+			if err == nil {
+				t.Errorf("mount accepted replaced symlink leaf without error: res=%+v", res)
+			}
+		} else if err != nil {
+			t.Errorf("direct chmod on created NodeRef returned unexpected error: %v", err)
+		}
+	})
+}
+
+// Round-3 regression (#2): when mkdir returns EEXIST, the existing child must be inspected
+// relative to the verified parent fd / NodeRef so a concurrent rename+replacement cannot
+// divert a queued subtree into the replacement directory.
+func TestMkdirEEXISTInspectsExistingChildInVerifiedParent(t *testing.T) {
+	onFollowApps(t, func(t *testing.T, a *followApp) {
+		a.folders("in")
+		pin.SetOffline(true)
+		j := &juiceFS{handler: a.srv.Handler()}
+		if err := j.MkdirAll("in/sub", 0o755); err != nil {
+			t.Fatal(err)
+		}
+		a.put("in/sub/f", []byte("mine"))
+		if err := os.Mkdir(a.volume("in/sub"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		var once sync.Once
+		hit := make(chan struct{})
+		followHook = func(step, from, to string) {
+			if step == "after-mkdir-eexist" && from == "in/sub" {
+				once.Do(func() {
+					a.rename("in", "out")
+					if err := os.MkdirAll(a.volume("in/sub"), 0o755); err != nil {
+						t.Error(err)
+					}
+					close(hit)
+				})
+			}
+		}
+		defer func() { followHook = nil }()
+		a.goesOn()
+		select {
+		case <-hit:
+		case <-time.After(8 * time.Second):
+			t.Fatal("after-mkdir-eexist hook did not fire")
+		}
+		a.serverIs(map[string][]byte{
+			"in/":       nil,
+			"in/sub/":   nil,
+			"out/":      nil,
+			"out/sub/":  nil,
+			"out/sub/f": []byte("mine"),
+		})
+	})
+}
+
+// Round-3 regression (#3): pending symlink creation and post-create readlink verification
+// must bind to the saved parent folder inode instead of resolving by path.
+func TestPendingSymlinkBindsCreateAndVerifyToParentInode(t *testing.T) {
+	onFollowApps(t, func(t *testing.T, a *followApp) {
+		a.folders("in")
+		pin.SetOffline(true)
+		j := &juiceFS{handler: a.srv.Handler()}
+		if err := j.Symlink("target", "in/l"); err != nil {
+			t.Fatal(err)
+		}
+		var once sync.Once
+		hit := make(chan struct{})
+		followHook = func(step, from, to string) {
+			if step == "before-link-create" && from == "in/l" {
+				once.Do(func() {
+					a.rename("in", "out")
+					if err := os.Mkdir(a.volume("in"), 0o755); err != nil {
+						t.Error(err)
+					}
+					close(hit)
+				})
+			}
+		}
+		defer func() { followHook = nil }()
+		a.goesOn()
+		select {
+		case <-hit:
+		case <-time.After(6 * time.Second):
+			t.Fatal("before-link-create hook did not fire")
+		}
+		untilTrue(t, "pending symlinks empty", func() bool {
+			n, err := a.spool.Meta().CountPendingSymlinks()
+			return err == nil && n == 0
+		})
+		bad, _ := os.Readlink(a.volume("in/l"))
+		good, _ := os.Readlink(a.volume("out/l"))
+		if bad != "" || good != "target" {
+			t.Errorf("symlink misdirected: in/l=%q out/l=%q", bad, good)
+		}
+	})
+}
+
+// Round-3 regressions (#4 & #7): mixed swaps (dir<->link and dir<->file) must rotate all
+// participating pending items together atomically without stranding links across restart or
+// inventing conflict folder names.
+func TestMixedPendingSwapDirAndLinkOrFile(t *testing.T) {
+	for _, kind := range []string{"file", "link"} {
+		t.Run(kind, func(t *testing.T) {
+			onFollowApps(t, func(t *testing.T, a *followApp) {
+				a.folders("a", "b")
+				pin.SetOffline(true)
+				j := &juiceFS{handler: a.srv.Handler()}
+				if err := j.MkdirAll("a/sub", 0o755); err != nil {
+					t.Fatal(err)
+				}
+				a.put("a/sub/f", []byte("A"))
+				if kind == "file" {
+					a.put("b/sub", []byte("B"))
+				} else {
+					if err := j.Symlink("where", "b/sub"); err != nil {
+						t.Fatal(err)
+					}
+				}
+				a.rename("a", "tmp")
+				a.rename("b", "a")
+				a.rename("tmp", "b")
+				a.goesOn()
+				untilTrue(t, "all pending drained", func() bool {
+					var count int
+					err := a.store.DB().QueryRow(
+						`SELECT (SELECT count(*) FROM pending_dirs)+(SELECT count(*) FROM pending_symlinks)+(SELECT count(*) FROM spool_entries WHERE drain_state<>'done')`,
+					).Scan(&count)
+					return err == nil && count == 0
+				})
+				if got, err := os.ReadFile(a.volume("b/sub/f")); err != nil || string(got) != "A" {
+					t.Errorf("b/sub/f = %q (%v), want A", got, err)
+				}
+				if kind == "file" {
+					if got, err := os.ReadFile(a.volume("a/sub")); err != nil || string(got) != "B" {
+						t.Errorf("a/sub = %q (%v), want B", got, err)
+					}
+				} else {
+					if got, err := os.Readlink(a.volume("a/sub")); err != nil || got != "where" {
+						t.Errorf("a/sub link = %q (%v), want where", got, err)
+					}
+					// Verify no stranded link survives a restart + 3 passes.
+					a.restart()
+					for n := 0; n < 3; n++ {
+						a.drainer.materializePendingSymlinks()
+					}
+					rows, err := a.spool.Meta().ListPendingSymlinks()
+					if err != nil {
+						t.Fatal(err)
+					}
+					if len(rows) != 0 {
+						t.Errorf("after restart pending symlinks remain: %+v", rows)
+					}
+				}
+				// Ensure no conflict folder was invented under a/ or b/.
+				_ = filepath.WalkDir(a.volume(""), func(p string, d fs.DirEntry, err error) error {
+					if err == nil && strings.Contains(d.Name(), "(conflict") {
+						t.Errorf("unexpected conflict entry created: %s", p)
+					}
+					return nil
+				})
+			})
+		})
+	}
+}
+
+// Round-3 regression (#5): a transient mirror write failure during a cyclic folder rotation
+// must roll back the queue transaction together with the mirror so queue and mirror never
+// diverge across retries or restarts.
+func TestMirrorWriteFailureDuringCycleRotationDoesNotSplitQueue(t *testing.T) {
+	for _, restartAfterFault := range []bool{false, true} {
+		name := "retry"
+		if restartAfterFault {
+			name = "restart"
+		}
+		t.Run(name, func(t *testing.T) {
+			onFollowApps(t, func(t *testing.T, a *followApp) {
+				a.folders("a", "b")
+				pin.SetOffline(true)
+				j := &juiceFS{handler: a.srv.Handler()}
+				for _, key := range []string{"a", "b"} {
+					if err := j.MkdirAll(key+"/sub", 0o755); err != nil {
+						t.Fatal(err)
+					}
+					a.put(key+"/sub/"+key, []byte(key))
+				}
+				a.rename("a", "tmp")
+				a.rename("b", "a")
+				a.rename("tmp", "b")
+				var once sync.Once
+				faulted := make(chan struct{})
+				followHook = func(step, from, to string) {
+					if step == "before-rotate-cycle" {
+						once.Do(func() {
+							_, err := a.store.DB().Exec(`CREATE TRIGGER rejectrotate BEFORE INSERT ON entries WHEN NEW.path='b/sub/a' BEGIN SELECT RAISE(ABORT,'test mirror failure'); END`)
+							if err != nil {
+								t.Error(err)
+							}
+						})
+					}
+					if step == "rotate-cycle-failed" {
+						_, err := a.store.DB().Exec(`DROP TRIGGER IF EXISTS rejectrotate`)
+						if err != nil {
+							t.Error(err)
+						}
+						select {
+						case <-faulted:
+						default:
+							close(faulted)
+						}
+					}
+				}
+				defer func() { followHook = nil }()
+				a.goesOn()
+				select {
+				case <-faulted:
+				case <-time.After(8 * time.Second):
+					t.Fatal("mirror fault did not trigger")
+				}
+				if restartAfterFault {
+					a.restart()
+				}
+				a.serverIs(map[string][]byte{
+					"a/":      nil,
+					"b/":      nil,
+					"a/sub/":  nil,
+					"b/sub/":  nil,
+					"a/sub/b": []byte("b"),
+					"b/sub/a": []byte("a"),
+				})
+				for _, dir := range []string{"a/sub", "b/sub", "a", "b", "/"} {
+					a.redis.changed("d", dir)
+				}
+				a.listsSame()
+			})
+		})
+	}
+}
+
+// Round-3 regression (#8): stage sweep must reconcile folder follows against its startup
+// snapshot even when ENOENT races with recording gone or the old name was recreated empty.
+func TestStageSweepReconcilesFollowedDirAcrossENOENTAndReuse(t *testing.T) {
+	for _, mode := range []string{"enoent-race", "reused-empty-dir"} {
+		t.Run(mode, func(t *testing.T) {
+			r := newFollowRig(t, "in")
+			r.save("in/f", []byte("mine"))
+			d := r.d
+			row, err := r.spool.Meta().LookupByPath("in/f")
+			if err != nil {
+				t.Fatal(err)
+			}
+			old := leaveStage(t, d, "in", row.ID, 1)
+			r.teammate("in", "out")
+			if mode == "reused-empty-dir" {
+				r.mkdir("in")
+			}
+			old = r.at("out/" + filepath.Base(old))
+			d.sweep.started = time.Now()
+			if err := r.spool.Meta().NoteStageDir("in", 1); err != nil {
+				t.Fatal(err)
+			}
+			d.noteLeft()
+			hit := false
+			if mode == "enoent-race" {
+				followHook = func(step, from, to string) {
+					if step == "before-sweep-gone" && from == "in" && !hit {
+						hit = true
+						r.upload()
+					}
+				}
+				defer func() { followHook = nil }()
+			}
+			_, done, err := d.sweepDrainStages(d.sweep.started)
+			if err != nil || !done {
+				t.Fatalf("sweepDrainStages: done=%v err=%v", done, err)
+			}
+			d.sweep.done.Store(true)
+			d.sweep.left.Range(func(_, _ any) bool { d.sweep.done.Store(false); return false })
+			if mode == "enoent-race" {
+				if !hit {
+					t.Fatal("before-sweep-gone hook did not fire")
+				}
+				d.keepsStageNames()
+			} else {
+				r.upload()
+			}
+			if !d.sweep.done.Load() {
+				if _, _, err := d.sweepDrainStages(d.sweep.started); err != nil {
+					t.Fatal(err)
+				}
+			}
+			r.has("out/f", []byte("mine"))
+			if exists(old) {
+				dirs, _ := r.spool.Meta().StageDirs()
+				t.Errorf("%s: orphan stage survives, done=%t dirs=%q", mode, d.sweep.done.Load(), dirs)
+			}
+		})
+	}
+}
+
+// Round-3 regression (#9): ENOTDIR on a former stage directory replaced by a regular file
+// must be resolved so the sweep completes, and future stage names (>= sweep.started) must
+// never accumulate in sweep.own even while a sweep remains unfinished.
+func TestStageSweepHandlesENOTDIRAndBoundsFutureStageNames(t *testing.T) {
+	t.Run("enotdir-resolved", func(t *testing.T) {
+		s, d := newTestDrainer(t, DrainerConfig{})
+		if err := os.WriteFile(filepath.Join(d.fuseRoot, "gone"), []byte("peer"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.Meta().NoteStageDir("gone", 1); err != nil {
+			t.Fatal(err)
+		}
+		d.sweep.started = time.Now()
+		d.noteLeft()
+		_, done, err := d.sweepDrainStages(d.sweep.started)
+		if err != nil || !done {
+			t.Fatalf("ENOTDIR former stage dir did not resolve: done=%v err=%v", done, err)
+		}
+		if _, stillGone := d.sweep.gone.Load("gone"); stillGone {
+			t.Errorf("gone marker still retained for replaced regular file")
+		}
+		for n := 1; n <= 500; n++ {
+			p, e := drainStagePath(filepath.Join(d.fuseRoot, "ok/f"), "0123456789abcdef", int64(n))
+			if e != nil {
+				t.Fatal(e)
+			}
+			d.noteStage(drainRoute{}, p)
+		}
+		count := 0
+		d.sweep.own.Range(func(_, _ any) bool { count++; return true })
+		if count != 0 {
+			t.Errorf("retained %d future stage names after ENOTDIR resolution", count)
+		}
+	})
+	t.Run("unfinished-sweep-enforces-cutoff", func(t *testing.T) {
+		if os.Getuid() == 0 {
+			t.Skip("root reads mode 0000 directories")
+		}
+		s, d := newTestDrainer(t, DrainerConfig{})
+		blocked := filepath.Join(d.fuseRoot, "blocked")
+		if err := os.Mkdir(blocked, 0o000); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(blocked, 0o755) })
+		if err := s.Meta().NoteStageDir("blocked", 1); err != nil {
+			t.Fatal(err)
+		}
+		d.sweep.started = time.Now()
+		d.noteLeft()
+		_, done, err := d.sweepDrainStages(d.sweep.started)
+		if err == nil || done {
+			t.Fatalf("expected unreadable dir to keep sweep unfinished: done=%v err=%v", done, err)
+		}
+		for n := 1; n <= 500; n++ {
+			p, e := drainStagePath(filepath.Join(d.fuseRoot, "ok/f"), "0123456789abcdef", int64(n))
+			if e != nil {
+				t.Fatal(e)
+			}
+			d.noteStage(drainRoute{}, p)
+		}
+		count := 0
+		d.sweep.own.Range(func(_, _ any) bool { count++; return true })
+		if count != 0 {
+			t.Errorf("unfinished sweep retained %d future stage names (>= sweep.started)", count)
+		}
+		// A stage stamped before sweep.started (wall clock jumped back) IS still tracked.
+		backClock := filepath.Join(d.fuseRoot, "ok", fmt.Sprintf("%s0123456789abcdef-1-%x-1-f", drainStagePrefix, d.sweep.started.Add(-time.Minute).UnixNano()))
+		d.noteStage(drainRoute{}, backClock)
+		if _, ok := d.sweep.own.Load(filepath.Base(backClock)); !ok {
+			t.Errorf("back-clock stage (< sweep.started) was not protected in sweep.own")
+		}
+	})
+}
+
+// Round-3 regression (#10): entry path/ID adoption and SpoolIndex re-keying must publish
+// atomically under consistent lock order so concurrent observers never see two entries
+// claiming the same path or an index key disagreeing with its entry's NFSPath.
+func TestSpoolIndexRotatePublishesPathAndKeyAtomically(t *testing.T) {
+	r := newFollowRig(t, "a", "b")
+	r.save("a/f", []byte("A"))
+	r.save("b/f", []byte("B"))
+	a, ok := r.spool.LookupActive("a/f")
+	if !ok {
+		t.Fatal("missing a/f")
+	}
+	b, ok := r.spool.LookupActive("b/f")
+	if !ok {
+		t.Fatal("missing b/f")
+	}
+	inoA := inodeOfPath(t, r.at("a"))
+	inoB := inodeOfPath(t, r.at("b"))
+
+	stop := make(chan struct{})
+	errCh := make(chan error, 1)
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			// Acquire locks in canonical order (entries by ascending ID -> index.mu).
+			a.mu.RLock()
+			b.mu.RLock()
+			r.spool.index.mu.RLock()
+			pa, pb := a.nfsPath, b.nfsPath
+			kA, kB := r.spool.index.byPath["a/f"], r.spool.index.byPath["b/f"]
+			n := len(r.spool.index.byPath)
+			mismatch := n != 2 || pa == pb || kA == nil || kB == nil || kA == kB || kA.nfsPath != "a/f" || kB.nfsPath != "b/f"
+			var desc string
+			if mismatch {
+				var pKA, pKB string
+				if kA != nil {
+					pKA = kA.nfsPath
+				}
+				if kB != nil {
+					pKB = kB.nfsPath
+				}
+				desc = fmt.Sprintf("inconsistent rotation snapshot: a=%q b=%q byPath[a/f]=%q byPath[b/f]=%q len=%d", pa, pb, pKA, pKB, n)
+			}
+			r.spool.index.mu.RUnlock()
+			b.mu.RUnlock()
+			a.mu.RUnlock()
+			if mismatch {
+				select {
+				case errCh <- errors.New(desc):
+				default:
+				}
+				return
+			}
+		}
+	}()
+
+	for i := 0; i < 60; i++ {
+		pA, pB := a.NFSPath(), b.NFSPath()
+		moves := []metadata.FollowedSaveMove{
+			{ID: a.ID(), From: pA, To: pB, Folder: inoA},
+			{ID: b.ID(), From: pB, To: pA, Folder: inoB},
+		}
+		if _, _, err := r.spool.rotateAlong(moves); err != nil {
+			close(stop)
+			wg.Wait()
+			t.Fatalf("rotateAlong iter %d: %v", i, err)
+		}
+	}
+	close(stop)
+	wg.Wait()
+	select {
+	case err := <-errCh:
+		t.Fatal(err)
+	default:
 	}
 }

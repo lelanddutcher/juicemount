@@ -373,57 +373,133 @@ func (h *JuiceMountHandler) listFoldersAt(answers []folderAnswer) error {
 	return nil
 }
 
-type cycleStep struct {
-	id        int64
+type pendingFollowKind uint8
+
+const (
+	followKindNone pendingFollowKind = iota
+	followKindFile
+	followKindDir
+	followKindLink
+)
+
+type pendingFollowStep struct {
+	kind      pendingFollowKind
 	from      string
 	to        string
 	folder    uint64
 	ancestors []uint64
 	at        folderAnswer
+
+	fileID int64
+	dir    metadata.PendingDir
+	link   metadata.PendingSymlink
 }
 
-// detectFollowCycle checks whether save's destination is occupied by another waiting save
-// that is itself blocked in a rename cycle back to save.name (e.g. swapped folders in <-> out).
-// Cycle closure is detected with a visited set rather than an artificial fixed ceiling.
-func (d *Drainer) detectFollowCycle(rt drainRoute, save savedAt, first *movedFolder) ([]cycleStep, error) {
-	firstTo := path.Join(first.dir, path.Base(save.name))
-	steps := []cycleStep{{id: save.id, from: save.name, to: firstTo, folder: first.folder, ancestors: first.ancestors, at: first.at}}
-	seen := map[string]bool{save.name: true}
-	cur := firstTo
+// lookupPendingFollow inspects any pending directory, pending symlink, or active spool
+// file at p and reports whether one exists there and whether its server parent moved.
+func (d *Drainer) lookupPendingFollow(rt drainRoute, p string) (step pendingFollowStep, exists bool, moves bool, err error) {
+	if pd, ok := d.spool.pendingDir(p); ok {
+		ferr := d.folderFollows(rt, pd, true)
+		if ferr == nil {
+			return pendingFollowStep{}, true, false, nil
+		}
+		var moved *folderElsewhere
+		if !errors.As(ferr, &moved) {
+			return pendingFollowStep{}, true, false, ferr
+		}
+		return pendingFollowStep{
+			kind:      followKindDir,
+			from:      pd.Path,
+			to:        moved.to,
+			folder:    moved.folder,
+			ancestors: moved.ancestors,
+			at:        moved.at,
+			dir:       pd,
+		}, true, true, nil
+	}
+	if pl, lerr := d.spool.Meta().LookupPendingSymlink(p); lerr == nil {
+		if pl.Folder == 0 && !hasAnyInode(pl.Ancestors) {
+			return pendingFollowStep{}, true, false, nil
+		}
+		_, moved, ferr := d.folderOf(rt, pl.LinkPath, pl.Folder, pl.Ancestors)
+		if ferr != nil {
+			return pendingFollowStep{}, true, false, ferr
+		}
+		if moved == nil {
+			return pendingFollowStep{}, true, false, nil
+		}
+		return pendingFollowStep{
+			kind:      followKindLink,
+			from:      pl.LinkPath,
+			to:        path.Join(moved.dir, path.Base(pl.LinkPath)),
+			folder:    moved.folder,
+			ancestors: moved.ancestors,
+			at:        moved.at,
+			link:      pl,
+		}, true, true, nil
+	} else if !errors.Is(lerr, sql.ErrNoRows) {
+		return pendingFollowStep{}, false, false, lerr
+	}
+	if row, serr := d.spool.Meta().LookupByPath(p); serr == nil {
+		f, anc, ferr := d.spool.Meta().SaveFolderRef(row.ID)
+		if ferr != nil {
+			return pendingFollowStep{}, true, false, ferr
+		}
+		if f == 0 && !hasAnyInode(anc) {
+			return pendingFollowStep{}, true, false, nil
+		}
+		_, moved, ferr := d.folderOf(rt, row.NFSPath, f, anc)
+		if ferr != nil {
+			return pendingFollowStep{}, true, false, ferr
+		}
+		if moved == nil {
+			return pendingFollowStep{}, true, false, nil
+		}
+		return pendingFollowStep{
+			kind:      followKindFile,
+			from:      row.NFSPath,
+			to:        path.Join(moved.dir, path.Base(row.NFSPath)),
+			folder:    moved.folder,
+			ancestors: moved.ancestors,
+			at:        moved.at,
+			fileID:    row.ID,
+		}, true, true, nil
+	} else if !errors.Is(serr, sql.ErrNoRows) {
+		return pendingFollowStep{}, false, false, serr
+	}
+	return pendingFollowStep{}, false, false, nil
+}
+
+// detectPendingCycle traces collisions across ALL pending item kinds (files, pending dirs,
+// and pending symlinks) so homogeneous and mixed swaps (e.g. dir<->link or dir<->file) are
+// detected before any individual item moves or receives a conflict name.
+func (d *Drainer) detectPendingCycle(rt drainRoute, first pendingFollowStep) (cycle []pendingFollowStep, occupied bool, targetMoves bool, err error) {
+	steps := []pendingFollowStep{first}
+	seen := map[string]bool{first.from: true}
+	cur := first.to
 	for !seen[cur] {
 		seen[cur] = true
-		row, err := d.spool.Meta().LookupByPath(cur)
-		if errors.Is(err, sql.ErrNoRows) {
-			return nil, nil
+		next, exists, moves, lerr := d.lookupPendingFollow(rt, cur)
+		if lerr != nil {
+			return nil, false, false, lerr
 		}
-		if err != nil {
-			return nil, err
+		if cur == first.to {
+			occupied = exists
 		}
-		nextFolder, nextAnc, err := d.spool.Meta().SaveFolderRef(row.ID)
-		if err != nil {
-			return nil, err
+		if !exists || !moves {
+			return nil, occupied, targetMoves, nil
 		}
-		if nextFolder == 0 && !hasAnyInode(nextAnc) {
-			return nil, nil
+		targetMoves = true
+		steps = append(steps, next)
+		if next.to == first.from {
+			return steps, true, true, nil
 		}
-		_, nextMoved, err := d.folderOf(rt, row.NFSPath, nextFolder, nextAnc)
-		if err != nil {
-			return nil, err
+		if seen[next.to] {
+			return nil, occupied, true, nil
 		}
-		if nextMoved == nil {
-			return nil, nil
-		}
-		nextTo := path.Join(nextMoved.dir, path.Base(row.NFSPath))
-		steps = append(steps, cycleStep{id: row.ID, from: row.NFSPath, to: nextTo, folder: nextMoved.folder, ancestors: nextMoved.ancestors, at: nextMoved.at})
-		if nextTo == save.name {
-			return steps, nil
-		}
-		if seen[nextTo] {
-			return nil, nil
-		}
-		cur = nextTo
+		cur = next.to
 	}
-	return nil, nil
+	return nil, occupied, targetMoves, nil
 }
 
 // reserveMany takes the namespace lease of all paths atomically.
@@ -442,9 +518,10 @@ func (d *Drainer) reserveMany(paths []string) (*namespaceOperation, bool) {
 	return op, op != nil
 }
 
-// followFolderCycle rotates a cycle of queued saves atomically while preserving each save's
-// original folder number.
-func (d *Drainer) followFolderCycle(rt drainRoute, save savedAt, stage *drainStage, steps []cycleStep) (int64, error) {
+// rotatePendingCycle atomically rotates a homogeneous or mixed cycle of pending files,
+// pending directory subtrees, and pending symlinks in a single SQLite transaction (queue
+// + mirror together) and atomic in-memory publication.
+func (d *Drainer) rotatePendingCycle(still func() (bool, error), stage *drainStage, steps []pendingFollowStep) (int64, error) {
 	answers := make([]folderAnswer, len(steps))
 	paths := make([]string, len(steps))
 	fromDirs := make([]string, len(steps))
@@ -466,66 +543,137 @@ func (d *Drainer) followFolderCycle(rt drainRoute, save savedAt, stage *drainSta
 			op.finish(ended)
 		}
 	}()
-	if still, err := save.still(); err != nil || !still {
-		return 0, err
-	}
-	moves := make([]metadata.FollowedSaveMove, len(steps))
-	for i, s := range steps {
-		_, epoch, err := d.spool.Meta().DrainBase(s.id)
-		if err != nil {
+	if still != nil {
+		if ok, err := still(); err != nil || !ok {
 			return 0, err
 		}
-		if projectOf(s.from) != projectOf(s.to) {
-			epoch = 0
-		}
-		moves[i] = metadata.FollowedSaveMove{
-			ID:        s.id,
-			From:      s.from,
-			To:        s.to,
-			Folder:    s.folder,
-			Ancestors: s.ancestors,
-			Epoch:     epoch,
+	}
+	moves := make([]metadata.PendingCycleMove, len(steps))
+	for i, s := range steps {
+		switch s.kind {
+		case followKindFile:
+			_, epoch, err := d.spool.Meta().DrainBase(s.fileID)
+			if err != nil {
+				return 0, err
+			}
+			if projectOf(s.from) != projectOf(s.to) {
+				epoch = 0
+			}
+			moves[i] = metadata.PendingCycleMove{
+				Kind:      metadata.PendingCycleFile,
+				ID:        s.fileID,
+				From:      s.from,
+				To:        s.to,
+				Folder:    s.folder,
+				Ancestors: s.ancestors,
+				Epoch:     epoch,
+			}
+		case followKindDir:
+			cur, ok := d.spool.pendingDir(s.from)
+			if !ok || cur.ID != s.dir.ID {
+				return 0, errNameInUse
+			}
+			moves[i] = metadata.PendingCycleMove{
+				Kind:      metadata.PendingCycleDir,
+				ID:        s.dir.ID,
+				From:      s.from,
+				To:        s.to,
+				Folder:    s.folder,
+				Ancestors: s.ancestors,
+			}
+		case followKindLink:
+			cur, err := d.spool.Meta().GetPendingSymlinkByID(s.link.ID)
+			if errors.Is(err, sql.ErrNoRows) || (err == nil && (cur.LinkPath != s.from || cur.Target != s.link.Target)) {
+				return 0, errNameInUse
+			}
+			if err != nil {
+				return 0, err
+			}
+			moves[i] = metadata.PendingCycleMove{
+				Kind:      metadata.PendingCycleLink,
+				ID:        s.link.ID,
+				From:      s.from,
+				To:        s.to,
+				Target:    s.link.Target,
+				Folder:    s.folder,
+				Ancestors: s.ancestors,
+			}
 		}
 	}
 	stage.discard()
 	endFollow := d.beginStageFollow(fromDirs...)
 	defer endFollow()
-	entries, migs, err := d.spool.rotateAlong(moves)
+	followStep("before-rotate-cycle", steps[0].from, steps[0].to)
+	entries, migs, err := d.spool.rotatePendingCycle(moves, true)
 	if err != nil {
+		followStep("rotate-cycle-failed", steps[0].from, steps[0].to)
 		return 0, err
 	}
+	if op != nil {
+		op.mutated = true
+	}
+	var firstFileNewID int64
 	for i, m := range migs {
+		if steps[0].kind == followKindFile && m.OldID == steps[0].fileID {
+			firstFileNewID = m.NewID
+		}
+		if entries[i] != nil && entries[i].Inode() == 0 && d.ns.store.LookupByPath(m.NewPath) == nil {
+			entries[i].inode.Store(d.ns.nextSyntheticInode())
+		}
 		d.ns.store.TouchStandIn(path.Dir(m.OldPath))
 		if entries[i] != nil && entries[i].writing.Load() {
 			d.places.written.LoadOrStore(entries[i], path.Dir(m.OldPath))
 		}
 		d.stagesFollow(path.Dir(m.OldPath), path.Dir(m.NewPath))
+		d.ns.dropNameCaches(m.OldPath)
+		d.ns.dropNameCaches(m.NewPath)
 		jmlog.Debug("drain: a save rotates with its renamed folder", "was", m.OldPath, "now", m.NewPath)
 	}
-	followStep("before-show-cycle", migs[0].OldPath, migs[0].NewPath)
-	show := func() error { return d.ns.showFollowedCycle(migs, entries) }
+	for _, s := range steps {
+		d.ns.store.TouchStandIn(path.Dir(s.from))
+		d.stagesFollow(path.Dir(s.from), path.Dir(s.to))
+		d.ns.dropNameCaches(s.from)
+		d.ns.dropNameCaches(s.to)
+	}
+	followStep("before-show-cycle", steps[0].from, steps[0].to)
+	settle := func() error {
+		var serr error
+		for _, m := range migs {
+			serr = errors.Join(serr, d.ns.settleName(m.NewPath))
+		}
+		return serr
+	}
 	if op != nil {
-		op.mutated = true
-		op.settle = show
+		op.settle = settle
 	}
-	if ended = show(); ended != nil {
-		jmlog.Info("drain: the names of rotated saves are not settled yet", "path", migs[0].NewPath, "error", ended.Error())
+	if ended = settle(); ended != nil {
+		jmlog.Info("drain: the names of rotated saves are not settled yet", "path", steps[0].to, "error", ended.Error())
 	}
-	return migs[0].NewID, nil
+	d.spool.SignalReady()
+	return firstFileNewID, nil
 }
 
 // followFolder gives the save its path in the folder at moved. It returns the row that the
 // save has then, or 0 when the save has gone. An error: nothing has changed.
 func (d *Drainer) followFolder(rt drainRoute, save savedAt, stage *drainStage, moved *movedFolder) (int64, error) {
 	to := path.Join(moved.dir, path.Base(save.name))
-	if d.spool.HasPending(to) || d.spool.waitsForUpload(to) {
-		cycle, err := d.detectFollowCycle(rt, save, moved)
-		if err != nil {
-			return 0, err
-		}
-		if len(cycle) >= 2 {
-			return d.followFolderCycle(rt, save, stage, cycle)
-		}
+	first := pendingFollowStep{
+		kind:      followKindFile,
+		from:      save.name,
+		to:        to,
+		folder:    moved.folder,
+		ancestors: moved.ancestors,
+		at:        moved.at,
+		fileID:    save.id,
+	}
+	cycle, occupied, _, err := d.detectPendingCycle(rt, first)
+	if err != nil {
+		return 0, err
+	}
+	if len(cycle) >= 2 {
+		return d.rotatePendingCycle(save.still, stage, cycle)
+	}
+	if occupied || d.spool.HasPending(to) || d.spool.waitsForUpload(to) {
 		return 0, fmt.Errorf("another save of this Mac waits at %q: %w", to, errNameInUse) // it goes first
 	}
 	if err := d.ns.listFolderAt(&moved.at); err != nil {
@@ -630,35 +778,36 @@ func (s *SpoolStore) rotateFollowMigrations(migs []metadata.SpoolPathMigration) 
 		s.clearReadFault(m.NewPath, m.NewID)
 		if e, ok := s.index.Lookup(m.OldPath); ok && e.ID() == m.OldID {
 			entries[i] = e
+			rot = append(rot, spoolIndexRotate{
+				oldID:   m.OldID,
+				newID:   m.NewID,
+				oldPath: m.OldPath,
+				newPath: m.NewPath,
+				entry:   e,
+			})
 		}
 	}
-	// Adopt the new path/ID on each entry BEFORE mutating the index so acquiring an
-	// entry mutex can never leave a partial gap in s.index.
+	// Atomically update entry identities (nfsPath/id) and index keys together under
+	// canonical lock order (entry mutexes sorted by oldID -> index.mu) so no reader can
+	// ever observe two active entries claiming the same path or a path/key mismatch.
+	s.index.Rotate(rot)
 	for i, m := range migs {
 		e := entries[i]
 		if e == nil {
 			continue
 		}
-		e.adoptRename(m.NewPath, m.NewID)
-		drop := false
 		if row, gerr := s.meta.Get(m.NewID); gerr == nil && row != nil &&
 			(row.DrainState == metadata.DrainDone || row.DrainState == metadata.DrainFailed) {
-			drop = true
+			s.index.DeleteIfMatches(m.NewPath, e)
 		}
-		rot = append(rot, spoolIndexRotate{
-			oldPath: m.OldPath,
-			newPath: m.NewPath,
-			entry:   e,
-			drop:    drop,
-		})
 	}
-	s.index.Rotate(rot)
 	return entries
 }
 
-// rotatePendingSubtrees atomically rotates a cycle of pending directory subtrees in SQLite,
-// the in-memory pending directory map, and the in-memory spool index.
-func (s *SpoolStore) rotatePendingSubtrees(moves []metadata.FollowedDirMove) ([]*SpoolEntry, []metadata.SpoolPathMigration, error) {
+// rotatePendingCycle atomically rotates a cycle of pending files, pending directories, and
+// pending symlinks in SQLite (and optionally the mirror in the same SQLite transaction),
+// then updates the in-memory pending directory map and spool index.
+func (s *SpoolStore) rotatePendingCycle(moves []metadata.PendingCycleMove, rotateMirror bool) ([]*SpoolEntry, []metadata.SpoolPathMigration, error) {
 	s.lockAllShards()
 	defer s.unlockAllShards()
 	for _, mv := range moves {
@@ -666,25 +815,34 @@ func (s *SpoolStore) rotatePendingSubtrees(moves []metadata.FollowedDirMove) ([]
 			return nil, nil, &metadata.PendingSpoolContinuation{Cause: metadata.ErrSpoolContinuationConflict}
 		}
 	}
-	migs, updatedDirs, err := s.meta.RotatePendingSubtrees(moves)
+	migs, updatedDirs, err := s.meta.RotatePendingCycle(moves, rotateMirror)
 	if err != nil {
 		return nil, nil, err
 	}
-	s.dirs.mu.Lock()
-	if s.dirs.byPath != nil {
-		for d := range s.dirs.byPath {
-			for _, mv := range moves {
-				if metadata.PathAtOrUnder(d, mv.From) {
-					delete(s.dirs.byPath, d)
-					break
-				}
-			}
-		}
-		for _, p := range updatedDirs {
-			s.dirs.byPath[p.Path] = p
+	hasDirs := false
+	for _, mv := range moves {
+		if mv.Kind == metadata.PendingCycleDir {
+			hasDirs = true
+			break
 		}
 	}
-	s.dirs.mu.Unlock()
+	if hasDirs {
+		s.dirs.mu.Lock()
+		if s.dirs.byPath != nil {
+			for d := range s.dirs.byPath {
+				for _, mv := range moves {
+					if mv.Kind == metadata.PendingCycleDir && metadata.PathAtOrUnder(d, mv.From) {
+						delete(s.dirs.byPath, d)
+						break
+					}
+				}
+			}
+			for _, p := range updatedDirs {
+				s.dirs.byPath[p.Path] = p
+			}
+		}
+		s.dirs.mu.Unlock()
+	}
 	return s.rotateFollowMigrations(migs), migs, nil
 }
 
@@ -907,140 +1065,31 @@ func (d *Drainer) folderFollows(rt drainRoute, p metadata.PendingDir, missing bo
 	return &folderElsewhere{to: path.Join(at.place.Path, path.Base(p.Path)), at: at, folder: p.Folder, ancestors: at.place.AncestorInodes()}
 }
 
-type pendingDirCycleStep struct {
-	p         metadata.PendingDir
-	to        string
-	folder    uint64
-	ancestors []uint64
-	at        folderAnswer
-}
-
-// detectPendingDirCycle checks whether p's target path is occupied by another pending
-// directory participating in a rename cycle back to p.Path.
-func (d *Drainer) detectPendingDirCycle(rt drainRoute, p metadata.PendingDir, first *folderElsewhere) ([]pendingDirCycleStep, bool, error) {
-	steps := []pendingDirCycleStep{{p: p, to: first.to, folder: first.folder, ancestors: first.ancestors, at: first.at}}
-	seen := map[string]bool{p.Path: true}
-	cur := first.to
-	targetMoves := false
-	for !seen[cur] {
-		seen[cur] = true
-		other, ok := d.spool.pendingDir(cur)
-		if !ok {
-			return nil, targetMoves, nil
-		}
-		err := d.folderFollows(rt, other, true)
-		if err == nil {
-			return nil, targetMoves, nil
-		}
-		var nextMoved *folderElsewhere
-		if !errors.As(err, &nextMoved) {
-			return nil, false, err
-		}
-		targetMoves = true
-		steps = append(steps, pendingDirCycleStep{p: other, to: nextMoved.to, folder: nextMoved.folder, ancestors: nextMoved.ancestors, at: nextMoved.at})
-		if nextMoved.to == p.Path {
-			return steps, true, nil
-		}
-		if seen[nextMoved.to] {
-			return nil, true, nil
-		}
-		cur = nextMoved.to
-	}
-	return nil, targetMoves, nil
-}
-
-// rotateWaitingFolders atomically rotates a cycle of pending directory subtrees (pending
-// dirs, pending symlinks, active spool entries, and mirror subtrees) without assigning
-// conflict names or creating temporary mirror rows.
-func (h *JuiceMountHandler) rotateWaitingFolders(d *Drainer, steps []pendingDirCycleStep) error {
-	answers := make([]folderAnswer, len(steps))
-	paths := make([]string, len(steps))
-	fromDirs := make([]string, len(steps))
-	for i, s := range steps {
-		answers[i] = s.at
-		paths[i] = s.p.Path
-		fromDirs[i] = path.Dir(s.p.Path)
-	}
-	if err := h.listFoldersAt(answers); err != nil {
-		return err
-	}
-	op, ok := d.reserveMany(paths)
-	if !ok {
-		return errNameInUse
-	}
-	var ended error
-	defer func() {
-		if op != nil {
-			op.finish(ended)
-		}
-	}()
-	moves := make([]metadata.FollowedDirMove, len(steps))
-	mirrorMoves := make([]metadata.MirrorRotateMove, len(steps))
-	for i, s := range steps {
-		cur, ok := d.spool.pendingDir(s.p.Path)
-		if !ok || cur.ID != s.p.ID {
-			return errNameInUse
-		}
-		moves[i] = metadata.FollowedDirMove{
-			ID:        s.p.ID,
-			From:      s.p.Path,
-			To:        s.to,
-			Folder:    s.folder,
-			Ancestors: s.ancestors,
-		}
-		mirrorMoves[i] = metadata.MirrorRotateMove{
-			OldPath:        s.p.Path,
-			NewPath:        s.to,
-			IncludeSubtree: true,
-		}
-	}
-	endFollow := d.beginStageFollow(fromDirs...)
-	defer endFollow()
-	entries, migs, err := d.spool.rotatePendingSubtrees(moves)
-	if err != nil {
-		return err
-	}
-	if _, err := h.store.RotateSubtrees(mirrorMoves); err != nil {
-		return err
-	}
-	if op != nil {
-		op.mutated = true
-	}
-	for i, m := range migs {
-		h.store.TouchStandIn(path.Dir(m.OldPath))
-		if entries[i] != nil && entries[i].writing.Load() {
-			d.places.written.LoadOrStore(entries[i], path.Dir(m.OldPath))
-		}
-		d.stagesFollow(path.Dir(m.OldPath), path.Dir(m.NewPath))
-		h.dropNameCaches(m.OldPath)
-		h.dropNameCaches(m.NewPath)
-	}
-	for _, s := range steps {
-		h.store.TouchStandIn(path.Dir(s.p.Path))
-		d.stagesFollow(path.Dir(s.p.Path), path.Dir(s.to))
-		h.dropNameCaches(s.p.Path)
-		h.dropNameCaches(s.to)
-	}
-	return nil
-}
-
 // moveWaitingFolder gives the new folder p, with everything in it, its path in the renamed
 // folder, as if a program had renamed it here. The caller holds no name: the list moves the
 // renamed folder only when nobody holds one inside.
 func (h *JuiceMountHandler) moveWaitingFolder(d *Drainer, p metadata.PendingDir, moved *folderElsewhere) error {
 	rt := d.nsRoute()
 	to := moved.to
-	if _, isPending := d.spool.pendingDir(to); isPending {
-		cycle, targetMoves, err := d.detectPendingDirCycle(rt, p, moved)
-		if err != nil {
-			return err
-		}
-		if len(cycle) >= 2 {
-			return h.rotateWaitingFolders(d, cycle)
-		}
-		if targetMoves {
-			return errNameInUse // destination pending folder is moving out first
-		}
+	first := pendingFollowStep{
+		kind:      followKindDir,
+		from:      p.Path,
+		to:        to,
+		folder:    moved.folder,
+		ancestors: moved.ancestors,
+		at:        moved.at,
+		dir:       p,
+	}
+	cycle, _, targetMoves, err := d.detectPendingCycle(rt, first)
+	if err != nil {
+		return err
+	}
+	if len(cycle) >= 2 {
+		_, err := d.rotatePendingCycle(nil, nil, cycle)
+		return err
+	}
+	if targetMoves {
+		return errNameInUse // destination pending item (dir, file, or link) is moving out first
 	}
 	if err := h.listFolderAt(&moved.at); err != nil {
 		return err
@@ -1085,109 +1134,6 @@ func (s *SpoolStore) folderMade(dir string, inode uint64) error {
 	return nil
 }
 
-type linkCycleStep struct {
-	p         metadata.PendingSymlink
-	to        string
-	folder    uint64
-	ancestors []uint64
-	at        folderAnswer
-}
-
-// detectLinkFollowCycle checks whether p's target path is occupied by another pending
-// symlink participating in a rename cycle back to p.LinkPath.
-func (d *Drainer) detectLinkFollowCycle(rt drainRoute, p metadata.PendingSymlink, first *movedFolder) ([]linkCycleStep, error) {
-	firstTo := path.Join(first.dir, path.Base(p.LinkPath))
-	steps := []linkCycleStep{{p: p, to: firstTo, folder: first.folder, ancestors: first.ancestors, at: first.at}}
-	seen := map[string]bool{p.LinkPath: true}
-	cur := firstTo
-	for !seen[cur] {
-		seen[cur] = true
-		other, err := d.spool.Meta().LookupPendingSymlink(cur)
-		if errors.Is(err, sql.ErrNoRows) {
-			return nil, nil
-		}
-		if err != nil {
-			return nil, err
-		}
-		if other.Folder == 0 && !hasAnyInode(other.Ancestors) {
-			return nil, nil
-		}
-		_, nextMoved, err := d.folderOf(rt, other.LinkPath, other.Folder, other.Ancestors)
-		if err != nil {
-			return nil, err
-		}
-		if nextMoved == nil {
-			return nil, nil
-		}
-		nextTo := path.Join(nextMoved.dir, path.Base(other.LinkPath))
-		steps = append(steps, linkCycleStep{p: other, to: nextTo, folder: nextMoved.folder, ancestors: nextMoved.ancestors, at: nextMoved.at})
-		if nextTo == p.LinkPath {
-			return steps, nil
-		}
-		if seen[nextTo] {
-			return nil, nil
-		}
-		cur = nextTo
-	}
-	return nil, nil
-}
-
-// followLinkCycle atomically rotates a cycle of pending symlinks in SQLite before rotating
-// their mirror rows in one transaction.
-func (d *Drainer) followLinkCycle(steps []linkCycleStep) (bool, error) {
-	answers := make([]folderAnswer, len(steps))
-	paths := make([]string, len(steps))
-	for i, s := range steps {
-		answers[i] = s.at
-		paths[i] = s.p.LinkPath
-	}
-	if err := d.ns.listFoldersAt(answers); err != nil {
-		return false, err
-	}
-	op, ok := d.reserveMany(paths)
-	if !ok {
-		return false, errNameInUse
-	}
-	if op != nil {
-		defer op.finish(nil)
-	}
-	moves := make([]metadata.FollowedSymlinkMove, len(steps))
-	mirrorMoves := make([]metadata.MirrorRotateMove, 0, len(steps))
-	for i, s := range steps {
-		cur, err := d.spool.Meta().GetPendingSymlinkByID(s.p.ID)
-		if errors.Is(err, sql.ErrNoRows) || (err == nil && (cur.LinkPath != s.p.LinkPath || cur.Target != s.p.Target)) {
-			return false, errNameInUse
-		}
-		if err != nil {
-			return false, err
-		}
-		moves[i] = metadata.FollowedSymlinkMove{
-			ID:        s.p.ID,
-			From:      s.p.LinkPath,
-			To:        s.to,
-			Target:    s.p.Target,
-			Folder:    s.folder,
-			Ancestors: s.ancestors,
-		}
-		if d.ns.store.LookupByPath(s.p.LinkPath) != nil {
-			mirrorMoves = append(mirrorMoves, metadata.MirrorRotateMove{OldPath: s.p.LinkPath, NewPath: s.to})
-		}
-	}
-	if err := d.spool.Meta().RotatePendingSymlinks(moves); err != nil {
-		return false, err
-	}
-	if len(mirrorMoves) > 0 {
-		if _, err := d.ns.store.RotateSubtrees(mirrorMoves); err != nil {
-			return false, err
-		}
-	}
-	for _, s := range steps {
-		d.ns.dropNameCaches(s.p.LinkPath)
-		d.ns.dropNameCaches(s.to)
-	}
-	return true, nil
-}
-
 // linkFollows gives a link that waits its path in the renamed folder.
 func (d *Drainer) linkFollows(rt drainRoute, p metadata.PendingSymlink) (bool, error) {
 	_, moved, err := d.folderOf(rt, p.LinkPath, p.Folder, p.Ancestors)
@@ -1195,15 +1141,25 @@ func (d *Drainer) linkFollows(rt drainRoute, p metadata.PendingSymlink) (bool, e
 		return false, err
 	}
 	to := path.Join(moved.dir, path.Base(p.LinkPath))
-	if _, err := d.spool.Meta().GetPendingSymlink(to); err == nil {
-		cycle, cerr := d.detectLinkFollowCycle(rt, p, moved)
-		if cerr != nil {
-			return false, cerr
-		}
-		if len(cycle) >= 2 {
-			return d.followLinkCycle(cycle)
-		}
-		return false, errNameInUse // destination pending link moves out first
+	first := pendingFollowStep{
+		kind:      followKindLink,
+		from:      p.LinkPath,
+		to:        to,
+		folder:    moved.folder,
+		ancestors: moved.ancestors,
+		at:        moved.at,
+		link:      p,
+	}
+	cycle, occupied, _, cerr := d.detectPendingCycle(rt, first)
+	if cerr != nil {
+		return false, cerr
+	}
+	if len(cycle) >= 2 {
+		_, err := d.rotatePendingCycle(nil, nil, cycle)
+		return err == nil, err
+	}
+	if occupied {
+		return false, errNameInUse // destination pending dir, file, or link moves out first
 	}
 	if err := d.ns.listFolderAt(&moved.at); err != nil {
 		return false, err

@@ -2,6 +2,7 @@ package metadata
 
 import (
 	"database/sql"
+	"errors"
 	"path"
 	"strings"
 )
@@ -266,36 +267,33 @@ type MirrorRotateMove struct {
 	IncludeSubtree bool
 }
 
+type mirrorMovedRow struct {
+	e       *Entry
+	oldPath string
+	newPath string
+}
+
+type mirrorRotatePlan struct {
+	moves             []MirrorRotateMove
+	moved             []mirrorMovedRow
+	replacedPaths     []string
+	invalidateSubtree bool
+}
+
 // RotateSubtrees atomically rotates a set of entries (and optionally their subtrees) in a
 // single SQLite transaction and cache publication, never creating temporary visible rows.
 func (s *Store) RotateSubtrees(moves []MirrorRotateMove) (int, error) {
 	if len(moves) == 0 {
 		return 0, nil
 	}
-	for i, mv := range moves {
-		if mv.OldPath == "" || mv.NewPath == "" || mv.OldPath == mv.NewPath {
-			return 0, ErrMirrorConflict
-		}
-		if mv.IncludeSubtree && strings.HasPrefix(mv.NewPath, mv.OldPath+"/") {
-			return 0, ErrMirrorConflict
-		}
-		for j := i + 1; j < len(moves); j++ {
-			if mv.OldPath == moves[j].OldPath || mv.NewPath == moves[j].NewPath {
-				return 0, ErrMirrorConflict
-			}
-			if mv.IncludeSubtree && (PathAtOrUnder(moves[j].OldPath, mv.OldPath) || PathAtOrUnder(mv.OldPath, moves[j].OldPath)) {
-				return 0, ErrMirrorConflict
-			}
-		}
+	if err := validateMirrorRotateMoves(moves); err != nil {
+		return 0, err
 	}
 
-	committed := false
-	invalidateSubtree := false
+	var plan *mirrorRotatePlan
 	defer func() {
-		if committed && invalidateSubtree {
-			for _, mv := range moves {
-				s.fireSubtreeRenamed(mv.OldPath, mv.NewPath)
-			}
+		if plan != nil {
+			s.notifyMirrorRotate(plan)
 		}
 	}()
 
@@ -310,73 +308,148 @@ func (s *Store) RotateSubtrees(moves []MirrorRotateMove) (int, error) {
 	}
 	defer tx.Rollback()
 
-	type movedRow struct {
-		e       *Entry
-		oldPath string
-		newPath string
+	p, err := s.rotateSubtreesTx(tx, moves)
+	if err != nil {
+		return 0, err
 	}
-	var moved []movedRow
+	if p == nil || len(p.moved) == 0 {
+		return 0, nil
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, err
+	}
+	s.publishMirrorRotate(p)
+	plan = p
+	return len(p.moved), nil
+}
+
+func validateMirrorRotateMoves(moves []MirrorRotateMove) error {
+	for i, mv := range moves {
+		if mv.OldPath == "" || mv.NewPath == "" || mv.OldPath == mv.NewPath {
+			return ErrMirrorConflict
+		}
+		if mv.IncludeSubtree && strings.HasPrefix(mv.NewPath, mv.OldPath+"/") {
+			return ErrMirrorConflict
+		}
+		for j := i + 1; j < len(moves); j++ {
+			if mv.OldPath == moves[j].OldPath || mv.NewPath == moves[j].NewPath {
+				return ErrMirrorConflict
+			}
+			if (mv.IncludeSubtree && PathAtOrUnder(moves[j].OldPath, mv.OldPath)) ||
+				(moves[j].IncludeSubtree && PathAtOrUnder(mv.OldPath, moves[j].OldPath)) {
+				return ErrMirrorConflict
+			}
+			if (mv.IncludeSubtree && PathAtOrUnder(moves[j].NewPath, mv.NewPath)) ||
+				(moves[j].IncludeSubtree && PathAtOrUnder(mv.NewPath, moves[j].NewPath)) {
+				return ErrMirrorConflict
+			}
+		}
+	}
+	return nil
+}
+
+// rotateSubtreesTx validates and applies mirror rotations inside the caller's SQLite tx.
+// Caller holds s.writeMu and s.cachePublicationMu.
+func (s *Store) rotateSubtreesTx(tx *sql.Tx, moves []MirrorRotateMove) (*mirrorRotatePlan, error) {
+	if len(moves) == 0 {
+		return nil, nil
+	}
+	if err := validateMirrorRotateMoves(moves); err != nil {
+		return nil, err
+	}
+	var moved []mirrorMovedRow
 	oldSet := make(map[string]bool)
 	newSet := make(map[string]bool)
+	invalidateSubtree := false
 	for _, mv := range moves {
 		var rows *sql.Rows
+		var err error
 		if mv.IncludeSubtree {
 			rows, err = tx.Query(`SELECT `+serveColumns+` FROM entries WHERE path=? OR instr(path,?)=1`, mv.OldPath, mv.OldPath+"/")
 		} else {
 			rows, err = tx.Query(`SELECT `+serveColumns+` FROM entries WHERE path=?`, mv.OldPath)
 		}
 		if err != nil {
-			return 0, err
+			return nil, err
 		}
 		for rows.Next() {
 			e, err := scanEntry(rows)
 			if err != nil {
 				rows.Close()
-				return 0, err
+				return nil, err
 			}
 			if !mv.IncludeSubtree && e.IsDir {
-				continue
+				rows.Close()
+				return nil, ErrMirrorConflict
 			}
 			np := mv.NewPath + e.Path[len(mv.OldPath):]
 			if oldSet[e.Path] || newSet[np] {
 				rows.Close()
-				return 0, ErrMirrorConflict
+				return nil, ErrMirrorConflict
 			}
 			oldSet[e.Path] = true
 			newSet[np] = true
 			if e.Path != mv.OldPath || e.IsDir {
 				invalidateSubtree = true
 			}
-			moved = append(moved, movedRow{e: e, oldPath: e.Path, newPath: np})
+			moved = append(moved, mirrorMovedRow{e: e, oldPath: e.Path, newPath: np})
 		}
 		err = rows.Err()
 		rows.Close()
 		if err != nil {
-			return 0, err
+			return nil, err
 		}
 	}
 	if len(moved) == 0 {
-		return 0, nil
+		return &mirrorRotatePlan{moves: moves}, nil
 	}
-	for _, m := range moved {
-		if err := deleteMirrorRow(tx, m.oldPath, s.ftsDefer); err != nil {
-			return 0, err
-		}
-	}
+
+	// Verify destination paths BEFORE deleting any row so type conflicts (e.g. a leaf
+	// rotation targeting a directory or an entry with non-rotating descendants) leave
+	// SQLite and RAM completely untouched.
 	var replacedPaths []string
 	for _, m := range moved {
 		if oldSet[m.newPath] {
 			continue
 		}
-		var exists bool
-		if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM entries WHERE path=?)`, m.newPath).Scan(&exists); err != nil {
-			return 0, err
-		}
-		if exists {
-			if err := deleteMirrorRow(tx, m.newPath, s.ftsDefer); err != nil {
-				return 0, err
+		var destIsDir bool
+		err := tx.QueryRow(`SELECT is_dir FROM entries WHERE path=?`, m.newPath).Scan(&destIsDir)
+		switch {
+		case err == nil:
+			if destIsDir || m.e.IsDir {
+				return nil, ErrMirrorConflict
+			}
+			var hasDesc bool
+			if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM entries WHERE instr(path,?)=1)`, m.newPath+"/").Scan(&hasDesc); err != nil {
+				return nil, err
+			}
+			if hasDesc {
+				return nil, ErrMirrorConflict
 			}
 			replacedPaths = append(replacedPaths, m.newPath)
+		case errors.Is(err, sql.ErrNoRows):
+			if !m.e.IsDir {
+				var hasDesc bool
+				if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM entries WHERE instr(path,?)=1)`, m.newPath+"/").Scan(&hasDesc); err != nil {
+					return nil, err
+				}
+				if hasDesc {
+					return nil, ErrMirrorConflict
+				}
+			}
+		default:
+			return nil, err
+		}
+	}
+
+	for _, m := range moved {
+		if err := deleteMirrorRow(tx, m.oldPath, s.ftsDefer); err != nil {
+			return nil, err
+		}
+	}
+	for _, p := range replacedPaths {
+		if err := deleteMirrorRow(tx, p, s.ftsDefer); err != nil {
+			return nil, err
 		}
 	}
 	for _, m := range moved {
@@ -387,24 +460,33 @@ func (s *Store) RotateSubtrees(moves []MirrorRotateMove) (int, error) {
 		e.Name = path.Base(e.Path)
 		e.ParentPath = path.Dir(e.Path)
 		if err := ftsExternalUpsert(tx, e, s.ftsDefer); err != nil {
-			return 0, err
+			return nil, err
 		}
 		result, err := tx.Exec(`UPDATE entries SET incarnation=?, revision=? WHERE path=?`, identity, revision+1, e.Path)
 		if err != nil {
-			return 0, err
+			return nil, err
 		}
 		if err := exactlyOneRow(result); err != nil {
-			return 0, err
+			return nil, err
 		}
 		if err := loadEntryVersion(tx, e); err != nil {
-			return 0, err
+			return nil, err
 		}
 	}
-	if err := tx.Commit(); err != nil {
-		return 0, err
-	}
-	committed = true
+	return &mirrorRotatePlan{
+		moves:             moves,
+		moved:             moved,
+		replacedPaths:     replacedPaths,
+		invalidateSubtree: invalidateSubtree,
+	}, nil
+}
 
+// publishMirrorRotate publishes an already-committed mirrorRotatePlan to the RAM cache.
+// Caller holds s.writeMu and s.cachePublicationMu.
+func (s *Store) publishMirrorRotate(plan *mirrorRotatePlan) {
+	if plan == nil || len(plan.moved) == 0 {
+		return
+	}
 	s.mu.Lock()
 	removeCache := func(p string) {
 		if e := s.pathCache[p]; e != nil {
@@ -417,19 +499,28 @@ func (s *Store) RotateSubtrees(moves []MirrorRotateMove) (int, error) {
 		}
 		delete(s.dirVisibilityMtime, p)
 	}
-	for _, m := range moved {
+	for _, m := range plan.moved {
 		removeCache(m.oldPath)
 	}
-	for _, p := range replacedPaths {
+	for _, p := range plan.replacedPaths {
 		removeCache(p)
 	}
-	for _, m := range moved {
+	for _, m := range plan.moved {
 		s.publishEntryLocked(m.e)
 	}
 	s.recomputeSubtreeAggregatesLocked()
 	s.mu.Unlock()
 	s.wakeFTSCompactor()
-	return len(moved), nil
+}
+
+// notifyMirrorRotate fires subtree rename listeners after writeMu/cachePublicationMu are released.
+func (s *Store) notifyMirrorRotate(plan *mirrorRotatePlan) {
+	if plan == nil || !plan.invalidateSubtree {
+		return
+	}
+	for _, mv := range plan.moves {
+		s.fireSubtreeRenamed(mv.OldPath, mv.NewPath)
+	}
 }
 
 func deleteMirrorRow(tx *sql.Tx, name string, deferred bool) error {

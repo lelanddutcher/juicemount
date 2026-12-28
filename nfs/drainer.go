@@ -434,6 +434,7 @@ func NewDrainer(spool *SpoolStore, cfg DrainerConfig) (*Drainer, error) {
 		done:         make(chan struct{}),
 		shutdownDone: make(chan struct{}),
 		boundPhases:  newBoundFDPhaseRegistry(),
+		sweep:        stageSweep{started: time.Now()},
 	}
 	if d.batchInsert {
 		d.batch = newDrainBatcher(d, drainBatchMaxOps, drainBatchMaxDelay)
@@ -1114,21 +1115,41 @@ func (d *Drainer) materializeOneSymlink(rt drainRoute, identity func() (bool, st
 		return false, true, false
 	}
 	done := d.ownChanges.begin(p.LinkPath)
-	serr := d.nsSymlink(rt, p.Target, p.LinkPath)
-	if serr != nil && os.IsNotExist(serr) {
-		// Parent dir not present yet — re-verify it did not move before recreating.
-		if _, moved, ferr := d.folderOf(rt, p.LinkPath, p.Folder, p.Ancestors); ferr != nil || moved != nil {
-			done(ferr)
-			return false, true, false
-		}
-		if dir := path.Dir(p.LinkPath); dir != "." && dir != "" {
-			if mErr := d.nsMkdirAll(rt, dir, 0o755); mErr == nil {
-				serr = d.nsSymlink(rt, p.Target, p.LinkPath)
+	followStep("before-link-create", p.LinkPath, "")
+	dir := path.Dir(p.LinkPath)
+	bindParent := p.Folder != 0 && dir != "." && dir != "" && !d.spool.pendingAncestor(p.LinkPath)
+	var actualTarget string
+	var readErr error
+	var serr error
+	if bindParent {
+		var mismatch bool
+		mismatch, actualTarget, serr = d.nsSymlinkInFolder(rt, p.Target, p.LinkPath, p.Folder)
+		if mismatch {
+			if _, moved, ferr := d.folderOf(rt, p.LinkPath, p.Folder, p.Ancestors); ferr != nil || moved != nil {
+				done(ferr)
+				return false, true, false
 			}
+			// Parent was deleted with no rename; fall back to recreating parent.
+			bindParent = false
 		}
 	}
-	if os.IsExist(serr) {
-		serr = nil
+	if !bindParent {
+		serr = d.nsSymlink(rt, p.Target, p.LinkPath)
+		if serr != nil && os.IsNotExist(serr) {
+			// Parent dir not present yet — re-verify it did not move before recreating.
+			if _, moved, ferr := d.folderOf(rt, p.LinkPath, p.Folder, p.Ancestors); ferr != nil || moved != nil {
+				done(ferr)
+				return false, true, false
+			}
+			if dir != "." && dir != "" {
+				if mErr := d.nsMkdirAll(rt, dir, 0o755); mErr == nil {
+					serr = d.nsSymlink(rt, p.Target, p.LinkPath)
+				}
+			}
+		}
+		if os.IsExist(serr) {
+			serr = nil
+		}
 	}
 	done(serr)
 	if serr != nil {
@@ -1145,7 +1166,9 @@ func (d *Drainer) materializeOneSymlink(rt drainRoute, identity func() (bool, st
 			reason, p.LinkPath)
 		return false, true, true
 	}
-	actualTarget, readErr := d.nsReadlink(rt, p.LinkPath)
+	if !bindParent {
+		actualTarget, readErr = d.nsReadlink(rt, p.LinkPath)
+	}
 	if readErr != nil || actualTarget != p.Target {
 		log.Printf("drainer: pending symlink %q does not match on-FUSE target (got %q, want %q, read error %v); retaining row",
 			p.LinkPath, actualTarget, p.Target, readErr)

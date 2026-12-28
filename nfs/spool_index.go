@@ -1,6 +1,7 @@
 package nfs
 
 import (
+	"slices"
 	"sync"
 )
 
@@ -99,31 +100,73 @@ func (idx *SpoolIndex) Move(oldPath, newPath string, want *SpoolEntry) bool {
 
 // spoolIndexRotate describes one entry participating in an atomic multi-key index rotation.
 type spoolIndexRotate struct {
+	oldID   int64
+	newID   int64
 	oldPath string
 	newPath string
 	entry   *SpoolEntry
 	drop    bool
 }
 
-// Rotate atomically re-keys a set of entries under a single lock acquisition so concurrent
-// Lookups and Len never observe a partial gap while a cycle rotates.
+// Rotate atomically updates entry identities (nfsPath/id) and re-keys the index map
+// together under canonical lock order (participating entry mutexes in ascending oldID
+// order -> idx.mu) so concurrent Lookups, Len, and entry path reads never observe a
+// partial gap, a key/path mismatch, or two entries claiming the same path.
 func (idx *SpoolIndex) Rotate(moves []spoolIndexRotate) {
 	if len(moves) == 0 {
 		return
 	}
-	idx.mu.Lock()
-	defer idx.mu.Unlock()
-	kept := make([]bool, len(moves))
-	for i, mv := range moves {
-		if mv.entry == nil {
+	ordered := make([]spoolIndexRotate, 0, len(moves))
+	seen := make(map[*SpoolEntry]bool, len(moves))
+	for _, mv := range moves {
+		if mv.entry == nil || seen[mv.entry] {
 			continue
 		}
+		seen[mv.entry] = true
+		ordered = append(ordered, mv)
+	}
+	if len(ordered) == 0 {
+		return
+	}
+	slices.SortFunc(ordered, func(a, b spoolIndexRotate) int {
+		if a.oldID < b.oldID {
+			return -1
+		}
+		if a.oldID > b.oldID {
+			return 1
+		}
+		if a.oldPath < b.oldPath {
+			return -1
+		}
+		if a.oldPath > b.oldPath {
+			return 1
+		}
+		return 0
+	})
+	for _, mv := range ordered {
+		mv.entry.mu.Lock()
+	}
+	defer func() {
+		for i := len(ordered) - 1; i >= 0; i-- {
+			ordered[i].entry.mu.Unlock()
+		}
+	}()
+
+	idx.mu.Lock()
+	defer idx.mu.Unlock()
+	kept := make([]bool, len(ordered))
+	for i, mv := range ordered {
 		if cur, ok := idx.byPath[mv.oldPath]; ok && cur == mv.entry {
 			delete(idx.byPath, mv.oldPath)
 			kept[i] = true
 		}
 	}
-	for i, mv := range moves {
+	for i, mv := range ordered {
+		if mv.newID != 0 {
+			mv.entry.id = mv.newID
+			mv.entry.cohortID.Store(mv.newID)
+		}
+		mv.entry.nfsPath = mv.newPath
 		if !kept[i] || mv.drop {
 			continue
 		}

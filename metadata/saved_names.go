@@ -298,6 +298,9 @@ func (rc *RedisClient) standIn(old, new string, inode uint64) (former []*Entry) 
 			rc.store.noteSavedOver(e)
 		}
 		if save || waitingFolder(e) || waitingLink(e) || rc.store.ForegroundOwned(e.Path) {
+			if e.IsDir && syntheticInode(e.Inode) && rc.store.folderOfStandIn(e.Inode, false) != 0 {
+				want[e.Path] = struct{}{}
+			}
 			for d := path.Dir(e.Path); pathWithin(d, old); d = path.Dir(d) {
 				want[d] = struct{}{}
 			}
@@ -307,7 +310,18 @@ func (rc *RedisClient) standIn(old, new string, inode uint64) (former []*Entry) 
 	folders := make(map[string]uint64)
 	for _, d := range slices.Sorted(maps.Keys(want)) {
 		at := rc.store.LookupByPath(d)
-		if at == nil || !at.IsDir || at.LocalOnly || syntheticInode(at.Inode) {
+		if at == nil || !at.IsDir {
+			continue
+		}
+		if at.LocalOnly || syntheticInode(at.Inode) {
+			// A nested folder may already be a stand-in from an inner rename that
+			// arrived before this outer rename. Include it in this move's StandIns
+			// so settling the outer stand-in does not deadlock waiting for the inner
+			// stand-in (whose parent is now synthetic).
+			if folder := rc.store.folderOfStandIn(at.Inode, false); folder != 0 {
+				made = append(made, d)
+				folders[d] = folder
+			}
 			continue
 		}
 		e := MakeEntry(d, true, 0, time.Now(), NewSyntheticInode())

@@ -324,3 +324,111 @@ func TestRotateFollowedSavesSkipsOccupiedTempPath(t *testing.T) {
 		}
 	}
 }
+
+// A leaf rotation in Store.RotateSubtrees must reject type conflicts (targeting or moving
+// a directory without IncludeSubtree) before deleting any row so SQLite and RAM stay intact.
+func TestRotateSubtreesRejectsLeafOverDirectory(t *testing.T) {
+	store, _ := newFolderStore(t)
+	for i, p := range []string{"a", "b", "a/f", "b/f", "b/f/child"} {
+		e := MakeEntry(p, i < 2 || i == 3, 0, time.Now(), uint64(i+10))
+		e.LocalOnly = i >= 2
+		if err := store.Insert(e); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for name, moves := range map[string][]MirrorRotateMove{
+		"two-way-leaf-swap": {{OldPath: "a/f", NewPath: "b/f"}, {OldPath: "b/f", NewPath: "a/f"}},
+		"one-way-leaf-dir":  {{OldPath: "a/f", NewPath: "b/f"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			n, err := store.RotateSubtrees(moves)
+			if !errors.Is(err, ErrMirrorConflict) {
+				t.Fatalf("RotateSubtrees = (%d, %v), want ErrMirrorConflict", n, err)
+			}
+			var nd int
+			if err := store.DB().QueryRow(`SELECT COUNT(*) FROM entries WHERE path='b/f' AND is_dir=1`).Scan(&nd); err != nil {
+				t.Fatal(err)
+			}
+			if nd != 1 {
+				t.Errorf("SQL dir count at b/f = %d, want 1", nd)
+			}
+			if got := store.LookupByPath("b/f"); got == nil || !got.IsDir {
+				t.Errorf("RAM cache b/f = %+v, want dir", got)
+			}
+			if got := store.LookupByPath("a/f"); got == nil || got.IsDir {
+				t.Errorf("RAM cache a/f = %+v, want file", got)
+			}
+			if got := store.LookupByPath("b/f/child"); got == nil {
+				t.Errorf("RAM cache b/f/child missing")
+			}
+		})
+	}
+}
+
+// RotatePendingCycle with rotateMirror=true must commit queue and mirror rotations in one
+// SQLite transaction so a mirror write failure rolls back the queue cleanly, and retrying
+// succeeds for mixed dir/file and dir/link swaps.
+func TestRotatePendingCycleRollsBackOnMirrorFailure(t *testing.T) {
+	store, q := newFolderStore(t)
+	for i, p := range []string{"a", "b", "a/sub", "a/sub/f", "b/sub"} {
+		e := MakeEntry(p, i < 3, 0, time.Now(), uint64(i+20))
+		e.LocalOnly = i >= 2
+		if err := store.Insert(e); err != nil {
+			t.Fatal(err)
+		}
+	}
+	dirID, err := q.PutPendingDir("a/sub", 22, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fileInDirID, err := q.Insert("a/sub/f", "spool-a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := q.MarkReady(fileInDirID, 1, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := q.PutPendingSymlink("b/sub", "where"); err != nil {
+		t.Fatal(err)
+	}
+	linkRow, err := q.LookupPendingSymlink("b/sub")
+	if err != nil {
+		t.Fatal(err)
+	}
+	moves := []PendingCycleMove{
+		{Kind: PendingCycleDir, ID: dirID, From: "a/sub", To: "b/sub", Folder: 20, Ancestors: []uint64{20}},
+		{Kind: PendingCycleLink, ID: linkRow.ID, From: "b/sub", To: "a/sub", Target: "where", Folder: 21, Ancestors: []uint64{21}},
+	}
+	if _, err := store.DB().Exec(`CREATE TRIGGER abort_mirror BEFORE INSERT ON entries WHEN NEW.path='b/sub/f' BEGIN SELECT RAISE(ABORT,'mirror failure'); END`); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := q.RotatePendingCycle(moves, true); err == nil {
+		t.Fatal("expected mirror trigger failure")
+	}
+	// Both queue and mirror must still reflect the pre-rotation state.
+	if _, err := q.LookupByPath("a/sub/f"); err != nil {
+		t.Fatalf("queue rolled back failed: a/sub/f missing: %v", err)
+	}
+	if got, err := q.LookupPendingSymlink("b/sub"); err != nil || got.Folder != 21 {
+		t.Fatalf("pending symlink not rolled back: %+v %v", got, err)
+	}
+	if store.LookupByPath("a/sub/f") == nil || store.LookupByPath("b/sub/f") != nil {
+		t.Fatalf("mirror not rolled back cleanly")
+	}
+	if _, err := store.DB().Exec(`DROP TRIGGER abort_mirror`); err != nil {
+		t.Fatal(err)
+	}
+	migs, dirs, err := q.RotatePendingCycle(moves, true)
+	if err != nil {
+		t.Fatalf("retry RotatePendingCycle: %v", err)
+	}
+	if len(migs) != 1 || migs[0].NewPath != "b/sub/f" || len(dirs) != 1 || dirs[0].Path != "b/sub" {
+		t.Fatalf("unexpected rotation result: migs=%+v dirs=%+v", migs, dirs)
+	}
+	if got, err := q.LookupPendingSymlink("a/sub"); err != nil || got.Folder != 21 || got.Target != "where" {
+		t.Fatalf("rotated symlink: %+v %v", got, err)
+	}
+	if store.LookupByPath("b/sub/f") == nil || store.LookupByPath("a/sub") == nil || store.LookupByPath("a/sub").IsDir {
+		t.Fatalf("mirror did not rotate atomically: b/sub/f=%v a/sub=%+v", store.LookupByPath("b/sub/f"), store.LookupByPath("a/sub"))
+	}
+}

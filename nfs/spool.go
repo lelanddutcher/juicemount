@@ -2587,8 +2587,13 @@ func (s *SpoolStore) followMigration(m metadata.SpoolPathMigration) *SpoolEntry 
 		// migration alone is sufficient for those.
 		return nil
 	}
-	e.adoptRename(m.NewPath, m.NewID)
-	s.index.Move(m.OldPath, m.NewPath, e)
+	s.index.Rotate([]spoolIndexRotate{{
+		oldID:   m.OldID,
+		newID:   m.NewID,
+		oldPath: m.OldPath,
+		newPath: m.NewPath,
+		entry:   e,
+	}})
 
 	// Close the eviction race: if a drain for this row completed in
 	// the window between the SQL commit and the index Move above, its
