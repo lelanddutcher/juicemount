@@ -448,3 +448,19 @@ In the pinned `github.com/juicedata/go-fuse/v2` fork, `Server.Shutdown` does not
 - **Gates.** `pkg/vfs/jm_so_far_test.go`: `TestJMFlushSoFarHoldsNoWrite`, `TestJMFlushSoFarSent`, `TestJMFlushSoFarLeavesTheNextSliceClosedToItsWriter`, `TestJMFlushSoFarTwoAtOnce`, `TestJMFlushSoFarTellsTheError`. `pkg/jmengine/server_sofar_test.go`: `TestJMSyncNowOnlyWithABackend`, `TestJMSyncNow`. `cmd/jm_engine_door_sofar_test.go`: `TestJMDoorSyncNow`.
 - **A test repaired.** `TestJMPinRefusesBelowFreeSpaceFloor` (`pkg/chunk/jm_pin_test.go`) failed by chance: the background check of free space clears the "full" state that the test sets. The test now sets it again and tries again, up to 20 times.
 - **Version.** The build suffix moved to `-jm39`. The app asks for the helper of its own build. An app with an older helper does not use the call.
+
+## Patch 0059
+
+`patches/0059-a-pin-fetch-gives-way.patch` lets the fetch of pinned files (patch 0026) stand aside while a program waits for the object store on a far link. Before, a block of the fetch waited only for ranged reads (patch 0020). A small file is one block and is read whole, so a folder of small files held nothing. A block that was on its way was never stopped, and a fetch that began on a near link kept its eight downloads at once when the link became a far one.
+- **Who counts** (`pkg/chunk/jm_give_way.go`). Each read of a program that misses the block cache, whole or ranged, and the read-ahead that JuiceFS makes for it. The app's own read-ahead, the prefetcher, uploads, warmup and the fetches themselves do not count.
+- **The cure.** The fetch waits before a block, and between two pieces of 64 KiB of a block that runs, until 0.5 s after the last such read. A block that runs is closed and keeps its bytes; the rest comes with a ranged GET. Encrypted and compressed blocks come whole or not at all, so theirs are not stopped, and only the next one waits.
+- **The limit.** All fetches together may stand aside for 60 s. A second of downloading gives a second back. So beside a program that always reads the fetch still has half of the time, and it always ends.
+- **No deadlock.** A read of the block that the fetch itself downloads is served by that download. The fetch does not wait for it, and goes on at once when one comes.
+- **Only on a far link.** That is when the app asks for one download at a time, or when the fetch finds it out by itself: one of its downloads takes longer than a second. (Eight blocks of 4 MiB in a second are 32 MiB/s, about where the app says "slow", too.) A whole block in less than 130 ms, alone on the link, says "near" again, and so does the app when it changes its mind.
+- **Why the fetch must find out by itself.** On 10 Mbit/s the eight downloads of a near link filled the link so much that the app's questions to the server got no answer. So the app did not learn that the link was slow. After some seconds it said "offline", and each read of a file that was not pinned ended in an error.
+- **All but one stop.** When the link turns out to be far, the downloads that are too many are closed at once, keep their bytes, and go on later, one at a time.
+- **START.** A START for a fill that runs now sets the width for all fills, so the app can tell it when the link becomes another one. The fill does not set the width any more: one that waited for its metadata could bring the old width back.
+- **A checksum less.** A whole GET checks the checksum that the object carries; a ranged GET cannot. A block that was stopped is therefore not checked, like every ranged read before it.
+- **The switch.** With `JM_PIN_GIVE_WAY=0` the fetch waits for ranged reads only, and does not judge the link itself. A START still sets the width for the fills that run.
+- **Gates.** `pkg/chunk/jm_give_way_test.go` (`TestJMGiveWay...`), `pkg/vfs/jm_pin_test.go`: `TestJMPinStartGivesRunningFillsTheNewWidth`.
+- **Version.** The build suffix moved to `-jm43`.

@@ -358,3 +358,48 @@ func TestJMPinMessageVerifyComparesSlices(t *testing.T) {
 		t.Fatalf("deep verify of new slices: %v", r)
 	}
 }
+
+// widthStore notes the widths that START messages ask for (patch 0059).
+type widthStore struct {
+	chunk.ChunkStore
+	jmPinStore
+	mu     sync.Mutex
+	widths []int
+}
+
+func (s *widthStore) JMPinSetWorkers(workers int) {
+	s.mu.Lock()
+	s.widths = append(s.widths, workers)
+	s.mu.Unlock()
+	s.jmPinStore.JMPinSetWorkers(workers)
+}
+
+// Patch 0059: a START for a fill that runs keeps the fill and gives all fills
+// the new width; the fill itself never brings back the width of its own start.
+func TestJMPinStartGivesRunningFillsTheNewWidth(t *testing.T) {
+	v := pinVFS(t)
+	store := &widthStore{ChunkStore: v.Store, jmPinStore: v.Store.(jmPinStore)}
+	v.Store = store
+	job := &jmPinJob{cancel: func() { t.Error("the running fill was canceled") }}
+	job.state.Store(jmPinRunning)
+	v.jmPin().jobs[77] = job
+	for _, width := range []byte{1, 4} {
+		body := binary.BigEndian.AppendUint64([]byte{meta.JMPinOpStart}, 77)
+		var out bytes.Buffer
+		v.jmPinMsg(utils.ReadBuffer(append(body, width)), &out)
+		if !bytes.Equal(out.Bytes(), []byte{0}) {
+			t.Fatalf("START answered %v", out.Bytes())
+		}
+	}
+	store.mu.Lock()
+	defer store.mu.Unlock()
+	if len(store.widths) != 2 || store.widths[0] != 1 || store.widths[1] != 4 {
+		t.Fatalf("widths %v", store.widths)
+	}
+	st := v.jmPin()
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	if st.jobs[77] != job {
+		t.Fatal("the running fill was replaced")
+	}
+}

@@ -52,8 +52,8 @@ const JMPinShare = 0.9
 
 // jmPinMaxWorkers bounds the whole-block downloads of one fill, and
 // jmPinDownloads all fills together: jmPinMaxDownloads, or 1 while the
-// latest fill asked for one worker (the app's slow or metered link: one pin
-// download at a time in the whole process, re-pins included).
+// latest START asked for one worker (JMPinSetWorkers; the app's slow or metered
+// link: one pin download at a time in the whole process, re-pins included).
 const jmPinMaxWorkers = 4
 const jmPinMaxDownloads = 8
 
@@ -749,13 +749,13 @@ func (store *cachedStore) jmPinKeys(slices []JMPinSlice) []string {
 
 // JMPinFill pins the blocks of slices for owner (replacing what the owner
 // pinned before) and downloads, whole, each block that is not on disk.
-// workers bounds this fill's parallel downloads (1..4; 0 means 4); 1 also
-// limits every fill of the process to one download at a time, until a fill
-// asks for more. Only a one-worker fill waits for --demand-first's demand
-// reads of other blocks: the app asks for one worker on a slow or metered
-// read policy, where a pin download competes with the editor's reads. On a
-// lan or fast link (four workers) demand-first is on too, and waiting there
-// held each pin block up to deferMax while unpinned playback ran.
+// workers bounds this fill's parallel downloads (1..4; 0 means 4). The width of
+// all fills together is JMPinSetWorkers, which the vfs layer calls for each
+// START: a fill that waited long for its metadata must not bring back the width
+// of an earlier link. While that width is one, the app is on a slow or metered
+// link, and every fill gives way to the reads of programs (jm_give_way.go,
+// patch 0059). On a lan or fast link no fill waits: a person's reads do not
+// notice it there, and playback would hold it.
 func (store *cachedStore) JMPinFill(ctx context.Context, owner uint64, slices []JMPinSlice, attr JMPinAttr, workers int, prog *JMPinProgress) error {
 	m, err := store.jmPinManager()
 	if err != nil {
@@ -767,12 +767,7 @@ func (store *cachedStore) JMPinFill(ctx context.Context, owner uint64, slices []
 	if workers <= 0 || workers > jmPinMaxWorkers {
 		workers = jmPinMaxWorkers
 	}
-	if workers == 1 {
-		jmPinDownloads.setLimit(1)
-	} else {
-		jmPinDownloads.setLimit(jmPinMaxDownloads)
-	}
-	waitDemand := workers == 1
+	waitDemand := workers == 1 && !jmGiveWayOn
 	keys := store.jmPinKeys(slices)
 	ids := make([]string, len(keys))
 	limits := map[string]jmLimit{}
@@ -860,8 +855,13 @@ func (store *cachedStore) jmPinAttempt(ctx context.Context, m *cacheManager, key
 		return true, err
 	}
 	defer release()
-	// --demand-first: reads an editor waits for go first (patch 0020), on a
-	// slow or metered link only (waitDemand; see JMPinFill).
+	// Reads that a person waits for go first, on a slow or metered link only
+	// (patch 0059). waitDemand is the rule before it (JM_PIN_GIVE_WAY=0).
+	if jmGiveWayOn {
+		if waited := store.giveWay.wait(ctx, key); waited > 0 && readTimelineOn {
+			readTimeline("rt jfs pin waits key=%s ms=%d", key, waited.Milliseconds())
+		}
+	}
 	if waitDemand {
 		store.demand.waitIdleCtx(ctx, key)
 	}
@@ -880,7 +880,7 @@ func (store *cachedStore) jmPinAttempt(ctx context.Context, m *cacheManager, key
 	block, err := store.group.Execute(key, func() (*Page, error) {
 		p.Acquire()
 		endFull := store.demand.beginFull(key)
-		err := store.load(key, p, false, false)
+		err := store.jmPinLoad(ctx, key, p)
 		endFull(err)
 		fetched = true
 		return p, err
