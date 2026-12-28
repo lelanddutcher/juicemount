@@ -3387,6 +3387,9 @@ func (jfs *juiceFS) number(inode uint64) uint64 {
 func (jfs *juiceFS) savedInfo(name string, save *SpoolEntry) *spoolFileInfo {
 	info := spoolFileInfoForEntry(path.Base(name), save)
 	info.inode = jfs.number(info.inode)
+	if e := jfs.handler.store.LookupByPath(name); e != nil && !e.IsDir && e.Mode&os.ModeSymlink == 0 {
+		info.withMode(e.Mode)
+	}
 	return info
 }
 

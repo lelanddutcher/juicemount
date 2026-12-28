@@ -234,17 +234,32 @@ func (f *spoolReadFile) Close() error {
 // and its date as ModTime() so Finder sees the file growing in
 // real time during a copy.
 type spoolFileInfo struct {
-	name  string
-	size  int64
-	mtime time.Time
-	inode uint64
+	name    string
+	size    int64
+	mtime   time.Time
+	inode   uint64
+	mode    os.FileMode
+	hasMode bool
 }
 
-func (i *spoolFileInfo) Name() string       { return i.name }
-func (i *spoolFileInfo) Size() int64        { return i.size }
-func (i *spoolFileInfo) Mode() os.FileMode  { return 0o644 }
+func (i *spoolFileInfo) Name() string { return i.name }
+func (i *spoolFileInfo) Size() int64  { return i.size }
+func (i *spoolFileInfo) Mode() os.FileMode {
+	if i.hasMode {
+		return i.mode.Perm()
+	}
+	return 0o644
+}
 func (i *spoolFileInfo) ModTime() time.Time { return i.mtime }
 func (i *spoolFileInfo) IsDir() bool        { return false }
+
+// withMode attaches the mirror row's permission bits to a waiting save's
+// FileInfo (including 0000, which hasMode distinguishes from an unset struct).
+func (i *spoolFileInfo) withMode(mode os.FileMode) *spoolFileInfo {
+	i.mode = mode.Perm()
+	i.hasMode = true
+	return i
+}
 
 // Sys MUST return a *syscall.Stat_t, not nil.
 //

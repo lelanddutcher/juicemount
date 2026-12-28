@@ -4,6 +4,12 @@
 
 ### App
 
+- Changing the permissions of a newly saved file while its upload is still waiting (or
+  creating it with permissions other than `0644`, such as `0600`, `0755`, or `0444`)
+  now shows those permissions right away in `ls -l` and `stat`, including after a
+  restart or rename before upload, instead of always showing `0644` until the upload
+  finishes. Changing permissions back to `0644` while the upload still waits now also
+  reaches the server instead of being skipped.
 - The menu says when a file has two versions. When somebody else saved a file while you
   worked on it, your save goes to a file of its own beside it, and the open window still
   showed the old name. Now the menu-bar icon gets an orange mark, and the menu names the
