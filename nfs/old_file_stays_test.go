@@ -366,3 +366,35 @@ func TestSavedAgainWhileTheSaveBeforeIsOpen(t *testing.T) {
 		a.ends(map[string][]byte{"x": second})
 	})
 }
+
+// The rename of the save waits longer than the hold, behind another change of its own
+// name, and the client is told to try later. The hold waits for the save.
+func TestTheSaveComesAfterATryLater(t *testing.T) {
+	eachEngine(t, func(t *testing.T, a *offlineApp) {
+		fh := a.openOld("x")
+		a.uploads(false)
+		if !a.c.save("/x.tmp", stayNew) || !a.c.rename("/x", "/"+macHidden) {
+			t.Fatal(a.c.log)
+		}
+		h := a.srv.Handler()
+		busy := h.namespace.begin([]string{"x.tmp"})
+		if busy == nil {
+			t.Fatal("x.tmp is busy already")
+		}
+		renamed := make(chan bool, 1)
+		go func() { renamed <- a.c.rename("/x.tmp", "/x") }()
+		time.Sleep(3 * hiddenHoldFor)
+		a.serverAt("while the save waits", "x", stayOld)
+		busy.finish(nil)
+		if !<-renamed {
+			t.Fatal(a.c.log)
+		}
+		a.serverAt("after the save", "x", stayOld)
+		a.readsOld("after the save", fh)
+		if st := a.c.remove("/" + macHidden); st != stOK {
+			t.Errorf("the close of the old file: %d", st)
+		}
+		a.uploads(true)
+		a.ends(map[string][]byte{"x": stayNew})
+	})
+}

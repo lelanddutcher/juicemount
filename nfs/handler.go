@@ -5561,6 +5561,7 @@ func (jfs *juiceFS) create(filename string, how nfslib.CreateHow, op *namespaceO
 func (jfs *juiceFS) Rename(oldpath, newpath string) error {
 	oldpath = strings.TrimPrefix(oldpath, "/")
 	newpath = strings.TrimPrefix(newpath, "/")
+	jfs.handler.saveComes(oldpath, newpath)
 	return jfs.namespaceMutation([]string{oldpath, newpath}, func(op *namespaceOperation) error {
 		return jfs.renameOnce(oldpath, newpath, op)
 	})
@@ -5805,6 +5806,12 @@ func (jfs *juiceFS) rename(oldpath, newpath string, op *namespaceOperation) erro
 	// The file of the server that got a hidden name a moment ago has this name there
 	// still (hidden_names.go): the save replaces it.
 	held := jfs.handler.takesHeld(oldpath, newpath)
+	if held != nil && uploaded != nil {
+		if err := jfs.handler.endHeldNow(held, "the upload of the save began"); err != nil {
+			return err // nothing has changed yet
+		}
+		held = nil
+	}
 	// A folder read can have brought the name back meanwhile: the same file.
 	if held != nil && alone == nil && (destEntry == nil || destEntry.Mode.IsRegular() && jfs.handler.numberOnServer(destEntry) == held.file) {
 		known = &knownFile{base: held.base, epoch: held.epoch, held: true}
