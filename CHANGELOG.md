@@ -56,7 +56,9 @@
   and an old file is not replaced, however long the program is silent; the bytes go
   up meanwhile into a hidden file. When the program has closed it, the file gets its
   name about five seconds later, also a large one from a program that gives no sign of
-  its end. A program that flushes its file, closes it later without a change and
+  its end. macOS keeps some files of its own background programs secret (the places you
+  were at, Screen Time). The app knows that these are not files of the volume, so they do not
+  hold a save back. A program that flushes its file, closes it later without a change and
   runs on gives no sign of that close, and a drive that was mounted again tells
   nothing about the old one: those saves end by silence, counted from the close. This
   holds for a file from 1 MiB on whose program the

@@ -11,6 +11,8 @@ static int who_err;   // the error of the question who the program is
 static int list_err;  // the error of its list of descriptors
 static int list_len = 1;  // how many descriptors it has; the file is the last one
 static int grows;     // its list is longer each time that it is asked for
+static int apple;     // it is a program of Apple
+static int csops_err; // the error of the question whether it is
 
 int proc_listallpids(void *buf, int size) { (void)buf; (void)size; return 1; }
 
@@ -48,12 +50,26 @@ int proc_pidfdinfo(int pid, int fd, int flavor, void *buf, int size) {
 	return sizeof(*v);
 }
 
+int csops(pid_t pid, unsigned int ops, void *flags, size_t size) {
+	(void)pid;
+	if (csops_err) { errno = csops_err; return -1; }
+	if (ops != 0 || size != sizeof(uint32_t)) { errno = EINVAL; return -1; }
+	*(uint32_t *)flags = apple ? 0x26000201 : 0x22000201; // as a Mac says them: with and without the bit
+	return 0;
+}
+
 static void say(const char *what) {
 	struct jm_holder out[4];
+	memset(out, 0xff, sizeof(out)); // the caller uses its room again for each program
 	struct jm_count count = {0};
 	struct jm_scratch s = {0};
 	int n = jm_pid_writers(9, 501, 0, 1, 2, out, 4, &count, &s);
-	printf("%s: writers %d missed %d err %d holds %d\n", what, n, count.missed, count.err, jm_holds(9, 5, 77, 1, 2));
+	int writers = n < 0 ? n : 0, skipped = 0;
+	for (int i = 0; i < n && i < 4; i++) {
+		if (out[i].secret) skipped++;
+		else writers++;
+	}
+	printf("%s: writers %d skipped %d missed %d err %d holds %d\n", what, writers, skipped, count.missed, count.err, jm_holds(9, 5, 77, 1, 2));
 	free(s.fds);
 }
 
@@ -77,6 +93,22 @@ int main(void) {
 		say(line);
 		list_err = 0;
 	}
+	apple = 1;
+	attr_err = EPERM;
+	say("apple secret");
+	list_len = 2; // the first one is another file, which is described
+	say("apple secret and another");
+	list_len = 1;
+	csops_err = ESRCH;
+	say("apple unknown");
+	csops_err = 0;
+	attr_err = EIO;
+	say("apple silent");
+	attr_err = 0;
+	list_err = EPERM;
+	say("apple list");
+	list_err = 0;
+	apple = 0;
 	list_len = 100; // more than there was room for at first
 	say("a list that grew");
 	grows = 1;

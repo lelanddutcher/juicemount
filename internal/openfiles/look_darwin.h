@@ -4,6 +4,8 @@
 // One rule holds for all of them: only ESRCH (no such program) and EBADF (no such
 // descriptor) say that something is gone. After any other error the program can still have
 // its file open, and the caller must not hear "closed".
+//
+// A file that macOS keeps secret (EPERM) in a program of Apple is told apart: see jm_secret.
 #ifndef JM_LOOK_DARWIN_H
 #define JM_LOOK_DARWIN_H
 
@@ -20,6 +22,7 @@ struct jm_holder {
 	int32_t  pid;
 	int32_t  fd;
 	uint64_t ino;
+	int      secret; // macOS does not say which file it is (jm_secret); ino is 0
 	char     name[32];
 };
 
@@ -48,9 +51,28 @@ enum { JM_GONE = -1, JM_REFUSED = -2, JM_OTHER = -3, JM_NO_MEMORY = -4 };
 
 static int jm_gone(int err) { return err == ESRCH || err == EBADF; }
 
+// In libSystem; its header (sys/codesign.h) is not in the SDK.
+int csops(pid_t pid, unsigned int ops, void *useraddr, size_t usersize);
+#define JM_CS_OPS_STATUS      0
+#define JM_CS_PLATFORM_BINARY 0x04000000u
+
+// jm_apple: pid is a program of macOS itself. 0 also when the kernel does not say.
+static int jm_apple(int pid) {
+	uint32_t flags = 0;
+	return csops(pid, JM_CS_OPS_STATUS, &flags, sizeof(flags)) == 0 && (flags & JM_CS_PLATFORM_BINARY) != 0;
+}
+
+// jm_secret: the refusal err of a descriptor of pid is that of a file which macOS keeps
+// secret. Its agents have such files open on every Mac: the places a person was at, Screen
+// Time. The kernel refuses them because of the file and of who asks (pid_vnodeinfo: vn_stat:
+// mac_vnode_check_stat), not because of the program that has it open. So a file of the
+// volume that this process was told about once is not refused in another program.
+static int jm_secret(int err, int pid) { return err == EPERM && jm_apple(pid); }
+
 // jm_pid_writers writes the descriptors of pid on the volume (v0, v1) that are open for
-// writing to out, and returns how many there are. It can be more than cap: then the
-// caller comes again with more room. all: also read the programs of other users (root).
+// writing to out, and those of secret files, and returns how many there are. It can be
+// more than cap: then the caller comes again with more room. all: also read the programs
+// of other users (root).
 //
 // PROC_PIDFDVNODEINFO makes the kernel read the attributes of the file (vn_stat), so the
 // call can wait for a network volume, and it fails with the error of that volume.
@@ -88,10 +110,21 @@ static int jm_pid_writers(int pid, uint32_t me, int all, int32_t v0, int32_t v1,
 		struct vnode_fdinfo v;
 		errno = 0;
 		if (proc_pidfdinfo(pid, s->fds[i].proc_fd, PROC_PIDFDVNODEINFO, &v, sizeof(v)) != (int)sizeof(v)) {
-			if (!jm_gone(errno)) {
+			int err = errno;
+			if (jm_gone(err)) continue;
+			if (!jm_secret(err, pid)) {
 				count->missed++;
-				count->err = errno;
+				count->err = err;
+				continue;
 			}
+			if (n < cap) {
+				memset(&out[n], 0, sizeof(out[n]));
+				out[n].pid = pid;
+				out[n].fd = s->fds[i].proc_fd;
+				out[n].secret = 1;
+				strlcpy(out[n].name, who.pbsi_comm, sizeof(out[n].name));
+			}
+			n++;
 			continue;
 		}
 		count->files++;
@@ -101,6 +134,7 @@ static int jm_pid_writers(int pid, uint32_t me, int all, int32_t v0, int32_t v1,
 			out[n].pid = pid;
 			out[n].fd = s->fds[i].proc_fd;
 			out[n].ino = v.pvi.vi_stat.vst_ino;
+			out[n].secret = 0;
 			strlcpy(out[n].name, who.pbsi_comm, sizeof(out[n].name));
 		}
 		n++;

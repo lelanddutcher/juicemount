@@ -588,6 +588,58 @@ func closedSave() *SpoolEntry {
 	return e
 }
 
+// Every Mac has agents of macOS with files that it keeps secret. The look says so (Skipped, and
+// nothing missed), and a save still ends at its close. The log has it once.
+func TestSecretFilesOfMacOSDoNotHoldASave(t *testing.T) {
+	var lines questionLog
+	if err := jmlog.Init(jmlog.Config{Stderr: &lines}); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = jmlog.Init(jmlog.Config{Stderr: os.Stderr}) }()
+	eachPauseApp(t, func(t *testing.T, a *offlineApp) {
+		k := a.withKernel()
+		k.secret = []openfiles.Holder{{PID: 500, FD: 7, Program: "routined"}, {PID: 501, FD: 3, Program: "lsd"}}
+		before := strings.Count(lines.String(), "of its own programs secret")
+		body := patternedPayload(testLarge, 1)
+		stop := a.teammateSees("x.mov", body)
+		fh, e, p := a.begun(k, "x.mov", body)
+		a.staysOpen(e, 300*time.Millisecond, "while the program has the file open")
+		p.closes()
+		if a.c.commit(fh) != stOK {
+			t.Fatal(a.c.log)
+		}
+		endsSoon(t, e, "after the close, with secret files of macOS")
+		a.allSent(map[string][]byte{"x.mov": body})
+		stop()
+		if n := strings.Count(lines.String(), "of its own programs secret") - before; n != 1 {
+			t.Errorf("the log says %d times that macOS keeps files secret", n)
+		}
+		if !strings.Contains(lines.String(), "routined") {
+			t.Error("the log does not name the first program")
+		}
+	})
+}
+
+// The descriptor that the save was seen with is secret now: its program can still write.
+func TestSecretFileOfTheProgramThatHadTheSave(t *testing.T) {
+	now, had := time.Now(), openfiles.Holder{PID: 9, FD: 3, File: 5, Program: "export"}
+	for what, c := range map[string]struct {
+		secret openfiles.Holder
+		holds  bool
+	}{
+		"its descriptor":                  {openfiles.Holder{PID: 9, FD: 3}, true},
+		"another one of its program":      {openfiles.Holder{PID: 9, FD: 4}, false},
+		"the same one of another program": {openfiles.Holder{PID: 8, FD: 3}, false},
+	} {
+		e := closedSave()
+		e.who.holders, e.who.left, e.who.ofClose = []openfiles.Holder{had}, time.Time{}, false
+		e.store.whoHeard([]*SpoolEntry{e}, openfiles.Look{Began: now, Whole: true, Skipped: []openfiles.Holder{c.secret}}, 0, e.who.mount)
+		if holds := len(e.who.holders) != 0 && e.who.left.IsZero(); holds != c.holds {
+			t.Errorf("%s is secret: the save counts as held: %v, want %v", what, holds, c.holds)
+		}
+	}
+}
+
 func TestWhichWalksCount(t *testing.T) {
 	now := time.Now()
 	if s := heard(closedSave(), now.Add(-time.Second), 0, true); s.nobody.IsZero() || !s.sure.IsZero() {

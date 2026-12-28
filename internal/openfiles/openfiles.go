@@ -16,6 +16,7 @@ package openfiles
 import (
 	"errors"
 	"os"
+	"slices"
 	"time"
 )
 
@@ -63,6 +64,17 @@ type Look struct {
 	Missed    int
 	MissedBy  string
 	MissedErr string
+	// Skipped are descriptors of programs of macOS itself on files that macOS keeps secret, as
+	// the places a person was at. Every Mac has some, so they do not count as missed.
+	// The kernel refuses such a file whoever has it open. So none of them is a file that it has
+	// described to this process before, unless that file became secret since: a caller that
+	// knows who had its file open looks for that descriptor here. File is 0.
+	Skipped []Holder
+}
+
+// Skips reports whether h is a descriptor of which the kernel did not say what it is now.
+func (l Look) Skips(h Holder) bool {
+	return slices.ContainsFunc(l.Skipped, func(s Holder) bool { return s.PID == h.PID && s.FD == h.FD })
 }
 
 // Has reports whether a program has file open for writing.

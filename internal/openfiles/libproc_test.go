@@ -17,6 +17,10 @@ import (
 // file open for writing all the time. Whatever goes wrong, nobody may hear that it is
 // closed: that is JM_GONE or a walk that missed nothing, and 0 for the short question. Only
 // "no such program" and "no such descriptor" say that.
+//
+// One refusal is no miss: a file that macOS keeps secret, in a program of Apple. It is counted
+// apart. The same refusal in any other program, or for the whole list of a program of Apple,
+// counts as before.
 func TestLibprocErrorIsNotAClose(t *testing.T) {
 	cc, err := exec.LookPath("cc")
 	if err != nil {
@@ -39,32 +43,40 @@ func TestLibprocErrorIsNotAClose(t *testing.T) {
 	cases := 0
 	for sc := bufio.NewScanner(strings.NewReader(string(out))); sc.Scan(); cases++ {
 		what, rest, _ := strings.Cut(sc.Text(), ": ")
-		var writers, missed, code, holds int
-		if _, err := fmt.Sscanf(rest, "writers %d missed %d err %d holds %d", &writers, &missed, &code, &holds); err != nil {
+		var writers, skipped, missed, code, holds int
+		if _, err := fmt.Sscanf(rest, "writers %d skipped %d missed %d err %d holds %d", &writers, &skipped, &missed, &code, &holds); err != nil {
 			t.Fatalf("%q: %v", sc.Text(), err)
 		}
 		kind, name, _ := strings.Cut(what, " ")
 		no := errs[name]
 		isGone := no == syscall.EBADF || no == syscall.ESRCH
-		want := [4]int{1, 0, 0, 1}
+		want := [5]int{1, 0, 0, 0, 1}
 		switch {
 		case what == "a list that always fills its room":
-			want = [4]int{0, 1, 0, 1}
+			want = [5]int{0, 0, 1, 0, 1}
+		case what == "apple secret", what == "apple secret and another":
+			want = [5]int{0, 1, 0, 0, -int(syscall.EPERM)}
+		case what == "apple unknown": // the kernel does not say whose program it is
+			want = [5]int{0, 0, 1, int(syscall.EPERM), -int(syscall.EPERM)}
+		case what == "apple silent":
+			want = [5]int{0, 0, 1, int(syscall.EIO), -int(syscall.EIO)}
+		case what == "apple list":
+			want = [5]int{refused, 0, 0, 0, 1}
 		case no == 0:
 		case kind == "attributes" && isGone:
-			want = [4]int{0, 0, 0, 0}
+			want = [5]int{0, 0, 0, 0, 0}
 		case kind == "attributes":
-			want = [4]int{0, 1, int(no), -int(no)}
+			want = [5]int{0, 0, 1, int(no), -int(no)}
 		case isGone:
-			want = [4]int{gone, 0, 0, 1}
+			want = [5]int{gone, 0, 0, 0, 1}
 		default:
-			want = [4]int{refused, 0, 0, 1}
+			want = [5]int{refused, 0, 0, 0, 1}
 		}
-		if got := [4]int{writers, missed, code, holds}; got != want {
-			t.Errorf("%s: writers, missed, error, short question are %v, want %v", what, got, want)
+		if got := [5]int{writers, skipped, missed, code, holds}; got != want {
+			t.Errorf("%s: writers, skipped, missed, error, short question are %v, want %v", what, got, want)
 		}
 	}
-	if cases != 1+3*len(errs)+2 {
+	if cases != 1+3*len(errs)+5+2 {
 		t.Errorf("%d cases ran", cases)
 	}
 }

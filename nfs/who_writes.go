@@ -58,7 +58,9 @@ import (
 //     with their WRITEs (proc_exit of macOS closes the files first): a copy tool, a script.
 //   - A look after that read every program and saw nobody with the file, and so did a
 //     second one that began whoSettle later or more. A program that opened the file again
-//     and still has it is seen by the second one.
+//     and still has it is seen by the second one. macOS keeps some files of its own agents
+//     secret; those are no file that a look saw before (openfiles.Look.Skipped), so such a
+//     look counts, unless the secret one is the descriptor that the save was seen with.
 //     The two lie five seconds apart, the usual silence after a COMMIT, for two reasons. A
 //     program can have opened the file, written its header and closed it again between two
 //     looks, with that last WRITE still on its way. And threads of the macOS kernel send a
@@ -248,6 +250,7 @@ type whoWatch struct {
 	// of now is allowed (bankAt).
 	paid       atomic.Int64
 	missedSaid atomic.Bool
+	secretSaid atomic.Bool
 
 	// awake counts the time in which the sweeper ran: a Mac that sleeps in the middle
 	// of an export has not been silent for that long.
@@ -944,6 +947,10 @@ func (s *SpoolStore) whoHeard(saves []*SpoolEntry, look openfiles.Look, took tim
 		jmlog.Info("spool: a look could not read every open file; while that is so, no save ends by the close of its program",
 			"programs_refused", look.Refused, "open_files_missed", look.Missed, "program", look.MissedBy, "error", look.MissedErr)
 	}
+	if len(look.Skipped) != 0 && !s.who.secretSaid.Swap(true) {
+		jmlog.Info("spool: macOS keeps some open files of its own programs secret; they are not files of this volume, and saves end by the close of their program all the same",
+			"open_files", len(look.Skipped), "program", look.Skipped[0].Program)
+	}
 	for _, e := range saves {
 		e.mu.Lock()
 		w := &e.who
@@ -965,7 +972,7 @@ func (s *SpoolStore) whoHeard(saves []*SpoolEntry, look openfiles.Look, took tim
 					w.pids = append(slices.Clip(w.pids), h.PID)
 				}
 			}
-		case !trusted:
+		case !trusted || slices.ContainsFunc(w.holders, look.Skips):
 			// It cannot say "nobody", and the next one cannot either.
 			w.looked, w.nobody, w.sure, w.ofClose = look.Began, time.Time{}, time.Time{}, false
 			w.left = time.Time{} // and nothing more is asked until a COMMIT

@@ -120,7 +120,12 @@ func Writers(v Volume) (Look, error) {
 			default:
 				look.Programs++
 				for _, h := range out[:n] {
-					look.Writers = append(look.Writers, Holder{PID: int32(h.pid), FD: int32(h.fd), File: uint64(h.ino), Program: C.GoString(&h.name[0])})
+					holder := Holder{PID: int32(h.pid), FD: int32(h.fd), File: uint64(h.ino), Program: C.GoString(&h.name[0])}
+					if h.secret != 0 {
+						look.Skipped = append(look.Skipped, holder)
+					} else {
+						look.Writers = append(look.Writers, holder)
+					}
 				}
 			}
 		}

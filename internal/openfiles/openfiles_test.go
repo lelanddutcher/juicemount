@@ -269,8 +269,8 @@ func TestHowLongAWalkTakes(t *testing.T) {
 		}
 		longest, sum, last = max(longest, look.Took), sum+look.Took, look
 	}
-	t.Logf("a walk: mean %.1f ms, longest %.1f ms; %d programs read, %d of other users, %d refused, %d open files",
-		float64(sum.Microseconds())/walks/1000, float64(longest.Microseconds())/1000, last.Programs, last.Others, last.Refused, last.Files)
+	t.Logf("a walk: mean %.1f ms, longest %.1f ms; %d programs read, %d of other users, %d refused, %d open files, %d of them secret",
+		float64(sum.Microseconds())/walks/1000, float64(longest.Microseconds())/1000, last.Programs, last.Others, last.Refused, last.Files+len(last.Skipped), len(last.Skipped))
 	if longest > 2*time.Second {
 		t.Errorf("a walk took %v", longest)
 	}

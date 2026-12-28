@@ -27,13 +27,14 @@ import (
 type fakeKernel struct {
 	mu      sync.Mutex
 	open    map[uint64][]openfiles.Holder
-	mount   int32         // how often the volume was mounted again
-	opened  int32         // how often a program opened a file
-	all     []*program    // that have not closed their file
-	ended   []int32       // programs that are not there any more
-	partial bool          // a walk cannot read every program
-	away    bool          // the volume is not mounted
-	takes   time.Duration // a walk takes so long
+	mount   int32              // how often the volume was mounted again
+	opened  int32              // how often a program opened a file
+	all     []*program         // that have not closed their file
+	ended   []int32            // programs that are not there any more
+	partial bool               // a walk cannot read every program
+	secret  []openfiles.Holder // files of macOS's own programs that it does not describe
+	away    bool               // the volume is not mounted
+	takes   time.Duration      // a walk takes so long
 	// stuck, when set, makes each walk wait until it is closed: the kernel stands still.
 	stuck chan struct{}
 	// before, when set, runs at the begin of each walk, after its picture is taken.
@@ -79,7 +80,7 @@ func (k *fakeKernel) Writers() (openfiles.Look, error) {
 		k.mu.Unlock()
 		return look, openfiles.ErrNoVolume
 	}
-	look.Whole = !k.partial
+	look.Whole, look.Skipped = !k.partial, k.secret
 	for _, hs := range k.open {
 		look.Writers = append(look.Writers, hs...)
 	}
