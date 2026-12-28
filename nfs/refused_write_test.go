@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -231,7 +232,13 @@ func TestRepeatedWriteReachesOnlyItsOwnFile(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			a, c := startQuietApp(t)
-			if !c.save("/x", []byte("old")) {
+			initBody := []byte("old")
+			if strings.HasPrefix(tc.name, "on the volume") {
+				// Partial write into an existing file on the volume (must stay larger than
+				// ours so it exercises direct in-place writes rather than whole-file spooling).
+				initBody = patternedPayload(len(ours)+4096, 1)
+			}
+			if !c.save("/x", initBody) {
 				t.Fatal(c.log)
 			}
 			_, fh := c.lookup("/x")
@@ -244,7 +251,11 @@ func TestRepeatedWriteReachesOnlyItsOwnFile(t *testing.T) {
 			st := c.write(fh, ours)
 			upload(t, a, c)
 			if tc.at != "" {
-				if got := a.volume(tc.at); st != stOK || !bytes.Equal(got, ours) {
+				want := ours
+				if strings.HasPrefix(tc.name, "on the volume") {
+					want = append(bytes.Clone(ours), initBody[len(ours):]...)
+				}
+				if got := a.volume(tc.at); st != stOK || !bytes.Equal(got, want) {
 					t.Errorf("WRITE: %d; its file on the volume does not have the bytes (%d)", st, len(got))
 				}
 				return
@@ -320,7 +331,7 @@ func startQuietApp(t *testing.T) (*timeoutApp, *macClient) {
 // and the row changes between its open and its turn to write.
 func TestWriteToTheVolumeOutlivesAChangedRow(t *testing.T) {
 	a, c, _ := startEchoApp(t, "1")
-	if !c.save("/x", []byte("1234")) || a.uploaded(10*time.Second) != 0 {
+	if !c.save("/x", []byte("123456")) || a.uploaded(10*time.Second) != 0 {
 		t.Fatal(c.log)
 	}
 	_, fh := c.lookup("/x")
@@ -353,7 +364,7 @@ func TestWriteToTheVolumeOutlivesAChangedRow(t *testing.T) {
 	if _, fh := c.lookup("/x"); c.write(fh, []byte("body")) != stOK {
 		t.Error(c.log)
 	}
-	if got, _ := os.ReadFile(filepath.Join(a.dir, "nas/x")); string(got) != "body" {
+	if got, _ := os.ReadFile(filepath.Join(a.dir, "nas/x")); string(got) != "body56" {
 		t.Errorf("the volume holds %q", got)
 	}
 }
@@ -1140,7 +1151,7 @@ func TestRepeatedSidecarWriteReachesOnlyItsOwnFile(t *testing.T) {
 func TestRepeatedTruncateOfflineReachesOnlyItsOwnFile(t *testing.T) {
 	a, c := startQuietApp(t)
 	h := a.srv.Handler()
-	fh := a.onVolume(c, "/x", []byte("ours"))
+	fh := a.onVolume(c, "/x", []byte("ours-file"))
 	if st := a.refuseAt("x", func() uint32 { return c.writeOnce(fh, []byte("late")) }, func() { a.rowAnew("x") }); st != stJukebox {
 		t.Fatal(st)
 	}
@@ -1184,7 +1195,7 @@ func TestRepeatedTruncateOfflineReachesOnlyItsOwnFile(t *testing.T) {
 // A volume that does not answer does not say that the file is another one.
 func TestRefusedWriteWhileTheVolumeDoesNotAnswer(t *testing.T) {
 	a, c := startQuietApp(t)
-	fh := a.onVolume(c, "/x", []byte("ours"))
+	fh := a.onVolume(c, "/x", []byte("ours-file"))
 	for range cap(nfsLstatGate) {
 		nfsLstatGate <- struct{}{}
 	}
@@ -1195,7 +1206,7 @@ func TestRefusedWriteWhileTheVolumeDoesNotAnswer(t *testing.T) {
 	if st != stJukebox {
 		t.Errorf("WRITE: %d, want try later", st)
 	}
-	if st := c.write(fh, []byte("late")); st != stOK || string(a.volume("x")) != "late" {
+	if st := c.write(fh, []byte("late")); st != stOK || string(a.volume("x")) != "late-file" {
 		t.Errorf("the WRITE that is sent again: %d, the volume holds %q", st, a.volume("x"))
 	}
 }
@@ -1205,7 +1216,7 @@ func TestRefusedWriteWhileTheVolumeDoesNotAnswer(t *testing.T) {
 func TestRefusedWriteKnowsTheFileOfALocalNumber(t *testing.T) {
 	t.Run("another client's event", func(t *testing.T) {
 		a, c := startQuietApp(t)
-		a.onVolume(c, "/x", []byte("ours"))
+		a.onVolume(c, "/x", []byte("ours-file"))
 		a.feedRow("x", 1<<63|77)
 		_, fh := c.lookup("/x")
 		if st := a.refuseAt("x", func() uint32 { return c.writeOnce(fh, []byte("late")) }, func() {

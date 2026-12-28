@@ -4,6 +4,11 @@
 
 ### App
 
+- Copying or overwriting a teammate's file (`cp`, `/bin/cp`, or a program that writes the
+  whole file in place without emptying it first) now keeps both versions in a conflict
+  copy when two Macs save at the same moment, instead of letting the second save
+  overwrite the first. When nobody else changed the file, the original owner is still
+  preserved. Read-only files are still refused at once.
 - The menu says when a file has two versions. When somebody else saved a file while you
   worked on it, your save goes to a file of its own beside it, and the open window still
   showed the old name. Now the menu-bar icon gets an orange mark, and the menu names the
