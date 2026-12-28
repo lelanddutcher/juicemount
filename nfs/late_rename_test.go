@@ -121,6 +121,11 @@ func (a *offlineApp) keeps(want map[string][]byte, copies ...[]byte) {
 		if b := read(name); !bytes.Equal(b, body) {
 			a.t.Errorf("the server's %s has %d bytes, want %d; %s", name, len(b), len(body), a.rows())
 		}
+		// After a change that waited for the link the list is read again beside it.
+		shown := func() bool { _, got, err := a.c.read("/" + name); return err == nil && bytes.Equal(got, body) }
+		for end := time.Now().Add(3 * time.Second); !shown() && time.Now().Before(end); {
+			time.Sleep(10 * time.Millisecond)
+		}
 		a.holds(a.c, "at the end", "/"+name, body, false)
 	}
 	for _, body := range copies {
@@ -380,6 +385,7 @@ func TestASaveBetweenTwoTriesIsNoTeammates(t *testing.T) {
 		}
 		for what, save := range map[string]func(){
 			"over the file": func() { a.saveOver("x", teamMine) },
+			"its date":      func() { a.setDate("x", time.Now().Add(-time.Hour)) },
 			"by a rename":   func() { a.uploads(false); a.saveByRename("x", patternedPayload(3300, 6)); a.uploads(true) },
 		} {
 			first := h.shownRow("x")
@@ -393,6 +399,15 @@ func TestASaveBetweenTwoTriesIsNoTeammates(t *testing.T) {
 			if now := h.shownRow("x"); !h.byTeammate("x", first, now) || h.sinceFirst("x", first, now) != first {
 				t.Errorf("%s: the teammate's file counts as this Mac's", what)
 			}
+		}
+		first := h.shownRow("x")
+		other := *first
+		other.Inode += 1000
+		if err := a.store.Insert(&other); err != nil {
+			t.Fatal(err)
+		}
+		if !h.byTeammate("x", first, h.shownRow("x")) {
+			t.Error("another file with the same length and date counts as the one that was there")
 		}
 	})
 }
