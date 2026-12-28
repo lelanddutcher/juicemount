@@ -737,7 +737,7 @@ func (v *VFS) handleInternalMsg(ctx meta.Context, cmd uint32, r *utils.Buffer, o
 		v.jmRenameExpectMsg(r, out)
 	case meta.JMUnlinkExpect:
 		// JuiceMount patch 0058 (jm_unlink_expect.go).
-		v.jmUnlinkExpectMsg(r, out)
+		v.jmUnlinkExpectMsg(ctx, r, out)
 	case meta.JMReleaseInodes:
 		// JuiceMount patch 0022. Reply: errno (1 byte), released count (4).
 		first := Ino(r.Get64())

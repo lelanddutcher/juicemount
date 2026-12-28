@@ -212,3 +212,84 @@ func TestJMUnlinkExpectsDoNotPileUp(t *testing.T) {
 		t.Errorf("%d kept", len(m.jmUnlink.byName))
 	}
 }
+
+// JMUnlinkIf (what=3) removes only the exact expected file atomically without
+// process-local expectation state, and returns EBUSY on any change or replacement
+// including a directory or an in-transaction race.
+func TestJMUnlinkIfAtomic(t *testing.T) {
+	bg := Background()
+	t.Run("removes matching file without leaving expectation state", func(t *testing.T) {
+		e := newExpectTest(t, "x")
+		want := e.state(e.inos["x"])
+		if st := e.m.JMUnlinkIf(bg, RootInode, "x", want); st != 0 {
+			t.Fatalf("JMUnlinkIf match: %v", st)
+		}
+		if e.at("x") != 0 || e.unlinksKept() != 0 {
+			t.Errorf("x=%d kept=%d", e.at("x"), e.unlinksKept())
+		}
+		if st := e.m.JMUnlinkIf(bg, RootInode, "x", want); st != syscall.ENOENT {
+			t.Errorf("JMUnlinkIf missing: %v, want ENOENT", st)
+		}
+		assertNoWatches(t, e.m)
+	})
+
+	t.Run("refuses changed, replaced, and directory entries", func(t *testing.T) {
+		e := newExpectTest(t, "x", "theirs")
+		want := e.state(e.inos["x"])
+		time.Sleep(time.Millisecond)
+		if st := e.m.doSetAttr(bg, e.inos["x"], SetAttrMode, 0, &Attr{Mode: 0600}); st != 0 {
+			t.Fatal(st)
+		}
+		if st := e.m.JMUnlinkIf(bg, RootInode, "x", want); st != syscall.EBUSY {
+			t.Errorf("changed ctime: %v, want EBUSY", st)
+		}
+		if e.at("x") != e.inos["x"] {
+			t.Error("changed file was deleted")
+		}
+		if st := e.m.doRename(bg, RootInode, "theirs", RootInode, "x", 0, new(Ino), new(Ino), new(Attr), new(Attr)); st != 0 {
+			t.Fatal(st)
+		}
+		if st := e.m.JMUnlinkIf(bg, RootInode, "x", want); st != syscall.EBUSY {
+			t.Errorf("replaced: %v, want EBUSY", st)
+		}
+		if e.at("x") != e.inos["theirs"] {
+			t.Error("replaced file was deleted")
+		}
+		var dir Ino
+		if st := e.m.Mkdir(bg, RootInode, "d", 0755, 022, 0, &dir, &Attr{}); st != 0 {
+			t.Fatal(st)
+		}
+		if st := e.m.JMUnlinkIf(bg, RootInode, "d", want); st != syscall.EBUSY {
+			t.Errorf("directory: %v, want EBUSY", st)
+		}
+		assertNoWatches(t, e.m)
+	})
+
+	t.Run("restarts and refuses on concurrent replacement inside transaction", func(t *testing.T) {
+		e := newExpectTest(t, "x", "theirs")
+		other, _ := newRedisMeta("redis", watchBatchURL(t)[len("redis://"):], testConfig())
+		theirs := other.(*redisMeta)
+		defer theirs.rdb.Close()
+		if _, err := theirs.Load(false); err != nil {
+			t.Fatal(err)
+		}
+		want := e.state(e.inos["x"])
+		once := false
+		jmBeforeUnlinkExec = func() {
+			if !once {
+				once = true
+				if st := theirs.doRename(bg, RootInode, "theirs", RootInode, "x", 0, new(Ino), new(Ino), new(Attr), new(Attr)); st != 0 {
+					t.Error(st)
+				}
+			}
+		}
+		defer func() { jmBeforeUnlinkExec = nil }()
+		if st := e.m.JMUnlinkIf(bg, RootInode, "x", want); st != syscall.EBUSY || !once {
+			t.Errorf("JMUnlinkIf race: %v (%v), want EBUSY", st, once)
+		}
+		if e.at("x") != e.inos["theirs"] {
+			t.Error("concurrent replacement was deleted")
+		}
+		assertNoWatches(t, e.m)
+	})
+}
