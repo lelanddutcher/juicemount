@@ -115,6 +115,10 @@ func (s *SpoolStore) goesOnLocked(e *SpoolEntry) (bool, error) {
 	}
 	step, id := "its end was called off", e.id
 	if e.ending != nil {
+		if err := s.meta.ClearAssertionMerge(id); err != nil {
+			_ = f.Close()
+			return false, err
+		}
 		e.ending.off.Store(true)
 		e.ending = nil
 	} else if reopened, err := s.meta.ReopenReady(id); err != nil {
