@@ -5,8 +5,10 @@ import (
 	"encoding/gob"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 )
@@ -18,14 +20,18 @@ func readerWithLists(t *testing.T, n int) *Reader {
 	t.Helper()
 	r := NewReader(t.TempDir(), DefaultBlockSize, nil)
 	t.Cleanup(r.Stop)
-	r.used = map[uint64]time.Time{}
+	r.used = map[uint64]int64{}
 	start := time.Now().Add(-time.Hour)
 	for i := range n {
 		for c := range 2 {
 			r.sliceCache[fmt.Sprintf("%d_%d", 100+i, c)] = []SliceInfo{{SliceID: 1, Size: 1, Len: 1}}
 			r.sliceFetched[fmt.Sprintf("%d_%d", 100+i, c)] = time.Now() // a reconnect just compared them all
 		}
-		r.used[uint64(100+i)] = start.Add(time.Duration(i) * time.Millisecond)
+		ns := start.Add(time.Duration(i) * time.Millisecond).UnixNano()
+		r.used[uint64(100+i)] = ns
+		if ns > r.maxUsedNS {
+			r.maxUsedNS = ns
+		}
 	}
 	return r
 }
@@ -213,7 +219,7 @@ func TestTrimMappingsLetsReadersIn(t *testing.T) {
 func TestTrimMappingsPersistsLRUAcrossRestart(t *testing.T) {
 	snap := filepath.Join(t.TempDir(), "mappings.gob")
 	r := NewReader(t.TempDir(), DefaultBlockSize, nil)
-	r.used = map[uint64]time.Time{}
+	r.used = map[uint64]int64{}
 	// Assign timestamps in REVERSE inode order (highest inode 4099 is coldest,
 	// lowest inode 100 is hottest) and within the last 500ms (< mappingTrimKeep)
 	// so neither inode tie-breaking nor wall-clock age can mask the persisted
@@ -224,7 +230,11 @@ func TestTrimMappingsPersistsLRUAcrossRestart(t *testing.T) {
 		key := fmt.Sprintf("%d_0", inode)
 		r.sliceCache[key] = []SliceInfo{{SliceID: inode, Size: 4096, Len: 4096}}
 		r.sliceFetched[key] = time.Now()
-		r.used[inode] = start.Add(time.Duration(rank) * 100 * time.Microsecond)
+		ns := start.Add(time.Duration(rank) * 100 * time.Microsecond).UnixNano()
+		r.used[inode] = ns
+		if ns > r.maxUsedNS {
+			r.maxUsedNS = ns
+		}
 	}
 	if err := r.SetMappingSnapshotPath(snap); err != nil {
 		t.Fatal(err)
@@ -383,6 +393,7 @@ func TestTouchPersistBoundedWriteAmplification(t *testing.T) {
 
 	snap := filepath.Join(t.TempDir(), "lru-amp.gob")
 	r := NewReader(t.TempDir(), DefaultBlockSize, nil)
+	t.Cleanup(r.Stop)
 	r.sliceMu.Lock()
 	for i := range 200 {
 		r.sliceCache[fmt.Sprintf("%d_0", 100+i)] = []SliceInfo{{SliceID: uint64(i + 1), Size: 4096, Len: 4096}}
@@ -447,5 +458,298 @@ func TestSettleComparedCleansUpDroppedUsedEntry(t *testing.T) {
 	}
 	if r.lastUse(101).IsZero() {
 		t.Fatal("inode 101 with remaining chunk 101_1 lost its used entry")
+	}
+}
+
+// legacyV2MappingSnapshot matches the original v2 mappingSnapshot layout
+// without LastUsed to verify forward/backward gob wire compatibility.
+type legacyV2MappingSnapshot struct {
+	Version  uint32
+	Binding  VolumeBinding
+	CacheDir string
+	Entries  map[string][]SliceInfo
+	Attrs    map[string]ResidentAttr
+}
+
+func TestMappingSnapshotCorruptTruncatedAndDowngrade(t *testing.T) {
+	t.Run("corrupt bytes fail closed and delete snapshot", func(t *testing.T) {
+		snap := filepath.Join(t.TempDir(), "corrupt.gob")
+		if err := os.WriteFile(snap, []byte("not-a-valid-gob-\xff\xfe\xfd"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		r := NewReader(t.TempDir(), DefaultBlockSize, nil)
+		t.Cleanup(r.Stop)
+		err := r.SetMappingSnapshotPath(snap)
+		if err == nil || errors.Is(err, ErrMappingIdentity) {
+			t.Fatalf("corrupt gob error = %v, want non-identity decode error", err)
+		}
+		if _, statErr := os.Stat(snap); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("corrupt snapshot was not removed: statErr=%v", statErr)
+		}
+	})
+
+	t.Run("truncated snapshot fails closed at multiple cut offsets", func(t *testing.T) {
+		cacheDir := t.TempDir()
+		snap := filepath.Join(t.TempDir(), "good.gob")
+		r := NewReader(cacheDir, DefaultBlockSize, nil)
+		r.sliceCache["100_0"] = []SliceInfo{{SliceID: 1, Size: 4096, Len: 4096}}
+		r.sliceCache["101_0"] = []SliceInfo{{SliceID: 2, Size: 4096, Len: 4096}}
+		r.touch(100)
+		r.touch(101)
+		if err := r.SetMappingSnapshotPath(snap); err != nil {
+			t.Fatal(err)
+		}
+		r.Stop()
+		raw, err := os.ReadFile(snap)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, cut := range []int{1, len(raw) / 3, len(raw) / 2, len(raw) - 1} {
+			trunc := filepath.Join(t.TempDir(), fmt.Sprintf("trunc-%d.gob", cut))
+			if err := os.WriteFile(trunc, raw[:cut], 0o600); err != nil {
+				t.Fatal(err)
+			}
+			r2 := NewReader(cacheDir, DefaultBlockSize, nil)
+			err := r2.SetMappingSnapshotPath(trunc)
+			r2.Stop()
+			if err == nil {
+				t.Fatalf("truncated snapshot (cut=%d/%d) unexpectedly loaded", cut, len(raw))
+			}
+		}
+	})
+
+	t.Run("v1 snapshot rejected with ErrMappingIdentity and preserved", func(t *testing.T) {
+		cacheDir := t.TempDir()
+		snap := filepath.Join(t.TempDir(), "v1.gob")
+		var buf bytes.Buffer
+		if err := gob.NewEncoder(&buf).Encode(legacyV2MappingSnapshot{
+			Version:  1,
+			CacheDir: cacheDir,
+			Entries:  map[string][]SliceInfo{"100_0": {{SliceID: 1, Size: 4096, Len: 4096}}},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(snap, buf.Bytes(), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		r := NewReader(cacheDir, DefaultBlockSize, nil)
+		t.Cleanup(r.Stop)
+		err := r.SetMappingSnapshotPath(snap)
+		if !errors.Is(err, ErrMappingIdentity) {
+			t.Fatalf("v1 snapshot err = %v, want ErrMappingIdentity", err)
+		}
+		if _, statErr := os.Stat(snap); statErr != nil {
+			t.Fatalf("v1 snapshot was deleted despite ErrMappingIdentity: %v", statErr)
+		}
+	})
+
+	t.Run("v2-with-LastUsed downgrades cleanly to legacy v2 decoder", func(t *testing.T) {
+		cacheDir := t.TempDir()
+		snap := filepath.Join(t.TempDir(), "v2-new.gob")
+		r := NewReader(cacheDir, DefaultBlockSize, nil)
+		attr := ResidentAttr{Size: 4096, MtimeNS: 1700000000, Valid: true}
+		r.sliceCache["100_0"] = []SliceInfo{{SliceID: 1, Size: 4096, Len: 4096}}
+		r.attrWitness["100_0"] = attr
+		r.touch(100)
+		if err := r.SetMappingSnapshotPath(snap); err != nil {
+			t.Fatal(err)
+		}
+		r.Stop()
+
+		raw, err := os.ReadFile(snap)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var downgraded legacyV2MappingSnapshot
+		if err := gob.NewDecoder(bytes.NewReader(raw)).Decode(&downgraded); err != nil {
+			t.Fatalf("legacy v2 decoder failed on snapshot with LastUsed: %v", err)
+		}
+		if downgraded.Version != 2 || len(downgraded.Entries["100_0"]) != 1 || downgraded.Attrs["100_0"] != attr {
+			t.Fatalf("downgraded snapshot mismatch: %+v", downgraded)
+		}
+	})
+}
+
+func TestMappingSnapshotExtremeClockValuesAndGhostInodes(t *testing.T) {
+	cacheDir := t.TempDir()
+	snap := filepath.Join(t.TempDir(), "extreme.gob")
+	s := mappingSnapshot{
+		Version:  mappingVersion,
+		CacheDir: cacheDir,
+		Entries: map[string][]SliceInfo{
+			"100_0": {{SliceID: 1, Size: 4096, Len: 4096}},
+			"101_0": {{SliceID: 2, Size: 4096, Len: 4096}},
+			"102_0": {{SliceID: 3, Size: 4096, Len: 4096}},
+		},
+		LastUsed: map[uint64]int64{
+			100: -500,
+			101: 0,
+			102: math.MaxInt64 - 10,
+			999: time.Now().UnixNano(),
+		},
+	}
+	var buf bytes.Buffer
+	if err := gob.NewEncoder(&buf).Encode(s); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(snap, buf.Bytes(), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	r := NewReader(cacheDir, DefaultBlockSize, nil)
+	t.Cleanup(r.Stop)
+	if err := r.SetMappingSnapshotPath(snap); err != nil {
+		t.Fatal(err)
+	}
+	if !r.lastUse(999).IsZero() {
+		t.Fatalf("ghost inode 999 leaked into r.used: %v", r.lastUse(999))
+	}
+	if !r.lastUse(100).IsZero() || !r.lastUse(101).IsZero() {
+		t.Fatalf("invalid timestamps restored: 100=%v 101=%v", r.lastUse(100), r.lastUse(101))
+	}
+	if r.lastUse(102).After(time.Now().Add(time.Second)) {
+		t.Fatalf("future timestamp not shifted: %v", r.lastUse(102))
+	}
+}
+
+// A runtime backward wall-clock jump (e.g. NTP step after restore) must keep
+// trimMappings strictly ordered so newly read hot files are never evicted ahead
+// of older restored entries.
+func TestTrimMappingsRuntimeBackwardClockStepPreservesHotFile(t *testing.T) {
+	now := time.Now()
+	r := NewReader(t.TempDir(), DefaultBlockSize, nil)
+	t.Cleanup(r.Stop)
+	r.sliceMu.Lock()
+	for _, ino := range []uint64{100, 101, 102, 103} {
+		r.sliceCache[fmt.Sprintf("%d_0", ino)] = []SliceInfo{{SliceID: ino, Size: 4096, Len: 4096}}
+	}
+	// Simulate restored entries whose wall clock is 5 minutes ahead of a later
+	// backward NTP jump (as happens when restoreLastUsedLocked ran before NTP).
+	r.usedMu.Lock()
+	r.used = map[uint64]int64{
+		100: now.Add(5 * time.Minute).UnixNano(),
+		101: now.Add(5*time.Minute + time.Second).UnixNano(),
+		102: now.Add(5*time.Minute + 2*time.Second).UnixNano(),
+	}
+	r.maxUsedNS = r.used[102]
+	r.usedMu.Unlock()
+	r.sliceMu.Unlock()
+
+	oldKeep := mappingTrimKeep
+	mappingTrimKeep = 0
+	t.Cleanup(func() { mappingTrimKeep = oldKeep })
+
+	r.touch(103)
+	if r.lastUseNS(103) <= r.lastUseNS(102) {
+		t.Fatalf("live touch 103 (%d) did not sort newer than restored 102 (%d) after backward clock step",
+			r.lastUseNS(103), r.lastUseNS(102))
+	}
+	r.SetPinnedInodes(noPins)
+	r.trimMappings(2) // target 1 left -> must keep newly touched 103
+	if !r.HasChunkMapping(103, 0) {
+		t.Fatalf("newly touched hot file 103 was evicted ahead of restored 102 (103=%d, 102=%d)",
+			r.lastUseNS(103), r.lastUseNS(102))
+	}
+	if r.HasChunkMapping(102, 0) {
+		t.Fatalf("older restored file 102 survived over newly touched 103")
+	}
+}
+
+func TestMappingTrimConcurrentTouchTrimInvalidatePersistRace(t *testing.T) {
+	oldInterval := mappingTouchPersistInterval
+	mappingTouchPersistInterval = 10 * time.Millisecond
+	t.Cleanup(func() { mappingTouchPersistInterval = oldInterval })
+	oldKeep := mappingTrimKeep
+	mappingTrimKeep = 5 * time.Millisecond
+	t.Cleanup(func() { mappingTrimKeep = oldKeep })
+
+	snap := filepath.Join(t.TempDir(), "race.gob")
+	r := NewReader(t.TempDir(), DefaultBlockSize, nil)
+	t.Cleanup(r.Stop)
+	r.SetPinnedInodes(func() (map[uint64]struct{}, error) {
+		return map[uint64]struct{}{100: {}, 101: {}}, nil
+	})
+	if err := r.SetMappingSnapshotPath(snap); err != nil {
+		t.Fatal(err)
+	}
+	stop := make(chan struct{})
+	var wg sync.WaitGroup
+	for g := range 4 {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for i := 0; ; i++ {
+				select {
+				case <-stop:
+					return
+				default:
+				}
+				ino := uint64(100 + (id*100+i)%300)
+				key := fmt.Sprintf("%d_0", ino)
+				r.sliceMu.Lock()
+				r.publishMappingLockedWithTouch(ino, key, []SliceInfo{{SliceID: ino, Size: 4096, Len: 4096}}, ResidentAttr{Size: 4096, MtimeNS: 1, Valid: true}, time.Now(), i%2 == 0)
+				r.sliceMu.Unlock()
+			}
+		}(g)
+	}
+	for g := range 4 {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for i := 0; ; i++ {
+				select {
+				case <-stop:
+					return
+				default:
+				}
+				r.touch(uint64(100 + (id*50+i)%300))
+			}
+		}(g)
+	}
+	wg.Add(3)
+	go func() {
+		defer wg.Done()
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			r.trimMappings(80)
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for i := 0; ; i++ {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			r.InvalidateSliceCache(uint64(105 + i%200))
+			time.Sleep(time.Millisecond)
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			_ = r.FlushMappingSnapshot()
+			time.Sleep(5 * time.Millisecond)
+		}
+	}()
+
+	time.Sleep(300 * time.Millisecond)
+	close(stop)
+	wg.Wait()
+	r.Stop()
+
+	r2 := NewReader(r.cacheDir, DefaultBlockSize, nil)
+	t.Cleanup(r2.Stop)
+	if err := r2.SetMappingSnapshotPath(snap); err != nil {
+		t.Fatalf("final snapshot after race stress failed to reload: %v", err)
 	}
 }

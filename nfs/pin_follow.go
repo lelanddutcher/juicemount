@@ -43,6 +43,15 @@ func pathWithinRel(p, dir string) bool {
 	return p == dir || (len(p) > len(dir) && p[len(dir)] == '/' && p[:len(dir)] == dir)
 }
 
+func isInternalSwapPath(rel string) bool {
+	for _, seg := range strings.Split(rel, "/") {
+		if strings.HasPrefix(seg, ".jm-swap-") {
+			return true
+		}
+	}
+	return false
+}
+
 func rebaseRelPath(p, oldDir, newDir string) string {
 	if p == oldDir {
 		return newDir
@@ -254,7 +263,7 @@ func (p *OwnedPinProvider) followSubtreeEventLocked(ctx context.Context, oldDir,
 	if oldDir == "" || oldDir == "." || newDir == "" || newDir == "." || oldDir == newDir {
 		return 0
 	}
-	if metadata.ScanFilteredPath(newDir) {
+	if metadata.ScanFilteredPath(newDir) || isInternalSwapPath(oldDir) || isInternalSwapPath(newDir) {
 		return 0
 	}
 	roots, err := p.pins.TrackedRoots()
@@ -267,13 +276,12 @@ func (p *OwnedPinProvider) followSubtreeEventLocked(ctx context.Context, oldDir,
 	newCan := p.h.canonicalize(newDir)
 
 	var planned []pin.SubtreeMove
-	rootMatched := false
+	plannedOld := make(map[string]struct{})
 	for _, r := range roots {
 		rel, ok := p.inMount(r.RootPath)
 		if !ok || !pathWithinRel(rel, oldDir) {
 			continue
 		}
-		rootMatched = true
 		if r.RootInode != 0 {
 			if owner := p.h.store.OwnerOf(r.RootInode); owner != nil {
 				if owner.Path == rel {
@@ -281,7 +289,7 @@ func (p *OwnedPinProvider) followSubtreeEventLocked(ctx context.Context, oldDir,
 					// this rename belongs to another folder.
 					continue
 				}
-				if metadata.ScanFilteredPath(owner.Path) {
+				if metadata.ScanFilteredPath(owner.Path) || isInternalSwapPath(owner.Path) {
 					continue
 				}
 				planned = append(planned, pin.SubtreeMove{
@@ -289,6 +297,7 @@ func (p *OwnedPinProvider) followSubtreeEventLocked(ctx context.Context, oldDir,
 					NewPrefix: p.h.canonicalize(owner.Path),
 					RootInode: r.RootInode,
 				})
+				plannedOld[r.RootPath] = struct{}{}
 				continue
 			}
 			if cur := p.h.store.LookupByPath(rel); cur != nil && cur.Inode == r.RootInode {
@@ -308,19 +317,27 @@ func (p *OwnedPinProvider) followSubtreeEventLocked(ctx context.Context, oldDir,
 			NewPrefix: p.h.canonicalize(newRel),
 			RootInode: ino,
 		})
+		plannedOld[r.RootPath] = struct{}{}
 	}
 
-	// Subfolder renamed strictly inside an unchanged pinned root (e.g.
-	// projects/day1 -> projects/day1-selects while /volume/projects is pinned).
-	if !rootMatched {
+	// Subfolder renamed strictly inside an enclosing pinned root (e.g.
+	// projects/day1 -> projects/day1-selects while /volume/projects is pinned,
+	// or A/B -> A/B2 when both /volume/A and /volume/A/B/C are pinned). Refuse
+	// to follow subfolders moved outside their deepest enclosing pinned root.
+	if _, alreadyRoot := plannedOld[oldCan]; !alreadyRoot {
+		var enclosing string
 		for _, r := range roots {
 			if len(oldCan) > len(r.RootPath) && strings.HasPrefix(oldCan, r.RootPath+"/") {
-				planned = append(planned, pin.SubtreeMove{
-					OldPrefix: oldCan,
-					NewPrefix: newCan,
-				})
-				break
+				if len(r.RootPath) > len(enclosing) {
+					enclosing = r.RootPath
+				}
 			}
+		}
+		if enclosing != "" && len(newCan) > len(enclosing) && strings.HasPrefix(newCan, enclosing+"/") {
+			planned = append(planned, pin.SubtreeMove{
+				OldPrefix: oldCan,
+				NewPrefix: newCan,
+			})
 		}
 	}
 
@@ -348,7 +365,25 @@ func (p *OwnedPinProvider) reconcileByInodeLocked(ctx context.Context) int {
 		}
 	}
 
+	type serverRootMove struct {
+		root  pin.RootRecord
+		place metadata.FolderPlace
+	}
 	var planned []pin.SubtreeMove
+	var serverMoves []serverRootMove
+	var rc *metadata.RedisClient
+	getRC := func() *metadata.RedisClient {
+		if rc != nil {
+			return rc
+		}
+		rc = p.h.redisClient.Load()
+		if rc == nil {
+			if b := p.h.cacheBinding.Load(); b != nil {
+				rc = b.rc
+			}
+		}
+		return rc
+	}
 	for _, r := range roots {
 		if r.RootInode == 0 {
 			continue
@@ -361,8 +396,8 @@ func (p *OwnedPinProvider) reconcileByInodeLocked(ctx context.Context) int {
 		if cur := p.h.store.LookupByPath(rel); cur != nil && cur.Inode == r.RootInode && !checkServer {
 			continue
 		}
-		if owner := p.h.store.OwnerOf(r.RootInode); owner != nil && owner.Path != rel {
-			if !metadata.ScanFilteredPath(owner.Path) {
+		if owner := p.h.store.OwnerOf(r.RootInode); owner != nil && owner.Path != rel && !checkServer {
+			if !metadata.ScanFilteredPath(owner.Path) && !isInternalSwapPath(owner.Path) {
 				planned = append(planned, pin.SubtreeMove{
 					OldPrefix: r.RootPath,
 					NewPrefix: p.h.canonicalize(owner.Path),
@@ -372,31 +407,51 @@ func (p *OwnedPinProvider) reconcileByInodeLocked(ctx context.Context) int {
 			continue
 		}
 		// Mirror does not yet know the moved folder's new path (e.g. feed event
-		// missed while offline). Ask the metadata server by backend inode.
-		if pin.IsOffline() || ctx.Err() != nil {
-			continue
-		}
-		rc := p.h.redisClient.Load()
-		if rc == nil {
-			if b := p.h.cacheBinding.Load(); b != nil {
-				rc = b.rc
+		// missed while offline) or the root was marked suspect. Ask the server
+		// by backend inode, then apply all discovered folder moves together via
+		// ShowFoldersAt so swaps never clobber each other in the mirror.
+		if !pin.IsOffline() && ctx.Err() == nil {
+			if client := getRC(); client != nil {
+				qCtx, cancel := context.WithTimeout(ctx, pinFollowWhereTimeout)
+				place, werr := client.WhereIsFolder(qCtx, r.RootInode)
+				cancel()
+				if werr == nil && place.Path != "" && place.Path != rel && !metadata.ScanFilteredPath(place.Path) && !isInternalSwapPath(place.Path) {
+					serverMoves = append(serverMoves, serverRootMove{root: r, place: place})
+					continue
+				}
 			}
 		}
-		if rc == nil {
-			continue
+		if owner := p.h.store.OwnerOf(r.RootInode); owner != nil && owner.Path != rel &&
+			!metadata.ScanFilteredPath(owner.Path) && !isInternalSwapPath(owner.Path) {
+			planned = append(planned, pin.SubtreeMove{
+				OldPrefix: r.RootPath,
+				NewPrefix: p.h.canonicalize(owner.Path),
+				RootInode: r.RootInode,
+			})
 		}
-		qCtx, cancel := context.WithTimeout(ctx, pinFollowWhereTimeout)
-		place, werr := rc.WhereIsFolder(qCtx, r.RootInode)
-		cancel()
-		if werr != nil || place.Path == "" || place.Path == rel || metadata.ScanFilteredPath(place.Path) {
-			continue
+	}
+
+	if len(serverMoves) > 0 {
+		places := make([]metadata.FolderPlace, len(serverMoves))
+		for i, sm := range serverMoves {
+			places[i] = sm.place
 		}
-		rc.ShowFolderAt(place)
-		planned = append(planned, pin.SubtreeMove{
-			OldPrefix: r.RootPath,
-			NewPrefix: p.h.canonicalize(place.Path),
-			RootInode: r.RootInode,
-		})
+		_ = getRC().ShowFoldersAt(places)
+		for _, sm := range serverMoves {
+			owner := p.h.store.OwnerOf(sm.root.RootInode)
+			if owner == nil || owner.Path != sm.place.Path {
+				// Mirror did not finish settling this folder move yet; retry on
+				// the next tick/event instead of running fast-reprove against an
+				// unsettled mirror.
+				p.noteRootSuspect(sm.root.RootPath)
+				continue
+			}
+			planned = append(planned, pin.SubtreeMove{
+				OldPrefix: sm.root.RootPath,
+				NewPrefix: p.h.canonicalize(sm.place.Path),
+				RootInode: sm.root.RootInode,
+			})
+		}
 	}
 
 	requeued := 0
@@ -480,11 +535,12 @@ func (p *OwnedPinProvider) applyMovesLocked(ctx context.Context, moves []pin.Sub
 		return 0
 	}
 	savedLive := p.snapshotLiveForMoves(moves)
-	moved, err := p.pins.MoveSubtrees(moves)
+	moved, release, err := p.pins.MoveSubtreesForReprove(moves)
 	if err != nil {
 		jmlog.Warn("pin follow: move subtrees failed", "error", err.Error())
 		return 0
 	}
+	defer release()
 	if len(moved) == 0 {
 		return 0
 	}
@@ -494,12 +550,15 @@ func (p *OwnedPinProvider) applyMovesLocked(ctx context.Context, moves []pin.Sub
 	return p.reproveMoved(ctx, moved, savedLive)
 }
 
-// reproveMoved fast-reproves Ready pins whose folder moved while their bytes,
-// inode, size, mtime, and in-memory cache ResidentToken remained unchanged.
-// Each batch is verified against Redis via readProofs and persisted in
-// cache_path_eligibility before RAM Ready admission. Any entry that cannot be
-// fast-reproved stays StatusPending and is counted in the returned value so the
-// caller wakes the prefetcher workers.
+// reproveMoved fast-reproves Ready pins whose folder moved while their path,
+// server block list, and on-disk cached blocks all remained identical to the
+// certified version. Each batch verifies both the directory ancestry/leaf
+// metadata via Redis readProofs and the server slice graph + local SSD block
+// presence via RefetchGraphs + BlocksOnDisk before persisting eligibility and
+// re-admitting Ready (0 bytes re-downloaded, 0 bytes re-hashed). Any entry
+// whose path, slices, or SSD blocks changed or could not be proved stays
+// StatusPending and is counted in the returned value so the caller wakes the
+// prefetcher workers.
 func (p *OwnedPinProvider) reproveMoved(ctx context.Context, moved []pin.MovedEntry, savedLive map[string]pinLiveAuthority) int {
 	if len(moved) == 0 {
 		return 0
@@ -531,34 +590,39 @@ func (p *OwnedPinProvider) reproveMoved(ctx context.Context, moved []pin.MovedEn
 	}
 	var candidates []candidate
 	requeued := 0
+	rejectMoved := func(m pin.MovedEntry) {
+		p.pins.ReleaseReprove(m.Entry.Generation)
+		requeued++
+	}
 	for _, m := range moved {
 		if !m.WasReady || r == nil {
-			requeued++
+			rejectMoved(m)
 			continue
 		}
 		oldLive, ok := savedLive[m.OldPath+"\x00"+m.OldGeneration]
-		if !ok || oldLive.reader != r || !oldLive.token.Valid() || oldLive.witness.Binding != binding ||
-			oldLive.generation != m.OldGeneration || sha256.Sum256(m.OldAuthority) != oldLive.authorityDigest {
-			requeued++
+		if !ok || oldLive.reader != r || !oldLive.token.Valid() || oldLive.blocks == "" ||
+			oldLive.witness.Binding != binding || oldLive.generation != m.OldGeneration ||
+			sha256.Sum256(m.OldAuthority) != oldLive.authorityDigest {
+			rejectMoved(m)
 			continue
 		}
 		newName, ok := p.inMount(m.NewPath)
 		if !ok || p.h.namespace.servingError(newName) != nil {
-			requeued++
+			rejectMoved(m)
 			continue
 		}
 		id, found := p.h.store.LookupCachedFileIdentity(newName)
 		if !found || id.Inode != oldLive.witness.Inode || id.Size != oldLive.witness.Size || id.MtimeNS != oldLive.witness.MtimeNS {
-			requeued++
+			rejectMoved(m)
 			continue
 		}
 		if !p.noPendingWrites(newName, id.Size) {
-			requeued++
+			rejectMoved(m)
 			continue
 		}
 		writerGen, clear := p.writerSnapshot(newName)
 		if !clear {
-			requeued++
+			rejectMoved(m)
 			continue
 		}
 		candidates = append(candidates, candidate{
@@ -582,7 +646,7 @@ func (p *OwnedPinProvider) reproveMoved(ctx context.Context, moved []pin.MovedEn
 		var questions []metadata.PathProofRequest
 		for i, c := range batch {
 			if errs[i] != nil {
-				requeued++
+				rejectMoved(c.moved)
 				continue
 			}
 			asked = append(asked, i)
@@ -608,11 +672,13 @@ func (p *OwnedPinProvider) reproveMoved(ctx context.Context, moved []pin.MovedEn
 		}
 		if qerr != nil || len(answers) != len(questions) || !b.session.MatchesRemoteObservation(epoch) {
 			batchCancel()
-			requeued += len(asked)
+			for _, idx := range asked {
+				rejectMoved(batch[idx].moved)
+			}
 			continue
 		}
-		var goodIdx []int
-		var proven []metadata.ProvenCachePath
+		var pathGoodIdx []int
+		var pathProven []metadata.ProvenCachePath
 		for n, ans := range answers {
 			if errors.Is(ans.Err, metadata.ErrReadProofVolume) {
 				b.refuseIdentity(errors.Join(cache.ErrVolumeBinding, ans.Err))
@@ -621,29 +687,78 @@ func (p *OwnedPinProvider) reproveMoved(ctx context.Context, moved []pin.MovedEn
 			}
 			obs := seen[asked[n]]
 			if ans.Err != nil || !metadata.CachePathProofMatches(selected, obs, ans.Proof) {
-				requeued++
+				rejectMoved(batch[asked[n]].moved)
 				continue
 			}
-			goodIdx = append(goodIdx, asked[n])
-			proven = append(proven, metadata.ProvenCachePath{Observed: obs, Proof: ans.Proof})
+			pathGoodIdx = append(pathGoodIdx, asked[n])
+			pathProven = append(pathProven, metadata.ProvenCachePath{Observed: obs, Proof: ans.Proof})
+		}
+		if len(pathProven) == 0 {
+			batchCancel()
+			continue
+		}
+
+		// Verify each path-proven file's server slice graph (c<ino>_* + i<ino>
+		// ctime) and local SSD block presence before confirming or admitting
+		// Ready. A same-size/same-mtime overwrite writes new slice IDs in Redis
+		// and must NEVER reuse stale local blocks offline.
+		graphReqs := make([]cache.GraphRequest, len(pathGoodIdx))
+		for k, idx := range pathGoodIdx {
+			c := batch[idx]
+			graphReqs[k] = cache.GraphRequest{
+				Inode: c.identity.Inode,
+				Attr:  cache.ResidentAttr{Size: c.identity.Size, MtimeNS: c.identity.MtimeNS, Valid: true},
+			}
+		}
+		images, gerr := r.RefetchGraphs(batchCtx, graphReqs)
+		if errors.Is(gerr, cache.ErrVolumeBinding) {
+			b.refuseIdentity(gerr)
+			batchCancel()
+			return requeued + len(pathGoodIdx) + (len(candidates) - (start + len(batch)))
+		}
+		var goodIdx []int
+		var proven []metadata.ProvenCachePath
+		var freshTokens []cache.ResidentToken
+		for k, idx := range pathGoodIdx {
+			c := batch[idx]
+			image := images[k]
+			if image.Digest == "" || image.Digest != c.oldLive.blocks || !image.Token.Valid() || !r.BlocksOnDisk(batchCtx, image) {
+				if (image.Digest != "" && image.Digest != c.oldLive.blocks) || (image.Digest == "" && gerr == nil) {
+					// Server slice graph or attributes diverged from the old pin;
+					// drop any stale slice mapping / invalidate old tokens.
+					r.InvalidateSliceCache(c.identity.Inode)
+				}
+				rejectMoved(c.moved)
+				continue
+			}
+			token, terr := r.ResidentEOF(c.identity.Inode, graphReqs[k].Attr)
+			if terr != nil || !token.Valid() || !image.Token.Valid() {
+				rejectMoved(c.moved)
+				continue
+			}
+			goodIdx = append(goodIdx, idx)
+			proven = append(proven, pathProven[k])
+			freshTokens = append(freshTokens, token)
 		}
 		if len(proven) == 0 {
 			batchCancel()
 			continue
 		}
+
 		confirmErrs := b.paths.ConfirmCachePaths(batchCtx, selected, proven)
 		batchCancel()
 		for n, cerr := range confirmErrs {
 			c := batch[goodIdx[n]]
 			obs := proven[n].Observed
-			if cerr != nil || !b.session.MatchesRemoteObservation(epoch) || !c.oldLive.token.Valid() || !p.noPendingWrites(c.newName, c.identity.Size) {
-				requeued++
+			token := freshTokens[n]
+			if cerr != nil || !b.session.MatchesRemoteObservation(epoch) || !token.Valid() || !p.noPendingWrites(c.newName, c.identity.Size) {
+				rejectMoved(c.moved)
 				continue
 			}
 			wGen, wClear := p.writerSnapshot(c.newName)
 			liveID, liveFound := p.h.store.LookupCachedFileIdentity(c.newName)
 			if !wClear || wGen != c.writerG || !liveFound || liveID != c.identity || !b.paths.CachePathHolds(selected, c.identity) {
-				requeued++
+				rejectMoved(c.moved)
 				continue
 			}
 			newWitness := pinWitness{
@@ -657,12 +772,12 @@ func (p *OwnedPinProvider) reproveMoved(ctx context.Context, moved []pin.MovedEn
 			}
 			newAuth, merr := json.Marshal(newWitness)
 			if merr != nil {
-				requeued++
+				rejectMoved(c.moved)
 				continue
 			}
 			committed, serr := p.pins.CompleteMovedReady(c.moved.Entry, newAuth)
 			if serr != nil {
-				requeued++
+				rejectMoved(c.moved)
 				continue
 			}
 			if !committed {
@@ -680,7 +795,7 @@ func (p *OwnedPinProvider) reproveMoved(ctx context.Context, moved []pin.MovedEn
 				identity:         c.identity,
 				writerGeneration: c.writerG,
 				reader:           c.oldLive.reader,
-				token:            c.oldLive.token,
+				token:            token,
 				blocks:           c.oldLive.blocks,
 			}
 			p.mu.Lock()
@@ -691,7 +806,7 @@ func (p *OwnedPinProvider) reproveMoved(ctx context.Context, moved []pin.MovedEn
 				p.pins.RevokeReadyIfGeneration(e.Path, e.Generation)
 				p.Revoke(e.Path, e.Generation)
 				_, _ = p.pins.RequeueForRepair(e)
-				requeued++
+				rejectMoved(c.moved)
 				continue
 			}
 			p.recordRootInodeFromChain(e.PinRoot, obs.Chain)

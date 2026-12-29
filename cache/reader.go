@@ -90,8 +90,9 @@ type Reader struct {
 	remoteEpoch      uint64
 	inodeEpoch       map[uint64]uint64
 	usedMu           sync.Mutex                              // taken after sliceMu, never before it
-	used             map[uint64]time.Time                    // last read or publication of a file's lists; see trimMappings
-	usedRestored     map[uint64]struct{}                     // inodes whose used time came from a snapshot and have not been read in this process
+	used             map[uint64]int64                        // strictly ordered logical UnixNano last-use per inode; see trimMappings
+	usedLive         map[uint64]time.Time                    // monotonic time of last touch in this process (for mappingTrimKeep)
+	maxUsedNS        int64                                   // highest logical UnixNano in used (monotonically non-decreasing across runtime NTP steps)
 	lastTouchedInode uint64                                  // avoids redundant touch-persist wakes during sequential reads of one file
 	mappingAsker     *gather.Asker[mappingKey, mappingAsked] // the questions of RenewMappings and NeedMappings
 	mappingTrips     sync.WaitGroup                          // their round trips
@@ -400,6 +401,9 @@ func (r *Reader) settleCompared(batch []comparedMapping, at time.Time) (kept, di
 	}
 	if len(discardedInodes) > 0 {
 		for key := range r.sliceCache {
+			if len(discardedInodes) == 0 {
+				break
+			}
 			if text, _, ok := strings.Cut(key, "_"); ok {
 				if inode, err := strconv.ParseUint(text, 10, 64); err == nil {
 					delete(discardedInodes, inode)
@@ -410,7 +414,7 @@ func (r *Reader) settleCompared(batch []comparedMapping, at time.Time) (kept, di
 			r.usedMu.Lock()
 			for inode := range discardedInodes {
 				delete(r.used, inode)
-				delete(r.usedRestored, inode)
+				delete(r.usedLive, inode)
 				if r.lastTouchedInode == inode {
 					r.lastTouchedInode = 0
 				}
@@ -1421,7 +1425,7 @@ func (r *Reader) InvalidateSliceCache(inode uint64) {
 	delete(r.inodeCtime, inode)
 	r.usedMu.Lock()
 	delete(r.used, inode)
-	delete(r.usedRestored, inode)
+	delete(r.usedLive, inode)
 	if r.lastTouchedInode == inode {
 		r.lastTouchedInode = 0
 	}
@@ -1459,7 +1463,8 @@ func (r *Reader) InvalidateAll() {
 	clear(r.inodeEpoch)
 	r.usedMu.Lock()
 	clear(r.used)
-	clear(r.usedRestored)
+	clear(r.usedLive)
+	r.maxUsedNS = 0
 	r.lastTouchedInode = 0
 	r.usedMu.Unlock()
 	clear(r.sliceCache)

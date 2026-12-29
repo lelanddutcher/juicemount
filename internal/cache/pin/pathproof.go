@@ -20,9 +20,10 @@ import (
 type PathAnswer uint8
 
 const (
-	PathNoAnswer PathAnswer = iota // no server, a busy one, or a change under way: nothing is known
-	PathProven                     // the same file in the same version; the proof is up to date
-	PathRefused                    // another file or version is at the path, or it must be read to know
+	PathNoAnswer   PathAnswer = iota // no server, a busy one, or a timeout: nothing is known; keep turn and retry
+	PathProven                       // the same file in the same version; the proof is up to date
+	PathRefused                      // another file or version is at the path, or it must be read to know
+	PathUnprovable                   // server answered or entry cannot be proved locally (e.g. hard link, non-admitted row): advance cursor without retry
 )
 
 // pathProver is an optional method pair of an OwnedAuthorityProvider.
@@ -32,6 +33,15 @@ type pathProver interface {
 	PathOutdated(Entry) bool
 	// ProvePaths asks the server about each entry and answers in their order.
 	ProvePaths(context.Context, []Entry) []PathAnswer
+}
+
+// pathProverDetailed optionally separates transport/server silence (handled ==
+// false) from per-entry non-provability (handled == true, e.g. hard links or
+// non-admitted rows) so permanently unprovable entries never freeze cursors or
+// trigger retry storms while Redis is healthy.
+type pathProverDetailed interface {
+	pathProver
+	ProvePathsBatch(context.Context, []Entry) (answers []PathAnswer, handled []bool)
 }
 
 // pathProofBatch is how many pins one guard pass asks about: 16 round trips.
@@ -103,7 +113,27 @@ func (p *Prefetcher) provePathsWithOutcome(ctx context.Context) (out pathProofOu
 	if len(turn) == 0 {
 		return out
 	}
-	answers := prover.ProvePaths(ctx, turn)
+	var answers []PathAnswer
+	var handled []bool
+	if detailed, ok := prover.(pathProverDetailed); ok {
+		answers, handled = detailed.ProvePathsBatch(ctx, turn)
+	} else {
+		answers = prover.ProvePaths(ctx, turn)
+		handled = make([]bool, len(turn))
+		lastReal := -1
+		for i := range turn {
+			if i < len(answers) && (answers[i] == PathProven || answers[i] == PathRefused || answers[i] == PathUnprovable) {
+				handled[i] = true
+				lastReal = i
+			}
+		}
+		// ProvePaths processes batches sequentially and stops on transport
+		// silence, so any entry before a real answer in the same call was
+		// reached while the server was live (e.g. an isolated hard link).
+		for i := 0; i < lastReal; i++ {
+			handled[i] = true
+		}
+	}
 	for i := range turn {
 		answer := PathNoAnswer
 		if i < len(answers) {
@@ -116,22 +146,26 @@ func (p *Prefetcher) provePathsWithOutcome(ctx context.Context) (out pathProofOu
 			if changed, err := p.store.RequeueForRepair(turn[i]); err == nil && changed {
 				out.refused++
 			}
+		case PathUnprovable:
+			// Not retryable; cursor advances past it.
 		default:
-			out.unanswered++
+			if i >= len(handled) || !handled[i] {
+				out.unanswered++
+			}
 		}
 	}
-	// Advance each cursor only as far as the server actually answered, so a
-	// silent or timed-out pass does not skip those pins for a full 2.5+ hour
-	// rotation. Advancing to the last answered entry in the batch also ensures a
-	// single unprovable entry (e.g. a hard link returning PathNoAnswer) in the
-	// middle of an answered batch never starves later pins.
-	outdatedEnd := min(len(answers), len(outdatedTurn))
-	outdatedDone := len(outdatedTurn) == 0 || p.advanceTurnCursor(&p.pathCursor, outdatedTurn, answers[:outdatedEnd])
-	var fineAnswers []PathAnswer
-	if len(answers) > len(outdatedTurn) {
-		fineAnswers = answers[len(outdatedTurn):min(len(answers), len(turn))]
+	// Advance each cursor only as far as entries were handled (answered by the
+	// server or definitively non-provable locally), so a silent or timed-out
+	// pass does not skip those pins for a full 2.5+ hour rotation while hard
+	// links and non-admitted rows never starve healthy pins or cause retry
+	// storms.
+	outdatedEnd := min(len(handled), len(outdatedTurn))
+	outdatedDone := len(outdatedTurn) == 0 || p.advanceTurnCursor(&p.pathCursor, outdatedTurn, handled[:outdatedEnd])
+	var fineHandled []bool
+	if len(handled) > len(outdatedTurn) {
+		fineHandled = handled[len(outdatedTurn):min(len(handled), len(turn))]
 	}
-	fineDone := len(fineTurn) == 0 || p.advanceTurnCursor(&p.sweepCursor, fineTurn, fineAnswers)
+	fineDone := len(fineTurn) == 0 || p.advanceTurnCursor(&p.sweepCursor, fineTurn, fineHandled)
 	out.retryNeeded = !outdatedDone || !fineDone
 	if out.refused > 0 {
 		p.Wake()
@@ -157,27 +191,27 @@ func (p *Prefetcher) peekTurn(entries []Entry, cursor *string, n int) []Entry {
 	return turn[:min(len(turn), n)]
 }
 
-// advanceTurnCursor moves cursor to the last entry in turn that received a real
-// answer (PathProven or PathRefused). It reports true when the last entry in
-// turn was answered (so no unanswered tail remains to retry).
-func (p *Prefetcher) advanceTurnCursor(cursor *string, turn []Entry, answers []PathAnswer) bool {
+// advanceTurnCursor moves cursor to the last entry in turn that was handled
+// (answered by the server or definitively non-provable locally). It reports
+// true when the last entry in turn was handled (no unanswered tail to retry).
+func (p *Prefetcher) advanceTurnCursor(cursor *string, turn []Entry, handled []bool) bool {
 	if len(turn) == 0 {
 		return true
 	}
-	lastAnswered := -1
-	for i := min(len(turn), len(answers)) - 1; i >= 0; i-- {
-		if answers[i] == PathProven || answers[i] == PathRefused {
-			lastAnswered = i
+	lastHandled := -1
+	for i := min(len(turn), len(handled)) - 1; i >= 0; i-- {
+		if handled[i] {
+			lastHandled = i
 			break
 		}
 	}
-	if lastAnswered < 0 {
+	if lastHandled < 0 {
 		return false
 	}
 	p.pinMu.Lock()
-	*cursor = turn[lastAnswered].Path
+	*cursor = turn[lastHandled].Path
 	p.pinMu.Unlock()
-	return lastAnswered == len(turn)-1
+	return lastHandled == len(turn)-1
 }
 
 // pathProofRetryDelay computes the bounded backoff for retrying an unanswered

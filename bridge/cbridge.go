@@ -5715,7 +5715,8 @@ func writeContractJSON(w http.ResponseWriter, v any) {
 // mount point. (The pin store, by contrast, is keyed by the full user-facing
 // path — do NOT translate pin lookups.)
 func metaRelPath(path, mountPoint string) string {
-	return strings.TrimPrefix(strings.TrimPrefix(path, mountPoint), "/")
+	mountPoint = strings.TrimRight(mountPoint, "/")
+	return strings.Trim(strings.TrimPrefix(path, mountPoint), "/")
 }
 
 // warmPinnedMetadata reconciles a pinned root's ancestor chain and (if it is a

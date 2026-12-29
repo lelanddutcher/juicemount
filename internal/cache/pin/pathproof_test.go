@@ -316,3 +316,65 @@ func TestPinGuardLoopRetriesUnansweredPassPromptly(t *testing.T) {
 		t.Fatalf("expected 3 attempts (2 silent + 1 success), got %d", got)
 	}
 }
+
+// A full turn of permanently unprovable entries (e.g. hard links or
+// non-admitted Ready rows after a failed RestoreReady) must advance the cursor
+// instead of starving all remaining healthy Ready pins.
+func TestProvePathsUnprovableTurnDoesNotStarveHealthyPins(t *testing.T) {
+	_, p, pp, paths := readyFiles(t, 100)
+	rp := &realisticPathProver{guardProvider: pp.guardProvider, outdated: map[string]bool{}}
+	p.provider = rp
+	p.SetFillWorkers(func() int { return 1 }) // thin link: 64 per pass
+
+	unprovable := make(map[string]bool, 64)
+	for i := range 64 {
+		unprovable[paths[i]] = true
+	}
+	rp.answer = func(e Entry) PathAnswer {
+		if unprovable[e.Path] {
+			return PathUnprovable
+		}
+		return PathProven
+	}
+	out1 := p.provePathsWithOutcome(context.Background())
+	if out1.retryNeeded {
+		t.Fatalf("unprovable turn triggered unnecessary retryNeeded: %+v", out1)
+	}
+	if p.sweepCursor != paths[63] {
+		t.Fatalf("sweepCursor = %q, want %q", p.sweepCursor, paths[63])
+	}
+	out2 := p.provePathsWithOutcome(context.Background())
+	if out2.proven != 36 || out2.retryNeeded {
+		t.Fatalf("pass 2 outcome = %+v, want 36 healthy pins proven and retryNeeded=false", out2)
+	}
+}
+
+// A single hard link alone in `outdated` must not trigger exponential retry
+// storms in PinGuardLoop when the server is healthy and answering `fine`.
+func TestProvePathsSingleHardLinkInOutdatedNoRetryStorm(t *testing.T) {
+	oldBase := pathProofRetryBase
+	pathProofRetryBase = 10 * time.Millisecond
+	t.Cleanup(func() { pathProofRetryBase = oldBase })
+	SetOffline(false)
+	t.Cleanup(func() { SetOffline(false) })
+
+	_, p, pp, paths := readyFiles(t, 20)
+	rp := &realisticPathProver{guardProvider: pp.guardProvider, outdated: map[string]bool{paths[0]: true}}
+	p.provider = rp
+	var fineCalls atomic.Int32
+	rp.answer = func(e Entry) PathAnswer {
+		if e.Path == paths[0] {
+			return PathNoAnswer // single hard link
+		}
+		fineCalls.Add(1)
+		return PathProven // server is healthy and online
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	p.Go(func() { p.PinGuardLoop(ctx, time.Hour) })
+	time.Sleep(150 * time.Millisecond)
+	cancel()
+	if got := fineCalls.Load(); got != 19 {
+		t.Fatalf("1 hard link in outdated caused %d healthy fine proofs in 150ms, want 19 (single initial pass)", got)
+	}
+}

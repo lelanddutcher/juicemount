@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"hash/crc32"
 	"io"
@@ -609,5 +610,473 @@ func TestPinnedFolderSwapFollowsBothByInode(t *testing.T) {
 	if !ps.IsPinnedReady("/volume/beta/a.mov") || !ps.IsPinnedReady("/volume/alpha/b.mov") {
 		t.Fatalf("swapped pins not both Ready: beta/a=%v alpha/b=%v",
 			ps.IsPinnedReady("/volume/beta/a.mov"), ps.IsPinnedReady("/volume/alpha/b.mov"))
+	}
+}
+
+// Fast-reprove must verify both server slice graphs and local SSD block
+// presence before re-admitting a moved Ready pin:
+//  1. A same-size/same-mtime overwrite (new slice in c<ino>_0 + bumped ctime)
+//     must NEVER be fast-admitted or serve stale bytes offline.
+//  2. A file whose local SSD block was evicted must be requeued, not admitted.
+func TestPinnedFolderFastReproveRejectsSameMtimeOverwriteAndMissingBlock(t *testing.T) {
+	t.Run("same size and mtime overwrite never serves stale bytes offline", func(t *testing.T) {
+		x := newBoundCacheFixture(t)
+		clipPath := filepath.Join(x.fuseRoot, "media/clip.mov")
+		if err := os.WriteFile(clipPath, x.want, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chtimes(clipPath, time.Unix(1700000000, 123), time.Unix(1700000000, 123)); err != nil {
+			t.Fatal(err)
+		}
+		pins, _, provider, _ := pinFolderAndWaitReady(t, x, "/volume/media", "/volume/media/clip.mov")
+
+		// Teammate overwrites clip.mov with 'Z' preserving size & mtime (new
+		// slice 888 in Redis + bumped ctime) and renames media -> media-renamed.
+		newBody := bytes.Repeat([]byte{'Z'}, len(x.want))
+		var newRec [24]byte
+		binary.BigEndian.PutUint64(newRec[4:12], 888)
+		binary.BigEndian.PutUint32(newRec[12:16], uint32(len(newBody)))
+		binary.BigEndian.PutUint32(newRec[20:24], uint32(len(newBody)))
+		ctx := context.Background()
+		if err := x.rdb.Del(ctx, fmt.Sprintf("c%d_0", x.ino)).Err(); err != nil {
+			t.Fatal(err)
+		}
+		if err := x.rdb.RPush(ctx, fmt.Sprintf("c%d_0", x.ino), string(newRec[:])).Err(); err != nil {
+			t.Fatal(err)
+		}
+		attr := (&meta.Attr{
+			Typ:       meta.TypeFile,
+			Parent:    2,
+			Length:    uint64(len(newBody)),
+			Mtime:     1700000000,
+			Mtimensec: 123,
+			Ctime:     1700000500,
+			Ctimensec: 456,
+		}).Marshal()
+		if err := x.rdb.Set(ctx, fmt.Sprintf("i%d", x.ino), attr, 0).Err(); err != nil {
+			t.Fatal(err)
+		}
+		setRedisDirAttrWithNlink(t, x, 2, 1, 1700000000)
+		setRedisEdge(t, x, 1, "media-renamed", meta.TypeDirectory, 2)
+		if err := x.rdb.HDel(ctx, "d1", "media").Err(); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Rename(filepath.Join(x.fuseRoot, "media"), filepath.Join(x.fuseRoot, "media-renamed")); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(x.fuseRoot, "media-renamed/clip.mov"), newBody, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chtimes(filepath.Join(x.fuseRoot, "media-renamed/clip.mov"), time.Unix(1700000000, 123), time.Unix(1700000000, 123)); err != nil {
+			t.Fatal(err)
+		}
+		renameDirInMirror(t, x.store, "media", "media-renamed")
+
+		requeued := provider.DrainMovedPins(ctx)
+		if requeued != 1 {
+			t.Fatalf("same-mtime overwrite requeued = %d, want 1", requeued)
+		}
+		if pins.IsPinnedReady("/volume/media-renamed/clip.mov") {
+			t.Fatal("same-mtime overwritten file was falsely admitted Ready")
+		}
+		e, ok := pins.Get("/volume/media-renamed/clip.mov")
+		if !ok || e.Status != pin.StatusPending {
+			t.Fatalf("overwritten moved pin = %+v (ok=%v), want StatusPending", e, ok)
+		}
+		// Going offline must refuse stale bytes (never serve 'B').
+		x.session.SetOnline(false)
+		pin.SetOffline(true)
+		t.Cleanup(func() { pin.SetOffline(false) })
+		if _, err := x.jfs.OpenFile("media-renamed/clip.mov", os.O_RDONLY, 0); err == nil {
+			t.Fatal("offline open succeeded on stale overwritten pin")
+		}
+	})
+
+	t.Run("evicted SSD block is rejected by fast-reprove", func(t *testing.T) {
+		x := newBoundCacheFixture(t)
+		clipPath := filepath.Join(x.fuseRoot, "media/clip.mov")
+		if err := os.WriteFile(clipPath, x.want, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chtimes(clipPath, time.Unix(1700000000, 123), time.Unix(1700000000, 123)); err != nil {
+			t.Fatal(err)
+		}
+		pins, _, provider, _ := pinFolderAndWaitReady(t, x, "/volume/media", "/volume/media/clip.mov")
+
+		// Remove the cached block file from the SSD before the folder rename.
+		chunks, err := cache.VolumeCacheDir(x.volumeUUID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := filepath.WalkDir(chunks, func(p string, d os.DirEntry, err error) error {
+			if err == nil && !d.IsDir() {
+				_ = os.Remove(p)
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		setRedisDirAttrWithNlink(t, x, 2, 1, 1700000000)
+		setRedisEdge(t, x, 1, "media-evicted", meta.TypeDirectory, 2)
+		if err := x.rdb.HDel(context.Background(), "d1", "media").Err(); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Rename(filepath.Join(x.fuseRoot, "media"), filepath.Join(x.fuseRoot, "media-evicted")); err != nil {
+			t.Fatal(err)
+		}
+		renameDirInMirror(t, x.store, "media", "media-evicted")
+
+		requeued := provider.DrainMovedPins(context.Background())
+		if requeued != 1 {
+			t.Fatalf("evicted-block rename requeued = %d, want 1", requeued)
+		}
+		if pins.IsPinnedReady("/volume/media-evicted/clip.mov") {
+			t.Fatal("pin with missing SSD block was falsely admitted Ready")
+		}
+	})
+}
+
+// Offline/missed-feed A <-> B swap reconciled via WhereIsFolder must use
+// ShowFoldersAt so neither folder clobbers the other in the local mirror.
+func TestPinnedFolderOfflineMissedFeedSwapUsesShowFoldersAt(t *testing.T) {
+	x := newBoundCacheFixture(t)
+	for _, d := range []struct {
+		name string
+		ino  uint64
+	}{{"alpha", 30}, {"beta", 31}} {
+		setRedisDirAttrWithNlink(t, x, d.ino, 1, 1700000000)
+		setRedisEdge(t, x, 1, d.name, meta.TypeDirectory, d.ino)
+		e := metadata.MakeEntry(d.name, true, 0, time.Unix(1700000000, 123), d.ino)
+		e.MtimeNsecKnown = true
+		if err := x.store.Insert(e); err != nil {
+			t.Fatal(err)
+		}
+	}
+	bodyA := bytes.Repeat([]byte{'X'}, 16384)
+	bodyB := bytes.Repeat([]byte{'Y'}, 16384)
+	_, _ = addExtraPinnedFile(t, x, "alpha", 30, "a.mov", 95, bodyA)
+	_, _ = addExtraPinnedFile(t, x, "beta", 31, "b.mov", 96, bodyB)
+
+	ps, _, provider, _ := pinBoundClip(t, x, int64(len(x.want)))
+	_, _ = ps.Unpin("/volume")
+	_ = ps.Pin("/volume/alpha/a.mov", int64(len(bodyA)), "/volume/alpha")
+	_ = ps.Pin("/volume/beta/b.mov", int64(len(bodyB)), "/volume/beta")
+	worker := pin.NewPrefetcher(ps, x.fuseRoot, "/volume", 1, provider)
+	defer worker.StopWithin(5 * time.Second)
+	for _, p := range []string{"/volume/alpha/a.mov", "/volume/beta/b.mov"} {
+		e, _ := ps.Get(p)
+		if err := worker.EnqueueWait(context.Background(), *e); err != nil {
+			t.Fatalf("pin %s: %v", p, err)
+		}
+	}
+
+	// Swap alpha (30) <-> beta (31) ONLY on Redis & backing — mirror stays stale!
+	setRedisEdge(t, x, 1, "beta", meta.TypeDirectory, 30)
+	setRedisEdge(t, x, 1, "alpha", meta.TypeDirectory, 31)
+	if err := os.Rename(filepath.Join(x.fuseRoot, "alpha"), filepath.Join(x.fuseRoot, "tmp-swap")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(filepath.Join(x.fuseRoot, "beta"), filepath.Join(x.fuseRoot, "alpha")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(filepath.Join(x.fuseRoot, "tmp-swap"), filepath.Join(x.fuseRoot, "beta")); err != nil {
+		t.Fatal(err)
+	}
+
+	provider.noteRootSuspect("/volume/alpha")
+	provider.noteRootSuspect("/volume/beta")
+
+	requeued := provider.ReconcileRenamedPins(context.Background())
+	if requeued != 0 {
+		t.Fatalf("missed-feed swap requeued = %d, want 0", requeued)
+	}
+	if !ps.IsPinnedReady("/volume/beta/a.mov") || !ps.IsPinnedReady("/volume/alpha/b.mov") {
+		t.Fatalf("missed-feed swap Ready state: beta/a=%v alpha/b=%v",
+			ps.IsPinnedReady("/volume/beta/a.mov"), ps.IsPinnedReady("/volume/alpha/b.mov"))
+	}
+	if o30, o31 := x.store.OwnerOf(30), x.store.OwnerOf(31); o30 == nil || o30.Path != "beta" || o31 == nil || o31.Path != "alpha" {
+		t.Fatalf("mirror owners after missed-feed swap: 30=%v 31=%v", o30, o31)
+	}
+}
+
+// Verifies nested intermediate renames (/volume/A + /volume/A/B/C with
+// A/B -> A/B2) move both roots' files, and subfolders moved outside a pinned
+// root (projects/day1 -> other/day1) are NOT falsely followed.
+func TestPinnedFolderNestedIntermediateRenameAndOutsideSubfolderMove(t *testing.T) {
+	t.Run("nested intermediate rename moves outer and inner root files", func(t *testing.T) {
+		x := newBoundCacheFixture(t)
+		for _, d := range []struct {
+			p      string
+			parent uint64
+			ino    uint64
+			name   string
+		}{
+			{"A", 1, 40, "A"},
+			{"A/B", 40, 41, "B"},
+			{"A/B/C", 41, 42, "C"},
+		} {
+			setRedisEdge(t, x, d.parent, d.name, meta.TypeDirectory, d.ino)
+			setRedisAttr(t, x, d.ino, meta.TypeDirectory, d.parent, 0, 1700000000)
+			e := metadata.MakeEntry(d.p, true, 0, time.Unix(1700000000, 123), d.ino)
+			e.MtimeNsecKnown = true
+			_ = x.store.Insert(e)
+		}
+		bMid := bytes.Repeat([]byte{'M'}, 8192)
+		bLeaf := bytes.Repeat([]byte{'L'}, 8192)
+		_, _ = addExtraPinnedFile(t, x, "A/B", 41, "mid.mov", 101, bMid)
+		_, _ = addExtraPinnedFile(t, x, "A/B/C", 42, "leaf.mov", 102, bLeaf)
+
+		ps, _, provider, _ := pinBoundClip(t, x, int64(len(x.want)))
+		_, _ = ps.Unpin("/volume")
+		_ = ps.Pin("/volume/A/B/mid.mov", int64(len(bMid)), "/volume/A")
+		_ = ps.Pin("/volume/A/B/C/leaf.mov", int64(len(bLeaf)), "/volume/A/B/C")
+		worker := pin.NewPrefetcher(ps, x.fuseRoot, "/volume", 1, provider)
+		defer worker.StopWithin(5 * time.Second)
+		for _, p := range []string{"/volume/A/B/mid.mov", "/volume/A/B/C/leaf.mov"} {
+			e, _ := ps.Get(p)
+			if err := worker.EnqueueWait(context.Background(), *e); err != nil {
+				t.Fatalf("pin %s: %v", p, err)
+			}
+		}
+
+		setRedisEdge(t, x, 40, "B2", meta.TypeDirectory, 41)
+		_ = x.rdb.HDel(context.Background(), "d40", "B").Err()
+		if err := os.Rename(filepath.Join(x.fuseRoot, "A/B"), filepath.Join(x.fuseRoot, "A/B2")); err != nil {
+			t.Fatal(err)
+		}
+		renameDirInMirror(t, x.store, "A/B", "A/B2")
+		if requeued := provider.DrainMovedPins(context.Background()); requeued != 0 {
+			t.Fatalf("nested intermediate rename requeued = %d, want 0", requeued)
+		}
+		if !ps.IsPinnedReady("/volume/A/B2/C/leaf.mov") || !ps.IsPinnedReady("/volume/A/B2/mid.mov") {
+			t.Fatalf("nested intermediate rename Ready: leaf=%v mid=%v",
+				ps.IsPinnedReady("/volume/A/B2/C/leaf.mov"), ps.IsPinnedReady("/volume/A/B2/mid.mov"))
+		}
+		if _, stranded := ps.Get("/volume/A/B/mid.mov"); stranded {
+			t.Fatal("outer-root file mid.mov remained stranded at old path")
+		}
+	})
+
+	t.Run("subfolder moved outside pinned root is not followed", func(t *testing.T) {
+		x := newBoundCacheFixture(t)
+		for _, d := range []struct {
+			p      string
+			parent uint64
+			ino    uint64
+			name   string
+		}{
+			{"projects", 1, 50, "projects"},
+			{"projects/day1", 50, 51, "day1"},
+			{"other", 1, 52, "other"},
+		} {
+			setRedisEdge(t, x, d.parent, d.name, meta.TypeDirectory, d.ino)
+			setRedisAttr(t, x, d.ino, meta.TypeDirectory, d.parent, 0, 1700000000)
+			e := metadata.MakeEntry(d.p, true, 0, time.Unix(1700000000, 123), d.ino)
+			e.MtimeNsecKnown = true
+			_ = x.store.Insert(e)
+		}
+		bRoll := bytes.Repeat([]byte{'R'}, 8192)
+		_, _ = addExtraPinnedFile(t, x, "projects/day1", 51, "roll.mov", 103, bRoll)
+		ps, _, provider, _ := pinFolderAndWaitReady(t, x, "/volume/projects", "/volume/projects/day1/roll.mov")
+
+		setRedisEdge(t, x, 52, "day1", meta.TypeDirectory, 51)
+		_ = x.rdb.HDel(context.Background(), "d50", "day1").Err()
+		setRedisAttr(t, x, 51, meta.TypeDirectory, 52, 0, 1700000000)
+		_ = os.MkdirAll(filepath.Join(x.fuseRoot, "other"), 0o700)
+		if err := os.Rename(filepath.Join(x.fuseRoot, "projects/day1"), filepath.Join(x.fuseRoot, "other/day1")); err != nil {
+			t.Fatal(err)
+		}
+		renameDirInMirror(t, x.store, "projects/day1", "other/day1")
+		provider.DrainMovedPins(context.Background())
+
+		if e, ok := ps.Get("/volume/other/day1/roll.mov"); ok {
+			t.Fatalf("subfolder moved outside pinned root was falsely followed: %+v", e)
+		}
+	})
+}
+
+// With PullPending running concurrently (as in production), reproveMoved holds
+// moved WasReady generations out of Pending() during WAN round trips so workers
+// never steal them for redundant FUSE re-read & SHA-256 re-hash.
+func TestPinnedFolderPullPendingDoesNotStealDuringReproveMoved(t *testing.T) {
+	x := newBoundCacheFixture(t)
+	clipPath := filepath.Join(x.fuseRoot, "media/clip.mov")
+	if err := os.WriteFile(clipPath, x.want, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(clipPath, time.Unix(1700000000, 123), time.Unix(1700000000, 123)); err != nil {
+		t.Fatal(err)
+	}
+	pins, pf, _, _ := pinFolderAndWaitReady(t, x, "/volume/media", "/volume/media/clip.mov")
+
+	b := x.jfs.handler.cacheBinding.Load()
+	origReadProofs := b.readProofs
+	enteredReprove := make(chan struct{})
+	releaseReprove := make(chan struct{})
+	var once sync.Once
+	b.readProofs = func(ctx context.Context, uuid string, q []metadata.PathProofRequest) ([]metadata.PathProofResult, error) {
+		if len(q) > 0 && q[0].Path == "media-raced/clip.mov" {
+			once.Do(func() { close(enteredReprove) })
+			<-releaseReprove
+		}
+		return origReadProofs(ctx, uuid, q)
+	}
+	pf.Go(func() { pf.PullPending(pf.Context(), 100) })
+	pf.Go(func() { pf.PinGuardLoop(pf.Context(), time.Hour) })
+	time.Sleep(100 * time.Millisecond)
+
+	setRedisDirAttrWithNlink(t, x, 2, 1, 1700000000)
+	setRedisEdge(t, x, 1, "media-raced", meta.TypeDirectory, 2)
+	_ = x.rdb.HDel(context.Background(), "d1", "media").Err()
+	if err := os.Rename(filepath.Join(x.fuseRoot, "media"), filepath.Join(x.fuseRoot, "media-raced")); err != nil {
+		t.Fatal(err)
+	}
+	renameDirInMirror(t, x.store, "media", "media-raced")
+
+	select {
+	case <-enteredReprove:
+	case <-time.After(5 * time.Second):
+		t.Fatal("reproveMoved did not enter readProofs")
+	}
+	// Fire PullPending multiple times while reproveMoved waits on WAN RTT.
+	for range 3 {
+		pf.Wake()
+		time.Sleep(25 * time.Millisecond)
+	}
+	if got := pf.LiveStats().FilesPrefetched; got != 0 {
+		close(releaseReprove)
+		t.Fatalf("PullPending stole moved Ready row during reproveMoved RTT: FilesPrefetched=%d", got)
+	}
+	close(releaseReprove)
+	waitForPin(t, "moved pin fast-reproved Ready", func() bool {
+		return pins.IsPinnedReady("/volume/media-raced/clip.mov")
+	})
+	if got := pf.LiveStats().FilesPrefetched; got != 0 {
+		t.Fatalf("worker re-read & re-hashed moved Ready pin: FilesPrefetched=%d, want 0", got)
+	}
+}
+
+// End-to-end verification of OwnedPinProvider.ProvePathsBatch separating
+// per-entry non-provability (hard links, non-admitted Ready rows) from real
+// server/transport silence (Redis BUSY / offline).
+func TestProvePathsBatchSeparatesHardLinksAndNonAdmittedFromBusySilence(t *testing.T) {
+	x := newBoundCacheFixture(t)
+	clipPath := filepath.Join(x.fuseRoot, "media/clip.mov")
+	if err := os.WriteFile(clipPath, x.want, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(clipPath, time.Unix(1700000000, 123), time.Unix(1700000000, 123)); err != nil {
+		t.Fatal(err)
+	}
+	body2 := bytes.Repeat([]byte{'K'}, 8192)
+	_, ino2 := addExtraPinnedFile(t, x, "media", 2, "hardlink.mov", 120, body2)
+	pins, _, provider, _ := pinFolderAndWaitReady(t, x, "/volume/media", "/volume/media/clip.mov", "/volume/media/hardlink.mov")
+
+	// Mark hardlink.mov as Parent=0 in Redis (JuiceFS hard link).
+	setRedisAttr(t, x, ino2, meta.TypeFile, 0, uint64(len(body2)), 1700000000)
+
+	eClip, _ := pins.Get("/volume/media/clip.mov")
+	eHL, _ := pins.Get("/volume/media/hardlink.mov")
+	nonAdmitted := pin.Entry{Path: "/volume/media/ghost.mov", Status: pin.StatusReady, Generation: "unadmitted-gen"}
+
+	answers, handled := provider.ProvePathsBatch(context.Background(), []pin.Entry{nonAdmitted, *eHL, *eClip})
+	if answers[0] != pin.PathNoAnswer || !handled[0] {
+		t.Fatalf("non-admitted Ready row: answer=%v handled=%v, want PathNoAnswer + handled=true", answers[0], handled[0])
+	}
+	if answers[1] != pin.PathNoAnswer || !handled[1] {
+		t.Fatalf("hard link: answer=%v handled=%v, want PathNoAnswer + handled=true", answers[1], handled[1])
+	}
+	if answers[2] != pin.PathProven || !handled[2] {
+		t.Fatalf("healthy clip: answer=%v handled=%v, want PathProven + handled=true", answers[2], handled[2])
+	}
+
+	// Genuine Redis BUSY error must stay handled=false so cursor holds & retries.
+	b := x.jfs.handler.cacheBinding.Load()
+	orig := b.readProofs
+	b.readProofs = func(_ context.Context, _ string, q []metadata.PathProofRequest) ([]metadata.PathProofResult, error) {
+		out := make([]metadata.PathProofResult, len(q))
+		for i := range q {
+			out[i] = metadata.PathProofResult{Err: errors.Join(metadata.ErrReadPathProof, errors.New("BUSY Redis is busy running a script"))}
+		}
+		return out, nil
+	}
+	t.Cleanup(func() { b.readProofs = orig })
+	busyAns, busyHandled := provider.ProvePathsBatch(context.Background(), []pin.Entry{*eClip})
+	if busyAns[0] != pin.PathNoAnswer || busyHandled[0] {
+		t.Fatalf("Redis BUSY: answer=%v handled=%v, want PathNoAnswer + handled=false", busyAns[0], busyHandled[0])
+	}
+}
+
+// Stress-tests lock ordering across PinGuardLoop, NoteSubtreeMoved overflow
+// (>256 events), pinnedInodes, IsPinnedReady, TrackedRoots, and Pin/Unpin.
+func TestPinnedFolderLockOrderingDeadlockStress(t *testing.T) {
+	x := newBoundCacheFixture(t)
+	clipPath := filepath.Join(x.fuseRoot, "media/clip.mov")
+	if err := os.WriteFile(clipPath, x.want, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(clipPath, time.Unix(1700000000, 123), time.Unix(1700000000, 123)); err != nil {
+		t.Fatal(err)
+	}
+	pins, pf, provider, _ := pinFolderAndWaitReady(t, x, "/volume/media", "/volume/media/clip.mov")
+
+	pf.Go(func() { pf.PinGuardLoop(pf.Context(), 30*time.Millisecond) })
+
+	stop := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Add(4)
+	go func() {
+		defer wg.Done()
+		for i := 0; ; i++ {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			provider.NoteSubtreeMoved(fmt.Sprintf("unrelated_%d", i), fmt.Sprintf("unrelated_%d_b", i))
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			_, _ = x.jfs.handler.pinnedInodes()
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			_ = pins.IsPinnedReady("/volume/media/clip.mov")
+			_, _ = pins.TrackedRoots()
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for i := 0; ; i++ {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			root := fmt.Sprintf("/volume/tmp_%d", i%3)
+			_ = pins.Pin(root+"/x.mov", 10, root)
+			_ = pins.EnsureRootInode(root, uint64(5000+i%3))
+			_, _ = pins.Unpin(root)
+		}
+	}()
+	time.Sleep(300 * time.Millisecond)
+	close(stop)
+	wg.Wait()
+	if !pf.StopWithin(5 * time.Second) {
+		t.Fatal("prefetcher deadlocked on stop after lock-ordering stress")
 	}
 }

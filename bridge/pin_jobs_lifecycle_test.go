@@ -401,4 +401,24 @@ func TestPinWalkRecordsBackendRootInode(t *testing.T) {
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
+
+	// Trailing slashes in metaRelPath normalize cleanly, and recording an inode
+	// for an empty folder creates no ghost pinned_roots row.
+	if got := metaRelPath("/Volumes/zpool/media/", "/Volumes/zpool/"); got != "media" {
+		t.Fatalf("metaRelPath trailing slash = %q, want %q", got, "media")
+	}
+	emptyDir := metadata.MakeEntry("empty", true, 0, time.Unix(1700000000, 0), 9999)
+	if err := store.Insert(emptyDir); err != nil {
+		t.Fatal(err)
+	}
+	recordPinRootInode(ps, store, "/Volumes/zpool/empty/", "/Volumes/zpool")
+	roots, err := ps.TrackedRoots()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, r := range roots {
+		if r.RootPath == "/Volumes/zpool/empty" || r.RootPath == "/Volumes/zpool/empty/" {
+			t.Fatalf("empty folder created ghost pinned_roots row: %+v", roots)
+		}
+	}
 }

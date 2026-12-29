@@ -19,6 +19,7 @@ import (
 	"database/sql"
 	"encoding/hex"
 	"fmt"
+	"strings"
 	"sync"
 	"time"
 
@@ -96,7 +97,8 @@ CREATE INDEX IF NOT EXISTS idx_pinned_roots_inode ON pinned_roots(root_inode) WH
 type Store struct {
 	db         *sql.DB
 	mu         sync.RWMutex
-	rootInodes map[string]uint64 // cached root_path -> recorded backend root_inode (guarded by mu)
+	rootInodes map[string]uint64   // cached root_path -> recorded backend root_inode (guarded by mu)
+	reproving  map[string]struct{} // moved generations temporarily held during fast-reprove (guarded by mu)
 
 	// Only producer-finalized or locally restored witnesses enter this RAM
 	// index. SQLite StatusReady alone and old Prefetching byte counts cannot
@@ -254,9 +256,21 @@ func migratePinGenerations(db *sql.DB) error {
 
 func (s *Store) Close() error { return s.db.Close() }
 
+func normalizePinRoot(root string) string {
+	if root == "" {
+		return ""
+	}
+	trimmed := strings.TrimRight(root, "/")
+	if trimmed == "" {
+		return "/"
+	}
+	return trimmed
+}
+
 // Pin adds a single file to the registry. Idempotent; existing entries with
 // the same path are updated to Pending status (re-queue them for prefetch).
 func (s *Store) Pin(path string, size int64, root string) error {
+	root = normalizePinRoot(root)
 	generation, err := newPinGeneration()
 	if err != nil {
 		return err
@@ -324,16 +338,17 @@ func (s *Store) PinMany(entries []Entry) error {
 			tx.Rollback()
 			return genErr
 		}
+		pinRoot := normalizePinRoot(e.PinRoot)
 		_, err := stmt.Exec(
-			e.Path, e.Size, int(StatusPending), now, e.PinRoot, generation,
+			e.Path, e.Size, int(StatusPending), now, pinRoot, generation,
 			int(StatusPending),
 		)
 		if err != nil {
 			tx.Rollback()
 			return fmt.Errorf("pin %q: %w", e.Path, err)
 		}
-		if e.PinRoot != "" {
-			roots[e.PinRoot] = struct{}{}
+		if pinRoot != "" {
+			roots[pinRoot] = struct{}{}
 		}
 	}
 	for root := range roots {
@@ -354,20 +369,22 @@ func (s *Store) PinMany(entries []Entry) error {
 // Unpin removes paths under root (everything pinned with this root or
 // matching it as a prefix). Returns count removed.
 func (s *Store) Unpin(root string) (int, error) {
+	norm := normalizePinRoot(root)
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	res, err := s.db.Exec(`DELETE FROM pinned_files WHERE pin_root = ? OR path = ?`,
-		root, root)
+	res, err := s.db.Exec(`DELETE FROM pinned_files WHERE pin_root = ? OR pin_root = ? OR path = ? OR path = ?`,
+		norm, root, norm, root)
 	if err != nil {
 		return 0, err
 	}
-	_, _ = s.db.Exec(`DELETE FROM pinned_roots WHERE root_path = ?`, root)
+	_, _ = s.db.Exec(`DELETE FROM pinned_roots WHERE root_path = ? OR root_path = ?`, norm, root)
+	delete(s.rootInodes, norm)
 	delete(s.rootInodes, root)
 	n, _ := res.RowsAffected()
 	s.readyMu.Lock()
 	var removed []Entry
 	for path, entry := range s.ready {
-		if path == root || entry.PinRoot == root {
+		if path == norm || path == root || entry.PinRoot == norm || entry.PinRoot == root {
 			removed = append(removed, entry)
 			delete(s.ready, path)
 		}
@@ -786,9 +803,48 @@ func (s *Store) PinnedPaths() (map[string]struct{}, error) {
 	return out, nil
 }
 
-// Pending returns up to limit entries waiting for prefetch.
+// Pending returns up to limit entries waiting for prefetch, skipping
+// generations temporarily held for fast-reprove after a folder rename.
 func (s *Store) Pending(limit int) ([]Entry, error) {
-	return s.queryStatus(StatusPending, limit)
+	s.mu.RLock()
+	held := len(s.reproving)
+	if held == 0 {
+		s.mu.RUnlock()
+		return s.queryStatus(StatusPending, limit)
+	}
+	fetchLimit := limit
+	if fetchLimit > 0 {
+		fetchLimit += held
+	}
+	rows, err := s.db.Query(`
+		SELECT path, size, status, bytes_cached, last_prefetched, last_error, pinned_at, pin_root, pin_generation, authority
+		FROM pinned_files
+		WHERE status = ?
+		ORDER BY pinned_at ASC
+		LIMIT ?`,
+		int(StatusPending), fetchLimit)
+	if err != nil {
+		s.mu.RUnlock()
+		return nil, err
+	}
+	entries, err := scanEntries(rows)
+	rows.Close()
+	if err != nil {
+		s.mu.RUnlock()
+		return nil, err
+	}
+	out := make([]Entry, 0, len(entries))
+	for _, e := range entries {
+		if _, skip := s.reproving[e.Generation]; skip {
+			continue
+		}
+		out = append(out, e)
+		if limit > 0 && len(out) >= limit {
+			break
+		}
+	}
+	s.mu.RUnlock()
+	return out, nil
 }
 
 // FailedOldest returns up to limit failed entries, the oldest attempt first.

@@ -31,25 +31,35 @@ func (p *OwnedPinProvider) PathOutdated(e pin.Entry) bool {
 // check its bytes, and they are on this disk. A pin that only lost its list of
 // blocks gets it back from the server (relist).
 func (p *OwnedPinProvider) ProvePaths(ctx context.Context, entries []pin.Entry) []pin.PathAnswer {
+	out, _ := p.ProvePathsBatch(ctx, entries)
+	return out
+}
+
+// ProvePathsBatch runs ProvePaths and also reports, per entry, whether the
+// entry was definitively handled (answered by the server or locally unprovable
+// such as a hard link or non-admitted Ready row) versus left unanswered by
+// server/transport silence (offline, timeout, BUSY, or epoch change).
+func (p *OwnedPinProvider) ProvePathsBatch(ctx context.Context, entries []pin.Entry) ([]pin.PathAnswer, []bool) {
 	out := make([]pin.PathAnswer, len(entries))
+	handled := make([]bool, len(entries))
 	b := p.h.cacheBinding.Load()
 	if b == nil || b.paths == nil || b.session == nil || b.readProofs == nil || !b.beginWork() {
-		return out
+		return out, handled
 	}
 	defer b.endWork()
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	defer context.AfterFunc(b.workCtx, cancel)()
 	if !p.relist(ctx, b, entries, out) {
-		return out
+		return out, handled
 	}
 	for start := 0; start < len(entries); start += metadata.MaxPathProofs {
 		end := min(start+metadata.MaxPathProofs, len(entries))
-		if !p.provePathBatch(ctx, b, entries[start:end], out[start:end]) {
+		if !p.provePathBatch(ctx, b, entries[start:end], out[start:end], handled[start:end]) {
 			break
 		}
 	}
-	return out
+	return out, handled
 }
 
 // relist gives the pins back their lists of blocks where only the list was
@@ -113,7 +123,7 @@ func (p *OwnedPinProvider) renewToken(e pin.Entry, token cache.ResidentToken) {
 const pathProofTimeout = 10 * time.Second
 
 // provePathBatch reports false when the server did not answer at all.
-func (p *OwnedPinProvider) provePathBatch(ctx context.Context, b *cacheBinding, entries []pin.Entry, out []pin.PathAnswer) bool {
+func (p *OwnedPinProvider) provePathBatch(ctx context.Context, b *cacheBinding, entries []pin.Entry, out []pin.PathAnswer, handled []bool) bool {
 	epoch, ready := b.session.RemoteObservation()
 	binding, valid := b.session.SnapshotBinding()
 	if !ready || !valid || ctx.Err() != nil {
@@ -128,17 +138,26 @@ func (p *OwnedPinProvider) provePathBatch(ctx context.Context, b *cacheBinding, 
 	for i, e := range entries {
 		live, ok := p.authority(e)
 		if !ok {
+			// Not admitted in RAM (e.g. failed RestoreReady or revoked): not
+			// transport silence, so advance past it without starving healthy pins.
+			handled[i] = true
 			continue
 		}
 		if !p.sameRow(live) {
 			out[i] = pin.PathRefused
 		}
 		if out[i] == pin.PathRefused { // also by relist
+			handled[i] = true
 			continue
 		}
 		name := live.identity.Path
 		o, err := b.paths.CaptureCachePathContext(ctx, name)
 		if err != nil {
+			if ctx.Err() == nil {
+				// Local mirror cannot form a path observation for this entry;
+				// not server silence.
+				handled[i] = true
+			}
 			continue
 		}
 		asked, observed = append(asked, i), append(observed, o)
@@ -162,11 +181,23 @@ func (p *OwnedPinProvider) provePathBatch(ctx context.Context, b *cacheBinding, 
 			answer.Err == nil && !metadata.CachePathProofMatches(selected, observed[n], answer.Proof):
 			refused = append(refused, observed[n])
 			out[asked[n]] = pin.PathRefused
+			handled[asked[n]] = true
 			p.noteRootSuspect(entries[asked[n]].PinRoot)
+		case errors.Is(answer.Err, metadata.ErrReadProofHardLink):
+			// Server answered cleanly: hardlinked file has Parent=0 and cannot
+			// be proved by single-parent path proofs. Advance cursor without retry.
+			handled[asked[n]] = true
 		case answer.Err != nil:
+			// Transient server/script error (e.g. Redis BUSY): keep unanswered.
 		case p.provenAlready(b, entries[asked[n]], observed[n]) || b.paths.ConfirmCachePathContext(ctx, selected, observed[n], answer.Proof) == nil:
+			handled[asked[n]] = true
 			if live, ok := p.authority(entries[asked[n]]); ok && live.token.Valid() {
 				out[asked[n]] = pin.PathProven
+			}
+		default:
+			if ctx.Err() == nil {
+				// Confirm raced with a local mirror update; not server silence.
+				handled[asked[n]] = true
 			}
 		}
 	}

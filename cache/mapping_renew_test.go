@@ -237,9 +237,13 @@ func TestRenewMappingsNeighboursDoNotPolluteLRU(t *testing.T) {
 	h.answer = func(key string, _ int) (string, string) { return server[key], listOf(9) }
 	cold := time.Now().Add(-2 * time.Hour)
 	r.usedMu.Lock()
-	r.used = map[uint64]time.Time{}
+	r.used = map[uint64]int64{}
 	for i := range 10 {
-		r.used[uint64(100+i)] = cold.Add(time.Duration(i) * time.Second)
+		ns := cold.Add(time.Duration(i) * time.Second).UnixNano()
+		r.used[uint64(100+i)] = ns
+		if ns > r.maxUsedNS {
+			r.maxUsedNS = ns
+		}
 	}
 	r.usedMu.Unlock()
 

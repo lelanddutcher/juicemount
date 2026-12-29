@@ -2279,7 +2279,8 @@ func (rc *RedisClient) applyFeedEventLocked(evt MetadataEvent, generation uint64
 		put := func() (bool, error) {
 			mtime := evt.date(oldRow, rc.store.LookupByPath(evt.Path))
 			mtimeExact := false
-			if evt.IsDir && oldRow != nil && oldRow.IsDir && oldRow.Inode == evt.Inode && !oldRow.LocalOnly && oldRow.MtimeNsecKnown {
+			if evt.IsDir && oldRow != nil && oldRow.IsDir && oldRow.Inode == evt.Inode && !oldRow.LocalOnly && oldRow.MtimeNsecKnown &&
+				(evt.Mtime == 0 || evt.Mtime == oldRow.Mtime.Unix()) {
 				// Renaming a directory does not change its own mtime, and
 				// dropping exact mtime precision would invalidate every cache
 				// path proof beneath the renamed folder until a parent rescan.

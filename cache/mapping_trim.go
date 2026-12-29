@@ -5,6 +5,7 @@ package cache
 import (
 	"cmp"
 	"log"
+	"math"
 	"slices"
 	"strconv"
 	"strings"
@@ -39,16 +40,35 @@ func (r *Reader) SetPinnedInodes(f func() (map[uint64]struct{}, error)) {
 }
 
 // touch notes that a file's lists were read or published just now.
+// It stores a strictly non-decreasing wall-clock nanosecond key in r.used so
+// trimMappings always has a strict total order even if the OS wall clock steps
+// backward while the process is running, and keeps a separate monotonic
+// time.Now() in r.usedLive for the 2 s open-file guard (mappingTrimKeep).
 func (r *Reader) touch(inode uint64) {
 	now := time.Now()
 	r.usedMu.Lock()
 	if r.used == nil {
-		r.used = make(map[uint64]time.Time)
+		r.used = make(map[uint64]int64)
+	}
+	if r.usedLive == nil {
+		r.usedLive = make(map[uint64]time.Time)
 	}
 	prev := r.used[inode]
-	r.used[inode] = now
-	delete(r.usedRestored, inode)
-	moved := r.lastTouchedInode != inode || prev.IsZero()
+	ns := now.UnixNano()
+	if ns <= r.maxUsedNS {
+		if r.maxUsedNS < math.MaxInt64 {
+			ns = r.maxUsedNS + 1
+		} else {
+			ns = math.MaxInt64
+		}
+	}
+	if ns <= 0 {
+		ns = 1
+	}
+	r.used[inode] = ns
+	r.usedLive[inode] = now
+	r.maxUsedNS = ns
+	moved := r.lastTouchedInode != inode || prev == 0
 	r.lastTouchedInode = inode
 	r.usedMu.Unlock()
 	if moved {
@@ -56,10 +76,18 @@ func (r *Reader) touch(inode uint64) {
 	}
 }
 
-func (r *Reader) lastUse(inode uint64) time.Time {
+func (r *Reader) lastUseNS(inode uint64) int64 {
 	r.usedMu.Lock()
 	defer r.usedMu.Unlock()
 	return r.used[inode]
+}
+
+func (r *Reader) lastUse(inode uint64) time.Time {
+	ns := r.lastUseNS(inode)
+	if ns <= 0 {
+		return time.Time{}
+	}
+	return time.Unix(0, ns)
 }
 
 // isRecentlyUsedLive reports whether inode was touched in this process within
@@ -67,10 +95,9 @@ func (r *Reader) lastUse(inode uint64) time.Time {
 // order across restarts without falsely marking idle files as open right now.
 func (r *Reader) isRecentlyUsedLive(inode uint64) bool {
 	r.usedMu.Lock()
-	at := r.used[inode]
-	_, restored := r.usedRestored[inode]
+	at, live := r.usedLive[inode]
 	r.usedMu.Unlock()
-	if restored || at.IsZero() {
+	if !live || at.IsZero() {
 		return false
 	}
 	return time.Since(at) < mappingTrimKeep
@@ -86,10 +113,8 @@ func (r *Reader) snapshotLastUsedLocked(liveInodes map[uint64]struct{}) map[uint
 	}
 	out := make(map[uint64]int64, min(len(r.used), len(liveInodes)))
 	for inode := range liveInodes {
-		if at := r.used[inode]; !at.IsZero() {
-			if ns := at.UnixNano(); ns > 0 {
-				out[inode] = ns
-			}
+		if ns := r.used[inode]; ns > 0 {
+			out[inode] = ns
 		}
 	}
 	if len(out) == 0 {
@@ -106,7 +131,8 @@ func (r *Reader) restoreLastUsedLocked(presentInodes map[uint64]struct{}, saved 
 	r.usedMu.Lock()
 	defer r.usedMu.Unlock()
 	clear(r.used)
-	clear(r.usedRestored)
+	clear(r.usedLive)
+	r.maxUsedNS = 0
 	r.lastTouchedInode = 0
 	if len(saved) == 0 || len(presentInodes) == 0 {
 		return
@@ -125,10 +151,7 @@ func (r *Reader) restoreLastUsedLocked(presentInodes map[uint64]struct{}, saved 
 		shift = maxNS - nowNS
 	}
 	if r.used == nil {
-		r.used = make(map[uint64]time.Time, len(presentInodes))
-	}
-	if r.usedRestored == nil {
-		r.usedRestored = make(map[uint64]struct{}, len(presentInodes))
+		r.used = make(map[uint64]int64, len(presentInodes))
 	}
 	for inode := range presentInodes {
 		ns := saved[inode]
@@ -138,8 +161,10 @@ func (r *Reader) restoreLastUsedLocked(presentInodes map[uint64]struct{}, saved 
 		if shift > 0 {
 			ns = max(ns-shift, 1)
 		}
-		r.used[inode] = time.Unix(0, ns)
-		r.usedRestored[inode] = struct{}{}
+		r.used[inode] = ns
+		if ns > r.maxUsedNS {
+			r.maxUsedNS = ns
+		}
 	}
 }
 
@@ -195,7 +220,7 @@ func (r *Reader) trimMappings(limit int) (loose int, known bool) {
 	type use struct {
 		inode uint64
 		keys  []string
-		last  time.Time
+		last  int64
 	}
 	files := map[uint64]*use{}
 	for _, key := range keys {
@@ -206,7 +231,7 @@ func (r *Reader) trimMappings(limit int) (loose int, known bool) {
 		}
 		u := files[inode]
 		if u == nil {
-			u = &use{inode: inode, last: r.lastUse(inode)}
+			u = &use{inode: inode, last: r.lastUseNS(inode)}
 			files[inode] = u
 		}
 		u.keys = append(u.keys, key)
@@ -220,7 +245,7 @@ func (r *Reader) trimMappings(limit int) (loose int, known bool) {
 		order = append(order, u)
 	}
 	slices.SortFunc(order, func(a, b *use) int {
-		if c := a.last.Compare(b.last); c != 0 {
+		if c := cmp.Compare(a.last, b.last); c != 0 {
 			return c
 		}
 		return cmp.Compare(a.inode, b.inode)
@@ -265,7 +290,7 @@ func (r *Reader) dropMappingsLocked(inode uint64, keys []string) {
 	}
 	r.usedMu.Lock()
 	delete(r.used, inode)
-	delete(r.usedRestored, inode)
+	delete(r.usedLive, inode)
 	if r.lastTouchedInode == inode {
 		r.lastTouchedInode = 0
 	}
