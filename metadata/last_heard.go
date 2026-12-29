@@ -3,6 +3,7 @@ package metadata
 import (
 	"context"
 	"math"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -633,6 +634,54 @@ func (s *Store) NoteOwnChange(inode uint64) {
 	}
 }
 
+// NoteFileHeard records that this Mac put a fresh server answer about the single file
+// inode into its mirror, for a server query sent at asked. It must NEVER be called when
+// the mirror row was skipped because a local change owns it. Because asked is captured
+// before sending the server query, any teammate change made afterwards stays newer than
+// HeardUntil and still produces a conflict copy on an offline save.
+func (s *Store) NoteFileHeard(inode uint64, asked time.Time) {
+	if inode == 0 || inode&(1<<63) != 0 || asked.IsZero() || pin.IsOffline() {
+		return
+	}
+	h := &s.heard
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if !h.followed {
+		return
+	}
+	var ns int64
+	if h.serverDomain || h.clock.synced || h.earlierServer {
+		now := h.nowLocked()
+		srvAsked, ok := h.toServerLocked(asked, now, true)
+		if !ok {
+			return // fail safe when server clock is unavailable or stale
+		}
+		ns = srvAsked.UnixNano()
+	} else {
+		ns = asked.UnixNano()
+	}
+	if ns <= neverHeard {
+		return
+	}
+	base := h.earlier
+	if h.whole {
+		base = h.at
+	}
+	if ns <= base {
+		return
+	}
+	if h.own == nil {
+		h.own = map[uint64]int64{}
+	}
+	if prev, ok := h.own[inode]; ok && prev >= ns {
+		return
+	}
+	if len(h.own) >= ownKept {
+		h.pruneOwnLocked(base)
+	}
+	h.own[inode], h.ownNew = ns, true
+}
+
 func (h *lastHeard) noteOwnLocked(inode uint64) {
 	if inode == 0 {
 		return
@@ -659,6 +708,13 @@ func (h *lastHeard) noteOwnAtLocked(inode uint64, whenNs int64) {
 	if h.own == nil {
 		h.own = map[uint64]int64{}
 	}
+	if len(h.own) >= ownKept {
+		base := h.earlier
+		if h.whole {
+			base = h.at
+		}
+		h.pruneOwnLocked(base)
+	}
 	h.own[inode], h.ownNew = whenNs, true
 }
 
@@ -677,6 +733,37 @@ func (s *Store) OpenedAt() time.Time {
 		return time.Time{}
 	}
 	return s.openedAt
+}
+
+// pruneOwnLocked bounds h.own in RAM by dropping entries already covered by base
+// and, if still at capacity, the oldest half. Dropping an entry is always safe:
+// HeardUntil falls back to base, which at worst keeps both versions.
+func (h *lastHeard) pruneOwnLocked(base int64) {
+	for inode, changed := range h.own {
+		if changed <= base {
+			delete(h.own, inode)
+		}
+	}
+	if len(h.own) < ownKept {
+		return
+	}
+	times := make([]int64, 0, len(h.own))
+	for _, changed := range h.own {
+		times = append(times, changed)
+	}
+	slices.Sort(times)
+	cutoff := times[len(times)/2]
+	for inode, changed := range h.own {
+		if changed <= cutoff {
+			delete(h.own, inode)
+		}
+	}
+	for inode := range h.own {
+		if len(h.own) < ownKept {
+			break
+		}
+		delete(h.own, inode)
+	}
 }
 
 // HeardUntil is up to when this Mac heard of changes to the file inode. since is when the
@@ -817,4 +904,11 @@ func (rc *RedisClient) noteFeedHeard(at time.Time) {
 			rc.triggerServerTimeRefresh()
 		}
 	}
+}
+
+func (rc *RedisClient) noteFileHeard(inode uint64, asked time.Time) {
+	if rc.store == nil || pin.IsOffline() {
+		return
+	}
+	rc.store.NoteFileHeard(inode, asked)
 }

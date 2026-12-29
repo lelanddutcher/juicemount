@@ -172,7 +172,14 @@ func (h *JuiceMountHandler) metaStatBounded(me MetaEngine, rel string, follow bo
 // ok is false for anything but an answer or a plain "not there" (a timeout, a
 // helper that is down): the caller must not take that for a gone file.
 func (h *JuiceMountHandler) lstatRel(src metrics.FUSESource, rel string, timeout time.Duration) (os.FileInfo, bool) {
-	me := h.metaRoute()
+	return h.lstatWith(h.metaRoute(), src, rel, timeout)
+}
+
+// lstatWith runs lstat on the exact MetaEngine the caller captured (me), or on
+// the FUSE mount when me == nil. Callers that rely on the result coming from a
+// direct (non-FUSE-cached) route must capture me := h.metaRoute() once and pass
+// it here so a route change mid-call cannot silently fall back to FUSE.
+func (h *JuiceMountHandler) lstatWith(me MetaEngine, src metrics.FUSESource, rel string, timeout time.Duration) (os.FileInfo, bool) {
 	if me == nil {
 		return lstatWithTimeout(src, path.Join(h.fusePath, rel), timeout)
 	}

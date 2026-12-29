@@ -1688,6 +1688,7 @@ func (rc *RedisClient) reconcileDirOnce(dirInode, generation uint64, strict, alo
 		from[e.Path], byInode[e.Inode] = e.Version, e
 	}
 
+	asked := time.Now()
 	var raw map[string]string
 	if rc.testReadDirRaw != nil {
 		raw, err = rc.testReadDirRaw(dirInode)
@@ -1882,6 +1883,19 @@ func (rc *RedisClient) reconcileDirOnce(dirInode, generation uint64, strict, alo
 		}
 	}
 	rc.takeRights(rights)
+	ownedSet := make(map[string]struct{}, len(owned))
+	for _, p := range owned {
+		ownedSet[p] = struct{}{}
+	}
+	for _, e := range toUpsert {
+		if e.IsDir || StreamPartialName(e.Name) || e.inodeYielded || (e.span != nil && e.span.again) {
+			continue
+		}
+		if _, held := ownedSet[e.Path]; held {
+			continue
+		}
+		rc.noteFileHeard(e.Inode, asked)
+	}
 	deferred, folderAgain := rc.readAgain(dirInode, toUpsert, owned)
 	rc.readSlicesOf(toUpsert)
 

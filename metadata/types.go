@@ -49,6 +49,11 @@ type Entry struct {
 	// ObservedAt is when this process published this entry from a live
 	// observation (UnixNano). Unpersisted; 0 for rows loaded from SQLite at boot.
 	ObservedAt int64
+	// inodeYielded is set on an input entry after bulkInsertBatchWithEpoch
+	// commits when yieldInode rewrote its snapshot to a temporary synthetic
+	// inode because a local save still holds the server inode. Callers must
+	// never call NoteFileHeard on the held server inode when this is true.
+	inodeYielded bool
 
 	// getAttrCache is shared by immutable read snapshots of this entry. The
 	// payload is published atomically because GETATTR is a hot concurrent path.

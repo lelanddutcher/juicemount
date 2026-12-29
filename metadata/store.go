@@ -2710,6 +2710,9 @@ func (s *Store) bulkInsertBatchWithEpoch(batch []*Entry, incremental bool, expec
 	if err := tx.Commit(); err != nil {
 		return StoreEpoch{}, fmt.Errorf("commit: %w", err)
 	}
+	for i, e := range snapshots {
+		batch[i].inodeYielded = e.Inode != batch[i].Inode
+	}
 	// Directory invalidation is whole-tree and needs no old inode. Defer its
 	// legacy callback until the SQL transaction is closed, so a callback that
 	// reads Store cannot reenter an open SQLite writer.

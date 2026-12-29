@@ -2,6 +2,7 @@ package metadata
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
 	"path/filepath"
 	"strconv"
@@ -997,4 +998,413 @@ func TestLastHeardServerTimeBoundsAndDrift(t *testing.T) {
 			t.Fatalf("concurrent SaveHeard overwrote rollback on disk: got %d, want neverHeard (%d)", at, neverHeard)
 		}
 	})
+}
+
+// SAVE-91 failing-first reproduction: refreshing a single file (via reconcileDir
+// or reconcileFileAttrsOwned) must advance HeardUntil for THAT file to the time
+// the server query was sent (never after!), never touch unrelated files, and
+// NEVER advance HeardUntil when the row was skipped because a local change owns it.
+func TestSingleFileRefreshAdvancesHeardUntil(t *testing.T) {
+	makeDirChild := func(inode uint32) string {
+		v := make([]byte, 9)
+		v[0] = jfsTypeFile
+		binary.BigEndian.PutUint32(v[5:], inode)
+		return string(v)
+	}
+
+	t.Run("reconcileDir records query-start time for updated file only", func(t *testing.T) {
+		db := filepath.Join(t.TempDir(), "m.db")
+		store, err := Open(db)
+		if err != nil {
+			t.Fatal(err)
+		}
+		store.followServer()
+		oldHeard := time.Now().Add(-5 * time.Second)
+		store.NoteHeard(oldHeard)
+
+		attr42 := encodeTestAttr(time.Now().Unix(), 4096)
+		var queryEntered time.Time
+		rc := &RedisClient{
+			store:  store,
+			stopCh: make(chan struct{}),
+			testReadDirRaw: func(uint64) (map[string]string, error) {
+				time.Sleep(25 * time.Millisecond)
+				queryEntered = time.Now()
+				time.Sleep(25 * time.Millisecond)
+				return map[string]string{"a.mov": makeDirChild(42)}, nil
+			},
+			testReadAttrs: func(keys []string) ([]interface{}, error) {
+				out := make([]interface{}, len(keys))
+				for i := range keys {
+					out[i] = string(attr42)
+				}
+				return out, nil
+			},
+		}
+		defer close(rc.stopCh)
+
+		before := time.Now()
+		if err := rc.reconcileDir(1); err != nil {
+			t.Fatal(err)
+		}
+		later := time.Now().Add(time.Hour)
+		got42 := store.HeardUntil(42, later)
+		if got42.Before(before) || got42.After(queryEntered) {
+			t.Fatalf("HeardUntil(42) = %v, want in [%v, %v] (oldHeard=%v)", got42, before, queryEntered, oldHeard)
+		}
+		if got99 := store.HeardUntil(99, later); !got99.Equal(oldHeard) {
+			t.Fatalf("unrelated file HeardUntil(99) = %v, want oldHeard %v", got99, oldHeard)
+		}
+
+		// Must survive SaveHeard + restart.
+		store.SaveHeard()
+		if err := store.Close(); err != nil {
+			t.Fatal(err)
+		}
+		reopened, err := Open(db)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer reopened.Close()
+		reopened.followServer()
+		if got := reopened.HeardUntil(42, later); !got.Equal(got42) {
+			t.Fatalf("after restart HeardUntil(42) = %v, want %v", got, got42)
+		}
+		if got := reopened.HeardUntil(99, later); !got.Equal(oldHeard) {
+			t.Fatalf("after restart HeardUntil(99) = %v, want %v", got, oldHeard)
+		}
+	})
+
+	t.Run("reconcileFileAttrsOwned records query-start time for refreshed file only", func(t *testing.T) {
+		store := openTestStore(t)
+		store.followServer()
+		attrA := encodeTestAttr(1700000000, 4096)
+		attrB := encodeTestAttr(1700000000, 4096)
+		var mu sync.Mutex
+		var delayRead bool
+		var queryEntered time.Time
+		rc := &RedisClient{
+			store:  store,
+			stopCh: make(chan struct{}),
+			testReadDirRaw: func(uint64) (map[string]string, error) {
+				return map[string]string{"a.mov": makeDirChild(42), "b.mov": makeDirChild(43)}, nil
+			},
+			testReadAttrs: func(keys []string) ([]interface{}, error) {
+				if delayRead {
+					time.Sleep(25 * time.Millisecond)
+					queryEntered = time.Now()
+					time.Sleep(25 * time.Millisecond)
+				}
+				mu.Lock()
+				defer mu.Unlock()
+				out := make([]interface{}, len(keys))
+				for i, k := range keys {
+					if k == "i42" {
+						out[i] = string(attrA)
+					} else {
+						out[i] = string(attrB)
+					}
+				}
+				return out, nil
+			},
+		}
+		defer close(rc.stopCh)
+		if err := rc.reconcileDir(1); err != nil {
+			t.Fatal(err)
+		}
+		oldHeard := time.Now().Add(time.Second) // strictly newer than initial reconcileDir
+		store.NoteHeard(oldHeard)
+		// Now set oldHeard back in time cleanly on a fresh store state by adjusting time base:
+		// Re-seed using past NoteHeard before attr refresh so NoteFileHeard advances past it.
+		store.heard.mu.Lock()
+		oldHeard = time.Now().Add(-5 * time.Second)
+		store.heard.at = oldHeard.UnixNano()
+		store.heard.own = map[uint64]int64{}
+		store.heard.mu.Unlock()
+
+		mu.Lock()
+		attrA = encodeTestAttr(1700000100, 8192)
+		delayRead = true
+		mu.Unlock()
+
+		gen, _, _ := rc.backendAdmission()
+		before := time.Now()
+		retry, deferred, err := rc.reconcileFileAttrsOwned([]uint64{42}, gen)
+		if err != nil || len(retry) != 0 || len(deferred) != 0 {
+			t.Fatalf("reconcileFileAttrsOwned: retry=%v deferred=%v err=%v", retry, deferred, err)
+		}
+		later := time.Now().Add(time.Hour)
+		got42 := store.HeardUntil(42, later)
+		if got42.Before(before) || got42.After(queryEntered) {
+			t.Fatalf("HeardUntil(42) = %v, want in [%v, %v]", got42, before, queryEntered)
+		}
+		if got43 := store.HeardUntil(43, later); !got43.Equal(oldHeard) {
+			t.Fatalf("untouched file HeardUntil(43) = %v, want oldHeard %v", got43, oldHeard)
+		}
+	})
+
+	t.Run("skipped locally-owned row never advances HeardUntil", func(t *testing.T) {
+		store := openTestStore(t)
+		store.followServer()
+		attr42 := encodeTestAttr(1700000000, 4096)
+		var mu sync.Mutex
+		rc := &RedisClient{
+			store:  store,
+			stopCh: make(chan struct{}),
+			testReadDirRaw: func(uint64) (map[string]string, error) {
+				return map[string]string{"a.mov": makeDirChild(42)}, nil
+			},
+			testReadAttrs: func(keys []string) ([]interface{}, error) {
+				mu.Lock()
+				defer mu.Unlock()
+				out := make([]interface{}, len(keys))
+				for i := range keys {
+					out[i] = string(attr42)
+				}
+				return out, nil
+			},
+		}
+		defer close(rc.stopCh)
+		if err := rc.reconcileDir(1); err != nil {
+			t.Fatal(err)
+		}
+		oldHeard := time.Now().Add(-5 * time.Second)
+		store.NoteHeard(oldHeard)
+		store.heard.mu.Lock()
+		store.heard.at = oldHeard.UnixNano()
+		store.heard.own = map[uint64]int64{}
+		store.heard.mu.Unlock()
+
+		// 1) Foreground-owned row skipped during reconcileDir.
+		store.SetForegroundOwner(func(p string) bool { return p == "a.mov" })
+		mu.Lock()
+		attr42 = encodeTestAttr(1700000100, 8192)
+		mu.Unlock()
+		if err := rc.reconcileDir(1); err != nil {
+			t.Fatal(err)
+		}
+		later := time.Now().Add(time.Hour)
+		if got := store.HeardUntil(42, later); !got.Equal(oldHeard) {
+			t.Fatalf("foreground-owned reconcileDir advanced HeardUntil(42) to %v, want %v", got, oldHeard)
+		}
+
+		// 2) Foreground-owned row skipped inside reconcileFileAttrsOwned (even when
+		// ownership is acquired mid-MGET, between the pre-check and SQLite write).
+		var midOwn sync.Once
+		store.SetForegroundOwner(nil)
+		ownedNow := false
+		store.SetForegroundOwner(func(p string) bool { return ownedNow && p == "a.mov" })
+		rc.testReadAttrs = func(keys []string) ([]interface{}, error) {
+			midOwn.Do(func() { ownedNow = true })
+			mu.Lock()
+			defer mu.Unlock()
+			return []interface{}{string(attr42)}, nil
+		}
+		gen, _, _ := rc.backendAdmission()
+		_, deferred, err := rc.reconcileFileAttrsOwned([]uint64{42}, gen)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(deferred) != 1 || deferred[0] != 42 {
+			t.Fatalf("expected inode 42 deferred, got %v", deferred)
+		}
+		if got := store.HeardUntil(42, later); !got.Equal(oldHeard) {
+			t.Fatalf("foreground-owned reconcileFileAttrsOwned advanced HeardUntil(42) to %v, want %v", got, oldHeard)
+		}
+
+		// 3) Pending spool upload guard skips row: must not advance HeardUntil.
+		ownedNow = false
+		rc.SetSpoolGuard(func(p string) bool { return p == "a.mov" })
+		rc.testReadAttrs = func(keys []string) ([]interface{}, error) {
+			return []interface{}{string(attr42)}, nil
+		}
+		if err := rc.reconcileDir(1); err != nil {
+			t.Fatal(err)
+		}
+		if got := store.HeardUntil(42, later); !got.Equal(oldHeard) {
+			t.Fatalf("spool-guarded reconcileDir advanced HeardUntil(42) to %v, want %v", got, oldHeard)
+		}
+	})
+
+	t.Run("offline mode never advances HeardUntil", func(t *testing.T) {
+		was := pin.IsUserOffline()
+		pin.SetOffline(true)
+		defer pin.SetOffline(was)
+
+		store := openTestStore(t)
+		store.followServer()
+		oldHeard := time.Now().Add(-5 * time.Second)
+		store.NoteHeard(oldHeard)
+
+		attr42 := encodeTestAttr(1700000100, 8192)
+		rc := &RedisClient{
+			store:  store,
+			stopCh: make(chan struct{}),
+			testReadDirRaw: func(uint64) (map[string]string, error) {
+				return map[string]string{"a.mov": makeDirChild(42)}, nil
+			},
+			testReadAttrs: func(keys []string) ([]interface{}, error) {
+				return []interface{}{string(attr42)}, nil
+			},
+		}
+		defer close(rc.stopCh)
+		if err := rc.reconcileDir(1); err != nil {
+			t.Fatal(err)
+		}
+		if got := store.HeardUntil(42, time.Now().Add(time.Hour)); !got.Equal(oldHeard) {
+			t.Fatalf("offline reconcileDir advanced HeardUntil(42) to %v, want %v", got, oldHeard)
+		}
+	})
+}
+
+func TestNoteFileHeardBoundsAndGuards(t *testing.T) {
+	store := openTestStore(t)
+	store.followServer()
+	base := time.Now().Add(-time.Minute)
+	store.NoteHeard(base)
+	later := time.Now().Add(time.Hour)
+
+	// Invalid / synthetic / stale timestamps must be ignored.
+	t1 := time.Now().Add(-10 * time.Second)
+	t2 := time.Now().Add(-5 * time.Second)
+	store.NoteFileHeard(0, t1)
+	store.NoteFileHeard((1<<63)|42, t1)
+	store.NoteFileHeard(42, time.Time{})
+	store.NoteFileHeard(42, base.Add(-time.Second))
+	if got := store.HeardUntil(42, later); !got.Equal(base) {
+		t.Fatalf("ignored inputs moved HeardUntil(42) to %v, want %v", got, base)
+	}
+	if got := store.HeardUntil((1<<63)|42, later); !got.Equal(base) {
+		t.Fatalf("synthetic inode moved HeardUntil to %v, want %v", got, base)
+	}
+
+	// Never moves backward for the same inode.
+	store.NoteFileHeard(42, t2)
+	store.NoteFileHeard(42, t1)
+	if got := store.HeardUntil(42, later); !got.Equal(t2) {
+		t.Fatalf("older NoteFileHeard moved HeardUntil(42) back to %v, want %v", got, t2)
+	}
+
+	// Bounded in RAM by ownKept even without a feed tick advancing base.
+	for i := 1; i <= ownKept+500; i++ {
+		store.NoteFileHeard(uint64(1000+i), base.Add(time.Duration(i)*time.Microsecond))
+	}
+	store.heard.mu.Lock()
+	n := len(store.heard.own)
+	store.heard.mu.Unlock()
+	if n > ownKept {
+		t.Fatalf("h.own grew to %d, exceeds ownKept=%d", n, ownKept)
+	}
+	// Newest entry is retained; oldest dropped safely falls back to base.
+	newestIno := uint64(1000 + ownKept + 500)
+	wantNewest := base.Add(time.Duration(ownKept+500) * time.Microsecond)
+	if got := store.HeardUntil(newestIno, later); !got.Equal(wantNewest) {
+		t.Fatalf("newest inode HeardUntil = %v, want %v", got, wantNewest)
+	}
+	if got := store.HeardUntil(1001, later); !got.Equal(base) {
+		t.Fatalf("evicted oldest inode HeardUntil = %v, want safe fallback %v", got, base)
+	}
+}
+
+// SAVE-91 (91-3): when yieldInode rewrites an incoming server entry to a
+// temporary synthetic inode inside bulkInsertBatchWithEpoch because a local save
+// still holds the server inode at another path, reconcileDir and
+// reconcileFileAttrsOwned must NEVER advance HeardUntil for that held inode.
+func TestYieldedInodeReconcileDoesNotAdvanceHeardUntil(t *testing.T) {
+	makeDirChild := func(inode uint32) string {
+		v := make([]byte, 9)
+		v[0] = jfsTypeFile
+		binary.BigEndian.PutUint32(v[5:], inode)
+		return string(v)
+	}
+	store := openTestStore(t)
+	store.followServer()
+
+	// Seed a local save holding server inode 42 at "a.mov".
+	localSave := MakeEntry("a.mov", false, 4096, time.Unix(1700000000, 0), 42)
+	localSave.LocalOnly = true
+	if err := store.Insert(localSave); err != nil {
+		t.Fatal(err)
+	}
+	oldHeard := time.Now().Add(-5 * time.Second)
+	store.NoteHeard(oldHeard)
+	store.heard.mu.Lock()
+	store.heard.at = oldHeard.UnixNano()
+	store.heard.own = map[uint64]int64{}
+	store.heard.mu.Unlock()
+
+	attr42 := encodeTestAttr(1700000100, 8192)
+	rc := &RedisClient{
+		store:  store,
+		stopCh: make(chan struct{}),
+		testReadDirRaw: func(uint64) (map[string]string, error) {
+			// Teammate renamed the server file to "b.mov" while our local save
+			// still holds inode 42 at "a.mov".
+			return map[string]string{"b.mov": makeDirChild(42)}, nil
+		},
+		testReadAttrs: func(keys []string) ([]interface{}, error) {
+			out := make([]interface{}, len(keys))
+			for i := range keys {
+				out[i] = string(attr42)
+			}
+			return out, nil
+		},
+	}
+	defer close(rc.stopCh)
+
+	if err := rc.reconcileDir(1); err != nil {
+		t.Fatal(err)
+	}
+	bRow := store.LookupByPath("b.mov")
+	if bRow == nil {
+		t.Fatal("expected b.mov to be inserted with a yielded synthetic inode")
+	}
+	if bRow.Inode == 42 || !syntheticInode(bRow.Inode) {
+		t.Fatalf("expected b.mov to receive a synthetic inode, got %d", bRow.Inode)
+	}
+	aRow := store.LookupByPath("a.mov")
+	if aRow == nil || aRow.Inode != 42 {
+		t.Fatalf("local save row at a.mov damaged: %+v", aRow)
+	}
+	later := time.Now().Add(time.Hour)
+	if got := store.HeardUntil(42, later); !got.Equal(oldHeard) {
+		t.Fatalf("yielded-inode reconcileDir advanced HeardUntil(42) to %v, want %v", got, oldHeard)
+	}
+	if got := store.HeardUntil(bRow.Inode, later); !got.Equal(oldHeard) {
+		t.Fatalf("yielded-inode reconcileDir advanced HeardUntil(synthetic %d) to %v, want %v", bRow.Inode, got, oldHeard)
+	}
+
+	// Also verify reconcileFileAttrsOwned when yieldInode fires: construct a
+	// non-LocalOnly server row for b.mov while a local save holds inode 42.
+	// Insert a second path "c.mov" holding inode 42 with a newer attr query on
+	// an entry mapped to inode 42 so yieldInode rewrites snapshots[i].Inode.
+	store.SetForegroundOwner(nil)
+	attr42New := encodeTestAttr(1700000200, 9000)
+	rc.testReadAttrs = func(keys []string) ([]interface{}, error) {
+		out := make([]interface{}, len(keys))
+		for i := range keys {
+			out[i] = string(attr42New)
+		}
+		return out, nil
+	}
+	// Simulate reconcileFileAttrsOwned with a row for b.mov whose snapshot yields
+	// inode 42 because a.mov holds it.
+	store.mu.Lock()
+	cRow := MakeEntry("c.mov", false, 100, time.Unix(1700000000, 0), 42)
+	store.pathCache["c.mov"] = cRow
+	store.mu.Unlock()
+	if err := store.Insert(cRow); err != nil {
+		t.Fatal(err)
+	}
+	// Restore a.mov as the inodeCache holder of 42 (local save).
+	if err := store.Insert(localSave); err != nil {
+		t.Fatal(err)
+	}
+	gen, _, _ := rc.backendAdmission()
+	if _, _, err := rc.reconcileFileAttrsOwned([]uint64{42}, gen); err != nil {
+		t.Fatal(err)
+	}
+	if got := store.HeardUntil(42, later); !got.Equal(oldHeard) {
+		t.Fatalf("yielded-inode reconcileFileAttrsOwned advanced HeardUntil(42) to %v, want %v", got, oldHeard)
+	}
 }

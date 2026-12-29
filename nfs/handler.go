@@ -2700,7 +2700,9 @@ func (h *JuiceMountHandler) ToHandle(f billy.Filesystem, path []string) []byte {
 		// Evicted, or only on the volume: mint the row and the handle from the
 		// volume's answer. The Lstat is bounded, so a stalled juicefs cannot
 		// block every LOOKUP that lands here.
-		fi, ok := h.lstatRel(metrics.FUSESrcForeground, fullPath, 2*time.Second)
+		me := h.metaRoute()
+		asked := time.Now()
+		fi, ok := h.lstatWith(me, metrics.FUSESrcForeground, fullPath, 2*time.Second)
 		// The mount can answer late, and a CREATE can have come and gone meanwhile.
 		if now := h.handleInode(fullPath); now != 0 {
 			h.store.RecordSyntheticHandle(now, fullPath)
@@ -2718,6 +2720,9 @@ func (h *JuiceMountHandler) ToHandle(f billy.Filesystem, path []string) []byte {
 			if applied, err := h.store.InsertFromFeed(entry); err != nil {
 				jmlog.Warn("a file of the volume is not recorded in the list", "path", fullPath, "error", err.Error())
 			} else if applied {
+				if !entry.IsDir && me != nil && !metadata.StreamPartialName(entry.Name) {
+					h.store.NoteFileHeard(entry.Inode, asked)
+				}
 				h.store.RecordSyntheticHandle(entry.Inode, fullPath)
 				return h.export.handle(h.store.ShownInode(entry.Inode))
 			}
