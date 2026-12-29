@@ -340,8 +340,9 @@ func (h *JuiceMountHandler) endReplaced(name string) error {
 	if err != nil {
 		return err
 	}
-	(&juiceFS{handler: h}).flushNames(had, name)
-	_ = remove() // it says so in the log
+	if (&juiceFS{handler: h}).flushNames(had, name) {
+		_ = remove() // it says so in the log
+	}
 	return nil
 }
 

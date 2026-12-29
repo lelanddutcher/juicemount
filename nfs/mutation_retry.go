@@ -333,13 +333,16 @@ var testFlushLog = (*metadata.Store).FlushLog
 
 // flushNames: a change of a name that only this Mac has is answered when it is on
 // disk, and so is one that the server still has to make (waiting_moves.go). The change is made, so an error of the flush is no error of the request.
-func (jfs *juiceFS) flushNames(waits bool, name string) {
+// Returns true if no flush was needed or the flush succeeded.
+func (jfs *juiceFS) flushNames(waits bool, name string) bool {
 	if !waits {
-		return
+		return true
 	}
 	if err := testFlushLog(jfs.handler.store); err != nil {
 		jmlog.Warn("the database's log could not be flushed; a power cut now can undo the last change of a name", "path", name, "error", err.Error())
+		return false
 	}
+	return true
 }
 
 // FolderMadeLate reports, once, that a MKDIR of name finished after its answer
