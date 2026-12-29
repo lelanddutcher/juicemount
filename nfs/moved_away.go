@@ -114,6 +114,9 @@ func (h *JuiceMountHandler) removeKnown(name string, row *metadata.Entry, save l
 			h.moves.forget(name)
 		}
 	}()
+	if done, err := h.removeHiddenName(name); done { // hidden_names.go
+		return err
+	}
 	if !moved {
 		return h.removeShown(name, shownFile{entry: row, save: save})
 	}

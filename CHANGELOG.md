@@ -4,6 +4,17 @@
 
 ### App
 
+- A program saved a file by rename while another program had the old version open,
+  for example a preview. For 6 to 30 seconds the server then had no file under that
+  name: a teammate got "no such file", and when the program closed the old version, the
+  server had neither version until the upload ended. Now the server keeps the old file
+  under its name until the upload replaces it in one step, and the program that holds
+  the old version reads it to the end, also after the upload. The macOS and the Linux
+  NFS client both do this. A file that you delete while a program has it open is gone
+  for teammates within about a second. If a teammate saves under the name in that
+  second, their version stays, and yours goes beside it as before. Such a delete is
+  also finished when the app crashes, or quits without a link, at that moment. What a
+  program still writes into the old version stays in the old version.
 - When you deleted a file in the same moment in which a teammate saved a new version
   of it, the delete removed the teammate's new version, which you had never seen. Now a
   delete removes only the version that your Mac showed you, or one that your Mac made

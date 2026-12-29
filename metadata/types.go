@@ -46,6 +46,9 @@ type Entry struct {
 	// size (mtime_span.go). Set only on an entry handed to a publication;
 	// never in a cached row.
 	span *attrSpan
+	// ObservedAt is when this process published this entry from a live
+	// observation (UnixNano). Unpersisted; 0 for rows loaded from SQLite at boot.
+	ObservedAt int64
 
 	// getAttrCache is shared by immutable read snapshots of this entry. The
 	// payload is published atomically because GETATTR is a hot concurrent path.

@@ -2509,7 +2509,7 @@ func (s *SpoolStore) renameOver(oldPath, newPath string, known *knownFile) (move
 	}
 	if pending {
 		destBase, destEpoch = s.probeBase(newPath)
-		if known != nil && (known.waits || destBase.Kind == metadata.SpoolBaseWeak) {
+		if known != nil && (known.waits || known.held || destBase.Kind == metadata.SpoolBaseWeak) {
 			destBase, destEpoch = known.over(destBase, destEpoch)
 		}
 	}

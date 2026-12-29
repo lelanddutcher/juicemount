@@ -323,6 +323,7 @@ func (h *JuiceMountHandler) setServerDate(op *namespaceOperation, rel string, mt
 		}
 		return nil
 	}
+	known := h.asKnown(rel, row) // before the change: is the file what this Mac knows?
 	got, err := h.dateOnServer(me, we, rel, mtime, false, before)
 	var refused *nfslib.NFSStatusError
 	if errors.As(err, &refused) {
@@ -346,9 +347,11 @@ func (h *JuiceMountHandler) setServerDate(op *namespaceOperation, rel string, mt
 		return nil
 	}
 	op.mutated = true
-	h.store.NoteOwnChange(h.numberOnServer(row)) // the date moved its change time
 	if !listed {
 		return nil // the feed brings the row of this file
+	}
+	if known {
+		h.noteVerifiedOwnAttr(h.numberOnServer(row))
 	}
 	if err := h.store.SetOwnMtime(rel, row.Inode, got); err != nil {
 		return err

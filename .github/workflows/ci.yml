@@ -185,6 +185,11 @@ jobs:
           JM_FARM_TEST_REDIS_URL: redis://127.0.0.1:6379/15
           JM_FARM_TEST_REDIS_FLUSH: '1'
         run: go test -count=1 ./internal/farmqueue
+      - name: Atomic conditional unlink wire test (patch 0058 what=3)
+        # DB 1 is unused by every other step in this job.
+        env:
+          JM_UNLINK_TEST_REDIS_URL: redis://127.0.0.1:6379/1
+        run: go test -v -count=1 -race -tags nosqlite,nomysql,nopg,notikv,nobadger,noetcd -run '^TestUnlinkIfWireEndToEnd$' ./nfs
       - name: Static analysis
         run: go vet ./...
       - name: Scan both shipped Go module graphs

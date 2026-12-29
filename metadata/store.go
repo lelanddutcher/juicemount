@@ -246,6 +246,7 @@ type Store struct {
 	waitingAttrs                waitingAttrs // waiting_attrs.go
 	own                         ownMarks     // this process's own changes (own_marks.go)
 	heard                       lastHeard    // last_heard.go
+	openedAt                    time.Time    // when this process opened the store and loaded rows from SQLite
 	evictionMu                  sync.Mutex   // serializes bounded pressure passes; never acquired under mu/publication
 	nextCacheIdentity           uint64       // fresh RAM publication identity, guarded by mu
 	readDirAfterCacheCheckHook  func()       // deterministic completeness-race tests; nil in production
@@ -1278,6 +1279,7 @@ func OpenWithMaxCacheSize(dbPath string, maxCacheSize int) (*Store, error) {
 		db.Close()
 		return nil, fmt.Errorf("rebuild caches: %w", err)
 	}
+	s.openedAt = time.Now()
 
 	// Do not unconditionally rebuild FTS on every app launch. Every ordinary
 	// Insert/Delete/BulkInsert changes `entries` and its external-content FTS
@@ -1559,6 +1561,7 @@ func (s *Store) insertWriteLocked(e *Entry) error {
 	s.evictInodeOrphanLocked(e)
 	s.subtreeUpsertLocked(old, e) // INSTANT-NAV #2: (new−old) size/count delta
 	s.inodeCache[e.Inode] = e
+	e.ObservedAt = time.Now().UnixNano()
 	s.markCachePublicationLocked(e)
 	s.pathCache[e.Path] = e
 	s.addToChildrenIdx(e)
@@ -1679,6 +1682,7 @@ func (s *Store) InsertToCache(e *Entry) {
 	s.evictInodeOrphanLocked(e)
 	s.subtreeUpsertLocked(old, e) // INSTANT-NAV #2
 	s.inodeCache[e.Inode] = e
+	e.ObservedAt = time.Now().UnixNano()
 	s.markCachePublicationLocked(e)
 	s.pathCache[e.Path] = e
 	s.addToChildrenIdx(e)
@@ -2833,6 +2837,7 @@ func (s *Store) publishAbsentRows(committed []*Entry) {
 		}
 		s.subtreeUpsertLocked(nil, e)
 		s.inodeCache[e.Inode] = e
+		e.ObservedAt = time.Now().UnixNano()
 		s.markCachePublicationLocked(e)
 		s.pathCache[e.Path] = e
 		s.addToChildrenIdx(e)

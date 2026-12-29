@@ -215,14 +215,14 @@ func (h *JuiceMountHandler) tellUnlink(what byte, parent uint64, name string, fi
 		err = h.tellJuicefs(msg)
 	}
 	if errors.Is(err, errControlUnsupported) && !unlinkExpectMissing.Swap(true) {
-		jmlog.Warn("this juicefs cannot compare the file that a delete removes inside the unlink (patch 0058 what=3); a delete in the moment of a teammate's save can remove that version")
+		jmlog.Warn("this juicefs cannot compare the file that a delete removes inside the unlink (patch 0058 what=3); a delete in the moment of a teammate's save can remove that version, and held deletes wait for a compatible juicefs")
 	}
 	return err
 }
 
 // tellUnlinkNow sends a JMUnlinkExpect what=3 message and parses the 2-byte
 // [0xA6, errno] reply. An older juicefs without what=3 answers 1-byte EINVAL or
-// ENOTSUP, which maps to errControlUnsupported.
+// ENOTSUP (or EINVAL from engine payload validation), mapped to errControlUnsupported.
 func (h *JuiceMountHandler) tellUnlinkNow(msg []byte) error {
 	var ch controlChannel = engineControl{h.engine, ControlQuick}
 	if h.engine == nil {
@@ -236,7 +236,7 @@ func (h *JuiceMountHandler) tellUnlinkNow(msg []byte) error {
 	}
 	reply, err := exchangeOver(ch, msg, 2, want, retainedWriteTimeout())
 	switch {
-	case controlFileMissing(err), errors.Is(err, syscall.ENOSYS), errors.Is(err, errControlUnsupported):
+	case controlFileMissing(err), errors.Is(err, syscall.ENOSYS), errors.Is(err, errControlUnsupported), errors.Is(err, syscall.EINVAL):
 		return errControlUnsupported
 	case err != nil:
 		return err

@@ -129,8 +129,14 @@ func (m *mutClient) Unlink(ctx context.Context, parent uint64, name string) erro
 	if err := m.slot(parent, name, false); err != nil {
 		return err
 	}
-	if m.attrs[m.children[parent][name]].Type == 2 {
+	ino := m.children[parent][name]
+	if m.attrs[ino].Type == 2 {
 		return syscall.EPERM
+	}
+	if a := m.attrs[ino]; a.Nlink > 1 { // another name keeps the file, and its change time moves (JuiceFS doUnlink)
+		a.Nlink--
+		a.Ctime = time.Now().UnixNano()
+		m.attrs[ino] = a
 	}
 	delete(m.children[parent], name)
 	return nil

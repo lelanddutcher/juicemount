@@ -427,7 +427,7 @@ func (c *pubDoorClient) Control(ctx context.Context, cmd uint32, p []byte) ([]by
 			}
 			ch, ok := c.children[parent]
 			if !ok {
-				return []byte{unlinkNowReplyMarker, byte(syscall.ENOENT)}, nil
+				return []byte{unlinkNowReplyMarker, byte(syscall.ENOTDIR)}, nil
 			}
 			ino, there := ch[name]
 			if !there {
@@ -438,6 +438,15 @@ func (c *pubDoorClient) Control(ctx context.Context, cmd uint32, p []byte) ([]by
 				return []byte{unlinkNowReplyMarker, byte(syscall.EBUSY)}, nil
 			}
 			delete(ch, name)
+			if at.Nlink > 0 {
+				at.Nlink--
+				at.Ctime = time.Now().UnixNano()
+				c.attrs[ino] = at
+			}
+			if at.Nlink == 0 {
+				delete(c.attrs, ino)
+				delete(c.data, ino)
+			}
 			return []byte{unlinkNowReplyMarker, 0}, nil
 		}
 		fixed := 9
