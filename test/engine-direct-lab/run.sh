@@ -25,7 +25,8 @@
 # offlinefolders, offlinerandom, onlinecost,
 # cutduringsave, writeaftercut, cutduringchanges, begunupload, manysaves, saveinplace,
 # killsave, killhalf, longcopy, inside, insidekill, newdatabase, oldnumber, openproject,
-# opencold, largesave, largekill and largecut (README.md says what each checks).
+# opencold, largesave, largekill, largecut, insidespeed and insidedate (README.md says
+# what each checks).
 # saveinplace and longcopy also take the link thin-far (10 Mbit/s, 200 ms), and the large
 # ones far-20 (20 Mbit/s, 200 ms).
 # Results: ED_OUT (default results/<time>, git-ignored): results.jsonl and each

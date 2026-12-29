@@ -317,6 +317,7 @@ type Store struct {
 	// Store locks; this hook must not call back into Store.
 	onScanContentInvalidated func(path string, oldInode uint64)
 	onFreshSize              func(path string, size int64, proven bool) (again bool)
+	ownState                 atomic.Pointer[func(inode uint64) OwnRun] // own_marks.go
 	onContentReset           func()
 	// onContentChanged fires only for a juicemount:metadata create/update that
 	// changes an existing file (not this client's own echo). Guarded by mu.
@@ -2532,7 +2533,7 @@ func (s *Store) bulkInsertBatchWithEpoch(batch []*Entry, incremental bool, expec
 		// that turns out to be the Mac's own is its echo: nothing moves and
 		// no content hook fires, as when the push judges it own.
 		ownEcho := false
-		if sp := e.span; sp != nil && !sp.own && !e.IsDir && e.Inode != 0 && s.ownBytes(e.Inode, e.Size, e.Mtime, sp.sig) {
+		if sp := e.span; sp != nil && !sp.own && !e.IsDir && e.Inode != 0 && s.ownBytes(e.Inode, e.Size, e.Mtime, sp.ctime, sp.sig) {
 			ownEcho = sp.lateCommit
 			sp.own, sp.lateCommit = true, false
 		}

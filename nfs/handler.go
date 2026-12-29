@@ -94,6 +94,7 @@ type JuiceMountHandler struct {
 	testRefuseFUSEContentReads bool
 	testBeforeInPlaceMutation  func(path, operation string) error
 	testAfterInPlaceMutation   func(path, operation string)
+	testOwnRun                 func(inode uint64) ownRun
 	testReadAfterAdmission     func(path string)
 	testCacheBeforeIdentity       func(path string)
 	testCacheBeforeSecondIdentity func(path string)
@@ -1123,6 +1124,7 @@ func NewHandler(store *metadata.Store, fusePath string, opts ...HandlerOption) *
 		store.SetOnContentChanged(h.refreshContent)
 		store.SetOnScanContentInvalidated(h.onScanContentInvalidated)
 		store.SetOnFreshSize(h.onFreshSize)
+		store.SetOwnState(func(inode uint64) metadata.OwnRun { return h.askOwnRun(inode).forFeed() })
 		store.SetOnContentReset(h.onContentReset)
 		// Background feeds (keyspace push, SCAN, pub/sub echo) skip a path a
 		// foreground mutation owns until it has published (laptop B1:
@@ -3371,6 +3373,11 @@ func (jfs *juiceFS) entryToFileInfo(e *metadata.Entry) os.FileInfo {
 		clone.ResetGetAttrCache()
 		return clone.FileInfoWithModTime(at).WithNumber(jfs.number(e.Inode))
 	}
+	if at := jfs.handler.shownDate(e); !at.Equal(e.NFSMtime()) {
+		clone := *e
+		clone.ResetGetAttrCache()
+		return clone.FileInfoWithModTime(at).WithNumber(jfs.number(e.Inode))
+	}
 	return e.FileInfo().WithNumber(jfs.number(e.Inode))
 }
 
@@ -4931,7 +4938,7 @@ func (jfs *juiceFS) openFileExpected(op *namespaceOperation, filename string, fl
 					name:  e.Name,
 					size:  e.Size,
 					mode:  e.Mode,
-					mtime: e.NFSMtime(), // a late commit moves it (metadata/mtime_span.go)
+					mtime: jfs.handler.shownDate(e),
 					isDir: e.IsDir,
 					inode: jfs.number(e.Inode),
 				},
@@ -5312,25 +5319,22 @@ func (h *JuiceMountHandler) engineUsesFUSE() bool {
 // not currently spooled (already drained, or spool disabled — those bytes are
 // durable via their own path), but for the date of an in-place save.
 func (jfs *juiceFS) CommitFile(path string) error {
-	return jfs.commitFile(path, (*SpoolEntry).Sync)
+	return jfs.commitFile(path, false, (*SpoolEntry).Sync)
 }
 
 // CommitWrite implements internal/nfs.StableWriter: the same after a WRITE that
 // asks to be safe itself.
 func (jfs *juiceFS) CommitWrite(path string) error {
-	return jfs.commitFile(path, (*SpoolEntry).SyncWrite)
+	return jfs.commitFile(path, true, (*SpoolEntry).SyncWrite)
 }
 
-func (jfs *juiceFS) commitFile(path string, sync func(*SpoolEntry) error) error {
+func (jfs *juiceFS) commitFile(path string, write bool, sync func(*SpoolEntry) error) error {
 	if err := jfs.handler.namespace.servingError(path); err != nil {
 		return err
 	}
 	path = strings.TrimPrefix(path, "/")
-	spool := jfs.handler.spool.Load()
-	if spool == nil {
-		return jfs.handler.showInPlaceDate(path)
-	}
-	if e, ok := spool.Index().Lookup(path); ok {
+	if spool := jfs.handler.spool.Load(); spool == nil {
+	} else if e, ok := spool.Index().Lookup(path); ok {
 		start := time.Now()
 		err := sync(e)
 		// #105: mark committed so the sweeper finalizes even a large entry on the
@@ -5351,7 +5355,10 @@ func (jfs *juiceFS) commitFile(path string, sync func(*SpoolEntry) error) error 
 			"sync_ms", time.Since(start).Milliseconds())
 		return err
 	}
-	return jfs.handler.showInPlaceDate(path)
+	if !write { // the answer to a WRITE brings the date itself (TellDate)
+		jfs.handler.endInPlaceDate(path)
+	}
+	return nil
 }
 
 func (jfs *juiceFS) Create(filename string) (billy.File, error) {
