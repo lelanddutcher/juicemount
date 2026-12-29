@@ -737,7 +737,11 @@ func (rc *RedisClient) settleByFolders(token scanBaselineToken, differ []*Entry,
 // it does, the end of the feed was not an outage: deletions keep their
 // ordinary proof instead of waiting a minute (RecentlyDegraded).
 func (rc *RedisClient) backendAnswers() bool {
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	timeout := 2 * time.Second
+	if feedStepTimeout < timeout {
+		timeout = feedStepTimeout
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 	return rc.redisDB().Ping(ctx).Err() == nil
 }

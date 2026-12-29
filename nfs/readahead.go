@@ -1564,6 +1564,13 @@ func (rm *ReadaheadManager) windowBlocks(inode uint64, tr *readTracker, filePath
 				knownSize = fileSizeSnap
 			}
 			if ok {
+				if claimedTotal >= maxBlocks {
+					// This round has claimed its last block. Release pumping
+					// before starting the worker so the next sequential read
+					// can open the following round without waiting for this
+					// loop to turn around or for deferWindowClaim.
+					stop()
+				}
 				inflight++
 				go rm.windowBlock(rh, off, knownSize, claimedKey, hasGate, gateRelease, mapping, done, rm.windowBlockCancel(inode, tr, off, mapping))
 				continue

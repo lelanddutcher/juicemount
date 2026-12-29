@@ -1841,9 +1841,12 @@ func (rc *RedisClient) runSubscribe() {
 		}
 	}()
 
-	sub := rc.redisDB().Subscribe(ctx, SubscribeChannel)
+	subCtx, subCancel := context.WithTimeout(ctx, feedStepTimeout)
+	sub := rc.redisDB().Subscribe(subCtx, SubscribeChannel)
 	defer sub.Close()
-	if _, err := sub.ReceiveTimeout(ctx, feedStepTimeout); err != nil {
+	_, subErr := sub.ReceiveTimeout(subCtx, feedStepTimeout)
+	subCancel()
+	if subErr != nil {
 		return
 	}
 	if !rc.backendAdmitted(generation) {
