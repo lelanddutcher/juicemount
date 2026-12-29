@@ -90,6 +90,8 @@ public extension NFSBridge {
         public var recoveryEnabled: Bool?
         public var oldestPendingAgeSec: Int64 = 0
         public var entries: [SpoolEntryView] = []
+        /// Saves that went beside somebody else's version, the newest first.
+        public var fileConflicts: [TwoVersions] = []
         var requiredFieldsPresent = false
         var httpStatusCode: Int?
 
@@ -147,6 +149,7 @@ public extension NFSBridge {
             case recoveryEnabled = "recovery_enabled"
             case oldestPendingAgeSec = "oldest_pending_age_sec"
             case entries
+            case fileConflicts = "file_conflicts"
         }
 
         public init(from decoder: Decoder) throws {
@@ -176,6 +179,7 @@ public extension NFSBridge {
             self.recoveryEnabled = try c.decodeIfPresent(Bool.self, forKey: .recoveryEnabled)
             self.oldestPendingAgeSec = try c.decodeIfPresent(Int64.self, forKey: .oldestPendingAgeSec) ?? 0
             self.entries = try c.decodeIfPresent([SpoolEntryView].self, forKey: .entries) ?? []
+            self.fileConflicts = try c.decodeIfPresent([TwoVersions].self, forKey: .fileConflicts) ?? []
         }
     }
 }
