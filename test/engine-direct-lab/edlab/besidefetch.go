@@ -25,7 +25,8 @@ import (
 //	       same moment, with nothing beside them; then the same beside the fetch,
 //	       -pause after the fetch began. -rounds of each, all in one session.
 //	fetch  the fetch with nothing beside it.
-//	film   a film of -film Mbit/s plays from 8 s before the fetch to its end.
+//	film   a film of -film Mbit/s plays from 8 s before the fetch to its end. With
+//	       -again there is no fetch, to compare: it plays for -seconds.
 //	busy   small files one after the other, without a break, for the whole fetch:
 //	       a program that always reads. The fetch must end all the same.
 //
@@ -202,8 +203,12 @@ func caseBesideFetch(l *lab, r *result) {
 		}()
 		time.Sleep(8 * time.Second)
 		from := time.Now()
-		fetch()
-		ended()
+		if l.again {
+			time.Sleep(time.Duration(max(l.seconds, 65)) * time.Second)
+		} else {
+			fetch()
+			ended()
+		}
 		to := time.Now()
 		close(stop)
 		wg.Wait()
@@ -215,7 +220,11 @@ func caseBesideFetch(l *lab, r *result) {
 		r.set("film_longest_read_s", round3(fr.longest))
 		logf("RESULT film: played %.1f s; it stood still %.2f s before the fetch and %.2f s beside it (%d times in all); longest READ %.2f s, %d wrong",
 			fr.played.Seconds(), before.Seconds(), beside.Seconds(), fr.stalls, fr.longest.Seconds(), fr.wrong)
+		r.set("beside_s", round3(to.Sub(from)))
 		r.check("the film has the right bytes", fr.wrong == 0, "%d wrong", fr.wrong)
+		if l.again {
+			return
+		}
 	case "busy":
 		stop := make(chan struct{})
 		var wg sync.WaitGroup
@@ -260,9 +269,14 @@ func caseBesideFetch(l *lab, r *result) {
 			quiet++
 		}
 	}
-	wrong := 0
+	// Something else can come from the server meanwhile, such as the read-ahead of
+	// a film that fell behind. A block of a pinned file would show in the time of
+	// its read: a trip is 0.2 s.
+	wrong, longest := 0, time.Duration(0)
 	for i := range pins {
+		began := time.Now()
 		got, err := readUncached(filepath.Join(vol, pin(i)))
+		longest = max(longest, time.Since(began))
 		if err != nil || !bytes.Equal(got, content(uint64(700_000+i), each1)) {
 			if wrong++; wrong <= 3 {
 				logf("%s: %d bytes, %v", pin(i), len(got), err)
@@ -271,7 +285,8 @@ func caseBesideFetch(l *lab, r *result) {
 	}
 	down := (l.objectBytes(false) - was) / mib
 	r.check("the pinned files read right", wrong == 0, "%d of %d wrong", wrong, pins)
-	r.check("they come from this machine", down < 1, "%.1f MiB came from the server", down)
+	r.set("pin_read_longest_s", round3(longest))
+	r.check("they come from this machine", down < 1, "%.1f MiB came from the server; the slowest pinned file took %.3f s", down, longest.Seconds())
 	phase("end")
 }
 

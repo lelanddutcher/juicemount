@@ -209,8 +209,8 @@ func TestJMGiveWayPatience(t *testing.T) {
 	}
 	g.aside, g.running = 0, 1
 	g.settle(now.Add(9 * time.Second))
-	if g.patience != 11*time.Second {
-		t.Fatalf("5 s of downloading gave %s", g.patience-6*time.Second)
+	if g.patience != 8500*time.Millisecond {
+		t.Fatalf("5 s of downloading gave %s, want half of it", g.patience-6*time.Second)
 	}
 	g.settle(now.Add(time.Hour))
 	if g.patience != jmGiveWayMost {
@@ -220,6 +220,44 @@ func TestJMGiveWayPatience(t *testing.T) {
 	g.settle(now.Add(2 * time.Hour))
 	if g.patience != jmGiveWayMost {
 		t.Fatalf("patience changed with nothing under way: %s", g.patience)
+	}
+}
+
+// Beside a program that always reads, a fetch that needs 65 s alone (100 MB at
+// 13 Mbit/s, blocks of 2.6 s) takes at most twice as long.
+func TestJMGiveWayAtMostTwiceAsLong(t *testing.T) {
+	was := jmPinDownloads.limit
+	jmPinDownloads.setLimit(1)
+	defer jmPinDownloads.setLimit(was)
+	const step, alone, block = 100 * time.Millisecond, 65 * time.Second, 2600 * time.Millisecond
+	g := newJMGiveWay()
+	g.reads = 1
+	start := time.Now()
+	now, came, inBlock := start, time.Duration(0), false
+	for came < alone {
+		g.settle(now)
+		hold := g.hold("a block", now) > 0
+		if inBlock { // as stop does
+			hold = hold && g.patience >= jmGiveWayWorth
+		}
+		g.aside, g.running = 0, 0
+		if hold {
+			g.aside, inBlock = 1, false
+		} else {
+			g.running, inBlock = 1, true
+			if came += step; came%block == 0 {
+				inBlock = false
+			}
+		}
+		now = now.Add(step)
+	}
+	took := now.Sub(start)
+	t.Logf("%s for %s of downloads", took, alone)
+	if took > 2*alone {
+		t.Fatalf("the fetch took %s, alone %s", took, alone)
+	}
+	if took < alone+jmGiveWayMost {
+		t.Fatalf("the fetch gave hardly any way: %s, alone %s", took, alone)
 	}
 }
 

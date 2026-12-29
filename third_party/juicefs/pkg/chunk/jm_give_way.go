@@ -22,9 +22,9 @@
  *     jmGiveWayGrace ago. A running download is closed and keeps the bytes it
  *     has; the rest comes later with a ranged GET.
  *   - It has patience, for all fetches together: jmGiveWayMost at first. A
- *     second of standing aside costs a second, a second of downloading gives one
- *     back. So a program that always reads takes half of the time at most, and
- *     a fetch always ends.
+ *     second of standing aside costs a second, and jmGiveWayEarn seconds of
+ *     downloading give one back. So beside a program that always reads a fetch
+ *     takes half as long again and jmGiveWayMost, and it always ends.
  *   - A read of the block that the fetch itself downloads is served by that
  *     download: the fetch never stands aside for it, and goes on at once when
  *     one comes.
@@ -60,8 +60,14 @@ const (
 	// jmGiveWayGrace: a program that opens a folder leaves gaps between two
 	// reads (the open of the next file is a trip of its own).
 	jmGiveWayGrace = 500 * time.Millisecond
-	// jmGiveWayMost is the most patience: 500 small files on 10 Mbit/s need 40 s.
-	jmGiveWayMost = 60 * time.Second
+	// jmGiveWayMost is the most patience. 500 small files on 10 Mbit/s need 40 s:
+	// the last of them share the link with one download.
+	jmGiveWayMost = 20 * time.Second
+	// jmGiveWayEarn: so many seconds of downloading give a second of patience.
+	// With 60 s and one for one, a fetch of 65 s took 185 s beside a program that
+	// read one small file after the other, and that program was hardly faster: it
+	// waited for the trips, not for the link (lab, 2026-12-28).
+	jmGiveWayEarn = 2
 	// jmGiveWayPiece is how much of a block comes between two looks.
 	jmGiveWayPiece = 64 << 10
 	// jmGiveWayAgain: a download that was stopped once is stopped again only
@@ -152,7 +158,7 @@ func (g *jmGiveWay) settle(now time.Time) {
 	case g.aside > 0:
 		g.patience = max(0, g.patience-d)
 	case g.running > 0:
-		g.patience = min(g.most, g.patience+d)
+		g.patience = min(g.most, g.patience+d/jmGiveWayEarn)
 	}
 	g.at = now
 }
