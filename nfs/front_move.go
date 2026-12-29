@@ -213,7 +213,11 @@ func (d *Drainer) movePiece(rt drainRoute, e *SpoolEntry, limit int64, stop func
 	defer func() {
 		s.fronts.busy.Delete(e.spoolFile)
 		if e.retired.Load() {
-			s.frontEnded(e.spoolFile) // it was removed while its front was written
+			// It was removed while its front was written. A copy that stays, behind a move or
+			// on the list of failed saves, still has its front, and its freed blocks count.
+			if _, err := os.Lstat(e.spoolFile); os.IsNotExist(err) {
+				s.frontEnded(e.spoolFile)
+			}
 		}
 	}()
 	f, err := d.frontOf(rt, e)
