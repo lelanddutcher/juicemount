@@ -3,10 +3,12 @@
 package nfs
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -233,7 +235,7 @@ func TestReviewSmallSaveFinalizesDuringKeepAndFirstWait(t *testing.T) {
 	e := a.save("project.bin")
 
 	began := time.Now()
-	for time.Since(began) < 8*time.Second && !e.IsClosed() {
+	for time.Since(began) < whoFirstCap+time.Second && !e.IsClosed() {
 		time.Sleep(100 * time.Millisecond)
 	}
 	says, state := whoOf(e)
@@ -241,7 +243,7 @@ func TestReviewSmallSaveFinalizesDuringKeepAndFirstWait(t *testing.T) {
 	t.Logf("after %v: %d walks ran, seen=%v, closed=%v, says=%d",
 		time.Since(began).Round(100*time.Millisecond), after-before, !state.seen.IsZero(), e.IsClosed(), says)
 	if state.seen.IsZero() {
-		t.Errorf("no look saw the program of the 4 MiB save before its 5 s idle deadline")
+		t.Errorf("no look saw the program of the 4 MiB save within %v", whoFirstCap+time.Second)
 	}
 	if e.IsClosed() {
 		t.Errorf("the 4 MiB save finalized while its program still has the file open (%d of %d bytes)", part, testLarge)
@@ -299,13 +301,16 @@ func TestReviewSmallSaveFinalizesAfterEightClosesAtOnce(t *testing.T) {
 	e := a.save("next.mov")
 
 	began := time.Now()
-	for time.Since(began) < 8*time.Second && !e.IsClosed() {
+	for time.Since(began) < whoFirstCap+time.Second && !e.IsClosed() {
 		time.Sleep(100 * time.Millisecond)
 	}
 	_, state := whoOf(e)
 	after, _ := k.counts()
 	t.Logf("after %v: %d walks ran, seen=%v, closed=%v",
 		time.Since(began).Round(100*time.Millisecond), after-before, !state.seen.IsZero(), e.IsClosed())
+	if state.seen.IsZero() {
+		t.Errorf("no look saw the 4 MiB save within %v", whoFirstCap+time.Second)
+	}
 	if e.IsClosed() {
 		t.Errorf("the 4 MiB save finalized at %v while its program still has it open", time.Since(began).Round(100*time.Millisecond))
 	}
@@ -433,7 +438,7 @@ func TestReviewLateRefundErasesActiveBooking(t *testing.T) {
 	if !w2.book(t1, 0, bookedB, false) {
 		t.Fatal("walk B could not book in settled case")
 	}
-	w2.walked(bookedB, bookedB, true)
+	w2.walked(bookedB, bookedB, true, false)
 	w2.unbook(bookedA)
 	if got := w2.bankAt(time.Now()); got > wantBank+5*time.Millisecond {
 		t.Errorf("releasing Walk A after Walk B settled raised bank to %v (want <= %v)",
@@ -498,12 +503,12 @@ func TestSmallSaveSeenWhenBankAtPositiveBelowWhoKeep(t *testing.T) {
 	e := a.save("seq-project.bin")
 
 	began := time.Now()
-	for time.Since(began) < 6500*time.Millisecond && !e.IsClosed() {
+	for time.Since(began) < whoFirstCap+time.Second && !e.IsClosed() {
 		time.Sleep(100 * time.Millisecond)
 	}
 	_, state := whoOf(e)
 	if state.seen.IsZero() {
-		t.Errorf("no look saw the 4 MiB save before its 5 s idle deadline")
+		t.Errorf("no look saw the 4 MiB save within %v", whoFirstCap+time.Second)
 	}
 	if e.IsClosed() {
 		t.Errorf("the 4 MiB save finalized while its program still has it open")
@@ -529,7 +534,7 @@ func TestWhoWalkCostFloorAndPersistence(t *testing.T) {
 		t.Fatal("could not book walk")
 	}
 	const slow = 80 * time.Millisecond
-	w.walked(slow, whoWalkGuess, true)
+	w.walked(slow, whoWalkGuess, true, false)
 	if got := w.walkCost(); got != slow {
 		t.Errorf("walkCost after %v completed walk = %v, want %v", slow, got, slow)
 	}
@@ -537,7 +542,7 @@ func TestWhoWalkCostFloorAndPersistence(t *testing.T) {
 	if !w.book(now, 0, slow, false) {
 		t.Fatal("could not book second walk")
 	}
-	w.walked(50*time.Microsecond, slow, false)
+	w.walked(50*time.Microsecond, slow, false, false)
 	if got := w.walkCost(); got != slow {
 		t.Errorf("walkCost after fast error = %v, want preserved %v", got, slow)
 	}
@@ -837,5 +842,653 @@ func TestReviewBudgetAndSecretLogRaceStress(t *testing.T) {
 	a.spool.who.secretMu.Unlock()
 	if got != whoSecretNames {
 		t.Errorf("secretSaid holds %d names, want cap %d", got, whoSecretNames)
+	}
+}
+
+// --- Budget, coalesced COMMIT walk, and first-look deferral tests ---
+
+// A COMMIT walk settles its booking once (settled = true): it must never unbook a second
+// time in its deferred cleanup and erase another active walk's booking.
+func TestWhoCommitWalkSettlesBookingOnce(t *testing.T) {
+	now := time.Now()
+	s := &SpoolStore{}
+	k := &fakeKernel{takes: 10 * time.Millisecond}
+	ask := func() OpenFiles { return k }
+	s.who.ask.Store(&ask)
+	s.who.walkTook.Store(int64(30 * time.Millisecond))
+
+	e := &SpoolEntry{store: s, nfsPath: "settle.mov", committed: true}
+	e.setEndLocked(testLarge)
+	e.who = whoState{
+		file:   91,
+		mount:  s.mountOf(k),
+		seen:   now.Add(-2 * time.Second),
+		looked: now.Add(-time.Second),
+		left:   now.Add(-time.Second),
+		wrote:  now.Add(-time.Second),
+	}
+
+	// Another walk (e.g., the goroutine) holds an active 50 ms booking in flight.
+	const otherBooking = 50 * time.Millisecond
+	if !s.who.book(now, 0, otherBooking, false) {
+		t.Fatal("could not book concurrent walk")
+	}
+
+	q := e.askAtCommit()
+	if q == nil {
+		t.Fatal("askAtCommit returned nil")
+	}
+	if !q.closedNow(s) {
+		t.Error("expected COMMIT walk to see nobody")
+	}
+	// Wait for runCommitBatch's deferred cleanup to finish.
+	untilTrue(t, "COMMIT walk runner finishes", func() bool {
+		return s.who.atCommit.Load() == 0
+	})
+
+	if got := time.Duration(s.who.booked.Load()); got != otherBooking {
+		t.Errorf("after COMMIT walk settled, active booked=%v, want %v (double-unbook erased another booking)", got, otherBooking)
+	}
+}
+
+// When the volume is missing (files == nil or ErrNoVolume), whoStep must clear w.first.
+func TestWhoFirstClearedWhenVolumeMissing(t *testing.T) {
+	now := time.Now()
+	stale := now.Add(-time.Hour)
+
+	// 1. ask() returns nil (volume not mounted).
+	s := &SpoolStore{}
+	askNil := func() OpenFiles { return nil }
+	s.who.ask.Store(&askNil)
+	s.who.saves = make(map[*SpoolEntry]struct{})
+	e := &SpoolEntry{store: s, nfsPath: "gone.bin"}
+	e.setEndLocked(2 << 20)
+	e.who = whoState{file: 12, watched: true}
+	s.who.saves[e] = struct{}{}
+	s.who.first = stale
+
+	s.whoStep(now)
+	if !s.who.first.IsZero() {
+		t.Errorf("w.first not cleared when ask() returned nil: %v", s.who.first)
+	}
+
+	// 2. Writers() returns ErrNoVolume.
+	s2 := &SpoolStore{}
+	k := &fakeKernel{away: true}
+	askAway := func() OpenFiles { return k }
+	s2.who.ask.Store(&askAway)
+	s2.who.saves = make(map[*SpoolEntry]struct{})
+	e2 := &SpoolEntry{store: s2, nfsPath: "gone2.bin"}
+	e2.setEndLocked(2 << 20)
+	e2.who = whoState{file: 13, watched: true}
+	s2.who.saves[e2] = struct{}{}
+	s2.who.first = now.Add(-whoFirstWait)
+
+	s2.whoStep(now)
+	if !s2.who.first.IsZero() {
+		t.Errorf("w.first not cleared when Writers() returned ErrNoVolume: %v", s2.who.first)
+	}
+}
+
+// When a concurrent COMMIT drops the bank below keep after whoStep's initial read and
+// causes book() to refuse, whoStep must re-read the bank so it sleeps until the budget
+// refills (capped at whoPoll) rather than busy-spinning every 1 ms.
+func TestWhoStepRereadsBankAfterRefusedBook(t *testing.T) {
+	realNow := time.Now()
+	// At realNow, bankAt = whoKeep - 5 ms (so book(time.Now(), whoKeep, ...) refuses).
+	// Passing futureNow = realNow + 1 s makes whoStep's initial avail = +5 ms >= 0,
+	// reproducing the exact window where avail >= 0 initially but book() then refuses.
+	futureNow := realNow.Add(time.Second)
+	s := &SpoolStore{}
+	k := &fakeKernel{}
+	s.who.paid.Store(whoClock(realNow.Add((whoBank - whoKeep + 5*time.Millisecond) * whoShare)))
+	ask := func() OpenFiles { return k }
+	s.who.ask.Store(&ask)
+	s.who.saves = make(map[*SpoolEntry]struct{})
+	e := &SpoolEntry{store: s, nfsPath: "reread.bin"}
+	e.setEndLocked(whoFirstBytes)
+	e.who = whoState{file: 56, watched: true}
+	s.who.saves[e] = struct{}{}
+
+	next := s.whoStep(futureNow)
+	if walks, _ := k.counts(); walks != 0 {
+		t.Fatalf("expected 0 walks, got %d", walks)
+	}
+	if next < whoPoll/2 {
+		t.Errorf("whoStep returned next=%v after refused book (want ~%v; stale avail causes 1 ms busy spin)", next, whoPoll)
+	}
+}
+
+// whoStep yields briefly during the post-COMMIT tail (commitDone) so all coalesced COMMITs
+// can finish markCommitted before the goroutine runs a shared settle walk.
+func TestWhoStepYieldsDuringCommitTail(t *testing.T) {
+	now := time.Now()
+	s := &SpoolStore{}
+	k := &fakeKernel{}
+	ask := func() OpenFiles { return k }
+	s.who.ask.Store(&ask)
+	s.who.saves = make(map[*SpoolEntry]struct{})
+	s.who.commitDone = now.Add(-5 * time.Millisecond)
+
+	e := &SpoolEntry{store: s, nfsPath: "tail.mov", committed: true}
+	e.setEndLocked(testLarge)
+	e.who = whoState{
+		file:    57,
+		watched: true,
+		mount:   s.mountOf(k),
+		looked:  now.Add(-50 * time.Millisecond),
+		seen:    now.Add(-2 * time.Second),
+		left:    now.Add(-time.Second),
+		wrote:   now.Add(-60 * time.Millisecond),
+		commit:  now.Add(-20 * time.Millisecond),
+		ofClose: true,
+	}
+	s.who.saves[e] = struct{}{}
+
+	next := s.whoStep(now)
+	if walks, _ := k.counts(); walks != 0 {
+		t.Errorf("whoStep walked (%d) during commitDone tail instead of yielding", walks)
+	}
+	if next < 10*time.Millisecond || next > whoSoon {
+		t.Errorf("whoStep returned next=%v during commitDone tail, want ~15ms", next)
+	}
+}
+
+// Forced first walks charge at most the positive settled bank, never deepening debt below 0
+// and never forgiving pre-existing debt.
+func TestWhoForcedWalkDoesNotDeepenOrForgiveDebt(t *testing.T) {
+	now := time.Now()
+
+	// 1. Positive bank (+10 ms) smaller than walk (80 ms): bank stops at 0, no debt.
+	var w1 whoWatch
+	w1.paid.Store(whoClock(now.Add((whoBank - 10*time.Millisecond) * whoShare)))
+	if !w1.book(now, whoKeep, whoWalkGuess, true) {
+		t.Fatal("forced book failed")
+	}
+	w1.walked(80*time.Millisecond, whoWalkGuess, true, true)
+	if got := w1.bankAt(time.Now()); got < -time.Millisecond || got > 5*time.Millisecond {
+		t.Errorf("forced walk with +10 ms bank left bankAt=%v, want ~0 (no debt)", got)
+	}
+
+	// 2. Positive bank (+100 ms) larger than walk (28 ms): full 28 ms is charged.
+	var w2 whoWatch
+	w2.paid.Store(whoClock(now.Add((whoBank - 100*time.Millisecond) * whoShare)))
+	if !w2.book(now, whoKeep, whoWalkGuess, true) {
+		t.Fatal("forced book failed")
+	}
+	w2.walked(28*time.Millisecond, whoWalkGuess, true, true)
+	if got := w2.bankAt(time.Now()); got < 65*time.Millisecond || got > 78*time.Millisecond {
+		t.Errorf("forced walk with +100 ms bank left bankAt=%v, want ~72 ms", got)
+	}
+
+	// 3. Pre-existing debt (-500 ms = 50 s debt): forced 80 ms walk neither deepens nor forgives it.
+	var w3 whoWatch
+	w3.paid.Store(whoClock(now.Add(whoBank*whoShare + 50*time.Second)))
+	if !w3.book(now, whoKeep, whoWalkGuess, true) {
+		t.Fatal("forced book failed")
+	}
+	w3.walked(80*time.Millisecond, whoWalkGuess, true, true)
+	if got := w3.bankAt(time.Now()); got < -510*time.Millisecond || got > -490*time.Millisecond {
+		t.Errorf("forced walk under -500 ms debt left bankAt=%v, want ~-500 ms (neither deepened nor forgiven)", got)
+	}
+}
+
+// A 1–16 MiB save awaiting its first open-file look defers the 5 s small-file silence
+// finalize until the first look answers, bounded by whoFirstCap so a broken walker cannot
+// hang a save.
+func TestWhoSmallSaveDefersUntilFirstLookCapped(t *testing.T) {
+	s := &SpoolStore{}
+	ask := func() OpenFiles { return &fakeKernel{} }
+	s.who.ask.Store(&ask)
+	e := &SpoolEntry{store: s, nfsPath: "project.bin", committed: true}
+	e.setEndLocked(4 << 20)
+	e.who = whoState{file: 71}
+
+	const idle = 30 * time.Second
+	// Silent for 6 s (> 5 s small-file idle) while still awaiting first look: deferred.
+	e.lastWrite.Store(time.Now().Add(-smallSpoolFinalizeIdle - time.Second))
+	e.mu.Lock()
+	if e.idleLocked(idle) {
+		t.Error("4 MiB save finalized at 6 s while still awaiting its first open-file look")
+	}
+	// Past whoFirstCap (broken/stuck walker): cap lets it finalize.
+	e.lastWrite.Store(time.Now().Add(-whoFirstCap - time.Second))
+	if !e.idleLocked(idle) {
+		t.Errorf("4 MiB save hung past whoFirstCap (%v) with no first look", whoFirstCap)
+	}
+	// Once a first look has answered (looked != 0), 6 s of silence finalizes normally.
+	e.lastWrite.Store(time.Now().Add(-smallSpoolFinalizeIdle - time.Second))
+	e.who.looked = time.Now()
+	if !e.idleLocked(idle) {
+		t.Error("4 MiB save did not finalize at 6 s after its first look had answered")
+	}
+	e.mu.Unlock()
+}
+
+// failingOnceKernel fails Writers() once when armed, then delegates to fakeKernel.
+type failingOnceKernel struct {
+	*fakeKernel
+	armed atomic.Bool
+	err   error
+}
+
+func (k *failingOnceKernel) Writers() (openfiles.Look, error) {
+	if k.armed.CompareAndSwap(true, false) {
+		return openfiles.Look{Began: time.Now()}, k.err
+	}
+	return k.fakeKernel.Writers()
+}
+
+// A failed forced first walk preserves w.first so the retry right after the
+// 1 s pause forces immediately instead of restarting whoFirstWait from zero.
+func TestWhoFailedWalkPreservesFirstWait(t *testing.T) {
+	now := time.Now()
+	s := &SpoolStore{}
+	k := &failingOnceKernel{
+		fakeKernel: &fakeKernel{},
+		err:        errors.New("openfiles: kernel did not list programs"),
+	}
+	k.armed.Store(true)
+	ask := func() OpenFiles { return k }
+	s.who.ask.Store(&ask)
+	s.who.saves = make(map[*SpoolEntry]struct{})
+	s.who.paid.Store(whoClock(now.Add(whoBank*whoShare + time.Minute)))
+
+	e := &SpoolEntry{store: s, nfsPath: "retry.bin"}
+	e.setEndLocked(4 << 20)
+	e.who = whoState{file: 81, watched: true}
+	s.who.saves[e] = struct{}{}
+
+	// First call records w.first = now.
+	s.whoStep(now)
+	if s.who.first != now {
+		t.Fatalf("w.first = %v, want %v", s.who.first, now)
+	}
+	// At now + whoFirstWait, the forced walk fails; w.first must be preserved.
+	tFail := now.Add(whoFirstWait)
+	s.whoStep(tFail)
+	if s.who.first != now {
+		t.Fatalf("w.first after failed walk = %v, want preserved %v", s.who.first, now)
+	}
+	// Right after the 1 s pause, the retry must run immediately (not wait another whoFirstWait).
+	s.whoStep(tFail.Add(time.Second))
+	if walks, _ := k.counts(); walks != 1 { // fakeKernel counts only the successful retry
+		t.Errorf("retry did not run immediately after 1 s pause (successful walks=%d, want 1)", walks)
+	}
+}
+
+// A program creates an 8 MiB file, flushes 4 MiB and pauses open while the budget is in
+// debt. The forced first walk fails once, and the kernel is healthy 1 s later. The retry
+// must run immediately and hold the save open past whoFirstCap.
+func TestSecondFailedFirstWalkThenHealthy(t *testing.T) {
+	a := pauseApp(t, true)
+	k := a.withKernel()
+	body := patternedPayload(testLarge, 1)
+	k.mu.Lock()
+	k.takes = 28 * time.Millisecond
+	k.mu.Unlock()
+	// Put the budget 45 s in debt so both the first walk and its retry depend on whoFirstWait.
+	a.spool.who.paid.Store(whoClock(time.Now().Add(whoBank*whoShare + 45*time.Second)))
+
+	const part = 4 << 20
+	whole := body[:2*part]
+	stop := a.teammateSees("project.bin", whole)
+	fh := a.created("project.bin")
+	p := k.opens(a.fileOf(fh))
+	fk := &failingOnceKernel{
+		fakeKernel: k,
+		err:        errors.New("openfiles: the kernel does not list its programs"),
+	}
+	fk.armed.Store(true)
+	a.spool.SetOpenFiles(func() OpenFiles { return fk })
+
+	a.committed(fh, 0, whole[:part])
+	e := a.save("project.bin")
+	began := time.Now()
+	for time.Since(began) < whoFirstCap+2*time.Second && !e.IsClosed() {
+		time.Sleep(50 * time.Millisecond)
+	}
+	says, state := whoOf(e)
+	open, _ := k.Holds(p.h)
+	t.Logf("%v after flush: open=%v seen=%v says=%d closed=%v",
+		time.Since(began).Round(100*time.Millisecond), open, !state.seen.IsZero(), says, e.IsClosed())
+	if state.seen.IsZero() {
+		t.Errorf("retry walk after failed first walk never saw the open program")
+	}
+	if e.IsClosed() {
+		t.Errorf("the save ended with %d of %d bytes while its program has the file open", part, len(whole))
+	}
+	if seen := stop(); len(seen) != 0 {
+		t.Errorf("a teammate saw project.bin with %v bytes", seen)
+	}
+}
+
+// A reopened 1–16 MiB file whose COMMIT gets no walk (debt) must clear
+// e.who.looked so the goroutine walks for it and holds it open instead of finalizing half-written.
+func TestWhoReopenedFileWhenCommitWalkRefused(t *testing.T) {
+	a := pauseApp(t, true)
+	k := a.withKernel()
+	body := patternedPayload(testLarge, 1)
+	const part = 2 << 20
+	whole := body[:4*part]
+	stop := a.teammateSees("reopen.bin", whole)
+	fh := a.created("reopen.bin")
+	p := k.opens(a.fileOf(fh))
+	a.committed(fh, 0, whole[:part])
+	e := a.save("reopen.bin")
+	untilTrue(t, "first look sees program", func() bool { says, _ := whoOf(e); return says == whoOpen })
+
+	p.closes() // closes without a change: no COMMIT
+	untilTrue(t, "short question finds file closed", func() bool { _, s := whoOf(e); return !s.left.IsZero() })
+
+	// Drain budget into 45 s debt so the reopen's COMMIT gets no walk.
+	a.spool.who.paid.Store(whoClock(time.Now().Add(whoBank*whoShare + 45*time.Second)))
+	p2 := k.opens(a.fileOf(fh))
+	a.committed(fh, part, whole[part:2*part])
+
+	began := time.Now()
+	for time.Since(began) < whoFirstCap+2*time.Second && !e.IsClosed() {
+		time.Sleep(50 * time.Millisecond)
+	}
+	says, state := whoOf(e)
+	open, _ := k.Holds(p2.h)
+	t.Logf("%v after reopen flush: open=%v holders=%d says=%d closed=%v",
+		time.Since(began).Round(100*time.Millisecond), open, len(state.holders), says, e.IsClosed())
+	if len(state.holders) == 0 {
+		t.Errorf("goroutine did not rediscover reopened program after COMMIT walk was refused")
+	}
+	if e.IsClosed() {
+		t.Errorf("reopened file ended with %d of %d bytes while its program has it open", 2*part, len(whole))
+	}
+	if seen := stop(); len(seen) != 0 {
+		t.Errorf("a teammate saw reopen.bin with %v bytes", seen)
+	}
+}
+
+// Two exports close at once; the second COMMIT arrives during the first's 80 ms walk and
+// coalesces onto a follow-up walk instead of waiting 45 s.
+func TestSecondTwoFilesCloseAtOnce(t *testing.T) {
+	a := pauseApp(t, true)
+	k := a.withKernel()
+	c2 := a.dial()
+	body := patternedPayload(testLarge, 1)
+	fa, ea, pa := a.begun(k, "a.mov", body)
+	fb, eb, pb := a.begun(k, "b.mov", body)
+	pa.closes()
+	pb.closes()
+	untilTrue(t, "short questions find both closes and a walk follows", func() bool {
+		_, sa := whoOf(ea)
+		_, sb := whoOf(eb)
+		return !sa.left.IsZero() && !sb.left.IsZero() && !sa.looked.Before(sa.left) && !sb.looked.Before(sb.left)
+	})
+	time.Sleep(300 * time.Millisecond)
+	started := make(chan struct{}, 8)
+	k.mu.Lock()
+	k.takes = 80 * time.Millisecond
+	k.before = func(int) { started <- struct{}{} }
+	k.mu.Unlock()
+	began := time.Now()
+	done := make(chan uint32, 1)
+	go func() { done <- c2.commit(fa) }()
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("the COMMIT of a.mov asked no walk")
+	}
+	stB := a.c.commit(fb) // arrives while the walk for a.mov runs
+	if stA := <-done; stA != stOK || stB != stOK {
+		t.Fatalf("COMMIT: %d %d", stA, stB)
+	}
+	_, sa := whoOf(ea)
+	_, sb := whoOf(eb)
+	var endA, endB time.Duration
+	for time.Since(began) < 15*time.Second && (endA == 0 || endB == 0) {
+		if endA == 0 && ea.IsClosed() {
+			endA = time.Since(began)
+		}
+		if endB == 0 && eb.IsClosed() {
+			endB = time.Since(began)
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	t.Logf("ofClose: a.mov=%v b.mov=%v; ended: a.mov=%v b.mov=%v",
+		sa.ofClose, sb.ofClose, endA.Round(100*time.Millisecond), endB.Round(100*time.Millisecond))
+	if !sb.ofClose {
+		t.Errorf("the COMMIT of the close of b.mov counts as a flush")
+	}
+	if endB == 0 || endB > 10*time.Second {
+		t.Errorf("b.mov did not end within 10 s of its close: %v", endB.Round(100*time.Millisecond))
+	}
+}
+
+// Eight stems of one bounce close simultaneously. Concurrent COMMITs coalesce onto one
+// shared follow-up walk so all eight closes are recognized promptly with ~2 walks total.
+func TestSecondEightStemsCloseAtOnce(t *testing.T) {
+	a := pauseApp(t, true)
+	k := a.withKernel()
+	body := patternedPayload(testLarge, 1)
+	const n = 8
+	var fhs [][]byte
+	var stems []*SpoolEntry
+	var programs []*program
+	var clients []*macClient
+	for i := range n {
+		fh, e, p := a.begun(k, fmt.Sprintf("stem%d.wav", i), body[:20<<20])
+		fhs, stems, programs, clients = append(fhs, fh), append(stems, e), append(programs, p), append(clients, a.dial())
+	}
+	for _, p := range programs {
+		p.closes()
+	}
+	untilTrue(t, "short questions find the closes and a walk follows", func() bool {
+		for _, e := range stems {
+			if _, s := whoOf(e); s.left.IsZero() || s.looked.Before(s.left) {
+				return false
+			}
+		}
+		return true
+	})
+	time.Sleep(2 * time.Second) // bank is full again
+	k.mu.Lock()
+	k.takes = 28 * time.Millisecond
+	k.mu.Unlock()
+	before, _ := k.counts()
+	began := time.Now()
+	var wg sync.WaitGroup
+	for i := range n {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if st := clients[i].commit(fhs[i]); st != stOK {
+				t.Errorf("COMMIT %d: %d", i, st)
+			}
+		}()
+	}
+	wg.Wait()
+	ofClose := 0
+	for _, e := range stems {
+		if _, s := whoOf(e); s.ofClose {
+			ofClose++
+		}
+	}
+	after, _ := k.counts()
+	t.Logf("%d of %d COMMITs count as of a close; %d walks in %v; bankAt=%v",
+		ofClose, n, after-before, time.Since(began).Round(time.Millisecond),
+		a.spool.who.bankAt(time.Now()).Round(time.Millisecond))
+	if ofClose < n {
+		t.Errorf("only %d of %d stems counted as of a close", ofClose, n)
+	}
+	ended := make([]time.Duration, n)
+	for left := n; left > 0 && time.Since(began) < 15*time.Second; time.Sleep(50 * time.Millisecond) {
+		for i, e := range stems {
+			if ended[i] == 0 && e.IsClosed() {
+				ended[i] = time.Since(began).Round(100 * time.Millisecond)
+				left--
+			}
+		}
+	}
+	late := 0
+	for _, d := range ended {
+		if d == 0 || d > 10*time.Second {
+			late++
+		}
+	}
+	t.Logf("the stems ended after %v", ended)
+	if late != 0 {
+		t.Errorf("%d of %d stems did not end within 10 s of their close", late, n)
+	}
+}
+
+// A copy of 1 MiB files runs beside an open export; CPU must stay <= 1.5 % and bank >= 0,
+// then export.mov's close COMMIT must be recognized and a reopened project.bin must stay
+// open past 5 s.
+func runSecondLongCopy(t *testing.T, takes, copyFor time.Duration, startLowBank bool) {
+	a := pauseApp(t, true)
+	k := a.withKernel()
+	whoCommitWait = 100 * time.Millisecond
+	body := patternedPayload(testLarge, 1)
+	fx, ex, px := a.begun(k, "export.mov", body)
+	k.mu.Lock()
+	k.takes = takes
+	k.mu.Unlock()
+	if startLowBank {
+		// Start near the bottom of the positive bank so any positive debt drift surfaces quickly.
+		a.spool.who.paid.Store(whoClock(time.Now().Add((whoBank - 5*time.Millisecond) * whoShare)))
+	}
+	start := time.Now()
+	n := 0
+	var warm, base time.Duration
+	for time.Since(start) < copyFor {
+		f := a.created(fmt.Sprintf("clip%04d.bin", n))
+		a.committed(f, 0, body[:whoFirstBytes])
+		n++
+		time.Sleep(250 * time.Millisecond)
+		if warm == 0 && time.Since(start) > 5*time.Second {
+			warm = time.Since(start)
+			_, _, base, _ = a.spool.WhoCost()
+		}
+	}
+	looks, _, spent, _ := a.spool.WhoCost()
+	share := 0.0
+	if warm != 0 {
+		share = 100 * float64(spent-base) / float64(time.Since(start)-warm)
+	}
+	bank := a.spool.who.bankAt(time.Now())
+	t.Logf("copy: %d files in %v, %d walks; share=%.2f %%, bankAt=%v",
+		n, time.Since(start).Round(time.Second), looks, share, bank.Round(time.Millisecond))
+	if share > 1.5 {
+		t.Errorf("looks took %.2f %% of the time during copy, more than 1.5 %%", share)
+	}
+	if bank < 0 {
+		t.Errorf("after copy the budget is %v in debt (%v without COMMIT walks)",
+			(-bank).Round(time.Millisecond), (-bank * whoShare).Round(time.Second))
+	}
+	untilTrue(t, "files of the copy were looked at", func() bool {
+		a.spool.who.mu.Lock()
+		defer a.spool.who.mu.Unlock()
+		for e := range a.spool.who.saves {
+			if _, s := whoOf(e); s.looked.IsZero() {
+				return false
+			}
+		}
+		return true
+	})
+
+	// 1. Export closes; its COMMIT needs a walk and must count as a close.
+	px.closes()
+	untilTrue(t, "short question found export closed", func() bool { _, s := whoOf(ex); return !s.left.IsZero() })
+	if a.c.commit(fx) != stOK {
+		t.Fatal(a.c.log)
+	}
+	_, sx := whoOf(ex)
+	if !sx.ofClose {
+		t.Errorf("the COMMIT of the close of export.mov counts as a flush (bankAt=%v)",
+			a.spool.who.bankAt(time.Now()).Round(time.Millisecond))
+	}
+
+	// 2. A file opened a second time after a commitless close must stay open past 5 s.
+	const part = 2 << 20
+	whole := body[:4*part]
+	stop := a.teammateSees("project.bin", whole)
+	fh := a.created("project.bin")
+	p := k.opens(a.fileOf(fh))
+	a.committed(fh, 0, whole[:part])
+	e := a.save("project.bin")
+	untilTrue(t, "a look sees project.bin", func() bool { says, _ := whoOf(e); return says == whoOpen })
+	p.closes()
+	untilTrue(t, "short question found project.bin closed", func() bool { _, s := whoOf(e); return !s.left.IsZero() })
+	p2 := k.opens(a.fileOf(fh))
+	a.committed(fh, part, whole[part:2*part])
+	began := time.Now()
+	for time.Since(began) < 8*time.Second && !e.IsClosed() {
+		time.Sleep(50 * time.Millisecond)
+	}
+	says, state := whoOf(e)
+	open, _ := k.Holds(p2.h)
+	t.Logf("%v after reopen flush: open=%v holders=%d says=%d closed=%v",
+		time.Since(began).Round(100*time.Millisecond), open, len(state.holders), says, e.IsClosed())
+	if e.IsClosed() {
+		t.Errorf("project.bin ended with %d of %d bytes while its program has it open", 2*part, len(whole))
+	}
+	time.Sleep(1500 * time.Millisecond)
+	if seen := stop(); len(seen) != 0 {
+		t.Errorf("a teammate saw project.bin with %v bytes", seen)
+	}
+}
+
+func TestSecondLongCopy80(t *testing.T) {
+	runSecondLongCopy(t, 80*time.Millisecond, 20*time.Second, false)
+}
+
+func TestSecondLongCopy28(t *testing.T) {
+	runSecondLongCopy(t, 28*time.Millisecond, 25*time.Second, true)
+}
+
+func TestSecondReopenedFileQuietBudget(t *testing.T) {
+	runSecondLongCopy(t, 28*time.Millisecond, 0, false)
+}
+
+// A batch export closes a file every second while victim.mov's close COMMIT arrives
+// needing a walk. Reserving one walk's cost on the closing path must keep the bank
+// positive so victim.mov's COMMIT gets a walk and counts as a close.
+func TestSecondBurstOfClosesAndOneCommit(t *testing.T) {
+	a := pauseApp(t, true)
+	k := a.withKernel()
+	whoCommitWait = 100 * time.Millisecond
+	a.spool.who.settle.Store(int64(whoSettle)) // 5 s, as the app has it
+	body := patternedPayload(testLarge, 1)
+	fv, ev, pv := a.begun(k, "victim.mov", body)
+	k.mu.Lock()
+	k.takes = 28 * time.Millisecond
+	k.mu.Unlock()
+	pv.closes()
+	untilTrue(t, "short question found victim.mov closed and a walk followed", func() bool {
+		_, s := whoOf(ev)
+		return !s.left.IsZero() && !s.looked.Before(s.left)
+	})
+	start := time.Now()
+	closes := 0
+	for i := 0; time.Since(start) < 10*time.Second; i++ {
+		began := time.Now()
+		fh, _, p := a.begun(k, fmt.Sprintf("batch%02d.wav", i), body[:2<<20])
+		p.closes()
+		if a.c.commit(fh) != stOK {
+			t.Fatal(a.c.log)
+		}
+		closes++
+		if d := time.Second - time.Since(began); d > 0 {
+			time.Sleep(d)
+		}
+	}
+	walks, _ := k.counts()
+	bank := a.spool.who.bankAt(time.Now())
+	if a.c.commit(fv) != stOK {
+		t.Fatal(a.c.log)
+	}
+	_, sv := whoOf(ev)
+	after, _ := k.counts()
+	t.Logf("%d closes in %v, %d walks; bankAt=%v at victim.mov COMMIT; walked=%v ofClose=%v",
+		closes, time.Since(start).Round(time.Second), walks, bank.Round(time.Millisecond), after > walks, sv.ofClose)
+	if !sv.ofClose {
+		t.Errorf("the COMMIT of the close of victim.mov counts as a flush")
 	}
 }

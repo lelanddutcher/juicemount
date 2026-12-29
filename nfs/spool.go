@@ -3994,7 +3994,13 @@ func (e *SpoolEntry) quietLocked(idle time.Duration) time.Duration {
 		// (front_early.go).
 		return nameQuiet(idle)
 	}
-	return e.earlyLocked(idle)
+	quiet := e.earlyLocked(idle)
+	if e.whoAwaitsFirstLookLocked() {
+		// Do not finalize a 1–16 MiB save on the 5 s small-file silence before its first
+		// open-file look finishes (bounded by whoFirstCap so a stuck walker cannot hang it).
+		quiet = max(quiet, whoFirstCap)
+	}
+	return quiet
 }
 
 // earlyLocked is the usual silence: after it a save has ended, or, if it waits for its

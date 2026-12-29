@@ -101,16 +101,18 @@ import (
 //
 //   - Each walk reserves its likely cost in flight before it begins (whoWatch.book), and
 //     releases that reservation when it settles its real cost (whoWatch.walked) or aborts
-//     (whoWatch.unbook). At most one COMMIT walk runs at a time, so a burst of COMMITs
-//     during a walk-time spike cannot pile up concurrent walks and minutes of debt.
-//   - The goroutine leaves whoKeep of the saved time to the COMMITs. A copy of many files
-//     wants a walk for each new file, and would take every walk the moment it is paid for;
-//     the COMMIT of a close would then never get one, and count as a flush.
+//     (whoWatch.unbook). At most one COMMIT walk runs at a time; concurrent COMMITs that
+//     arrive while one is in flight coalesce onto one shared follow-up walk that begins
+//     after them, so simultaneous closes are recognized promptly without walk spikes.
+//   - The goroutine leaves whoKeep of the saved time to the COMMITs (and one walk's cost
+//     plus a small margin while settling closing saves). A copy of many files wants a walk
+//     for each new file, and would take every walk the moment it is paid for; the COMMIT
+//     of a close would then never get one, and count as a flush.
 //   - A save that no look has answered yet waits for its first walk whoFirstWait at most,
-//     paid or not. Well below smallSpoolFinalizeIdle (5 s), so a program that flushed half
-//     of a new 1–16 MiB file and pauses with it open is seen before silence gives the half
-//     its name. This allows one walk in whoFirstWait beyond the share, and the next walks
-//     wait for it.
+//     paid or not, and a 1–16 MiB save defers its 5 s small-file silence end until that
+//     first look finishes (capped at whoFirstCap). Forced first walks never deepen budget
+//     debt below zero (nor forgive pre-existing debt), keeping steady-state copies within
+//     1 % CPU and leaving the COMMIT budget intact.
 //
 // The budget counts in Go's steady clock: a clock of the Mac that is set back stops no look.
 //
@@ -144,9 +146,16 @@ const (
 	whoKeep = whoBank / 2
 	// whoWalkGuess is the least that a walk is booked at before it runs (whoWatch.walkCost).
 	whoWalkGuess = 30 * time.Millisecond
+	// whoClosingKeep is the bank floor reserved for COMMIT walks while the goroutine runs
+	// settle walks for closing saves: one default walk plus a small jitter margin.
+	whoClosingKeep = whoWalkGuess + 5*time.Millisecond
 	// whoFirstWait is the longest that a save which no look has answered yet waits for a walk.
-	// Half of smallSpoolFinalizeIdle (5 s) so a 1–16 MiB save is seen before silence ends it.
-	whoFirstWait = smallSpoolFinalizeIdle / 2
+	// At 10 s even an 80–100 ms walk stays at <= 1 % CPU; 1–16 MiB saves defer their 5 s
+	// small-file silence end until this first look runs (bounded by whoFirstCap).
+	whoFirstWait = 10 * time.Second
+	// whoFirstCap caps how long a 1–16 MiB save defers its 5 s silence end while waiting for
+	// its first walk, so a broken or stuck walker can never hang a save.
+	whoFirstCap = whoFirstWait + 3*time.Second
 	// whoSecretNames: so many programs with secret files are named in the log at most.
 	whoSecretNames = 64
 	// whoLookLimit: a look that took longer saw the first program and the last one at
@@ -266,11 +275,15 @@ type whoWatch struct {
 	lineMu sync.Mutex
 	inLine map[uint64]int
 
-	settle     atomic.Int64 // whoSettle, unless a test changes it
-	gone       atomic.Int64 // how often the volume was not there
-	atCommit   atomic.Int64 // questions of COMMITs that run
-	commitWalk atomic.Bool  // a walk for a COMMIT is in flight: at most one at a time
-	commitRest atomic.Int64 // whoClock: no COMMIT asks before this
+	settle        atomic.Int64 // whoSettle, unless a test changes it
+	gone          atomic.Int64 // how often the volume was not there
+	atCommit      atomic.Int64 // questions of COMMITs that run
+	commitMu      sync.Mutex
+	commitRunning bool         // a walk for a COMMIT is in flight: at most one at a time
+	commitBegan   time.Time    // when the running COMMIT batch began
+	commitDone    time.Time    // when the last COMMIT walk batch finished (brief tail so markCommitted lands before settle walk)
+	commitNext    *commitBatch // at most one booked shared follow-up walk waiting behind it
+	commitRest    atomic.Int64 // whoClock: no COMMIT asks before this
 	commitLate atomic.Int64 // COMMITs that waited for whoCommitWait in vain
 	// paid is the settled budget of every look, of the goroutine and of COMMITs (whoClock):
 	// when the completed looks so far are down to 1/whoShare of the time. Up to whoBank of
@@ -419,6 +432,26 @@ func (w *whoWatch) settleTime() time.Duration {
 	return whoSettle
 }
 
+// whoAwaitsFirstLookLocked reports that open-file tracking is active for this save and no
+// walk has answered about it yet. While so, a 1–16 MiB save defers its 5 s small-file
+// silence finalize (up to whoFirstCap) so a program that flushed and paused is seen first.
+// The caller holds e.mu.
+func (e *SpoolEntry) whoAwaitsFirstLookLocked() bool {
+	w := &e.who
+	return e.store != nil && e.store.who.ask.Load() != nil && w.file != 0 && !w.hidden &&
+		w.looked.IsZero() && e.whoCountsLocked()
+}
+
+// whoNeedLook clears e.who.looked when a COMMIT needed a walk and did not get one, so the
+// goroutine schedules a walk for a reopened file instead of letting it finalize half-written.
+func (e *SpoolEntry) whoNeedLook() {
+	e.mu.Lock()
+	if len(e.who.holders) == 0 {
+		e.who.looked = time.Time{}
+	}
+	e.mu.Unlock()
+}
+
 // whoLocked is the answer for the rule of the end. The caller holds e.mu.
 func (e *SpoolEntry) whoLocked() whoSays {
 	w := &e.who
@@ -536,6 +569,17 @@ type commitAsk struct {
 	closed chan bool
 }
 
+type commitWaiter struct {
+	e     *SpoolEntry
+	mount whoMount
+	q     *commitAsk
+}
+
+type commitBatch struct {
+	booked  time.Duration
+	waiters []commitWaiter
+}
+
 // askAtCommit asks whether a program has the save open, while a COMMIT of it is on its way:
 // the programs that were seen with it, or all when none is known to have it. The answer must come before that of the COMMIT (closedNow):
 // only then is it certain that a program which waits for its flush did not close the file
@@ -555,48 +599,81 @@ func (e *SpoolEntry) askAtCommit() *commitAsk {
 	counts := !e.who.seen.IsZero() && !e.who.hidden && e.whoCountsLocked()
 	e.mu.RUnlock()
 	now := time.Now()
-	if !counts || whoClock(now) < w.commitRest.Load() {
+	if !counts {
+		return nil
+	}
+	if whoClock(now) < w.commitRest.Load() {
+		if len(holders) == 0 {
+			e.whoNeedLook()
+		}
 		return nil
 	}
 	if w.atCommit.Add(1) > whoCommitAsks {
 		w.atCommit.Add(-1)
+		if len(holders) == 0 {
+			e.whoNeedLook()
+		}
 		return nil
 	}
 	// At most one COMMIT walk runs at a time, and it reserves its cost now so the goroutine
-	// sees it. Down to 0 of the bank is for COMMITs; the goroutine leaves them whoKeep.
-	var booked time.Duration
+	// sees it. COMMITs arriving while one runs coalesce onto one shared follow-up walk that
+	// begins after them. Down to 0 of the bank is for COMMITs; the goroutine leaves them whoKeep.
 	if len(holders) == 0 {
-		if !w.commitWalk.CompareAndSwap(false, true) {
+		var start *commitBatch
+		var q *commitAsk
+		dup := false
+		w.commitMu.Lock()
+		if !w.commitRunning {
+			booked := w.walkCost()
+			if w.book(now, 0, booked, false) {
+				w.commitRunning = true
+				w.commitBegan = now
+				q = &commitAsk{began: now, closed: make(chan bool, 1)}
+				start = &commitBatch{
+					booked:  booked,
+					waiters: []commitWaiter{{e: e, mount: mount, q: q}},
+				}
+			}
+		} else if w.commitNext != nil {
+			for _, wt := range w.commitNext.waiters {
+				if wt.e == e {
+					dup = true
+					break
+				}
+			}
+			if !dup {
+				q = &commitAsk{began: now, closed: make(chan bool, 1)}
+				w.commitNext.waiters = append(w.commitNext.waiters, commitWaiter{e: e, mount: mount, q: q})
+			}
+		} else {
+			booked := w.walkCost()
+			if w.book(now, 0, booked, false) {
+				q = &commitAsk{began: now, closed: make(chan bool, 1)}
+				w.commitNext = &commitBatch{
+					booked:  booked,
+					waiters: []commitWaiter{{e: e, mount: mount, q: q}},
+				}
+			}
+		}
+		w.commitMu.Unlock()
+		if q == nil {
 			w.atCommit.Add(-1)
+			if !dup {
+				e.whoNeedLook()
+			}
 			return nil
 		}
-		booked = w.walkCost()
-		if !w.book(now, 0, booked, false) {
-			w.commitWalk.Store(false)
-			w.atCommit.Add(-1)
-			return nil
+		if start != nil {
+			go s.runCommitWalks(ask, start)
 		}
+		return q
 	}
-	q := &commitAsk{began: time.Now(), closed: make(chan bool, 1)}
+	q := &commitAsk{began: now, closed: make(chan bool, 1)}
 	go func() {
 		defer w.atCommit.Add(-1)
-		settled := false
-		if len(holders) == 0 {
-			defer func() {
-				if !settled {
-					w.unbook(booked)
-				}
-				w.commitWalk.Store(false)
-			}()
-		}
 		files := (*ask)()
 		if files == nil || s.mountOf(files) != mount {
 			q.closed <- false // the goroutine finds that out too, and forgets the program
-			return
-		}
-		if len(holders) == 0 {
-			settled = true
-			q.closed <- s.whoNobody(e, files, mount, booked)
 			return
 		}
 		holds := s.whoHolds(files, holders)
@@ -610,11 +687,81 @@ func (e *SpoolEntry) askAtCommit() *commitAsk {
 	return q
 }
 
-// whoNobody is the question of a COMMIT when no program is known to have the save open: a
-// walk. It reports whether that saw nobody. It pays from the same budget as the goroutine:
-// a COMMIT asks no walk while the looks before it are not paid for, and counts as a flush
-// then. booked is what askAtCommit booked for it.
-func (s *SpoolStore) whoNobody(e *SpoolEntry, files OpenFiles, mount whoMount, booked time.Duration) bool {
+func (w *whoWatch) commitBusy(now time.Time) (bool, time.Duration) {
+	w.commitMu.Lock()
+	defer w.commitMu.Unlock()
+	if w.commitRunning && now.Sub(w.commitBegan) < whoLookLimit {
+		return true, whoSoon
+	}
+	if !w.commitDone.IsZero() {
+		if rem := whoSoon - now.Sub(w.commitDone); rem > 0 {
+			return true, rem
+		}
+	}
+	return false, 0
+}
+
+func (s *SpoolStore) runCommitWalks(ask *func() OpenFiles, batch *commitBatch) {
+	w := &s.who
+	for batch != nil {
+		s.runCommitBatch(ask, batch)
+		w.commitMu.Lock()
+		batch = w.commitNext
+		w.commitNext = nil
+		if batch == nil {
+			w.commitRunning = false
+			w.commitBegan = time.Time{}
+			w.commitDone = time.Now()
+		} else {
+			w.commitBegan = time.Now()
+		}
+		w.commitMu.Unlock()
+	}
+}
+
+func (s *SpoolStore) runCommitBatch(ask *func() OpenFiles, batch *commitBatch) {
+	w := &s.who
+	settled := false
+	defer func() {
+		if !settled {
+			w.unbook(batch.booked)
+		}
+		for _, wt := range batch.waiters {
+			select {
+			case wt.q.closed <- false:
+			default:
+			}
+			w.atCommit.Add(-1)
+		}
+	}()
+	files := (*ask)()
+	if files == nil {
+		return // the goroutine finds that out too, and forgets the program
+	}
+	mount := s.mountOf(files)
+	now := time.Now()
+	var match []commitWaiter
+	for _, wt := range batch.waiters {
+		if wt.mount == mount && now.Sub(wt.q.began) < whoCommitWait {
+			match = append(match, wt)
+		} else {
+			if wt.mount == mount {
+				wt.e.whoNeedLook()
+			}
+			wt.q.closed <- false
+		}
+	}
+	if len(match) == 0 {
+		return
+	}
+	settled = true
+	s.whoNobodyBatch(match, files, mount, batch.booked)
+}
+
+// whoNobodyBatch is the question of one or more coalesced COMMITs when no program is known
+// to have those saves open: one walk answers them all. It pays from the same budget as the
+// goroutine; booked is what askAtCommit booked for it.
+func (s *SpoolStore) whoNobodyBatch(match []commitWaiter, files OpenFiles, mount whoMount, booked time.Duration) {
 	w := &s.who
 	settled := false
 	defer func() {
@@ -629,17 +776,32 @@ func (s *SpoolStore) whoNobody(e *SpoolEntry, files OpenFiles, mount whoMount, b
 	w.looks.Add(1)
 	w.spent.Add(int64(took))
 	settled = true
-	w.walked(took, booked, err == nil)
+	w.walked(took, booked, err == nil, false)
+	entries := make([]*SpoolEntry, len(match))
+	for i, wt := range match {
+		entries[i] = wt.e
+	}
 	if err != nil {
 		if errors.Is(err, openfiles.ErrNoVolume) {
-			s.whoNoVolume([]*SpoolEntry{e})
+			s.whoNoVolume(entries)
+		} else {
+			for _, e := range entries {
+				e.whoNeedLook()
+			}
 		}
-		return false
+		for _, wt := range match {
+			wt.q.closed <- false
+		}
+		return
 	}
-	s.whoHeard([]*SpoolEntry{e}, look, took, mount)
-	e.mu.RLock()
-	defer e.mu.RUnlock()
-	return look.Whole && took <= whoLookLimit && len(e.who.holders) == 0 && !e.who.seen.IsZero() && !e.who.since.After(look.Began)
+	s.whoHeard(entries, look, took, mount)
+	for _, wt := range match {
+		wt.e.mu.RLock()
+		closed := look.Whole && took <= whoLookLimit && len(wt.e.who.holders) == 0 &&
+			!wt.e.who.seen.IsZero() && !wt.e.who.since.After(look.Began)
+		wt.e.mu.RUnlock()
+		wt.q.closed <- closed
+	}
 }
 
 // closedNow waits for the answer, for whoCommitWait at most. No answer in that time: the
@@ -876,12 +1038,16 @@ func (s *SpoolStore) whoStep(now time.Time) (next time.Duration) {
 	}
 	keep := whoKeep
 	if closing {
-		keep = 0 // a save that already passed its close COMMIT does not wait for whoKeep
+		keep = min(whoKeep, whoClosingKeep) // leave room for a COMMIT walk while settling closes
 	}
 	avail := w.bankAt(now) - keep
 	forced := !w.first.IsZero() && now.Sub(w.first) >= whoFirstWait
+	commitBusy, commitWait := false, time.Duration(0)
+	if !forced {
+		commitBusy, commitWait = w.commitBusy(now)
+	}
 	booked := w.walkCost()
-	if !wantLook || !(avail >= 0 || forced) || !w.book(time.Now(), keep, booked, forced) {
+	if !wantLook || commitBusy || !(avail >= 0 || forced) || !w.book(time.Now(), keep, booked, forced) {
 		// The short questions do not wait for a walk that waits: without them a save
 		// that is open would be "not known" after whoFresh, and could end by silence.
 		for _, want := range wants {
@@ -890,8 +1056,12 @@ func (s *SpoolStore) whoStep(now time.Time) (next time.Duration) {
 			}
 		}
 		if wantLook {
-			avail = w.bankAt(time.Now()) - keep
-			sooner(max(-avail*whoShare, time.Millisecond)) // the looks before took their share already
+			if commitBusy {
+				sooner(commitWait)
+			} else {
+				avail = w.bankAt(time.Now()) - keep
+				sooner(max(-avail*whoShare, time.Millisecond)) // the looks before took their share already
+			}
 			if !w.first.IsZero() {
 				sooner(w.first.Add(whoFirstWait).Sub(now))
 			}
@@ -899,6 +1069,7 @@ func (s *SpoolStore) whoStep(now time.Time) (next time.Duration) {
 		sooner(whoPoll)
 		return next
 	}
+	firstWas := w.first
 	w.first = time.Time{}
 	look, took, err := func() (openfiles.Look, time.Duration, error) {
 		settled := false
@@ -912,7 +1083,7 @@ func (s *SpoolStore) whoStep(now time.Time) (next time.Duration) {
 		done()
 		took := time.Since(look.Began)
 		settled = true
-		w.walked(took, booked, err == nil)
+		w.walked(took, booked, err == nil, forced)
 		return look, took, err
 	}()
 	w.bank -= took
@@ -921,6 +1092,8 @@ func (s *SpoolStore) whoStep(now time.Time) (next time.Duration) {
 	if err != nil {
 		if errors.Is(err, openfiles.ErrNoVolume) {
 			s.whoNoVolume(saves)
+		} else {
+			w.first = firstWas // no answer: keep the save's wait so retry runs right after the pause
 		}
 		sooner(s.whoNoAnswer(now))
 		return next
@@ -1057,6 +1230,7 @@ func (s *SpoolStore) whoHeard(saves []*SpoolEntry, look openfiles.Look, took tim
 	for _, e := range saves {
 		e.mu.Lock()
 		w := &e.who
+		wasUnlooked := w.looked.IsZero()
 		holders := by[w.file]
 		switch {
 		case w.file == 0 || w.hidden || e.closed || w.since.After(look.Began):
@@ -1095,6 +1269,9 @@ func (s *SpoolStore) whoHeard(saves []*SpoolEntry, look openfiles.Look, took tim
 			}
 		case w.looked.IsZero():
 			w.looked = look.Began // nobody had it when it began; a WRITE came since
+		}
+		if wasUnlooked && !w.looked.IsZero() && len(w.holders) == 0 && e.coveredLocked() {
+			s.whoSweepNow()
 		}
 		e.whoSayLocked()
 		e.mu.Unlock()
@@ -1262,16 +1439,35 @@ func (w *whoWatch) unbook(est time.Duration) {
 	}
 }
 
-// walked releases the walk's booking, pays what it took, and when ok notes its cost for the
-// next walk.
-func (w *whoWatch) walked(took, booked time.Duration, ok bool) {
+func (w *whoWatch) payForcedLocked(at int64, took time.Duration) {
+	if took <= 0 {
+		return
+	}
+	at = max(at, w.payAt.Load())
+	w.payAt.Store(at)
+	zero := at + int64(whoBank*whoShare)
+	paid := w.paid.Load()
+	if paid >= zero {
+		return // already in debt: neither deepen nor forgive pre-existing debt
+	}
+	w.paid.Store(min(max(paid, at)+int64(took)*whoShare, zero))
+}
+
+// walked releases the walk's booking, pays what it took (without deepening debt when forced),
+// and when ok notes its cost for the next walk.
+func (w *whoWatch) walked(took, booked time.Duration, ok, forced bool) {
 	w.budgetMu.Lock()
 	if rem := w.booked.Load() - int64(booked); rem > 0 {
 		w.booked.Store(rem)
 	} else {
 		w.booked.Store(0)
 	}
-	w.payLocked(whoClock(time.Now()), took)
+	at := whoClock(time.Now())
+	if forced {
+		w.payForcedLocked(at, took)
+	} else {
+		w.payLocked(at, took)
+	}
 	w.budgetMu.Unlock()
 	if ok {
 		w.walkTook.Store(int64(took))
