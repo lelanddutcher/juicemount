@@ -54,6 +54,30 @@ func (rc *RedisClient) sidecarMayGo(e *Entry) bool {
 	return !guard(e.Path)
 }
 
+// localFileMayGo reports whether a regular file marked LocalOnly may go if the
+// server does not have it. An uploaded file keeps LocalOnly until a listing sees
+// it on the server; if a peer deletes the file before that listing, it would
+// otherwise stay as a ghost forever (FILES-7). Callers must also prove the row
+// did not change since before the server was asked so an upload finishing under
+// an old listing is never pruned. Directories and symlinks are excluded because
+// pending offline folders and symlinks are tracked outside the file-spool guard.
+func (rc *RedisClient) localFileMayGo(e *Entry) bool {
+	if e == nil || e.IsDir || !e.Mode.IsRegular() {
+		return false
+	}
+	if AppleDouble(e.Name) {
+		return rc.sidecarMayGo(e)
+	}
+	if !e.LocalOnly {
+		return true
+	}
+	guard := rc.loadSpoolGuard()
+	if guard == nil {
+		return false // nobody can say yet whether a save waits
+	}
+	return !guard(e.Path)
+}
+
 // noteSidecarsGone moves the date of each folder that lost a "._" row of paths.
 // macOS keeps the name in its cache until then, and a new tag on the main file
 // would go to the file that is gone.
