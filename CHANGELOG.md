@@ -4,6 +4,12 @@
 
 ### App
 
+- Changing the permissions of a newly saved file while its upload is still waiting (or
+  creating it with permissions other than `0644`, such as `0600`, `0755`, or `0444`)
+  now shows those permissions right away in `ls -l` and `stat`, including after a
+  restart or rename before upload, instead of always showing `0644` until the upload
+  finishes. Changing permissions back to `0644` while the upload still waits now also
+  reaches the server instead of being skipped.
 - Both versions are kept when a teammate saves a document while you have it open for
   longer, even after this Mac's file list already shows the teammate's version. Until
   now, as soon as the list updated, your next save replaced the teammate's version
