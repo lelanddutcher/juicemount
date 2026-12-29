@@ -103,7 +103,7 @@ func (a *offlineApp) holdRecords() (names []string) {
 	return names
 }
 
-func (a *offlineApp) hears() func() []metadata.MetadataEvent {
+func (a *offlineApp) hearsEvents() func() []metadata.MetadataEvent {
 	var mu sync.Mutex
 	var heard []metadata.MetadataEvent
 	hear := func(evt metadata.MetadataEvent) { mu.Lock(); heard = append(heard, evt); mu.Unlock() }
@@ -197,7 +197,7 @@ func TestASaveThatIsDeletedWhileOpenAndAKill(t *testing.T) {
 func TestATeammateSavesJustBeforeTheDelete(t *testing.T) {
 	eachEngine(t, func(t *testing.T, a *offlineApp) {
 		fh := a.openOld("x")
-		heard := a.hears()
+		heard := a.hearsEvents()
 		var once sync.Once
 		onRemove := func(name string) {
 			if name == "x" {
@@ -571,7 +571,7 @@ func TestTheUploadComesBeforeTheWaitingClose(t *testing.T) {
 func TestWhatTeammatesHearOfAHiddenName(t *testing.T) {
 	eachEngine(t, func(t *testing.T, a *offlineApp) {
 		a.openOld("x")
-		heard := a.hears()
+		heard := a.hearsEvents()
 		a.hides("x")
 		for _, evt := range heard() {
 			if evt.Path == "x" || evt.OldPath == "x" {

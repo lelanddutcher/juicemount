@@ -890,9 +890,9 @@ func (h *JuiceMountHandler) saveTakes(k *hiddenHold) (took bool, _ error) {
 }
 
 var (
-	// errFolderElsewhere: a teammate renamed the folder of a held file, and this Mac
+	// errHeldFolderElsewhere: a teammate renamed the folder of a held file, and this Mac
 	// does not know the new name yet.
-	errFolderElsewhere = errors.New("the folder of the file has another name on the server")
+	errHeldFolderElsewhere = errors.New("the folder of the file has another name on the server")
 	errHeldChanges     = errors.New("the file at the name keeps changing")
 )
 
@@ -1012,7 +1012,7 @@ func (h *JuiceMountHandler) heldAt(d *Drainer, rt drainRoute, k *hiddenHold, nam
 		k.lost = time.Now()
 	}
 	if time.Since(k.lost) < hiddenFolderFor {
-		return name, st, errFolderElsewhere
+		return name, st, errHeldFolderElsewhere
 	}
 	return name, st, os.ErrNotExist // deleted, with everything in it
 }

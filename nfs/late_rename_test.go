@@ -1903,18 +1903,18 @@ func TestLateRenameRuleGuards(t *testing.T) {
 				t.Fatal("unstable write")
 			}
 			h.testAfterInPlaceMutation = nil
-			if row := h.shownRow("x"); row == nil || row.MtimeNsecKnown {
-				t.Fatalf("expected throttled inexact mtime before COMMIT, got %+v", row)
+			if row := h.shownRow("x"); row == nil || !row.MtimeNsecKnown {
+				t.Fatalf("expected exact mirror mtime after unstable write, got %+v", row)
 			}
 			free := sync.OnceFunc(a.asksOnce("x.tmp", "x"))
 			t.Cleanup(free)
-			// COMMIT runs showInPlaceDate, advancing both mirror and firstTries to
-			// the exact post-write date so the waiting rename replaces x cleanly.
+			// COMMIT runs endInPlaceDate, releasing any displayed date hold while
+			// keeping exact mirror and firstTries state so the waiting rename replaces x cleanly.
 			if a.c.commit(fh) != stOK {
 				t.Fatal("commit")
 			}
-			if row := h.shownRow("x"); row == nil || !row.MtimeNsecKnown {
-				t.Fatalf("expected exact mtime after COMMIT, got %+v", row)
+			if row := h.shownRow("x"); row == nil || !row.MtimeNsecKnown || !h.shownDate(row).Equal(row.Mtime) {
+				t.Fatalf("expected exact shown mtime after COMMIT, got %+v", row)
 			}
 			free()
 			if err := a.asksAgain(func() error { return a.fs().Rename("x.tmp", "x") }); err != nil {

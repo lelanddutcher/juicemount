@@ -190,6 +190,24 @@ func (o *ownMarks) note(w ownWrite, inode uint64, done bool) {
 	mk := o.touchLocked(inode, now)
 	mk.contentAt = now
 	w.sig = unknownSig
+	if w.ctimeNS != 0 {
+		// An exact post-commit server state (NoteOwnState) supersedes earlier
+		// ctime-less marks (such as a drain upload mark whose slice signature was
+		// never observed): otherwise a teammate restoring that earlier mtime would
+		// match the stale mark and hide their edit from macOS.
+		kept := 0
+		for i := 0; i < mk.n; i++ {
+			if mk.writes[i].ctimeNS != 0 {
+				mk.writes[kept] = mk.writes[i]
+				kept++
+			}
+		}
+		for i := kept; i < mk.n; i++ {
+			mk.writes[i] = ownWrite{}
+		}
+		mk.n = kept
+		mk.next = kept % ownContentKeep
+	}
 	for i := 0; i < mk.n; i++ {
 		if old := &mk.writes[i]; old.size == w.size && old.fromNS == w.fromNS && old.toNS == w.toNS {
 			if !done {

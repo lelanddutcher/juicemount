@@ -27,16 +27,16 @@ const ownRunTimeout = 2 * time.Second
 
 const ownRunReply = 1 + 1 + 6*8
 
-// fileState is a state of a file on the server: the date of its bytes and that of its
+// ownFileState is a state of a file on the server: the date of its bytes and that of its
 // attributes, in nanoseconds. Each change of the bytes sets the second one.
-type fileState struct{ mtime, ctime int64 }
+type ownFileState struct{ mtime, ctime int64 }
 
 // ownRun is the changes of a file that one juicefs process made without a change of
 // another client in between. The zero value: nothing is known.
 type ownRun struct {
 	process, id uint64
 	born        bool // it began when that process made the file
-	start, end  fileState
+	start, end  ownFileState
 }
 
 func (r ownRun) known() bool { return r.id != 0 }
@@ -87,5 +87,5 @@ func decodeOwnRun(reply []byte) (run ownRun, err error) {
 	}
 	at := func(i int) int64 { return int64(n[i]) } //nolint:gosec // two's complement on the wire
 	return ownRun{process: n[0], id: n[1], born: reply[1]&1 != 0,
-		start: fileState{at(2), at(3)}, end: fileState{at(4), at(5)}}, nil
+		start: ownFileState{at(2), at(3)}, end: ownFileState{at(4), at(5)}}, nil
 }

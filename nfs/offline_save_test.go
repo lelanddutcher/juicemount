@@ -118,6 +118,9 @@ func (c *cutClient) dead(change bool) bool {
 }
 
 func (a *offlineApp) dirByIno(want uint64) (found string) {
+	if want == directRootInode {
+		return a.nas
+	}
 	_ = filepath.WalkDir(a.nas, func(p string, d os.DirEntry, err error) error {
 		if err != nil || !d.IsDir() {
 			return nil

@@ -754,7 +754,7 @@ func (jfs *juiceFS) startOverWithBytes(op *namespaceOperation, filename string, 
 		inode = h.nextSyntheticInode()
 	}
 	save.SetInode(inode)
-	n, _, werr := save.writeAt(p, 0, jfs.place, newest)
+	n, _, werr := save.writeAt(p, 0, jfs.place, writeSender{file: jfs.file, uid: jfs.senderUID, named: jfs.senderNamed}, newest)
 	if werr != nil || n != len(p) {
 		if _, cancelErr := spool.cancelForDelete(filename); cancelErr != nil {
 			op.mutated = true
