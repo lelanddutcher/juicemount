@@ -12,7 +12,7 @@ import types
 import unittest
 
 from agent import BLOCK, Agent, content, verify
-from drive import Peer, Run, judge, known
+from drive import Peer, Run, followed, judge, known
 
 
 def save(sid, parent=None, path="f", ok=True):
@@ -44,6 +44,17 @@ class Judge(unittest.TestCase):
         self.assertEqual(self.found(refused, {"f": "1"}), ([], [], 0))  # the version before is still there
         self.assertEqual(self.found(refused, {"f": "2"}), ([], [], 0))  # or it was made after all
         self.assertEqual(self.found(refused, {}), (["1"], [], 0))  # but not neither
+
+
+    def test_a_copy_must_follow_the_renamed_folder(self):
+        def at(files):
+            f = followed(files, "in", "out", 2)
+            return f["at_the_old_name"], f["at_the_new_name"]
+        one = ["1", 1, None]
+        self.assertEqual(at({"out/": None, "out/a": one, "out/b": one}), (0, 2))
+        self.assertEqual(at({"in/": None, "in/b": one, "out/": None, "out/a": one}), (2, 1))
+        self.assertEqual(at({"in/": None, "out/": None, "out/a": one, "out/b": one}), (1, 2))  # an empty folder counts
+        self.assertEqual(at({"inside/": None, "out/": None, "out/a": one, "out/b": one}), (0, 2))
 
 
 class Verify(unittest.TestCase):
