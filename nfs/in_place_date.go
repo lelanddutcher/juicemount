@@ -115,7 +115,7 @@ func (h *JuiceMountHandler) showInPlaceDate(name string) error {
 	}
 	if !h.firstTries.none() {
 		if after := h.shownRow(name); after != nil && after.MtimeNsecKnown && after.Mtime.Equal(at) && h.store.SameFile(row.Inode, after.Inode) {
-			h.changedHere(name, &row, after)
+			h.changedHere(name, &row, h.beforeChangeCtime(name, &row), after)
 		}
 	}
 	return nil

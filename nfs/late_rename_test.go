@@ -401,7 +401,7 @@ func TestAChangeBetweenTwoTriesIsNoTeammates(t *testing.T) {
 		key := jfs.mutationKey("rename", "x.tmp", "x")
 		// asks: a program asks for the rename and hears "try later".
 		asks := func() { h.firstTries.put(key, firstTry{dest: h.shownRow("x")}, 0, true) }
-		theirs := func() bool { _, yes := jfs.teammateSince("x.tmp", "x", "x"); return yes }
+		theirs := func() bool { _, yes, _ := jfs.teammateSince("x.tmp", "x", "x"); return yes }
 		arrived := func() {
 			untilTrue(t, "the save arrives", func() bool { a.send(); return a.waiting() == 0 && !a.spool.waitsForUpload("x") })
 			a.hears("x")
@@ -944,8 +944,8 @@ func TestSecond(t *testing.T) {
 					a.hears("x")
 					if what == "touchBack" {
 						retry()
-						if _, theirs := a.fs().teammateSince("x.tmp", "x", "x"); !theirs {
-							t.Fatal("edit not seen")
+						if _, theirs, err := a.fs().teammateSince("x.tmp", "x", "x"); err != nil || !theirs {
+							t.Fatalf("edit not seen: theirs=%t err=%v", theirs, err)
 						}
 						a.setDate("x", original.Mtime)
 						a.hears("x")
@@ -954,8 +954,8 @@ func TestSecond(t *testing.T) {
 					a.saveOver("x", patternedPayload(5500, 5))
 					untilTrue(t, "save sent", func() bool { a.send(); return a.waiting() == 0 && !a.spool.waitsForUpload("x") })
 					a.hears("x")
-					if _, theirs := a.fs().teammateSince("x.tmp", "x", "x"); theirs {
-						t.Fatal("upload not recognized")
+					if _, theirs, err := a.fs().teammateSince("x.tmp", "x", "x"); err != nil || theirs {
+						t.Fatalf("upload not recognized: theirs=%t err=%v", theirs, err)
 					}
 					switch what {
 					case "ownTouch":
@@ -1233,8 +1233,8 @@ func TestBackupDate(t *testing.T) {
 				if !errors.Is(a.fs().Rename("x", "x.sb-old"), errFUSETimeout) {
 					t.Fatal("retry")
 				}
-				if _, theirs := a.fs().teammateSince("x", "x.sb-old", "x"); !theirs {
-					t.Fatal("unseen")
+				if _, theirs, err := a.fs().teammateSince("x", "x.sb-old", "x"); err != nil || !theirs {
+					t.Fatalf("unseen: theirs=%t err=%v", theirs, err)
 				}
 				a.setDate("x", old)
 				a.hears("x")
@@ -1641,10 +1641,10 @@ func TestLateRenameTrackedWriteSpeedAndHashTimeout(t *testing.T) {
 			t.Cleanup(func() { testHashServerReadDelay.Store(nil) })
 
 			start := time.Now()
-			_, theirs := a.fs().teammateSince("x.tmp", "x", "x")
+			_, theirs, err := a.fs().teammateSince("x.tmp", "x", "x")
 			took := time.Since(start)
-			if !theirs {
-				t.Fatal("hash timeout must conservatively report changed")
+			if err != nil || !theirs {
+				t.Fatalf("hash timeout must conservatively report changed: theirs=%t err=%v", theirs, err)
 			}
 			if took > 600*time.Millisecond {
 				t.Fatalf("hash timeout took %v, want bounded near %v", took, lateRenameProbeTimeout)
@@ -1731,8 +1731,8 @@ func TestLateRenameRuleGuards(t *testing.T) {
 			a.setDate("x", original.Mtime)
 			a.hears("x")
 			a.offline()
-			if _, theirs := a.fs().teammateSince("x.tmp", "x", "x"); !theirs {
-				t.Fatal("teammateSince did not honor theirs latch while offline")
+			if _, theirs, err := a.fs().teammateSince("x.tmp", "x", "x"); err != nil || !theirs {
+				t.Fatalf("teammateSince did not honor theirs latch while offline: theirs=%t err=%v", theirs, err)
 			}
 			free()
 			if err := a.asksAgain(func() error { return a.fs().Rename("x.tmp", "x") }); err != nil {
@@ -1961,14 +1961,14 @@ func TestLateRenameRuleGuards(t *testing.T) {
 		row := h.shownRow("x")
 		info := h.initialTrackedInfo("x", row)
 		a.offline()
-		if h.unprobedChangedOnServer("x", row, info) {
-			t.Fatal("unprobedChangedOnServer returned true offline with no feed touch")
+		if changed, err := h.unprobedChangedOnServer("x", row, info); err != nil || changed {
+			t.Fatalf("unprobedChangedOnServer returned changed=%t err=%v offline with no feed touch", changed, err)
 		}
 		a.online()
 		a.hears("x")
 		a.offline()
-		if !h.unprobedChangedOnServer("x", row, info) {
-			t.Fatal("unprobedChangedOnServer ignored feed touch while offline")
+		if changed, err := h.unprobedChangedOnServer("x", row, info); err != nil || !changed {
+			t.Fatalf("unprobedChangedOnServer ignored feed touch while offline: changed=%t err=%v", changed, err)
 		}
 	})
 }
@@ -2062,10 +2062,11 @@ func TestLateRenameRetryInDoubt(t *testing.T) {
 		enterLinkDoubt(t)
 		err := a.fs().Rename("x.tmp", "x")
 		liveness.NoDoubt()
-		if err != nil {
-			if err := a.asksAgain(func() error { return a.fs().Rename("x.tmp", "x") }); err != nil {
-				t.Fatal(err)
-			}
+		if !errors.Is(err, errFUSETimeout) {
+			t.Fatalf("expected try-later during link doubt, got %v", err)
+		}
+		if err := a.asksAgain(func() error { return a.fs().Rename("x.tmp", "x") }); err != nil {
+			t.Fatal(err)
 		}
 		untilTrue(t, "drain", func() bool { a.send(); return a.waiting() == 0 })
 		names, read := a.server()
@@ -2073,6 +2074,149 @@ func TestLateRenameRetryInDoubt(t *testing.T) {
 			t.Errorf("missing version: x=%d peer=%t mine=%t names=%v", len(read("x")), a.serverKeeps(same), a.serverKeeps(teamMine), names)
 		}
 	})
+}
+
+// TestLateRenameRetryInDoubtNoPeer verifies that an ordinary retried save during
+// link doubt (with no teammate edit) returns try-later without latching divergence
+// and replaces x cleanly once doubt clears (both probed and unprobed first tries).
+func TestLateRenameRetryInDoubtNoPeer(t *testing.T) {
+	for _, how := range []string{"probed", "unprobed"} {
+		t.Run(how, func(t *testing.T) {
+			askingApps(t, func(t *testing.T, a *offlineApp) {
+				t.Cleanup(liveness.NoDoubt)
+				a.onServer("/x", teamOld)
+				a.known("x")
+				a.hears("x")
+				a.onServer("/x.tmp", teamMine)
+				a.known("x.tmp")
+				var free func()
+				if how == "probed" {
+					free = sync.OnceFunc(a.asksOnce("x.tmp", "x"))
+					t.Cleanup(free)
+				} else {
+					op := a.own("x.tmp")
+					free = sync.OnceFunc(func() { op.finish(nil) })
+					t.Cleanup(free)
+					enterLinkDoubt(t)
+					if err := a.fs().Rename("x.tmp", "x"); !errors.Is(err, errFUSETimeout) {
+						t.Fatalf("first try: %v", err)
+					}
+					liveness.NoDoubt()
+				}
+				free()
+				enterLinkDoubt(t)
+				err := a.fs().Rename("x.tmp", "x")
+				liveness.NoDoubt()
+				if !errors.Is(err, errFUSETimeout) {
+					t.Fatalf("retry in doubt: got %v, want errFUSETimeout", err)
+				}
+				if err := a.asksAgain(func() error { return a.fs().Rename("x.tmp", "x") }); err != nil {
+					t.Fatal(err)
+				}
+				untilTrue(t, "drain", func() bool { a.send(); return a.waiting() == 0 })
+				names, read := a.server()
+				if len(names) != 1 || !bytes.Equal(read("x"), teamMine) {
+					t.Errorf("false conflict copy from retry in doubt: names=%v len(x)=%d", names, len(read("x")))
+				}
+			})
+		})
+	}
+}
+
+// TestLateRenameAdmittedRetryAfterDoubt verifies that when the first try ran in
+// doubt, a teammate rewrote x keeping length and mtime, the feed lags, and the
+// first retry after doubt is admitted immediately (no refused fast retry to run
+// lazy capture), unprobedChangedOnServer catches the newer server ctime and
+// preserves both versions.
+func TestLateRenameAdmittedRetryAfterDoubt(t *testing.T) {
+	askingApps(t, func(t *testing.T, a *offlineApp) {
+		t.Cleanup(liveness.NoDoubt)
+		a.onServer("/x", teamOld)
+		a.known("x")
+		a.hears("x")
+		a.onServer("/x.tmp", teamMine)
+		a.known("x.tmp")
+		h := a.srv.Handler()
+		original := h.shownRow("x")
+		op := a.own("x.tmp")
+		free := sync.OnceFunc(func() { op.finish(nil) })
+		t.Cleanup(free)
+		enterLinkDoubt(t)
+		if err := a.fs().Rename("x.tmp", "x"); !errors.Is(err, errFUSETimeout) {
+			t.Fatalf("first try: %v", err)
+		}
+		same := patternedPayload(len(teamOld), 7)
+		a.writtenInto("x", same)
+		a.dated("x", original.Mtime)
+		liveness.NoDoubt()
+		free()
+		if err := a.asksAgain(func() error { return a.fs().Rename("x.tmp", "x") }); err != nil {
+			t.Fatal(err)
+		}
+		a.hears("x")
+		untilTrue(t, "drain", func() bool { a.send(); return a.waiting() == 0 })
+		names, read := a.server()
+		if !a.serverKeeps(same) || !a.serverKeeps(teamMine) {
+			t.Errorf("peer lost on admitted retry after doubt: x=%d peer=%t mine=%t names=%v",
+				len(read("x")), a.serverKeeps(same), a.serverKeeps(teamMine), names)
+		}
+	})
+}
+
+// TestLateRenameOwnDateAfterDoubt verifies that after a first rename try during
+// link doubt, an own SETATTR date change on x (with or without a feed echo) checks
+// the pre-change server ctime and re-stamps trackedAtNs so the retry replaces x
+// cleanly with no false conflict copy, while a teammate rewrite before the own
+// date change still latches divergence and preserves both versions.
+func TestLateRenameOwnDateAfterDoubt(t *testing.T) {
+	for _, how := range []string{"noEcho", "echo", "peerBeforeDate"} {
+		t.Run(how, func(t *testing.T) {
+			askingApps(t, func(t *testing.T, a *offlineApp) {
+				t.Cleanup(liveness.NoDoubt)
+				a.onServer("/x", teamOld)
+				a.known("x")
+				a.hears("x")
+				a.onServer("/x.tmp", teamMine)
+				a.known("x.tmp")
+				h := a.srv.Handler()
+				original := h.shownRow("x")
+				op := a.own("x.tmp")
+				free := sync.OnceFunc(func() { op.finish(nil) })
+				t.Cleanup(free)
+				enterLinkDoubt(t)
+				if err := a.fs().Rename("x.tmp", "x"); !errors.Is(err, errFUSETimeout) {
+					t.Fatalf("first try: %v", err)
+				}
+				var same []byte
+				if how == "peerBeforeDate" {
+					same = patternedPayload(len(teamOld), 7)
+					a.writtenInto("x", same)
+					a.dated("x", original.Mtime)
+				}
+				liveness.NoDoubt()
+				if how == "echo" {
+					a.hears("x")
+				}
+				a.setDate("x", time.Unix(1700000000, 0))
+				free()
+				if err := a.asksAgain(func() error { return a.fs().Rename("x.tmp", "x") }); err != nil {
+					t.Fatal(err)
+				}
+				untilTrue(t, "drain", func() bool { a.send(); return a.waiting() == 0 })
+				names, read := a.server()
+				if how == "peerBeforeDate" {
+					if !a.serverKeeps(same) || !a.serverKeeps(teamMine) {
+						t.Errorf("peer lost before own date: x=%d peer=%t mine=%t names=%v",
+							len(read("x")), a.serverKeeps(same), a.serverKeeps(teamMine), names)
+					}
+					return
+				}
+				if len(names) != 1 || !bytes.Equal(read("x"), teamMine) {
+					t.Errorf("false conflict copy after own date: names=%v len(x)=%d", names, len(read("x")))
+				}
+			})
+		})
+	}
 }
 
 // TestLateRenameMidFlushPeerOtherBytesDirect verifies that on the direct engine,

@@ -5646,7 +5646,10 @@ func (jfs *juiceFS) rename(oldpath, newpath string, op *namespaceOperation) erro
 	var alone *serverChange
 	if offline && oldpath != newpath {
 		var err error
-		_, late = jfs.teammateSince(oldpath, newpath, newpath)
+		_, late, err = jfs.teammateSince(oldpath, newpath, newpath)
+		if err != nil {
+			return err
+		}
 		if alone, err = jfs.handler.renameOffline(oldpath, newpath, save, late); err != nil {
 			return err
 		}
@@ -5696,8 +5699,19 @@ func (jfs *juiceFS) rename(oldpath, newpath string, op *namespaceOperation) erro
 		return err
 	}
 	sourceToken, destinationToken, destinationParentToken := tokens.source, tokens.destination, tokens.destinationParent
+	var srcFirst *metadata.Entry
+	srcTheirs := false
 	if alone == nil {
-		_, late = jfs.teammateSince(oldpath, newpath, newpath) // settleNames can have brought it
+		_, late, err = jfs.teammateSince(oldpath, newpath, newpath) // settleNames can have brought it
+		if err != nil {
+			return err
+		}
+		if oldEntry != nil && oldEntry.Mode.IsRegular() && destEntry == nil && oldpath != newpath {
+			srcFirst, srcTheirs, err = jfs.teammateSince(oldpath, newpath, oldpath)
+			if err != nil {
+				return err
+			}
+		}
 	}
 
 	if alone == nil && keepAcceptedImages {
@@ -5975,11 +5989,11 @@ func (jfs *juiceFS) rename(oldpath, newpath string, op *namespaceOperation) erro
 		}
 		if oldEntry != nil && oldEntry.Mode.IsRegular() && destEntry == nil {
 			shown := shownFile{entry: oldEntry, save: save}
-			if first, theirs := jfs.teammateSince(oldpath, newpath, oldpath); theirs {
+			if srcTheirs {
 				if ino := jfs.handler.numberOnServer(oldEntry); ino != 0 && !syntheticInode(ino) {
 					jfs.handler.noteTheirsMoved(oldpath, newpath, ino)
 				} else {
-					jfs.handler.noteMovedAway(oldpath, newpath, shownFile{entry: first})
+					jfs.handler.noteMovedAway(oldpath, newpath, shownFile{entry: srcFirst})
 				}
 			} else {
 				jfs.handler.noteMovedAway(oldpath, newpath, shown)

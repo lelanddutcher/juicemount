@@ -250,9 +250,10 @@ func (jc *juiceChange) Chtimes(name string, _, mtime time.Time) error {
 			h.dropDate(rel)
 		}
 		before := h.beforeChange(rel)
+		preCtimeNs := h.beforeChangeCtime(rel, before)
 		err := h.setDate(op, rel, mtime, jc.file)
 		if err == nil {
-			h.changedHere(rel, before, h.shownRow(rel)) // late_rename.go
+			h.changedHere(rel, before, preCtimeNs, h.shownRow(rel)) // late_rename.go
 		}
 		return struct{}{}, err
 	}, nil)
