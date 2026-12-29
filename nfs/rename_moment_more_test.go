@@ -299,6 +299,9 @@ func TestRenameFolderInTheMoment(t *testing.T) {
 
 // The long moment on a far link: the server is asked for the rename.
 func TestRenameWhileTheServerIsAsked(t *testing.T) {
+	oldPatience := lookPatience
+	lookPatience = 150 * time.Millisecond
+	t.Cleanup(func() { lookPatience = oldPatience })
 	for _, kind := range []string{"a save over a file of the server moves", "a file of the server over a waiting save"} {
 		for _, refused := range []bool{false, true} {
 			t.Run(fmt.Sprintf("%s, refused=%v", kind, refused), func(t *testing.T) {
@@ -356,6 +359,9 @@ func TestRenameWhileTheServerIsAsked(t *testing.T) {
 
 // A LOOKUP by the other Unicode spelling of the name goes its own way (lookup_alias.go).
 func TestRenameOtherSpellingInTheMoment(t *testing.T) {
+	oldPatience := lookPatience
+	lookPatience = 150 * time.Millisecond
+	t.Cleanup(func() { lookPatience = oldPatience })
 	eachEngine(t, func(t *testing.T, a *offlineApp) {
 		mine, next, theirs := rvBodies()
 		bodies := map[string][]byte{"mine": mine, "next": next, "theirs": theirs}

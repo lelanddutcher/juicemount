@@ -280,10 +280,11 @@ type feedLab struct {
 func newFeedLab(t *testing.T) *feedLab {
 	t.Helper()
 	settleNetprofileLAN(t)
-	oldSilence, oldPing, oldPause, oldStep := testFeedSilence, testFeedPing, feedRetryPause, feedStepTimeout
+	oldSilence, oldPing, oldPause, oldStep, oldSettle := testFeedSilence, testFeedPing, feedRetryPause, feedStepTimeout, catchUpSettle
 	oldSpread := catchUpSpread
 	catchUpSpread = func() time.Duration { return 0 }
 	feedStepTimeout = time.Second
+	catchUpSettle = 600 * time.Millisecond
 	testFeedSilence, testFeedPing, feedRetryPause = 400*time.Millisecond, 60*time.Millisecond, 20*time.Millisecond
 	l := &feedLab{t: t, srv: newFeedServer(t), tree: &feedTree{dirs: map[uint64]map[string]feedChild{}}}
 	l.tree.put(1, "media", feedChild{inode: 10, dir: true})
@@ -308,7 +309,7 @@ func newFeedLab(t *testing.T) *feedLab {
 	bootGapFillEvaluated.Store(true) // not the first session of the process
 	t.Cleanup(func() {
 		rc.Stop()
-		testFeedSilence, testFeedPing, feedRetryPause, feedStepTimeout = oldSilence, oldPing, oldPause, oldStep
+		testFeedSilence, testFeedPing, feedRetryPause, feedStepTimeout, catchUpSettle = oldSilence, oldPing, oldPause, oldStep, oldSettle
 		catchUpSpread = oldSpread
 		bootGapFillEvaluated.Store(false)
 	})

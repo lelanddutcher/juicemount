@@ -192,6 +192,10 @@ func TestReadaheadGuardOffOnFastLink(t *testing.T) {
 }
 
 func TestReadaheadCleanup(t *testing.T) {
+	oldTTL := trackerTTL
+	trackerTTL = 50 * time.Millisecond
+	t.Cleanup(func() { trackerTTL = oldTTL })
+
 	rm := newReadaheadForTest(t.TempDir(), nil)
 	defer rm.Stop()
 
@@ -209,17 +213,22 @@ func TestReadaheadCleanup(t *testing.T) {
 
 	// Force age the trackers
 	rm.mu.Lock()
-	for _, t := range rm.trackers {
-		t.lastAccess = time.Now().Add(-2 * trackerTTL)
+	for _, tr := range rm.trackers {
+		tr.lastAccess = time.Now().Add(-2 * trackerTTL)
 	}
 	rm.mu.Unlock()
 
-	// Wait for cleanup
-	time.Sleep(trackerTTL + 5*time.Second)
-
-	rm.mu.Lock()
-	count = len(rm.trackers)
-	rm.mu.Unlock()
+	// Wait for cleanup ticker to evict stale trackers.
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		rm.mu.Lock()
+		count = len(rm.trackers)
+		rm.mu.Unlock()
+		if count == 0 || time.Now().After(deadline) {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
 
 	if count != 0 {
 		t.Fatalf("expected 0 trackers after cleanup, got %d", count)

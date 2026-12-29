@@ -18,12 +18,35 @@ import (
 
 // The one budget of all looks, beside many saves at once.
 
+// fastFirstWait scales smallSpoolFinalizeIdle, whoFirstWait, and whoFirstCap
+// proportionally via atomic overrides so tests preserve the exact ordering
+// (smallSpoolFinalizeIdle < whoFirstWait < whoFirstWait+1s retry < whoFirstCap)
+// without waiting 13–15 s each and without racing an exiting whoLoop goroutine.
+func fastFirstWait(t *testing.T) (firstWait, firstCap time.Duration) {
+	t.Helper()
+	const (
+		idle = time.Second
+		wait = 2 * time.Second
+		capD = 4 * time.Second
+	)
+	oldIdle := testSmallSpoolFinalizeIdle.Swap(int64(idle))
+	oldWait := testWhoFirstWait.Swap(int64(wait))
+	oldCap := testWhoFirstCap.Swap(int64(capD))
+	t.Cleanup(func() {
+		testSmallSpoolFinalizeIdle.Store(oldIdle)
+		testWhoFirstWait.Store(oldWait)
+		testWhoFirstCap.Store(oldCap)
+	})
+	return wait, capD
+}
+
 // Eight exports are closed in the same moment (stems of one bounce), and their COMMITs ask
 // a walk each, at once: whoCommitAsks is 8. A walk takes 80 ms, the longest that
 // was measured. A moment later a program begins a new file, flushes its first half and
 // pauses with the file open: the fault that SAVE-69 is about. A look must see that program
 // before the 45 s of silence are over, or half a file gets its name.
 func TestReviewNewSaveIsSeenAfterEightClosesAtOnce(t *testing.T) {
+	_, firstCap := fastFirstWait(t)
 	a := pauseApp(t, true)
 	k := a.withKernel()
 	body := patternedPayload(testLarge, 1)
@@ -68,21 +91,25 @@ func TestReviewNewSaveIsSeenAfterEightClosesAtOnce(t *testing.T) {
 	a.committed(fh, 0, body[:testHalf]) // the flush; the program is silent from here on, with the file open
 	e := a.save("next.mov")
 	began := time.Now()
-	for time.Since(began) < 47*time.Second && !e.IsClosed() {
-		time.Sleep(250 * time.Millisecond)
+	for time.Since(began) < firstCap+time.Second && !e.IsClosed() {
+		if _, st := whoOf(e); !st.seen.IsZero() {
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
 	}
+	silentFor(e, usualIdle)
 	a.spool.sweepOnce(usualIdle)
 	says, state := whoOf(e)
 	after, _ := k.counts()
 	t.Logf("%v after the flush: %d walks since the COMMITs; the answer about the new save is %d, a program was seen: %v",
-		time.Since(began).Round(time.Second), after-before, says, !state.seen.IsZero())
+		time.Since(began).Round(100*time.Millisecond), after-before, says, !state.seen.IsZero())
 	if state.seen.IsZero() {
-		t.Errorf("no look saw the program of the new save in %v: the looks wait for the walks of the COMMITs to be paid for", time.Since(began).Round(time.Second))
+		t.Errorf("no look saw the program of the new save in %v: the looks wait for the walks of the COMMITs to be paid for", time.Since(began).Round(100*time.Millisecond))
 	}
 	if e.IsClosed() {
 		t.Errorf("the save ended while its program has the file open, with %d of %d bytes", testHalf, testLarge)
 	}
-	time.Sleep(2 * time.Second)
+	time.Sleep(300 * time.Millisecond)
 	if seen := stop(); len(seen) != 0 {
 		t.Errorf("a teammate saw a file of %v bytes", seen)
 	}
@@ -181,6 +208,7 @@ func TestReviewClockSetBackDoesNotStopTheLooks(t *testing.T) {
 // (1 MiB) and smallSpoolFinalizeBytes (16 MiB) has a 5 s finalize deadline and must be
 // seen before that deadline while its program still has it open.
 func TestReviewSmallSaveFinalizesDuringKeepAndFirstWait(t *testing.T) {
+	_, firstCap := fastFirstWait(t)
 	a := pauseApp(t, true)
 	k := a.withKernel()
 	body := patternedPayload(testLarge, 1)
@@ -240,7 +268,7 @@ func TestReviewSmallSaveFinalizesDuringKeepAndFirstWait(t *testing.T) {
 	e := a.save("project.bin")
 
 	began := time.Now()
-	for time.Since(began) < whoFirstCap+time.Second && !e.IsClosed() {
+	for time.Since(began) < firstCap+time.Second && !e.IsClosed() {
 		time.Sleep(100 * time.Millisecond)
 	}
 	says, state := whoOf(e)
@@ -248,12 +276,12 @@ func TestReviewSmallSaveFinalizesDuringKeepAndFirstWait(t *testing.T) {
 	t.Logf("after %v: %d walks ran, seen=%v, closed=%v, says=%d",
 		time.Since(began).Round(100*time.Millisecond), after-before, !state.seen.IsZero(), e.IsClosed(), says)
 	if state.seen.IsZero() {
-		t.Errorf("no look saw the program of the 4 MiB save within %v", whoFirstCap+time.Second)
+		t.Errorf("no look saw the program of the 4 MiB save within %v", firstCap+time.Second)
 	}
 	if e.IsClosed() {
 		t.Errorf("the 4 MiB save finalized while its program still has the file open (%d of %d bytes)", part, testLarge)
 	}
-	time.Sleep(time.Second)
+	time.Sleep(300 * time.Millisecond)
 	if seen := stop(); len(seen) != 0 {
 		t.Errorf("a teammate saw %v bytes of a half-written file", seen)
 	}
@@ -263,6 +291,7 @@ func TestReviewSmallSaveFinalizesDuringKeepAndFirstWait(t *testing.T) {
 // Eight closes at 80 ms followed by a new 4 MiB save (1-16 MiB) that pauses open:
 // its first look must run before the 5 s small-file finalize deadline.
 func TestReviewSmallSaveFinalizesAfterEightClosesAtOnce(t *testing.T) {
+	_, firstCap := fastFirstWait(t)
 	a := pauseApp(t, true)
 	k := a.withKernel()
 	body := patternedPayload(testLarge, 1)
@@ -306,7 +335,7 @@ func TestReviewSmallSaveFinalizesAfterEightClosesAtOnce(t *testing.T) {
 	e := a.save("next.mov")
 
 	began := time.Now()
-	for time.Since(began) < whoFirstCap+time.Second && !e.IsClosed() {
+	for time.Since(began) < firstCap+time.Second && !e.IsClosed() {
 		time.Sleep(100 * time.Millisecond)
 	}
 	_, state := whoOf(e)
@@ -314,12 +343,12 @@ func TestReviewSmallSaveFinalizesAfterEightClosesAtOnce(t *testing.T) {
 	t.Logf("after %v: %d walks ran, seen=%v, closed=%v",
 		time.Since(began).Round(100*time.Millisecond), after-before, !state.seen.IsZero(), e.IsClosed())
 	if state.seen.IsZero() {
-		t.Errorf("no look saw the 4 MiB save within %v", whoFirstCap+time.Second)
+		t.Errorf("no look saw the 4 MiB save within %v", firstCap+time.Second)
 	}
 	if e.IsClosed() {
 		t.Errorf("the 4 MiB save finalized at %v while its program still has it open", time.Since(began).Round(100*time.Millisecond))
 	}
-	time.Sleep(time.Second)
+	time.Sleep(300 * time.Millisecond)
 	if seen := stop(); len(seen) != 0 {
 		t.Errorf("a teammate saw %v bytes of next.mov while its program has it open", seen)
 	}
@@ -373,6 +402,7 @@ func TestReviewWalkSpikeAdmitsSevenConcurrentCommits(t *testing.T) {
 // A short-lived save during debt must not leak w.first across early returns in whoStep
 // so that a later save bypasses whoFirstWait and forces an immediate unpaid walk.
 func TestReviewStaleFirstWaitBypassesBudget(t *testing.T) {
+	firstWait, _ := fastFirstWait(t)
 	a := pauseApp(t, true)
 	k := a.withKernel()
 	body := patternedPayload(testLarge, 1)
@@ -385,7 +415,7 @@ func TestReviewStaleFirstWaitBypassesBudget(t *testing.T) {
 	eA := a.save("short.bin")
 	untilTrue(t, "short.bin finalizes before whoFirstWait", func() bool { return eA.IsClosed() })
 	// Wait until > whoFirstWait has passed since short.bin arrived, while budget is still in debt.
-	time.Sleep(6 * time.Second)
+	time.Sleep(firstWait + 200*time.Millisecond)
 
 	before, _ := k.counts()
 	fhB := a.created("later.mov")
@@ -401,7 +431,7 @@ func TestReviewStaleFirstWaitBypassesBudget(t *testing.T) {
 		bank.Round(time.Millisecond), after-before, !stateB.seen.IsZero())
 	if after-before > 0 {
 		t.Errorf("later.mov forced %d unpaid walk(s) within 500 ms (bypassing whoFirstWait=%v) because w.first leaked from short.bin",
-			after-before, whoFirstWait)
+			after-before, firstWait)
 	}
 	_ = pB
 }
@@ -455,6 +485,7 @@ func TestReviewLateRefundErasesActiveBooking(t *testing.T) {
 // around -92 ms, zero debt). A new 4 MiB save must still be seen within whoFirstWait,
 // before its 5 s small-file finalize deadline.
 func TestSmallSaveSeenWhenBankAtPositiveBelowWhoKeep(t *testing.T) {
+	_, firstCap := fastFirstWait(t)
 	a := pauseApp(t, true)
 	k := a.withKernel()
 	body := patternedPayload(testLarge, 1)
@@ -508,12 +539,12 @@ func TestSmallSaveSeenWhenBankAtPositiveBelowWhoKeep(t *testing.T) {
 	e := a.save("seq-project.bin")
 
 	began := time.Now()
-	for time.Since(began) < whoFirstCap+time.Second && !e.IsClosed() {
+	for time.Since(began) < firstCap+time.Second && !e.IsClosed() {
 		time.Sleep(100 * time.Millisecond)
 	}
 	_, state := whoOf(e)
 	if state.seen.IsZero() {
-		t.Errorf("no look saw the 4 MiB save within %v", whoFirstCap+time.Second)
+		t.Errorf("no look saw the 4 MiB save within %v", firstCap+time.Second)
 	}
 	if e.IsClosed() {
 		t.Errorf("the 4 MiB save finalized while its program still has it open")
@@ -1126,6 +1157,7 @@ func TestWhoFailedWalkPreservesFirstWait(t *testing.T) {
 // debt. The forced first walk fails once, and the kernel is healthy 1 s later. The retry
 // must run immediately and hold the save open past whoFirstCap.
 func TestSecondFailedFirstWalkThenHealthy(t *testing.T) {
+	_, firstCap := fastFirstWait(t)
 	a := pauseApp(t, true)
 	k := a.withKernel()
 	body := patternedPayload(testLarge, 1)
@@ -1150,7 +1182,7 @@ func TestSecondFailedFirstWalkThenHealthy(t *testing.T) {
 	a.committed(fh, 0, whole[:part])
 	e := a.save("project.bin")
 	began := time.Now()
-	for time.Since(began) < whoFirstCap+2*time.Second && !e.IsClosed() {
+	for time.Since(began) < firstCap+2*time.Second && !e.IsClosed() {
 		time.Sleep(50 * time.Millisecond)
 	}
 	says, state := whoOf(e)
@@ -1171,6 +1203,7 @@ func TestSecondFailedFirstWalkThenHealthy(t *testing.T) {
 // A reopened 1–16 MiB file whose COMMIT gets no walk (debt) must clear
 // e.who.looked so the goroutine walks for it and holds it open instead of finalizing half-written.
 func TestWhoReopenedFileWhenCommitWalkRefused(t *testing.T) {
+	_, firstCap := fastFirstWait(t)
 	a := pauseApp(t, true)
 	k := a.withKernel()
 	body := patternedPayload(testLarge, 1)
@@ -1192,7 +1225,7 @@ func TestWhoReopenedFileWhenCommitWalkRefused(t *testing.T) {
 	a.committed(fh, part, whole[part:2*part])
 
 	began := time.Now()
-	for time.Since(began) < whoFirstCap+2*time.Second && !e.IsClosed() {
+	for time.Since(began) < firstCap+2*time.Second && !e.IsClosed() {
 		time.Sleep(50 * time.Millisecond)
 	}
 	says, state := whoOf(e)
@@ -1465,6 +1498,7 @@ func TestSlowWalkConcurrentCommitSkipsCoalesceWithoutRest(t *testing.T) {
 // advance e.who.since so the in-flight walk (which began before reopen) cannot mark the
 // save as looked and allow it to finalize half-written.
 func TestWhoReopenDuringInFlightWalkRest(t *testing.T) {
+	firstWait, firstCap := fastFirstWait(t)
 	a := pauseApp(t, true)
 	k := a.withKernel()
 	whoCommitWait = 100 * time.Millisecond
@@ -1502,7 +1536,7 @@ func TestWhoReopenDuringInFlightWalkRest(t *testing.T) {
 	a.put(fo, 0, body[:whoFirstBytes])
 	select {
 	case <-started:
-	case <-time.After(whoFirstWait + 3*time.Second):
+	case <-time.After(firstWait + 3*time.Second):
 		t.Fatal("the goroutine began no walk for other.bin")
 	}
 
@@ -1510,7 +1544,7 @@ func TestWhoReopenDuringInFlightWalkRest(t *testing.T) {
 	a.committed(fh, part, whole[part:2*part])
 
 	began := time.Now()
-	for time.Since(began) < whoFirstCap+2*time.Second && !e.IsClosed() {
+	for time.Since(began) < firstCap+2*time.Second && !e.IsClosed() {
 		time.Sleep(50 * time.Millisecond)
 	}
 	says, state := whoOf(e)
@@ -1523,7 +1557,7 @@ func TestWhoReopenDuringInFlightWalkRest(t *testing.T) {
 	if e.IsClosed() {
 		t.Errorf("project.bin ended with %d of %d bytes while its program has it open", 2*part, len(whole))
 	}
-	time.Sleep(1500 * time.Millisecond)
+	time.Sleep(300 * time.Millisecond)
 	if seen := stop(); len(seen) != 0 {
 		t.Errorf("a teammate saw project.bin with %v bytes", seen)
 	}
@@ -1614,7 +1648,7 @@ func runSecondLongCopy(t *testing.T, takes, copyFor time.Duration, startLowBank 
 		a.committed(f, 0, body[:whoFirstBytes])
 		n++
 		time.Sleep(250 * time.Millisecond)
-		if warm == 0 && time.Since(start) > 5*time.Second {
+		if warm == 0 && time.Since(start) > 3*time.Second {
 			warm = time.Since(start)
 			_, _, base, _ = a.spool.WhoCost()
 		}
@@ -1671,9 +1705,12 @@ func runSecondLongCopy(t *testing.T, takes, copyFor time.Duration, startLowBank 
 	p2 := k.opens(a.fileOf(fh))
 	a.committed(fh, part, whole[part:2*part])
 	began := time.Now()
-	for time.Since(began) < 8*time.Second && !e.IsClosed() {
-		time.Sleep(50 * time.Millisecond)
-	}
+	untilTrue(t, "walk rediscovers reopened program", func() bool {
+		_, st := whoOf(e)
+		return len(st.holders) > 0 || e.IsClosed()
+	})
+	silentFor(e, smallSpoolFinalizeIdle+time.Second)
+	a.spool.sweepOnce(usualIdle)
 	says, state := whoOf(e)
 	open, _ := k.Holds(p2.h)
 	t.Logf("%v after reopen flush: open=%v holders=%d says=%d closed=%v",
@@ -1681,18 +1718,18 @@ func runSecondLongCopy(t *testing.T, takes, copyFor time.Duration, startLowBank 
 	if e.IsClosed() {
 		t.Errorf("project.bin ended with %d of %d bytes while its program has it open", 2*part, len(whole))
 	}
-	time.Sleep(1500 * time.Millisecond)
+	time.Sleep(300 * time.Millisecond)
 	if seen := stop(); len(seen) != 0 {
 		t.Errorf("a teammate saw project.bin with %v bytes", seen)
 	}
 }
 
 func TestSecondLongCopy80(t *testing.T) {
-	runSecondLongCopy(t, 80*time.Millisecond, 20*time.Second, false)
+	runSecondLongCopy(t, 80*time.Millisecond, 10*time.Second, false)
 }
 
 func TestSecondLongCopy28(t *testing.T) {
-	runSecondLongCopy(t, 28*time.Millisecond, 25*time.Second, true)
+	runSecondLongCopy(t, 28*time.Millisecond, 12*time.Second, true)
 }
 
 func TestSecondReopenedFileQuietBudget(t *testing.T) {

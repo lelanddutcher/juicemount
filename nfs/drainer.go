@@ -2278,7 +2278,7 @@ var infraUnavailableBackoff = 5 * time.Second // tests make it short
 // rather than waiting a full pollFallback. Well under the NFS soft-mount
 // window; reconnect itself is ~instant (manual toggle / auto recovery), so
 // this bounds the resume latency without tight-spinning.
-const drainOfflineRecheck = 3 * time.Second
+var drainOfflineRecheck = 3 * time.Second // tests make it short
 
 // isInfraUnavailable reports whether err indicates the destination filesystem
 // (the JuiceFS FUSE mount) is unavailable, as opposed to a problem with the

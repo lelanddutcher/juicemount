@@ -180,10 +180,11 @@ func FeedGapCounters() (gaps, catchUps int64) { return feedGaps.Load(), feedCatc
 
 // ---- the catch-up SCAN ----
 
+// catchUpSettle: when the link broke a moment ago too, the feed must be
+// up this long before a SCAN is worth starting. Variable for tests.
+var catchUpSettle = 5 * time.Second
+
 const (
-	// catchUpSettle: when the link broke a moment ago too, the feed must be
-	// up this long before a SCAN is worth starting.
-	catchUpSettle = 5 * time.Second
 	// catchUpRepeat: cuts closer together than this count as a series.
 	catchUpRepeat = time.Minute
 	// catchUpMaxWait bounds the wait after an expensive SCAN.

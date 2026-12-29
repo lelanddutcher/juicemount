@@ -169,6 +169,27 @@ const (
 	whoAwakeStep = 2 * time.Second
 )
 
+// testWhoFirstWait and testWhoFirstCap override whoFirstWait / whoFirstCap when
+// non-zero (tests only; atomic because whoStop does not join whoLoop).
+var (
+	testWhoFirstWait atomic.Int64
+	testWhoFirstCap  atomic.Int64
+)
+
+func effectiveWhoFirstWait() time.Duration {
+	if d := time.Duration(testWhoFirstWait.Load()); d > 0 {
+		return d
+	}
+	return whoFirstWait
+}
+
+func effectiveWhoFirstCap() time.Duration {
+	if d := time.Duration(testWhoFirstCap.Load()); d > 0 {
+		return d
+	}
+	return whoFirstCap
+}
+
 // whoLongest is how long a save with its file open may be silent before it ends by
 // silence: the time counts only while the Mac is awake (whoWatch.awake).
 var whoLongest = whoLongestWait
@@ -1047,8 +1068,9 @@ func (s *SpoolStore) whoStep(now time.Time) (next time.Duration) {
 	if closing {
 		keep = min(whoKeep, whoClosingKeep) // leave room for a COMMIT walk while settling closes
 	}
+	firstWait := effectiveWhoFirstWait()
 	avail := w.bankAt(now) - keep
-	forced := !w.first.IsZero() && now.Sub(w.first) >= whoFirstWait
+	forced := !w.first.IsZero() && now.Sub(w.first) >= firstWait
 	commitBusy, commitWait := false, time.Duration(0)
 	if !forced {
 		commitBusy, commitWait = w.commitBusy(now)
@@ -1070,7 +1092,7 @@ func (s *SpoolStore) whoStep(now time.Time) (next time.Duration) {
 				sooner(max(-avail*whoShare, time.Millisecond)) // the looks before took their share already
 			}
 			if !w.first.IsZero() {
-				sooner(w.first.Add(whoFirstWait).Sub(now))
+				sooner(w.first.Add(firstWait).Sub(now))
 			}
 		}
 		sooner(whoPoll)
