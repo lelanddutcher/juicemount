@@ -182,6 +182,22 @@ func (s *Store) NoteUploaded(inode uint64) {
 	}
 }
 
+// NoteVerifiedOwnChange records that this Mac just moved the change time of the
+// server's file inode (for example by changing its rights or its date) after
+// comparing the server's file against this Mac's known version right before the
+// change. Because the file was verified before the change, it counts even while
+// the feed is late or not whole yet, and is written down on stop so a restart
+// before the first SCAN keeps it. Callers must only call this after a live
+// comparison confirmed the server's file matched what this Mac knew.
+func (s *Store) NoteVerifiedOwnChange(inode uint64) {
+	h := &s.heard
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.followed {
+		h.noteOwnLocked(inode)
+	}
+}
+
 // NoteOwnChange records that this Mac itself just moved the change time of the server's
 // file inode: a new name, rights, a date, a write in place. Nothing compared the file
 // before that. So it counts only while the feed answers: then what the note can hide is a

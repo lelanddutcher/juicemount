@@ -6920,14 +6920,11 @@ func (jc *juiceChange) Chmod(name string, mode os.FileMode) error {
 				}
 			}
 			result.backendAttempted = true
+			known := h.asKnown(rel, row) // before the change: is the file what this Mac knows?
 			chmodErr := h.fsChmod(me, we, rel, rights.server)
 			result.backendApplied = chmodErr == nil
-			if chmodErr == nil && row != nil {
-				ino := h.numberOnServer(row)
-				h.store.NoteOwnChange(ino) // the rights moved its change time
-				if ino != 0 && !syntheticInode(ino) {
-					ownNames.set(ino, time.Now())
-				}
+			if chmodErr == nil && row != nil && known {
+				h.noteVerifiedOwnAttr(h.numberOnServer(row))
 			}
 			if chmodErr == nil {
 				result.errnoKnown = true

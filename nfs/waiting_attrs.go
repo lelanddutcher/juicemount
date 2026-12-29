@@ -545,12 +545,12 @@ func (d *Drainer) compareAttrs(rt drainRoute, name string, w metadata.WaitingAtt
 	}
 	if perm != want {
 		store.NoteOwnAttrChange(name)
+		known := !w.Dir && d.ns.asKnown(name, row)
 		if err := now.chmod(want); err != nil {
 			return w, err
 		}
-		if !w.Dir && now.inode != 0 && !syntheticInode(now.inode) {
-			store.NoteOwnChange(now.inode)
-			ownNames.set(now.inode, time.Now())
+		if known {
+			d.ns.noteVerifiedOwnAttr(now.inode)
 		}
 	}
 	if !modeNow {

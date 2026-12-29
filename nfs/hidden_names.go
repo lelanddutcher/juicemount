@@ -225,6 +225,36 @@ func (h *JuiceMountHandler) ownNameChanged(file uint64) {
 	}
 }
 
+// asKnown reports that the server's file at rel is as this Mac knows it, just before this
+// Mac changes its rights or its date. Only then is the new change time this Mac's own
+// (ownNames / NoteVerifiedOwnChange): a teammate's change that this Mac has not heard of
+// must not hide behind it.
+func (h *JuiceMountHandler) asKnown(rel string, row *metadata.Entry) bool {
+	d := h.drainer.Load()
+	if d == nil || row == nil || !row.Mode.IsRegular() {
+		return false
+	}
+	st, err := d.lookNow(d.nsRoute(), rel)
+	if err != nil {
+		return false
+	}
+	base := h.knownBase(row, h.localSave(rel))
+	return base.Kind == metadata.SpoolBaseReplace && expectOf(base).matches(&st)
+}
+
+// noteVerifiedOwnAttr records that this Mac just moved the change time of the server's
+// file ino (rights or date) after asKnown confirmed it matched this Mac's known version.
+// It updates both ownNames and the store's persistent heard table so a subsequent save
+// (including after a restart before the first SCAN) does not mistake this Mac's own
+// attribute change for a teammate's edit.
+func (h *JuiceMountHandler) noteVerifiedOwnAttr(ino uint64) {
+	if ino == 0 || syntheticInode(ino) {
+		return
+	}
+	ownNames.set(ino, time.Now())
+	h.store.NoteVerifiedOwnChange(ino)
+}
+
 // heldName reports a file that keeps name on the server for the save that takes it.
 func (h *JuiceMountHandler) heldName(name string) *hiddenHold {
 	if h == nil || h.hidden.n.Load() == 0 {
