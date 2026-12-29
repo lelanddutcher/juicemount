@@ -406,9 +406,11 @@ func (h *JuiceMountHandler) moveAlone(oldpath, newpath string, source, dest *met
 			}
 		case old.File.Ino != file.File.Ino:
 			old.To = ""
-			passKept(&old, &file)
-			if !there.waits && h.unopened(dest) {
-				old.File.CtimeNs = -1
+			if !there.waits {
+				passKept(&old, &file)
+				if h.unopened(dest) {
+					old.File.CtimeNs = -1
+				}
 			}
 			c.put = append(c.put, old)
 		}
@@ -492,22 +494,50 @@ func (h *JuiceMountHandler) afterFailedRename(oldpath, newpath string, source, d
 		return false
 	}
 	file.Places, file.To, file.EndedNs = []string{oldpath, newpath}, newpath, time.Now().UnixNano()
-	put := []metadata.WaitingMove{file}
-	if dest != nil {
-		old, known := h.fileOnServer(spool, newpath, dest, localSave{})
+	var put []metadata.WaitingMove
+	var sent *localSave
+	if dest != nil && dest.Mode.IsRegular() {
+		there := h.localSave(newpath)
+		old, known := h.fileOnServer(spool, newpath, dest, there)
 		if !known {
 			return false
 		}
-		if old.File.Ino != file.File.Ino {
+		switch {
+		case old.File.Ino == 0:
+			if there.waits && there.base.Kind == metadata.SpoolBaseClaimed {
+				sent = &there
+			}
+		case old.File.Ino != file.File.Ino:
 			old.To = ""
-			passKept(&old, &file) // as the offline way does
-			if h.unopened(dest) {
-				old.File.CtimeNs = -1
+			if !there.waits {
+				passKept(&old, &file) // as the offline way does
+				if h.unopened(dest) {
+					old.File.CtimeNs = -1
+				}
 			}
 			put = append(put, old)
 		}
+	} else if dest != nil {
+		return false
 	}
-	if err := spool.putMoves(put); err != nil {
+	put = append(put, file)
+	if sent != nil {
+		spool.sent.mu.Lock()
+		defer spool.sent.mu.Unlock()
+		former, err := spool.meta.SentFile(sent.base.Ino)
+		if err != nil || spool.noteSent(newpath, *sent, true) != nil {
+			return false
+		}
+		if err := spool.putMoves(put); err != nil {
+			if former == nil {
+				if f, ferr := spool.meta.SentFile(sent.base.Ino); ferr == nil && f != nil {
+					_ = spool.forgetSent(f)
+				}
+			}
+			jmlog.Warn("a rename ended without an answer and cannot wait for the server", "path", oldpath, "error", err.Error())
+			return false
+		}
+	} else if err := spool.putMoves(put); err != nil {
 		jmlog.Warn("a rename ended without an answer and cannot wait for the server", "path", oldpath, "error", err.Error())
 		return false
 	}
@@ -616,11 +646,13 @@ func (s *SpoolStore) moveFolder(from, to string) error {
 		}
 		return true
 	})
-	if len(put) == 0 {
-		return nil
+	if len(put) > 0 {
+		if err := s.putMoves(put); err != nil {
+			return err
+		}
 	}
-	if err := s.putMoves(put); err != nil {
-		return err
+	if s.movesWaiting() == 0 {
+		return nil
 	}
 	return s.meta.RenameKept(from, to)
 }
