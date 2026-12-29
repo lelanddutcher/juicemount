@@ -65,9 +65,15 @@ const savedNoRoom = "This Mac had no room for all of this save, so a part of the
 // server, where half a file would replace a whole one. A new name says nothing then: a
 // program moves its new file into place at the end, but one that writes an old file
 // again does not rename it, so that was somebody else.
+//
+// What was sent (recordAsked, or a note without a date) says nothing about a large save: a
+// program that flushes its file in the middle sends its last block half full too, and then
+// it pauses. Such a save waits for its name while the app runs (front_early.go), and after
+// a stop it needs one of the other signs.
 func endedBefore(rec *spoolRecord, name string, noted bool, note endedNote, inPlace bool) bool {
-	return rec.Flags&recordClosed != 0 || noted && note.seq == rec.Seq ||
-		!inPlace && (rec.Flags&recordAsked != 0 ||
+	asked := rec.Size <= largeSaveBytes
+	return rec.Flags&recordClosed != 0 || noted && note.seq == rec.Seq && (asked || note.date != 0) ||
+		!inPlace && (asked && rec.Flags&recordAsked != 0 ||
 			path.Base(rec.Path) != path.Base(name)) // a rename, which the database had on disk
 }
 
@@ -82,6 +88,8 @@ func (h *JuiceMountHandler) VolumeLeft(clean bool) {
 	}
 	s.leftCleanly.Store(clean)
 	if clean {
+		now := time.Now()
+		s.fronts.left.Store(&now) // a sign of the end of each save that is open (endSignLocked)
 		return
 	}
 	for _, e := range s.index.Snapshot() {
@@ -288,8 +296,11 @@ func (s *SpoolStore) reopenSave(r *metadata.SpoolRow) (_ *SpoolEntry, reason str
 		covered = rec.covered()
 		if len(rec.Moved) != 0 {
 			defer func() {
-				if reason == savedNotFinished || reason == savedMaybeHalf {
-					reason = savedHalfUp // more useful, and as true
+				switch reason { // more useful, and as true
+				case savedNotFinished:
+					reason = savedHalfUp
+				case savedMaybeHalf:
+					reason = savedNoName
 				}
 			}()
 		}

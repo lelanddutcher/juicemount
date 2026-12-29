@@ -80,6 +80,7 @@ type options struct {
 	pause        time.Duration
 	later        bool   // opencold, openproject: wait for another link before the server starts
 	over         bool   // longcopy: over a file that the server has
+	dated        bool   // longcopy: the writer sets a date at its end
 	way          string // insidespeed: prepare, mac, dd or small
 	atOnce       int    // insidespeed: how many WRITEs wait for an answer at most
 	bin          string // the folder under /lab/bin with another build of jm5 and juicefs
@@ -141,6 +142,8 @@ var cases = map[string]caseFunc{
 	"writeaftercut": caseWriteAfterCut,
 
 	"cutduringchanges": caseCutDuringChanges,
+
+	"closes": caseCloses,
 }
 
 func main() {
@@ -169,6 +172,11 @@ func main() {
 		}
 	case "mv":
 		mv(os.Args[2:])
+	case "program":
+		if err := runProgram(os.Args[2:]); err != nil {
+			fmt.Fprintln(os.Stderr, "edlab program:", err)
+			os.Exit(1)
+		}
 	case "case":
 		os.Exit(runCase(os.Args[2:]))
 	case "peer":
@@ -241,6 +249,7 @@ func runCase(args []string) int {
 	fs.DurationVar(&o.pause, "pause", 6500*time.Millisecond, "longcopy: for how long")
 	fs.BoolVar(&o.later, "link-later", false, "openproject, opencold: make the files, then wait until the link was changed and /var/ed-link-changed is there")
 	fs.BoolVar(&o.over, "over", false, "longcopy: write over a file that the server has")
+	fs.BoolVar(&o.dated, "dated", false, "longcopy: set a date after the last COMMIT, as cp -p and Finder do")
 	fs.StringVar(&o.way, "way", "mac", "insidespeed: prepare (make -files files), mac (send the WRITEs as macOS does), dd (through the kernel's mount) or small (-rounds small writes); insidedate: stream, dates, database or teammate")
 	fs.StringVar(&o.bin, "bin", "", "run the jm5 and juicefs of this folder under /lab/bin, for example a build of before a change")
 	fs.IntVar(&o.atOnce, "at-once", 128, "insidespeed: how many WRITEs wait for an answer at most")

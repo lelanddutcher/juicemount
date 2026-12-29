@@ -173,8 +173,10 @@ one() {
   return 0
 }
 
+# far-100 (100 Mbit/s, 200 ms) is for longcopy with a pause in a large file
+# (-mb 512 -part 1001 -pauses 1 -pause 40s).
 shape() {
-  case "$1" in lan|abroad|thin-far|far-20|mid) ;; *) die "the link is lan, mid, abroad, thin-far or far-20" ;; esac
+  case "$1" in lan|abroad|thin-far|far-20|far-100|mid) ;; *) die "the link is lan, mid, abroad, thin-far, far-20 or far-100" ;; esac
   "$LAB" shape "$1" >/dev/null
 }
 

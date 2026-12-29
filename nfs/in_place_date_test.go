@@ -36,14 +36,14 @@ type juicefsBook struct {
 	before, between func()
 }
 
-func stateOnDisk(t *testing.T, name string) (uint64, fileState) {
+func stateOnDisk(t *testing.T, name string) (uint64, ownFileState) {
 	t.Helper()
 	fi, err := os.Stat(name)
 	if err != nil {
 		t.Fatal(err)
 	}
 	changed := ctimeOf(fi)
-	return fi.Sys().(*syscall.Stat_t).Ino, fileState{fi.ModTime().UnixNano(), changed.Nano()}
+	return fi.Sys().(*syscall.Stat_t).Ino, ownFileState{fi.ModTime().UnixNano(), changed.Nano()}
 }
 
 func keepBook(t *testing.T, p *peerApp) *juicefsBook {
@@ -650,16 +650,16 @@ func TestTheFirstWriteIntoAnOldFile(t *testing.T) {
 	row := metadata.Entry{Path: "f", Inode: 9, Size: 5, Mtime: time.Unix(0, 500), MtimeNsecKnown: true}
 	now := time.Now()
 	for name, tc := range map[string]struct {
-		start fileState
+		start ownFileState
 		still bool
 	}{
-		"old":                           {fileState{500, now.Add(-time.Hour).UnixNano()}, true},
-		"changed a moment ago":          {fileState{500, now.Add(-time.Second).UnixNano()}, false},
-		"another date than clients see": {fileState{501, now.Add(-time.Hour).UnixNano()}, false},
+		"old":                           {ownFileState{500, now.Add(-time.Hour).UnixNano()}, true},
+		"changed a moment ago":          {ownFileState{500, now.Add(-time.Second).UnixNano()}, false},
+		"another date than clients see": {ownFileState{501, now.Add(-time.Hour).UnixNano()}, false},
 	} {
 		h := &JuiceMountHandler{}
 		at := now.Add(time.Millisecond)
-		published, theirs := h.inPlaceDates.changed(&row, at, now, ownRun{process: 1, id: 1, start: tc.start, end: fileState{at.UnixNano(), 7}}, false)
+		published, theirs := h.inPlaceDates.changed(&row, at, now, ownRun{process: 1, id: 1, start: tc.start, end: ownFileState{at.UnixNano(), 7}}, false)
 		published(true)
 		after := row
 		after.Mtime = at
@@ -707,7 +707,7 @@ func TestOwnRunAnswer(t *testing.T) {
 		t.Errorf("the message is %d here and %d in juicefs", jfsMsgOwnChanges, meta.JMOwnChanges)
 	}
 	good := append([]byte{0, 1}, bytes.Repeat([]byte{0, 0, 0, 0, 0, 0, 0, 5}, 6)...)
-	want := ownRun{process: 5, id: 5, born: true, start: fileState{5, 5}, end: fileState{5, 5}}
+	want := ownRun{process: 5, id: 5, born: true, start: ownFileState{5, 5}, end: ownFileState{5, 5}}
 	if got, err := decodeOwnRun(good); err != nil || got != want {
 		t.Errorf("%+v, %v", got, err)
 	}

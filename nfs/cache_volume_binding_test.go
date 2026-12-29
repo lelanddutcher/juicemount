@@ -225,7 +225,7 @@ func TestBoundCacheOpenSnapshotReplacementNeverFallsThrough(t *testing.T) {
 	}
 }
 
-// An in-place date update (ShowOwnMtime) of the same mirror row between
+// An in-place date update (SetOwnMtime) of the same mirror row between
 // LookupByPath and LookupCachedFileIdentity is not a file replacement and must
 // not return EAGAIN/JUKEBOX to a concurrent READ.
 func TestBoundCacheOpenSnapshotInPlaceDateAdvanceDoesNotRefuse(t *testing.T) {
@@ -235,7 +235,7 @@ func TestBoundCacheOpenSnapshotInPlaceDateAdvanceDoesNotRefuse(t *testing.T) {
 		if e == nil {
 			t.Fatalf("missing row for %s", name)
 		}
-		if err := x.store.ShowOwnMtime(e, e.Mtime.Add(time.Second)); err != nil {
+		if err := x.store.SetOwnMtime(name, e.Inode, e.Mtime.Add(time.Second)); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -282,7 +282,7 @@ func TestBoundCacheOpenSnapshotReplacedInSecondWindowRefuses(t *testing.T) {
 		if e == nil {
 			t.Fatalf("missing row for %s", name)
 		}
-		if err := x.store.ShowOwnMtime(e, e.Mtime.Add(time.Second)); err != nil {
+		if err := x.store.SetOwnMtime(name, e.Inode, e.Mtime.Add(time.Second)); err != nil {
 			t.Fatal(err)
 		}
 	}

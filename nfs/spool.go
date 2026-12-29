@@ -199,6 +199,9 @@ type SpoolStore struct {
 	// tests shorten it via SetStuckEscalationWindow before concurrency
 	// starts. <=0 disables escalation.
 	escalateAfter time.Duration
+
+	// who asks the kernel which programs have a save open for writing (who_writes.go).
+	who whoWatch
 }
 
 // spoolOpenShards is the number of per-path OpenWrite locks. 64 keeps
@@ -369,6 +372,7 @@ func NewSpoolStore(root string, capacity int64, meta *metadata.SpoolStore) (*Spo
 	}
 	s.hashFileOnRecovery = s.hashSpoolFileWatched
 	s.fronts.wake = make(chan struct{}, 1)
+	s.who.wake, s.who.sweep, s.who.stop = make(chan struct{}, 1), make(chan struct{}, 1), make(chan struct{})
 	s.ended = newEndedLog(root, s.liveSaves)
 	// Seed the live ceiling synchronously, before anyone can admit a byte.
 	// cachedCeiling's single-flight is non-blocking, so a caller that loses the
@@ -1080,6 +1084,7 @@ func (s *SpoolStore) sweepOnce(idle time.Duration) int {
 	// So the row stays open, but the save's record says that it was idle for the
 	// usual time: after a kill or a power cut offline, hours of finished saves are
 	// there again. A WRITE that comes later takes that word back.
+	s.whoTick(time.Now())
 	if pin.IsOffline() {
 		for _, e := range s.index.Snapshot() {
 			e.endIfIdle(idle)
@@ -1114,6 +1119,7 @@ func (s *SpoolStore) StartSweeper(idle, tick time.Duration) (stop func()) {
 	if tick <= 0 {
 		tick = 1 * time.Second
 	}
+	s.fronts.idle.Store(int64(idle)) // the mover goes by the same time (front_early.go)
 	done := make(chan struct{})
 	exited := make(chan struct{})
 	go func() {
@@ -1146,6 +1152,8 @@ func (s *SpoolStore) StartSweeper(idle, tick time.Duration) (stop func()) {
 				return
 			case <-t.C:
 				s.sweepOnce(idle)
+			case <-s.who.sweep:
+				s.sweepOnce(idle) // the program of a save closed it (who_writes.go)
 			case <-gcTick.C:
 				runGC()
 			}
@@ -1354,6 +1362,7 @@ func (s *SpoolStore) Meta() *metadata.SpoolStore { return s.meta }
 // must close them first. Idempotent.
 func (s *SpoolStore) Stop() {
 	s.closed.Store(true)
+	s.whoStop()
 	s.ended.stop()
 	if s.manifest != nil {
 		_ = s.manifest.Close()
@@ -3139,6 +3148,7 @@ type SpoolEntry struct {
 	front     *front
 	freed     []spoolExtent
 	staysHere string
+	moveAfter time.Time // no piece goes up before: the last one failed (moveOne)
 
 	// writtenExtents tracks already-written regions that lie ABOVE
 	// contiguousEnd — the out-of-order writes macOS's parallel WRITE dispatch
@@ -3199,6 +3209,9 @@ type SpoolEntry struct {
 	// rec is what the entry keeps for the record of an open save
 	// (spool_record.go). Guarded by mu.
 	rec recordState
+	// who is what the kernel said about the programs that have the save open
+	// (who_writes.go). Guarded by mu, and never written to disk.
+	who whoState
 	// base and epoch are what the row got when it was made, for the record.
 	base  metadata.SpoolBase
 	epoch uint64
@@ -3230,6 +3243,10 @@ func (e *SpoolEntry) NFSPath() string {
 // can observe a half-migrated entry.
 func (e *SpoolEntry) adoptRename(newPath string, newID int64) {
 	e.mu.Lock()
+	// A sign of its end (endSignLocked): its own new name. Not the new name of a folder above
+	// it, which somebody else can give while the program pauses (as in endedBefore).
+	e.rec.renamed = e.rec.renamed || path.Base(e.nfsPath) != path.Base(newPath)
+	e.who.signed = time.Now()
 	e.nfsPath = newPath
 	e.id = newID
 	e.cohortID.Store(newID)
@@ -3549,13 +3566,14 @@ type callerPlace struct {
 }
 
 func (e *SpoolEntry) WriteAt(p []byte, off int64) (n int, err error) {
-	n, _, err = e.writeAt(p, off, callerPlace{}, func() bool { return true })
+	n, _, err = e.writeAt(p, off, callerPlace{}, writeSender{}, func() bool { return true })
 	return n, err
 }
 
 // writeAt also returns what clients knew of the save until then. newest is that of
-// nfslib.DatedWriter.
-func (e *SpoolEntry) writeAt(p []byte, off int64, place callerPlace, newest func() bool) (n int, before nfslib.Heard, err error) {
+// nfslib.DatedWriter. from is who sent the WRITE; the zero value is a write of the
+// service itself.
+func (e *SpoolEntry) writeAt(p []byte, off int64, place callerPlace, from writeSender, newest func() bool) (n int, before nfslib.Heard, err error) {
 	defer func() {
 		if errors.Is(err, errRoomLater) {
 			return // nothing changed, and the client sends it again
@@ -3607,6 +3625,9 @@ func (e *SpoolEntry) writeAt(p []byte, off int64, place callerPlace, newest func
 		return 0, before, err
 	}
 	e.committed = false // that COMMIT was not the end
+	if from != (writeSender{}) {
+		e.writtenByLocked(from)
+	}
 	e.rec.resent, e.rec.reserved = true, e.rec.grown
 	e.noteReopenedBusy()
 	e.changesLocked(off, newEnd)
@@ -3641,6 +3662,7 @@ func (e *SpoolEntry) writeAt(p []byte, off int64, place callerPlace, newest func
 		if e.hashValid {
 			_, _ = e.hasher.Write(p[:n])
 		}
+		e.whoWatchLocked()
 	} else if reserved > 0 {
 		// Zero-byte write — refund the reservation entirely.
 		e.store.releaseCapacity(reserved)
@@ -3657,6 +3679,7 @@ func (e *SpoolEntry) takeRoomLocked(off, end int64, place callerPlace) (reserved
 	defer e.store.line.leave(&turn)
 	call := roomCall{id: e.id, off: off}
 	for {
+		e.forgetKeptLocked(off, end)
 		if e.tooManyPartsLocked(off, end) {
 			// Not a matter of room: the mover closes the gaps of its record first.
 			e.store.wakeFronts()
@@ -3930,9 +3953,14 @@ const smallSpoolFinalizeIdle = 5 * time.Second
 // MarkCommitted records that the client issued an NFS COMMIT for this entry —
 // an explicit durability request that lets the sweeper finalize it on the short
 // idle even when large (#105). Idempotent; safe under concurrent COMMITs.
-func (e *SpoolEntry) MarkCommitted() {
+func (e *SpoolEntry) MarkCommitted() { e.markCommitted(false) }
+
+// markCommitted: closed says that the program had closed the file before this COMMIT was
+// answered (who_writes.go).
+func (e *SpoolEntry) markCommitted(closed bool) {
 	e.mu.Lock()
 	e.committed = true
+	e.whoCommittedLocked(closed)
 	e.mu.Unlock()
 }
 
@@ -3986,26 +4014,68 @@ func (e *SpoolEntry) endIfIdle(idle time.Duration) {
 
 // idleLocked is the rule for the end of a save. The caller holds e.mu.
 func (e *SpoolEntry) idleLocked(idle time.Duration) bool {
+	switch e.whoLocked() {
+	case whoClosed:
+		// Its program closed it, and nothing came since: no more silence is needed.
+		return e.silentLocked(e.store.who.settleTime())
+	case whoOpen:
+		if e.endSignLocked() && !e.writeInLineLocked() {
+			// It has its last name or its date, and the program keeps it open, as an
+			// editor does with its project. Teammates must not wait for the next close.
+			quiet := nameQuiet(idle)
+			return e.silentLocked(quiet) && time.Since(e.who.signed) >= quiet
+		}
+		// A program has it open. It ends only as a file that stays open for hours must:
+		// after a silence that no pause of a program lasts (who_writes.go).
+		return e.heldLongLocked() && e.silentLocked(e.quietLocked(idle))
+	}
+	// The silence begins after the last moment at which a program had it open. The last
+	// WRITEs of its close can still be on their way.
+	quiet := e.quietLocked(idle)
+	return e.silentLocked(quiet) && time.Since(e.who.maybe) >= quiet
+}
+
+// silentLocked reports that nothing came for the open save for quiet, and nothing of it is
+// on its way. The caller holds e.mu.
+func (e *SpoolEntry) silentLocked(quiet time.Duration) bool {
 	if e.closed || e.refcount != 0 || e.awaitsWrite() || e.rec.openEnded || !e.gapsOverLocked() {
 		return false
 	}
+	return time.Since(e.lastWrite.Load()) >= quiet && !e.waitsForClientLocked(quiet)
+}
+
+// quietLocked is how long nothing may come for the save before it has ended. The caller
+// holds e.mu.
+func (e *SpoolEntry) quietLocked(idle time.Duration) time.Duration {
+	if e.waitsForNameLocked() {
+		// A program that pauses for half a minute must not leave a half file under the
+		// name. All that is here goes up in the meantime, so little time is lost
+		// (front_early.go).
+		return nameQuiet(idle)
+	}
+	quiet := e.earlyLocked(idle)
+	if e.whoAwaitsFirstLookLocked() {
+		// Do not finalize a 1–16 MiB save on the 5 s small-file silence before its first
+		// open-file look finishes (bounded by whoFirstCap so a stuck walker cannot hang it).
+		quiet = max(quiet, whoFirstCap)
+	}
+	return quiet
+}
+
+// earlyLocked is the usual silence: after it a save has ended, or, if it waits for its
+// name, its bytes go up ahead. The caller holds e.mu.
+func (e *SpoolEntry) earlyLocked(idle time.Duration) time.Duration {
 	// #105 fast finalize: a COMMITted entry (the client explicitly asked for
 	// durability — a Premiere save/export close) OR a SMALL file (written in one
 	// burst) finalizes on the SHORT idle. This cuts a large export's close from
 	// the full window to ~the short idle after its close-COMMIT. It is a guess: a
 	// WRITE that comes later stops the upload, and the save goes on
 	// (take_back.go). Large UNcommitted files keep the full window.
-	effIdle := idle
 	small := e.writtenEnd > 0 && e.writtenEnd <= smallSpoolFinalizeBytes
 	if e.committed || small {
-		effIdle = quietTime(smallSpoolFinalizeIdle, idle, e.wrongEnds)
+		return quietTime(smallSpoolFinalizeIdle, idle, e.wrongEnds)
 	}
-	if e.front != nil {
-		// A program that pauses for half a minute must not leave a half file under the
-		// name. All that is here goes up in the meantime, so little time is lost.
-		effIdle = idle + idle/2
-	}
-	return time.Since(e.lastWrite.Load()) >= effIdle && !e.waitsForClientLocked(effIdle)
+	return idle
 }
 
 // escalateIfStuck force-finalizes an entry whose write handles leaked: it
