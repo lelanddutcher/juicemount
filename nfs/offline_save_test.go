@@ -56,6 +56,8 @@ type offlineApp struct {
 	onBytes atomic.Pointer[func(op string)]
 	// onRename, when set, is the mount's rename.
 	onRename atomic.Pointer[func(from, to string) error]
+	// atRename, when set, runs just before the server renames. Its error is the server's.
+	atRename atomic.Pointer[func() error]
 	// onRemove, when set, runs before each delete that reaches the server.
 	onRemove atomic.Pointer[func(name string)]
 	cfg      Config // of the next start
@@ -176,6 +178,11 @@ func (c *cutClient) Unlink(ctx context.Context, parent uint64, name string) erro
 }
 
 func (c *cutClient) Rename(ctx context.Context, parent uint64, name string, newParent uint64, newName string, flags uint32) error {
+	if f := c.a.atRename.Load(); f != nil {
+		if err := (*f)(); err != nil {
+			return err
+		}
+	}
 	if c.a.busy.Add(-1) >= 0 {
 		return enginehost.ErrNoPlace
 	}
@@ -251,6 +258,11 @@ func init() {
 		if a := offlineAppNow.Load(); a != nil {
 			if f := a.onRename.Load(); f != nil {
 				return (*f)(from, to)
+			}
+			if f := a.atRename.Load(); f != nil {
+				if err := (*f)(); err != nil {
+					return &os.LinkError{Op: "rename", Old: from, New: to, Err: err}
+				}
 			}
 		}
 		if a := offlineAppNow.Load(); a != nil && a.cut.Load() && a.didIt.Load() {

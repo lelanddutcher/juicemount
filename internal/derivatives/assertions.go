@@ -119,16 +119,18 @@ func (s *Store) assertionsColumns() (map[string]bool, error) {
 // returns Accepted=true + the incoming asserted_at when the incoming triple is
 // strictly newer than the stored one (or there is no stored one), having upserted
 // the row; Accepted=false + the STORED winner's asserted_at on a reject-stale
-// (incoming asserted_at <= stored), leaving the row untouched. valueJSON is the
+// (incoming asserted_at <= stored), leaving the row untouched. The very same assertion
+// again is accepted, and changes nothing. valueJSON is the
 // JSON encoding of the value ("null" for a retract). inode (0 ⇒ NULL) is the
 // accelerator column, refreshed on every accept so an inode/path query resolves.
 func (s *Store) AssertLWW(assetKey, namespace, key, valueJSON, assertedBy, assertedAt string, inode uint64) (AssertResult, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	var storedAt string
-	err := s.db.QueryRow(`SELECT asserted_at FROM assertions WHERE asset_key=? AND namespace=? AND key=?`,
-		assetKey, namespace, key).Scan(&storedAt)
+	var storedAt, storedBy string
+	var stored sql.NullString
+	err := s.db.QueryRow(`SELECT asserted_at, asserted_by, value_json FROM assertions WHERE asset_key=? AND namespace=? AND key=?`,
+		assetKey, namespace, key).Scan(&storedAt, &storedBy, &stored)
 	switch {
 	case err == sql.ErrNoRows:
 		// No prior triple — accept unconditionally.
@@ -139,7 +141,9 @@ func (s *Store) AssertLWW(assetKey, namespace, key, valueJSON, assertedBy, asser
 		// replays). RFC-3339 UTC "Z" timestamps compare correctly lexically; we
 		// still compare as strings, which the contract's fixtures all satisfy.
 		if assertedAt <= storedAt {
-			return AssertResult{Accepted: false, WinningAssertedAt: storedAt}, nil
+			// The very same assertion again: a client did not hear the first answer.
+			again := assertedAt == storedAt && assertedBy == storedBy && stored.String == valueJSON
+			return AssertResult{Accepted: again, WinningAssertedAt: storedAt}, nil
 		}
 	}
 
@@ -243,13 +247,13 @@ func (s *Store) InodeForAssetKey(assetKey string) (uint64, error) {
 	return uint64(inode.Int64), nil
 }
 
-// PathAssetKey derives the path/name fallback asset_key for an asset whose bytes
-// have not been content-hashed yet: "path:<basename>". The portable hash form
-// "xxh3:<16hex>" is always preferred; this is only the binding until a hash is
-// stamped (ASSERTIONS_SIDECAR §2). Kept here so the handler and the sidecar
-// writer derive it identically.
-func PathAssetKey(basename string) string {
-	return "path:" + basename
+// PathAssetKey derives the path fallback asset_key for an asset whose bytes cannot be
+// content-hashed now: "path:<path on the volume>". Not the name alone: cameras count
+// from the start on each card, and two clips with one key lose each other's ratings.
+// The portable hash form "xxh3:<16hex>" is always preferred; this is only the binding
+// until a hash is stamped (ASSERTIONS_SIDECAR §2).
+func PathAssetKey(rel string) string {
+	return "path:" + rel
 }
 
 // IsHashAssetKey reports whether key is the portable content-hash form.

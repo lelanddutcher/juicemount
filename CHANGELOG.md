@@ -739,6 +739,24 @@
   just before the file's last save arrived, and then waited a minute for the next file,
   counted the first file as wrong. The lab now also tells which save a reader got, and
   asks the second client's server itself beside its kernel.
+- A rating, or another note about a clip, goes into the small file beside the clip
+  (`.logger.json`) and leaves everything else in it as it is. Before, JuiceMount wrote
+  the file again from what it knew of it, and the notes of another program in the same
+  file were gone. When a program writes the file at that moment, the rating waits for it
+  or is refused, and the sender hears it.
+- A program saves a file: it writes a new one beside it and gives that the name of the old
+  one. When the old one was itself not uploaded yet, that last step was two steps on the
+  Mac. After a crash or with a full disk between them, the text was there only under the
+  program's temporary name. And another program that opened the file in that moment could
+  hear that there is no such file. Now it is one step.
+- A file on the volume is moved over a file whose last save is not uploaded yet, and the
+  server refuses the move. That save was gone, though the move did not happen. Now it stays
+  until the server has said yes.
+- A teammate's new file takes a name at which a save of this Mac waits for its upload, and
+  a program here (Blender, for example) then moves "the old file" away. The save that moved
+  could be missing in Finder, with "server copy incomplete" in the menu, until the folder was
+  read again. All versions were on the server. Now the save has a row of its own, except
+  when the app was started again in between.
 
 ### Server
 

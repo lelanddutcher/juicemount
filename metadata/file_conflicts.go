@@ -98,7 +98,7 @@ func (s *SpoolStore) NoteKeptVersion(path, copied string, inode uint64) error {
 // is what the save expects at its new name; the claim of a file that it has on the
 // server stays with it when base is claimed. The row is ready then.
 func (s *SpoolStore) SaveBeside(c FileConflict, base SpoolBase, epoch uint64) (SpoolPathMigration, error) {
-	moved, err := s.migrateActive(c.Path, c.Copy, c.RowID, func(string, SpoolBase, uint64) (SpoolBase, uint64) { return base, epoch },
+	moved, err := s.migrateActive(c.Path, c.Copy, c.RowID, func(string, SpoolBase, uint64) (SpoolBase, uint64) { return base, epoch }, nil,
 		func(tx *sql.Tx, m SpoolPathMigration) error {
 			c.RowID = m.NewID
 			// The tries and the pause were those of the former name.
