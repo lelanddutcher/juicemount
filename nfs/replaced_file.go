@@ -638,6 +638,7 @@ func (f *cachedFile) successorFile(cause error) (*cachedFile, error) {
 		_ = opened.Close()
 		return nil, errFileReplaced
 	}
+	s.leavePlace, s.farArrived = f.leavePlace, f.farArrived // the same READ
 	s.isSuccessor = true
 	f.successor.Store(s)
 	return s, nil

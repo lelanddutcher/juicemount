@@ -1325,6 +1325,14 @@ func TestHybridEngineStatHonoursCtx(t *testing.T) {
 	if _, err := h.Stat(dctx2); !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("ETIMEDOUT at the deadline: %v", err)
 	}
+	// The call's own limit, a deadline on the socket, can end a moment before
+	// ctx. It is a deadline too ("come again"), not an input/output error.
+	setHook(func(time.Duration) (wire.Attr, error) {
+		return wire.Attr{}, &net.OpError{Op: "read", Net: "unix", Err: os.ErrDeadlineExceeded}
+	})
+	if _, err := h.Stat(context.Background()); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("a deadline on the socket: %v", err)
+	}
 	// A long deadline is capped at the 2 s bound.
 	f.cl.mu.Lock()
 	f.cl.attrTimeouts = nil

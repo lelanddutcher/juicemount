@@ -17,6 +17,12 @@ import (
 // queue AT THE NETWORK behind megabytes of in-flight GETs. Nav LISTING is
 // immune (mirror-served, RAM) — this protects the probe/preview reads.
 //
+// SINCE 2026-12 the small reads of ordinary files do not use the interactive
+// lane below: on a far link they wait in a line whose width follows the link
+// (far_line.go), and the long ones wait for a bulk place without a place of
+// the NFS server (far_read.go). The interactive lane is left for the small
+// metadata files ("._name", .DS_Store), and for JM_FAR_LINE=0.
+//
 // Shape, never break:
 //
 //   - interactive lane (off==0 && len <= readQoSInteractiveMaxLen): the

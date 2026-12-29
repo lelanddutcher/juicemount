@@ -90,6 +90,7 @@ PATCH_FILES = {
     "patches/0056-changes-of-this-process.patch": [
         "pkg/meta/interface.go", "pkg/meta/redis.go", "pkg/vfs/internal.go"],
     "patches/0058-compare-in-the-unlink.patch": ["pkg/meta/interface.go", "pkg/meta/redis.go", "pkg/vfs/internal.go"],
+    "patches/0059-a-pin-fetch-gives-way.patch": ["pkg/chunk/cached_store.go"],
 }
 VERSION_PACKAGE = "github.com/juicedata/juicefs/pkg/version"
 

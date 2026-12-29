@@ -4,6 +4,38 @@
 
 ### App
 
+- A folder of hundreds of small files that this Mac does not have yet opens several
+  times faster over a far link (for example from abroad). Each such file costs two
+  trips to the server, one after the other. Only four files were on their way at once,
+  whatever the link could carry, so 500 small files took 45 seconds and more on a link
+  that carries them in four. The files that waited were told "come again later", and
+  macOS then sleeps 4, 8 and 16 seconds. Files that ARE on the Mac waited behind them:
+  up to half a minute for a file on the local disk. Now the number of files on their
+  way follows the link: the app makes it larger while a file still takes only a few
+  times as long as one file alone, and smaller when files get much slower. A read
+  that waits for the server no longer keeps one of the 128 places for reads, not
+  during the first trip either (the question for the true size of the file), so
+  files on the Mac are answered at once. A read that must be told "come again"
+  (after 9 seconds without an answer) keeps its turn, and finds its bytes when it
+  comes again. Without macFUSE up to 64 small files are on their way at once. With
+  macFUSE the limit that protects it stays at 8, so there the folder itself gains
+  little; files on the Mac no longer wait, and a film beside it stops for 2 s, not 20.
+- A Mac that leaves the office while a pinned folder is still coming no longer says
+  "offline" on a thin link. The fetch in the background kept the eight downloads at once
+  of the fast link. On 10 Mbit/s they filled the link so much that the app's own
+  questions to the server got no answer. After some seconds it said "offline", and
+  every file that was not pinned ended in an error. Now the fetch notices within a
+  second or two that the link is slow, and goes on with one download at a time.
+- Files that you wait for go before the pinned files that the app fetches. While a
+  program waits for the server on a far link, the fetch stands aside, also in the middle
+  of a block, and goes on half a second later. It does not stand still for ever: beside a
+  program that always reads it takes at most half as long again and 20 seconds. Uploads
+  and the app's own read-ahead do not stop it. On a fast link nothing changes.
+  `JM_PIN_GIVE_WAY=0` brings the old rules back. (JuiceFS patch 0059, `-jm43`.)
+- Without macFUSE, a small file that was read over a full link could end in
+  "input/output error": the app asked its helper for the size of the file, and an
+  answer that took longer than two seconds counted as an error. Now the program is
+  told to come again.
 - A program saved a file by rename while another program had the old version open,
   for example a preview. For 6 to 30 seconds the server then had no file under that
   name: a teammate got "no such file", and when the program closed the old version, the
@@ -53,6 +85,7 @@
   the list of files again, and what teammates had changed while the app was not running
   could stay unseen for up to a day. Now each start reads the list, beside your work. On a
   slow link it may wait with that until somebody changes something.
+
 - A program that opens a project gets hundreds of cached files at once. Before the
   first read of a cached file the app asks the server whether the path still leads to
   it. Four such questions ran at the same moment, the others were refused, and each

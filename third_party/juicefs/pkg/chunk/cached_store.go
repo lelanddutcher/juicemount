@@ -151,6 +151,7 @@ func (s *rSlice) ReadAt(ctx context.Context, page *Page, off int) (n int, err er
 	jmlink.NotHere(ctx) // JuiceMount patch 0051
 	s.store.cacheMiss.Add(1)
 	s.store.cacheMissBytes.Add(float64(len(p)))
+	defer s.store.giveWay.read(key)() // JuiceMount patch 0059: a pin fetch gives way
 
 	// A small read at the start of a block also takes the ranged path when
 	// the prefetcher can fill the rest of the block in the background, so
@@ -237,7 +238,7 @@ func (s *rSlice) ReadAt(ctx context.Context, page *Page, off int) (n int, err er
 
 	fst := time.Now()
 	loaded := false
-	block, err := s.store.group.Execute(key, func() (*Page, error) {
+	block, err := s.store.jmExecute(key, func() (*Page, error) { // JuiceMount patch 0059: a fetch that gave up is no answer
 		loaded = true
 		tmp := page
 		if boff > 0 || len(p) < blockSize {
@@ -744,6 +745,7 @@ type cachedStore struct {
 	bcache        CacheManager
 	fetcher       *prefetcher
 	demand        *demandFirst
+	giveWay       *jmGiveWay // JuiceMount patch 0059: a pin fetch gives way to reads (jm_give_way.go)
 	conf          Config
 	group         *Controller
 	currentUpload chan bool
@@ -916,6 +918,7 @@ func NewCachedStore(storage object.ObjectStorage, config Config, reg prometheus.
 		config.Prefetch = 0 // disable prefetch if cache is disabled
 	}
 	store.demand = newDemandFirst(config.DemandFirst, config.BlockSize)
+	store.giveWay = newJMGiveWay()
 	// JuiceMount patch 0027: the span cache exists even without
 	// --demand-first, so the JMLinkPolicy message can turn demand-first on
 	// while mounted. spansOn still asks demand-first; it holds nothing
@@ -1281,13 +1284,15 @@ func (store *cachedStore) PrefetchRange(ctx context.Context, id uint64, length i
 			continue
 		}
 		p := NewOffPage(r.blockSize(indx))
-		block, err := store.group.Execute(k, func() (*Page, error) {
+		wanted := store.giveWay.want(k) // JuiceMount patch 0059: a pin fetch of this block does not wait
+		block, err := store.jmExecute(k, func() (*Page, error) {
 			p.Acquire()
 			endFull := store.demand.beginFull(k) // --demand-first sees this whole-block download
 			err := store.load(k, p, false, false)
 			endFull(err)
 			return p, err
 		})
+		wanted()
 		if err == nil && block == p { // written after the singleflight ends, so waiters never wait on the disk
 			store.bcache.cache(k, block, true, !store.conf.OSCache)
 		}
