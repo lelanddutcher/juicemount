@@ -115,6 +115,12 @@ func (h *JuiceMountHandler) removeShown(name string, dest shownFile) error {
 			if looked { // the server has nothing there by now
 				return &os.PathError{Op: "remove", Path: name, Err: syscall.ENOENT}
 			}
+			// A macOS silly-rename (.nfs.*) that landed offline without an answer has
+			// no mirror row; when macOS closes the old file, let the cleanup proceed.
+			if dest.entry == nil && !dest.save.waits && hiddenName(name) {
+				deletesUnchecked.Add(1)
+				return h.fsRemove(name)
+			}
 			// Do not fall through to an unchecked delete when this Mac shows nothing
 			// of the server there (e.g. a retried SpoolBaseAbsent save or an unmirrored
 			// name): inspect the server once first.

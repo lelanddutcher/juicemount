@@ -33,6 +33,7 @@ type offlineApp struct {
 	nas   string
 	cut   atomic.Bool
 	calls atomic.Int64 // changes of names that went to the mount without a link
+	looks atomic.Int64 // looks (lstat) that went to the mount without a link
 	hang  time.Duration
 	cl    *cutClient // the engine without a mount, or nil
 	// late, when set, is what the engine without a mount says to a rename at the
@@ -269,6 +270,9 @@ func init() {
 	}
 	kernelLstat = func(name string, st *unix.Stat_t) error {
 		if hangs(false) {
+			if a := offlineAppNow.Load(); a != nil {
+				a.looks.Add(1)
+			}
 			return unix.EIO
 		}
 		return lst(name, st)
@@ -884,11 +888,19 @@ func TestLinkDiesDuringAChangeOfALocalSave(t *testing.T) {
 	} {
 		pin.SetOffline(false)
 		a.link(false)
-		calls := a.calls.Load()
+		calls, looks := a.calls.Load(), a.looks.Load()
 		time.AfterFunc(300*time.Millisecond, func() { pin.SetOffline(true) })
 		a.c.end = time.Now().Add(10 * time.Second)
-		if st := change(); st != stOK || a.calls.Load() != calls+1 {
-			t.Errorf("%s: %d after %d calls\n%s", what, st, a.calls.Load()-calls, strings.Join(a.c.log, "\n"))
+		st := change()
+		gotCalls, gotLooks := a.calls.Load()-calls, a.looks.Load()-looks
+		ok := gotCalls == 1
+		if what == "remove" {
+			// A retried SpoolBaseAbsent delete inspects the server before unlinking,
+			// so the dead mount is hit by the look rather than an unchecked remove.
+			ok = gotLooks == 1 && gotCalls == 0
+		}
+		if st != stOK || !ok {
+			t.Errorf("%s: %d after %d calls, %d looks\n%s", what, st, gotCalls, gotLooks, strings.Join(a.c.log, "\n"))
 		}
 		if held := a.held(); len(held) > 0 {
 			t.Errorf("%s: names are held: %q", what, held)
