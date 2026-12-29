@@ -28,6 +28,14 @@
   changed in the very moment in which the link went, with the same length and date. The
   save then replaces that version. The comparison goes by the clocks of the two Macs, so
   they must be right.
+- You copy files into a folder, and a teammate renames that folder on another Mac
+  meanwhile: the copy now goes on in the renamed folder. The old folder came back with
+  the rest of the files, so the copy was split in two, and some files were there twice.
+  The same holds when the folder above it is renamed, for new folders and links inside,
+  for a file that is still being written, and when your Mac has no link at that time.
+  A file of the teammate with the same name stays; yours is beside it as a conflict copy.
+  A folder that the teammate deleted still comes back with your files, so that nothing
+  is lost.
 - After a day on which nobody changed anything, the next start of the app did not read
   the list of files again, and what teammates had changed while the app was not running
   could stay unseen for up to a day. Now each start reads the list, beside your work. On a

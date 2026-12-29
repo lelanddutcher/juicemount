@@ -594,3 +594,103 @@ func (d *Drainer) nsReadlink(r drainRoute, rel string) (string, error) {
 	}
 	return r.me.Readlink(ctx, ref)
 }
+
+func readlinkAt(dirfd int, base string) (string, error) {
+	for sz := 256; sz <= 1<<20; sz *= 2 {
+		buf := make([]byte, sz)
+		n, err := unix.Readlinkat(dirfd, base, buf)
+		if err != nil {
+			return "", err
+		}
+		if n < sz {
+			return string(buf[:n]), nil
+		}
+	}
+	return "", syscall.ENAMETOOLONG
+}
+
+// nsSymlinkInFolder creates and verifies the symlink rel -> target only inside the
+// verified parent folder inode wantParent, binding both creation and readlink to the
+// opened parent fd (mount) or resolved parent NodeRef (direct).
+func (d *Drainer) nsSymlinkInFolder(r drainRoute, target, rel string, wantParent uint64) (parentMismatch bool, actualTarget string, err error) {
+	dir, base := path.Dir(rel), path.Base(rel)
+	if r.we != nil {
+		ctx, cancel := writeCtx()
+		defer cancel()
+		pa, pref, err := d.ns.metaResolve(ctx, r.me, dir, true)
+		if err != nil {
+			if missing(err) || errors.Is(err, syscall.ENOTDIR) {
+				return true, "", nil
+			}
+			return false, "", err
+		}
+		if !pa.Mode.IsDir() || pa.Ino != wantParent {
+			return true, "", nil
+		}
+		created, serr := r.we.Symlink(ctx, pref, base, target)
+		if errors.Is(serr, os.ErrExist) || errors.Is(serr, syscall.EEXIST) {
+			created, serr = r.me.Lookup(ctx, pref, base)
+		}
+		if serr != nil {
+			pa2, _, err2 := d.ns.metaResolve(ctx, r.me, dir, true)
+			if err2 != nil || !pa2.Mode.IsDir() || pa2.Ino != wantParent {
+				return true, "", nil
+			}
+			return false, "", serr
+		}
+		if created.Mode&fs.ModeSymlink == 0 {
+			pa2, _, err2 := d.ns.metaResolve(ctx, r.me, dir, true)
+			if err2 != nil || !pa2.Mode.IsDir() || pa2.Ino != wantParent {
+				return true, "", nil
+			}
+			return false, "", syscall.EINVAL
+		}
+		actual, rerr := r.me.Readlink(ctx, NodeRef{Ino: created.Ino, RelPath: rel})
+		if rerr != nil {
+			pa2, _, err2 := d.ns.metaResolve(ctx, r.me, dir, true)
+			if err2 != nil || !pa2.Mode.IsDir() || pa2.Ino != wantParent {
+				return true, "", nil
+			}
+			return false, "", rerr
+		}
+		pa2, _, err2 := d.ns.metaResolve(ctx, r.me, dir, true)
+		if err2 != nil || !pa2.Mode.IsDir() || pa2.Ino != wantParent {
+			return true, "", nil
+		}
+		return false, actual, nil
+	}
+
+	parentPath := filepath.Join(d.fuseRoot, dir)
+	dirfd, err := unix.Open(parentPath, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+	if err != nil {
+		if missing(err) || errors.Is(err, syscall.ENOTDIR) {
+			return true, "", nil
+		}
+		return false, "", err
+	}
+	defer unix.Close(dirfd)
+	var pst unix.Stat_t
+	if err := unix.Fstat(dirfd, &pst); err != nil {
+		return false, "", err
+	}
+	if uint64(pst.Ino) != wantParent { //nolint:unconvert // int types differ on Darwin
+		return true, "", nil
+	}
+	if serr := unix.Symlinkat(target, dirfd, base); serr != nil && !errors.Is(serr, syscall.EEXIST) {
+		if fi, s2 := os.Stat(parentPath); s2 != nil || !fi.IsDir() || statInode(fi) != wantParent {
+			return true, "", nil
+		}
+		return false, "", serr
+	}
+	actual, rerr := readlinkAt(dirfd, base)
+	if rerr != nil {
+		if fi, s2 := os.Stat(parentPath); s2 != nil || !fi.IsDir() || statInode(fi) != wantParent {
+			return true, "", nil
+		}
+		return false, "", rerr
+	}
+	if fi, s2 := os.Stat(parentPath); s2 != nil || !fi.IsDir() || statInode(fi) != wantParent {
+		return true, "", nil
+	}
+	return false, actual, nil
+}

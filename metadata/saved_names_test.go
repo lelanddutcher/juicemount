@@ -1,6 +1,7 @@
 package metadata
 
 import (
+	"io/fs"
 	"slices"
 	"sync/atomic"
 	"testing"
@@ -498,4 +499,92 @@ func TestAFolderRenameDuringAWrite(t *testing.T) {
 		t.Fatal("the rename did not end")
 	}
 	r.want(t, "Day1_selects", "clip1.mov", "clip2.mov", "sub")
+}
+
+// Round-4 regression (#3): stand-ins must persist their own synthetic identity so a
+// newly created pending directory at the same path cannot inherit an old stand-in or be
+// deleted by settlement, and replaced/undone stand-ins must drop stale mappings.
+func TestReplacedOrRecreatedStandInDropsStaleMappingsAndKeepsNewPendingDir(t *testing.T) {
+	for _, action := range []string{"undo", "replaced", "expired", "recreated-local"} {
+		t.Run(action, func(t *testing.T) {
+			oldDelay := attrRetryBase
+			attrRetryBase = time.Hour
+			t.Cleanup(func() { attrRetryBase = oldDelay })
+			s, q := newFolderStore(t)
+			r := newPeerRig(t, s)
+			rc := r.rc
+			rc.leftovers.armed = true
+			for i, d := range []string{"a", "a/b", "a/b/c"} {
+				r.put(t, MakeEntry(d, true, 0, time.Now(), uint64(10+i)))
+			}
+			e := MakeEntry("a/b/c/l", false, 0, time.Now(), NewSyntheticInode())
+			e.LocalOnly = true
+			e.Mode = fs.ModeSymlink
+			r.put(t, e)
+			rc.SetSpoolGuard(func(string) bool { return false })
+			rc.standIn("a/b/c", "a/b/z", 12)
+			rc.standIn("a/b", "a/y", 11)
+			former := rc.standIn("a", "x", 10)
+			for i, d := range []string{"a", "a/b", "a/b/c"} {
+				if s.FolderBehindStandIn(d) != uint64(10+i) {
+					t.Fatalf("not bound %s", d)
+				}
+			}
+			old := s.LookupByPath("a").Inode
+			if action == "undo" {
+				rc.undoStandIn("a", "x", former)
+				if s.FolderNumberQuiet("a") != 10 || s.FolderBehindStandIn("a/b/c") != 12 {
+					t.Fatal("undo corrupted inner")
+				}
+				if f := s.folderOfStandIn(old, false); f != 0 {
+					t.Errorf("undo leaves retired synthetic inode %d mapped to %d", old, f)
+				}
+				return
+			}
+			if er := s.Delete("a/b/c/l"); er != nil {
+				t.Fatal(er)
+			}
+			if action == "replaced" {
+				for i, d := range []string{"a", "a/b", "a/b/c"} {
+					r.put(t, MakeEntry(d, true, 0, time.Now(), uint64(40+i)))
+				}
+			}
+			if action == "recreated-local" {
+				if er := s.Delete("a/b/c"); er != nil {
+					t.Fatal(er)
+				}
+				fresh := MakeEntry("a/b/c", true, 0, time.Now(), NewSyntheticInode())
+				fresh.LocalOnly = true
+				if _, er := q.PutPendingDir("a/b/c", fresh.Inode, false); er != nil {
+					t.Fatal(er)
+				}
+				r.put(t, fresh)
+				// Restore persisted stand-ins into a fresh cache as on restart.
+				s.standsFor.Clear()
+				rc.leftovers.loaded = false
+				rc.leftovers.list = nil
+				rc.loadLeftoversLocked()
+				if f := s.FolderBehindStandIn("a/b/c"); f != 0 {
+					t.Errorf("new pending directory rebound to old inode %d; fresh=%d", f, fresh.Inode)
+				}
+			}
+			s.standsFor.Range(func(_, v any) bool { v.(*standIn).used.Store(1); return true })
+			for i := 0; i < 3; i++ {
+				rc.leftovers.armed = true
+				rc.settleLeftovers()
+			}
+			n := 0
+			s.standsFor.Range(func(_, v any) bool { n++; return true })
+			if action == "recreated-local" {
+				dirs, _ := q.ListPendingDirs()
+				if s.LookupByPath("a/b/c") == nil {
+					t.Errorf("new pending directory removed from mirror, queue=%v", dirs)
+				}
+				return
+			}
+			if n != 0 || len(rc.leftovers.list) != 0 {
+				t.Errorf("after settlement synthetic mappings=%d leftovers=%+v", n, rc.leftovers.list)
+			}
+		})
+	}
 }

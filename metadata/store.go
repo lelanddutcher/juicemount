@@ -335,9 +335,13 @@ type Store struct {
 	// The save guard (RedisClient.SetSpoolGuard), and the inodes whose handles
 	// belong to a save of this client, by its path (saved_names.go).
 	spoolPending atomic.Pointer[spoolGuardFunc]
-	movedHere    atomic.Pointer[func(name string, inode uint64) bool]
-	savedMu      sync.Mutex
-	savedOver    map[uint64]string
+	// standsFor: the temporary number of a stand-in folder -> the number of the folder of
+	// the volume that it stands for (saved_names.go).
+	standsFor  sync.Map
+	movedHere  atomic.Pointer[func(name string, inode uint64) bool]
+	standInAsk atomic.Pointer[func(dir string) bool] // SetStandInKnown
+	savedMu    sync.Mutex
+	savedOver  map[uint64]string
 
 	// foregroundOwner: foreground_owner.go. Background publication skips a
 	// path a foreground NFS mutation owns.

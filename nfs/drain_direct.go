@@ -278,6 +278,7 @@ func (d *Drainer) drainDirect(rt drainRoute, row *metadata.SpoolRow, src *os.Fil
 	if !ok {
 		return true
 	}
+	uploadStep("direct", row)
 	parentPath := filepath.Dir(row.NFSPath)
 	if parentPath == "." || parentPath == "/" {
 		parentPath = "" // a file in the volume root: its parent is the root
@@ -286,6 +287,14 @@ func (d *Drainer) drainDirect(rt drainRoute, row *metadata.SpoolRow, src *os.Fil
 		parentPath = filepath.Dir(dest)
 	}
 	parentInfo, err := d.nsStat(rt, parentPath, true)
+	if folder, ferr := d.spool.Meta().SaveFolder(row.ID); ferr == nil && folder != 0 &&
+		(err != nil && missing(err) || err == nil && statInode(parentInfo) != folder) {
+		// Renamed since the first look. The file goes into the folder with this number,
+		// whatever its name is by then.
+		if gone, _ := d.uploadFollows(rt, row, nil); gone {
+			return true
+		}
+	}
 	if err != nil {
 		d.failTransient(row, fmt.Errorf("stat parent: %w", err))
 		return true

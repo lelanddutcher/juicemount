@@ -11,7 +11,10 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
+
+	"github.com/lelanddutcher/juicemount/metadata"
 )
 
 // Stages that a stop left on the server.
@@ -22,12 +25,134 @@ import (
 
 // stageSweep is the state of the sweep of one process.
 type stageSweep struct {
-	job     sideJob
-	started time.Time // a stage named after this moment is not swept
-	done    atomic.Bool
-	noted   sync.Map // folders that this process recorded (NoteStageDir)
-	own     sync.Map // names of the stages that this process made, until done
-	left    sync.Map // folders with stages of an earlier process, until they were looked at
+	job       sideJob
+	started   time.Time // a stage named after this moment is not swept
+	done      atomic.Bool
+	mu        sync.Mutex      // coordinates gone/snapshot reconciliation with in-flight folder follows
+	following map[string]int  // dirs mid-transfer in followFolder / rotatePendingCycle
+	snapshot  map[string]bool // pre-startup stage dirs (and followed targets) needing sweep reconciliation
+	noted     sync.Map        // folders that this process recorded (NoteStageDir)
+	own       sync.Map        // names of stages this process made with timestamps before started
+	left      sync.Map        // folders with stages of an earlier process, until they were looked at
+	gone      sync.Map        // those of left that were not at their path (stagesFollow)
+}
+
+// beginStageFollow pins dirs in d.sweep.gone until the returned finish function runs so
+// concurrent stage registrations cannot prune a missing directory marker while its saves
+// are mid-transfer before stagesFollow moves it.
+func (d *Drainer) beginStageFollow(dirs ...string) func() {
+	d.sweep.mu.Lock()
+	if d.sweep.following == nil {
+		d.sweep.following = make(map[string]int)
+	}
+	for _, dir := range dirs {
+		d.sweep.following[dir]++
+	}
+	d.sweep.mu.Unlock()
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			d.sweep.mu.Lock()
+			for _, dir := range dirs {
+				if n := d.sweep.following[dir] - 1; n <= 0 {
+					delete(d.sweep.following, dir)
+				} else {
+					d.sweep.following[dir] = n
+				}
+			}
+			d.sweep.mu.Unlock()
+		})
+	}
+}
+
+// keepsStageNames reports whether own stage names still need to be tracked for a sweep.
+// Once the startup sweep is done, any missing/snapshot directory that no longer has active
+// rows (and is not mid-transfer) is dropped so completed sweeps never retain stage names
+// unboundedly.
+func (d *Drainer) keepsStageNames() bool {
+	if !d.sweep.done.Load() {
+		return true
+	}
+	d.sweep.mu.Lock()
+	defer d.sweep.mu.Unlock()
+	if !d.sweep.done.Load() {
+		return true
+	}
+	dirHasPending := func(dir string) bool {
+		if d.sweep.following[dir] > 0 {
+			return true
+		}
+		if d.spool != nil && d.spool.Meta() != nil {
+			has, err := d.spool.Meta().HasUnresolvedInDir(dir)
+			if err != nil || has {
+				return true
+			}
+			if d.spool.pendingAtOrUnder(dir) {
+				return true
+			}
+		}
+		return false
+	}
+	keeps := false
+	d.sweep.gone.Range(func(k, _ any) bool {
+		dir, _ := k.(string)
+		if !dirHasPending(dir) {
+			d.sweep.gone.Delete(dir)
+			return true
+		}
+		keeps = true
+		return true
+	})
+	for dir := range d.sweep.snapshot {
+		if !dirHasPending(dir) {
+			delete(d.sweep.snapshot, dir)
+		} else {
+			keeps = true
+		}
+	}
+	if !keeps {
+		d.sweep.own.Clear()
+	}
+	return keeps
+}
+
+// stageTimestampBefore reports whether a stage filename's encoded creation timestamp is
+// strictly before cutoff (possible only if the wall clock jumped backwards after cutoff).
+func stageTimestampBefore(base string, cutoff time.Time) bool {
+	m := drainStageName.FindStringSubmatch(base)
+	if m == nil {
+		return false
+	}
+	nanos, err := strconv.ParseInt(m[3], 16, 64)
+	if err != nil {
+		return false
+	}
+	return time.Unix(0, nanos).Before(cutoff)
+}
+
+// stagesFollow: a teammate renamed the folder from while a save in it waited. The stage that
+// an earlier process left there went along, so reconcile against the startup sweep snapshot
+// and rescan the destination even if the old name raced ENOENT or was recreated empty.
+func (d *Drainer) stagesFollow(from, to string) {
+	d.sweep.mu.Lock()
+	defer d.sweep.mu.Unlock()
+	_, gone := d.sweep.gone.Load(from)
+	_, left := d.sweep.left.Load(from)
+	inSnap := d.sweep.snapshot[from]
+	if !gone && !left && !inSnap {
+		return
+	}
+	if err := d.spool.Meta().NoteStageDir(to, d.sweep.started.UnixNano()-1); err != nil {
+		log.Printf("drainer: a stage in %q may stay on the server: %v", to, err)
+		return
+	}
+	if d.sweep.snapshot == nil {
+		d.sweep.snapshot = make(map[string]bool)
+	}
+	d.sweep.snapshot[to] = true
+	d.sweep.left.Store(to, true)
+	d.sweep.gone.Delete(from)
+	d.sweep.done.Store(false)
 }
 
 // noteLeft lists the folders where an earlier process made stages.
@@ -39,9 +164,15 @@ func (d *Drainer) noteLeft() {
 	if err != nil {
 		log.Printf("drainer: %v", err)
 	}
+	d.sweep.mu.Lock()
+	if len(dirs) > 0 && d.sweep.snapshot == nil {
+		d.sweep.snapshot = make(map[string]bool, len(dirs))
+	}
 	for _, dir := range dirs {
 		d.sweep.left.Store(dir, true)
+		d.sweep.snapshot[dir] = true
 	}
+	d.sweep.mu.Unlock()
 }
 
 // stageIsLeftIn reports that the rest of an upload can still be in dir on the server. It
@@ -69,8 +200,9 @@ func (d *Drainer) noteStage(rt drainRoute, stage string) {
 	if d == nil || d.spool == nil {
 		return // a test makes a stage without a spool
 	}
-	if !d.sweep.done.Load() {
-		d.sweep.own.Store(filepath.Base(stage), true)
+	base := filepath.Base(stage)
+	if stageTimestampBefore(base, d.sweep.started) && (!d.sweep.done.Load() || d.keepsStageNames()) {
+		d.sweep.own.Store(base, true)
 	}
 	dir := d.relativeStageDir(rt, filepath.Dir(stage))
 	if _, noted := d.sweep.noted.Load(dir); noted {
@@ -107,9 +239,15 @@ func (d *Drainer) startStageSweep() {
 		}
 		if done {
 			d.sweep.done.Store(true)
-			d.sweep.own.Clear()
+			d.sweep.left.Range(func(_, _ any) bool { // noted meanwhile (stagesFollow)
+				d.sweep.done.Store(false)
+				return false
+			})
+			if !d.keepsStageNames() {
+				d.sweep.own.Clear()
+			}
 		}
-		return done
+		return d.sweep.done.Load()
 	})
 }
 
@@ -156,13 +294,28 @@ func (d *Drainer) sweepDrainStages(cutoff time.Time) (removed int, done bool, er
 	if err != nil {
 		return 0, false, fmt.Errorf("drain stage sweep: %w", err)
 	}
+	if preDirs, perr := meta.StageDirsBefore(d.sweep.started.UnixNano()); perr == nil && len(preDirs) > 0 {
+		d.sweep.mu.Lock()
+		if d.sweep.snapshot == nil {
+			d.sweep.snapshot = make(map[string]bool, len(preDirs))
+		}
+		for _, dir := range preDirs {
+			d.sweep.snapshot[dir] = true
+		}
+		d.sweep.mu.Unlock()
+	}
 	rows, err := meta.ListAll()
 	if err != nil {
 		return 0, false, fmt.Errorf("drain stage sweep: list rows: %w", err)
 	}
+	waitingDirs := make(map[string]bool)
 	for _, r := range rows {
 		if r.NFSPath != "" {
-			dirs = append(dirs, dirRelFromNFSPath(r.NFSPath))
+			dir := dirRelFromNFSPath(r.NFSPath)
+			dirs = append(dirs, dir)
+			if (r.DrainState == metadata.DrainWriting || r.DrainState == metadata.DrainReady || r.DrainState == metadata.DrainDraining) && r.RetiredBy == 0 {
+				waitingDirs[dir] = true
+			}
 		}
 	}
 	seen := make(map[string]bool, len(dirs))
@@ -180,11 +333,13 @@ func (d *Drainer) sweepDrainStages(cutoff time.Time) (removed int, done bool, er
 		if ok, _ := rt.canDrain(); !ok {
 			return removed, false, nil // the volume went away
 		}
-		n, dirErr := d.sweepStageDir(rt, dir, instance, lastID, cutoff)
+		n, dirErr := d.sweepStageDir(rt, dir, instance, lastID, cutoff, waitingDirs[dir])
 		removed += n
 		if dirErr == nil {
 			d.sweep.left.Delete(dir)
-			dirErr = meta.ForgetStageDir(dir, d.sweep.started.UnixNano())
+			if !waitingDirs[dir] {
+				dirErr = meta.ForgetStageDir(dir, d.sweep.started.UnixNano())
+			}
 		}
 		if dirErr != nil {
 			done = false
@@ -194,14 +349,20 @@ func (d *Drainer) sweepDrainStages(cutoff time.Time) (removed int, done bool, er
 	return removed, done, err
 }
 
-func (d *Drainer) sweepStageDir(rt drainRoute, dir, instance string, lastID int64, cutoff time.Time) (removed int, err error) {
+func (d *Drainer) sweepStageDir(rt drainRoute, dir, instance string, lastID int64, cutoff time.Time, hasWaiting bool) (removed int, err error) {
 	at := dir
 	if !rt.active() {
 		at = filepath.Join(d.fuseRoot, dir)
 	}
 	ents, err := d.nsReadDir(rt, at)
-	if errors.Is(err, fs.ErrNotExist) {
-		return 0, nil // the folder is gone, and its stages with it
+	if errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) {
+		if hasWaiting {
+			followStep("before-sweep-gone", dir, "")
+			d.sweep.gone.Store(dir, true)
+		} else {
+			d.sweep.gone.Delete(dir)
+		}
+		return 0, nil // the folder is gone or replaced by a non-directory, and its stages with it or renamed
 	}
 	if err != nil {
 		return 0, err
@@ -216,7 +377,8 @@ func (d *Drainer) sweepStageDir(rt drainRoute, dir, instance string, lastID int6
 			continue
 		}
 		nanos, perr := strconv.ParseInt(m[3], 16, 64)
-		if perr != nil || !time.Unix(0, nanos).Before(cutoff) {
+		ts := time.Unix(0, nanos)
+		if perr != nil || !ts.Before(cutoff) || (!d.sweep.started.IsZero() && !ts.Before(d.sweep.started)) {
 			continue
 		}
 		if _, own := d.sweep.own.Load(e.Name()); own {
