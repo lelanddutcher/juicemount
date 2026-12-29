@@ -315,7 +315,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        part: [nfs 1/6, nfs 2/6, nfs 3/6, nfs 4/6, nfs 5/6, nfs 6/6, others]
+        part: [nfs 1/8, nfs 2/8, nfs 3/8, nfs 4/8, nfs 5/8, nfs 6/8, nfs 7/8, nfs 8/8, others]
     services:
       redis:
         image: redis:7.4-alpine@sha256:ff02b58f971e7d7d156a1267e283fcbbeee91773b6aa36c49dac28ecfe28eadf  # same digest as server/docker-compose.yml; the acceptance tests require Redis 7.4.11
