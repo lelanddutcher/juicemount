@@ -51,7 +51,7 @@ func TestChangeInsideAFileWithoutAMount(t *testing.T) {
 		"TestPeerFileAtTheOldNameOfARenamedFolder":     TestPeerFileAtTheOldNameOfARenamedFolder,
 		"TestLateRowOfOurOwnWriteDoesNotShrinkTheFile": TestLateRowOfOurOwnWriteDoesNotShrinkTheFile,
 		"TestInPlaceMarkIsOfOneFile":                   TestInPlaceMarkIsOfOneFile,
-		"TestDateWhileAProgramWritesInPlace":           TestDateWhileAProgramWritesInPlace,
+		"TestTheDateComesWithTheCommitOrSoon":          TestTheDateComesWithTheCommitOrSoon,
 		"TestCommitKeepsATeammatesDate":                TestCommitKeepsATeammatesDate,
 		// Rule: a save that waits in the local copy, and a change in place, keep their order.
 		"TestSaveInPlaceIntoTheServersFile":                TestSaveInPlaceIntoTheServersFile,

@@ -4,6 +4,16 @@
 
 ### App
 
+- Changing the permissions of a newly saved file while its upload is still waiting (or
+  creating it with permissions other than `0644`, such as `0600`, `0755`, or `0444`)
+  now shows those permissions right away in `ls -l` and `stat`, including after a
+  restart or rename before upload, instead of always showing `0644` until the upload
+  finishes. Changing permissions back to `0644` while the upload still waits now also
+  reaches the server instead of being skipped.
+- The menu says when a file has two versions. When somebody else saved a file while you
+  worked on it, your save goes to a file of its own beside it, and the open window still
+  showed the old name. Now the menu-bar icon gets an orange mark, and the menu names the
+  file and shows both versions in Finder. This goes away when you open the other version.
 - A save that you make without a link, over a file that this Mac had read before,
   now goes to the server when the link is back. Versions 0.5.0 to 0.5.2 kept it on
   this Mac without an end, and the next save over the same file failed. Saves that
@@ -117,7 +127,8 @@
   60 MB in requests of 128 KB take 0.7 s on a fast link (1.1 s with the mount).
   Nobody is answered before the server has the bytes. When an operation fails,
   each request is done again by itself, so each one hears the answer to its own
-  bytes. Bytes that overlap are written in the order in which the requests came.
+  bytes. Bytes that overlap are written in the order in which the requests came, when one has its
+  answer before the next one is sent, as macOS does it.
   One small change alone costs what it did.
   - With the helper (engine `direct`), and for a file that keeps its length, the
     next bytes go to the server while it commits the ones before: one operation
@@ -129,6 +140,18 @@
     slow link carries about 5 of its 10 Mbit/s there. With the mount, one
     operation also asked the server six times for the free space of the volume
     (twelve round trips); it asks once for each mount now.
+
+- `ls` and Finder answer at once beside a program that changes many bytes inside a
+  file of the server. macOS took each new date of that file for a change by another
+  computer, wrote out all that it held of the file before it answered (27 s on a link
+  with 10 Mbit/s and 200 ms), and forgot what it had read. The app now tells macOS
+  which changes are its own, as it does for new files. A database that commits many
+  times a second keeps its pages in the memory of the Mac. The app says "my own change"
+  only when nobody else can have changed the file in between: JuiceFS knows it, and the
+  app asks (patch 0056, `-jm40`). A teammate's change shows as soon as before.
+- The date of a file that a program changed on the server is final when the program
+  closes the file. It could move once more a second later, and some programs then say
+  "changed by another application".
 
 - A program that empties a file and writes it again (`cat > x`, `cp` over a file,
   many editors and exporters) no longer waits for the server. Such a save changed
@@ -773,6 +796,41 @@
   just before the file's last save arrived, and then waited a minute for the next file,
   counted the first file as wrong. The lab now also tells which save a reader got, and
   asks the second client's server itself beside its kernel.
+- A rating, or another note about a clip, goes into the small file beside the clip
+  (`.logger.json`) and leaves everything else in it as it is. Before, JuiceMount wrote
+  the file again from what it knew of it, and the notes of another program in the same
+  file were gone. When a program writes the file at that moment, the rating waits for it
+  or is refused, and the sender hears it.
+- A program saves a file: it writes a new one beside it and gives that the name of the old
+  one. When the old one was itself not uploaded yet, that last step was two steps on the
+  Mac. After a crash or with a full disk between them, the text was there only under the
+  program's temporary name. And another program that opened the file in that moment could
+  hear that there is no such file. Now it is one step.
+- A file on the volume is moved over a file whose last save is not uploaded yet, and the
+  server refuses the move. That save was gone, though the move did not happen. Now it stays
+  until the server has said yes.
+- The same without a link: the app makes such a move alone, and the server hears of it when
+  the link is back. If the server then refuses, or somebody has removed the moved file
+  meanwhile, the save was in no file any more. Now its copy stays on this Mac until the
+  server has made the move. If the move does not happen, the save is in the list of failed
+  saves, and "Save to this Mac" gives you the file. Until the link is back, the copy takes
+  room among the files that wait for their upload.
+- A teammate's new file takes a name at which a save of this Mac waits for its upload, and
+  a program here (Blender, for example) then moves "the old file" away. The save that moved
+  could be missing in Finder, with "server copy incomplete" in the menu, until the folder was
+  read again. All versions were on the server. Now the save has a row of its own, except
+  when the app was started again in between.
+- For a moment a file could look empty while a save took its name: a program that opened it
+  then read nothing. This happened when two programs saved the same file by turns, and on a
+  slow link the moment was longer. A program that reads its notes, changes them and saves
+  them could lose them this way. Now it reads the old or the new version.
+- A program writes inside a file in the very moment in which another program saves over it.
+  The write ended in "input/output error". Now it hears that its file was replaced, as it
+  does a moment later.
+- A conflict copy although nobody else had saved: an upload reached the server but its answer
+  was lost, and more than 64 saves of the same file followed before the next upload. The
+  server kept the older text under the name, and the newest was in the copy. Now only a text
+  that an upload was about to send counts, and the record of it stays while the file is saved.
 
 ### Server
 

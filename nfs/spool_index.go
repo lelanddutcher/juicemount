@@ -1,6 +1,7 @@
 package nfs
 
 import (
+	"strings"
 	"sync"
 )
 
@@ -20,6 +21,9 @@ import (
 type SpoolIndex struct {
 	mu     sync.RWMutex
 	byPath map[string]*SpoolEntry
+	// former has the saves that a rename has moved or ended while the mirror still shows
+	// them under their old name (LookupShown). Only during that rename.
+	former map[string]*SpoolEntry
 }
 
 // NewSpoolIndex returns an empty index.
@@ -95,6 +99,44 @@ func (idx *SpoolIndex) Move(oldPath, newPath string, want *SpoolEntry) bool {
 	delete(idx.byPath, oldPath)
 	idx.byPath[newPath] = want
 	return true
+}
+
+// LookupShown is Lookup for a request that only reads, by the name that the mirror shows. A
+// rename moves the save first and the mirror's row last, and may ask the server in between.
+// In that time the old name leads to a row that knows nothing of the save's bytes: a new
+// file had the size 0 there, and a program that opened it read nothing. The save that ends
+// under the new name is the same case.
+func (idx *SpoolIndex) LookupShown(path string) (*SpoolEntry, bool) {
+	idx.mu.RLock()
+	defer idx.mu.RUnlock()
+	e, ok := idx.byPath[path]
+	if !ok && len(idx.former) != 0 {
+		e, ok = idx.former[path]
+	}
+	return e, ok
+}
+
+// keepFormer keeps the save at path for LookupShown, before it moves or ends.
+func (idx *SpoolIndex) keepFormer(path string) {
+	idx.mu.Lock()
+	defer idx.mu.Unlock()
+	if e, ok := idx.byPath[path]; ok {
+		if idx.former == nil {
+			idx.former = make(map[string]*SpoolEntry)
+		}
+		idx.former[path] = e
+	}
+}
+
+// dropFormer: the rename of name, a file or a folder, is over, and the mirror follows it.
+func (idx *SpoolIndex) dropFormer(name string) {
+	idx.mu.Lock()
+	defer idx.mu.Unlock()
+	for path := range idx.former {
+		if path == name || strings.HasPrefix(path, name+"/") {
+			delete(idx.former, path)
+		}
+	}
 }
 
 // Len returns the current number of entries. O(1).

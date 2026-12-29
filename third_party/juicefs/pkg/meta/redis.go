@@ -100,6 +100,8 @@ type redisMeta struct {
 	jmExpect jmRenameExpects
 	// JuiceMount (patch 0051): the client that waits for a dead link (jm_link.go).
 	jmWaiting redis.UniversalClient
+	// JuiceMount (patch 0056): the changes that only this process made (jm_own_run.go).
+	jmOwn jmOwnRuns
 }
 
 var _ Meta = &redisMeta{}
@@ -1139,6 +1141,7 @@ func (m *redisMeta) doTruncate(ctx Context, inode Ino, flags uint8, length uint6
 			return err
 		}
 		m.parseAttr(a, &t)
+		jmFrom := t // JuiceMount (patch 0056)
 		if t.Typ != TypeFile || t.Flags&(FlagImmutable|FlagAppend) != 0 || (flags == 0 && t.Parent > TrashInode) {
 			return syscall.EPERM
 		}
@@ -1215,6 +1218,7 @@ func (m *redisMeta) doTruncate(ctx Context, inode Ino, flags uint8, length uint6
 		})
 		if err == nil {
 			*attr = t
+			m.jmOwn.note(inode, &jmFrom, &t)
 		}
 		return err
 	}, m.inodeKey(inode)))
@@ -1304,6 +1308,7 @@ func (m *redisMeta) doSetAttr(ctx Context, inode Ino, set uint16, sugidclearmode
 			return err
 		}
 		m.parseAttr(a, &cur)
+		jmFrom := cur // JuiceMount (patch 0056)
 		if cur.Parent > TrashInode {
 			return syscall.EPERM
 		}
@@ -1350,6 +1355,9 @@ func (m *redisMeta) doSetAttr(ctx Context, inode Ino, set uint16, sugidclearmode
 		})
 		if err == nil {
 			*attr = *dirtyAttr
+			if dirtyAttr.Typ == TypeFile {
+				m.jmOwn.note(inode, &jmFrom, dirtyAttr)
+			}
 		}
 		return err
 	}, m.inodeKey(inode)))
@@ -1569,6 +1577,9 @@ func (m *redisMeta) doMknod(ctx Context, parent Ino, name string, _type uint8, m
 			pipe.Incr(ctx, m.totalInodesKey())
 			return nil
 		})
+		if err == nil && _type == TypeFile { // JuiceMount (patch 0056)
+			m.jmOwn.note(*inode, nil, attr)
+		}
 		return err
 	}, m.inodeKey(parent), m.entryKey(parent)))
 }
@@ -2055,6 +2066,7 @@ func (m *redisMeta) doRename(ctx Context, parentSrc Ino, nameSrc string, parentD
 			return syscall.EPERM
 		}
 		m.parseAttr([]byte(rs[2].(string)), &iattr)
+		jmFrom := iattr // JuiceMount (patch 0056)
 		if protected != nil {
 			if err := m.checkProtectedRename(ctx, tx, *protected, parentSrc, nameSrc, parentDst, nameDst, flags, ino, dino, trash); err != nil {
 				return err
@@ -2263,6 +2275,9 @@ func (m *redisMeta) doRename(ctx Context, parentSrc Ino, nameSrc string, parentD
 			}
 			return nil
 		})
+		if err == nil && iattr.Typ == TypeFile {
+			m.jmOwn.note(ino, &jmFrom, &iattr)
+		}
 		if noted && jmNoteRefused(err) {
 			noNote = true
 			return redis.TxFailedErr // once more, without it
@@ -2900,6 +2915,7 @@ func (m *redisMeta) doWrite(ctx Context, inode Ino, indx uint32, off uint32, sli
 			return err
 		}
 		m.parseAttr(a, attr)
+		jmFrom := *attr // JuiceMount (patch 0056)
 		if attr.Typ != TypeFile {
 			return syscall.EPERM
 		}
@@ -2944,6 +2960,7 @@ func (m *redisMeta) doWrite(ctx Context, inode Ino, indx uint32, off uint32, sli
 		})
 		if err == nil {
 			*numSlices = int(rpush.Val())
+			m.jmOwn.note(inode, &jmFrom, attr) // JuiceMount (patch 0056)
 		}
 		return err
 	}, m.inodeKey(inode)))

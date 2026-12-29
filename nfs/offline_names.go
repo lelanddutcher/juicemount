@@ -40,6 +40,7 @@ type localSave struct {
 	epoch     uint64
 	created   time.Time
 	neverSent bool
+	unsent    bool   // the server cannot have its text (metadata.SpoolStore.Unsent)
 	file      string // the local copy
 	sum       []byte // its checksum and size, when the save is finished
 	size      int64
@@ -58,7 +59,7 @@ func (h *JuiceMountHandler) localSave(name string) localSave {
 	if err != nil {
 		return localSave{}
 	}
-	return localSave{waits: true, base: base, epoch: epoch, created: row.CreatedAt, file: row.SpoolFile, sum: row.SHA256, size: row.Size,
+	return localSave{waits: true, base: base, epoch: epoch, created: row.CreatedAt, file: row.SpoolFile, sum: row.SHA256, size: row.Size, unsent: spool.Meta().Unsent(row.ID),
 		neverSent: row.DrainAttempts == 0 && row.LastError == "" &&
 			(row.DrainState == metadata.DrainWriting || row.DrainState == metadata.DrainReady)}
 }
@@ -276,7 +277,7 @@ func (h *JuiceMountHandler) keepSent(oldpath string, save localSave, newpath str
 	if over != nil && over.waits {
 		there = h.localSave(newpath)
 	}
-	replaced := there.waits && (there.base.Kind == metadata.SpoolBaseClaimed || there.base.Kind == metadata.SpoolBaseReplace && len(there.sum) > 0)
+	replaced := there.waits && (there.base.Kind == metadata.SpoolBaseClaimed || there.base.Kind == metadata.SpoolBaseReplace && len(there.sum) > 0 && !there.unsent)
 	if !left && !replaced {
 		return func() {}, nil
 	}

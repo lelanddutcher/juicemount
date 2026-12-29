@@ -144,7 +144,7 @@ jobs:
           # uses this Redis while the step runs.
           JM_WATCH_BATCH_CHAOS_REDIS_URL: redis://127.0.0.1:6379/4
         run: |
-          go test -count=1 -race -run 'TestJMWatchBatch|TestBirth|Rename|TestCommittedRecord|TestJMMkdirInode|TestJMReserveInodes|TestJMReleaseInodes|TestJMCreateFile|TestJMOpen|TestJMGetAttr|TestJMRefresh|TestJMReadCompactionGate|TestJMOneOwner|TestJMAskAhead|TestJMNoDirQuotas|TestJMScript|TestJMFirstReplace|TestJMTrashFolder|TestJMFormerName|TestJMCallEnds|TestJMCommitOf|TestEtcdTLS' ./pkg/meta
+          go test -count=1 -race -run 'TestJMWatchBatch|TestBirth|Rename|TestCommittedRecord|TestJMMkdirInode|TestJMReserveInodes|TestJMReleaseInodes|TestJMCreateFile|TestJMOpen|TestJMGetAttr|TestJMRefresh|TestJMReadCompactionGate|TestJMOneOwner|TestJMAskAhead|TestJMNoDirQuotas|TestJMScript|TestJMFirstReplace|TestJMTrashFolder|TestJMFormerName|TestJMCallEnds|TestJMCommitOf|TestJMOwnRun|TestEtcdTLS' ./pkg/meta
           go test -count=1 -race -run 'TestJMCreateFiles' ./pkg/vfs
           go test -count=1 -run 'TestRedisClient$' ./pkg/meta
       - name: Unit and integration-safe tests
@@ -511,6 +511,9 @@ jobs:
           swiftc -parse-as-library -o "$scratch/failed-saves-probe" \
             app/JuiceMount/Tests/FailedSavesProbe.swift app/JuiceMount/Sources/JuiceMount/Core/FailedSaves.swift
           "$scratch/failed-saves-probe"
+          swiftc -parse-as-library -o "$scratch/two-versions-probe" \
+            app/JuiceMount/Tests/TwoVersionsProbe.swift app/JuiceMount/Sources/JuiceMount/Core/TwoVersions.swift
+          "$scratch/two-versions-probe"
           JM_REDIS_OPTIONS_SERVER="$(brew --prefix redis)/bin/redis-server" \
             scripts/run-swift-probes.sh "$RUNNER_TEMP/probes"
           export P96_PRIVATE_TMPDIR="$scratch"

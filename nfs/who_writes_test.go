@@ -174,8 +174,8 @@ func (a *offlineApp) withKernel() *fakeKernel {
 	return k
 }
 
-// quietFor: nothing came for d, and no program can have had the file open since then.
-func quietFor(e *SpoolEntry, d time.Duration) {
+// whoQuietFor: nothing came for d, and no program can have had the file open since then.
+func whoQuietFor(e *SpoolEntry, d time.Duration) {
 	silentFor(e, d)
 	e.mu.Lock()
 	defer e.mu.Unlock()
@@ -337,15 +337,15 @@ func (a *offlineApp) endsBySilence(e *SpoolEntry, what string) {
 	if e.IsClosed() {
 		a.t.Fatalf("%s: the save ended at once", what)
 	}
-	quietFor(e, early)
+	whoQuietFor(e, early)
 	a.spool.sweepOnce(usualIdle)
-	quietFor(e, notYet-early-2*time.Second)
+	whoQuietFor(e, notYet-early-2*time.Second)
 	silentFor(e, notYet)
 	a.spool.sweepOnce(usualIdle)
 	if e.IsClosed() {
 		a.t.Fatalf("%s: the save ended before 45 s of silence", what)
 	}
-	quietFor(e, nameTime)
+	whoQuietFor(e, nameTime)
 	untilTrue(a.t, what+": the save ends after 45 s of silence", e.IsClosed)
 }
 
@@ -1137,7 +1137,7 @@ func TestRandomOrdersShowNoHalfFile(t *testing.T) {
 				if !e.IsClosed() {
 					if left++; time.Now().After(deadline) {
 						slow++
-						quietFor(e, nameTime)
+						whoQuietFor(e, nameTime)
 					}
 				}
 			}

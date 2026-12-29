@@ -530,6 +530,7 @@ func (s *SpoolStore) adoptLostRow(l lostCopy) error {
 	if err != nil {
 		return err
 	}
+	s.meta.NoteSending(id) // an upload before the power cut can have ended
 	// The row names the copy from here on. What fails now only makes it less
 	// complete: reopenSave puts a missing line in the folder list itself.
 	if err := renumberRecord(l.file, l.rec, id); err != nil {

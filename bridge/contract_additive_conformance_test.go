@@ -16,13 +16,30 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
 	"github.com/lelanddutcher/juicemount/internal/cplane"
 	"github.com/lelanddutcher/juicemount/internal/derivatives"
 	"github.com/lelanddutcher/juicemount/metadata"
+	jmnfs "github.com/lelanddutcher/juicemount/nfs"
 )
+
+const seedClip = "FAKE-MOV-BYTES-for-assert-hash"
+
+// listFolder puts the folder in the list with its number on the disk, as a mount has each
+// folder of a file that it lists. Else it is learned in the middle of the first change.
+func listFolder(t *testing.T, store *metadata.Store, mount, dir string) {
+	t.Helper()
+	fi, err := os.Stat(filepath.Join(mount, dir))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Insert(&metadata.Entry{Path: dir, Name: dir, IsDir: true, Inode: fi.Sys().(*syscall.Stat_t).Ino, Mtime: fi.ModTime()}); err != nil {
+		t.Fatal(err)
+	}
+}
 
 // seedAdditive builds a self-contained control plane over a real temp mount:
 //   - mount/Project_Foo/clip_205.mov : a real (small) media file (inode echoed
@@ -37,13 +54,13 @@ func seedAdditive(t *testing.T) (string, func()) {
 	t.Helper()
 	mount := t.TempDir()
 
-	mstore, err := metadata.Open(":memory:")
+	mstore, err := metadata.Open(filepath.Join(t.TempDir(), "meta.db")) // changes need a WAL on disk
 	if err != nil {
 		t.Fatalf("metadata.Open: %v", err)
 	}
 	mt := time.Unix(seedMtime, 0)
 	for _, e := range []*metadata.Entry{
-		{Path: "Project_Foo/clip_205.mov", Name: "clip_205.mov", ParentPath: "Project_Foo", Size: 1240000000, Inode: 1180621, Mtime: mt},
+		{Path: "Project_Foo/clip_205.mov", Name: "clip_205.mov", ParentPath: "Project_Foo", Size: int64(len(seedClip)), Inode: 1180621, Mtime: mt},
 	} {
 		mstore.InsertToCache(e)
 	}
@@ -52,9 +69,10 @@ func seedAdditive(t *testing.T) (string, func()) {
 	if err := os.MkdirAll(filepath.Dir(srcPath), 0o755); err != nil {
 		t.Fatalf("mkdir src: %v", err)
 	}
-	if err := os.WriteFile(srcPath, []byte("FAKE-MOV-BYTES-for-assert-hash"), 0o644); err != nil {
+	if err := os.WriteFile(srcPath, []byte(seedClip), 0o644); err != nil {
 		t.Fatalf("write src: %v", err)
 	}
+	listFolder(t, mstore, mount, "Project_Foo")
 
 	ds, err := derivatives.Open(":memory:")
 	if err != nil {
@@ -107,7 +125,10 @@ func seedAdditive(t *testing.T) (string, func()) {
 		deriv                       *derivatives.Store
 		mount, fuse, want, vol, dbp string
 		caps                        []string
-	}{globalStore, globalDerivStore, globalMountPath, globalFUSEPath, globalWantMountPoint, globalVolumeName, globalDBPath, globalCapabilities}
+		srv                         *jmnfs.Server
+	}{globalStore, globalDerivStore, globalMountPath, globalFUSEPath, globalWantMountPoint, globalVolumeName, globalDBPath, globalCapabilities, globalServer}
+	srv := jmnfs.NewServer(jmnfs.Config{FUSEPath: mount}, mstore)
+	globalServer = srv
 	globalStore = mstore
 	globalDerivStore = ds
 	globalMountPath = mount
@@ -120,6 +141,7 @@ func seedAdditive(t *testing.T) (string, func()) {
 
 	return mount, func() {
 		globalMu.Lock()
+		globalServer = old.srv
 		globalStore = old.store
 		globalDerivStore = old.deriv
 		globalMountPath = old.mount
@@ -129,6 +151,7 @@ func seedAdditive(t *testing.T) (string, func()) {
 		globalDBPath = old.dbp
 		globalCapabilities = old.caps
 		globalMu.Unlock()
+		srv.Handler().StopHandler()
 		mstore.Close()
 		ds.Close()
 	}
@@ -278,7 +301,7 @@ func TestContractAssertionsConformance(t *testing.T) {
 	// The sidecar is the source of truth — it must exist next to the media + validate.
 	// Wire-term cutover (2026-08-03): the portable sidecar is written under
 	// `.logger.json`. The legacy `.loupe.json` is still READ — covered by
-	// farm.TestAssertionSidecarPath_PrefersNewButFindsLegacy.
+	// farm.TestAssertionSidecarNames_NewFirstThenLegacy.
 	scPath := filepath.Join(mount, "Project_Foo", "clip_205.mov.logger.json")
 	scRaw, err := os.ReadFile(scPath)
 	if err != nil {
