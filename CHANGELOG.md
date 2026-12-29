@@ -29,9 +29,9 @@
 - Files that you wait for go before the pinned files that the app fetches. While a
   program waits for the server on a far link, the fetch stands aside, also in the middle
   of a block, and goes on half a second later. It does not stand still for ever: beside a
-  program that always reads it takes half as long again and 20 seconds. Uploads and the app's own
-  read-ahead do not stop it. On a fast link nothing changes. `JM_PIN_GIVE_WAY=0` brings
-  the old rules back. (JuiceFS patch 0059, `-jm43`.)
+  program that always reads it takes at most half as long again and 20 seconds. Uploads
+  and the app's own read-ahead do not stop it. On a fast link nothing changes.
+  `JM_PIN_GIVE_WAY=0` brings the old rules back. (JuiceFS patch 0059, `-jm43`.)
 - Without macFUSE, a small file that was read over a full link could end in
   "input/output error": the app asked its helper for the size of the file, and an
   answer that took longer than two seconds counted as an error. Now the program is

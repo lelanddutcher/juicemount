@@ -267,7 +267,7 @@
       "upstream_sha256": "6ab77a5713c65761e6227fcfe622031258875afb095ef04d873ae00ce8193e31"
     },
     "pkg/chunk/cached_store.go": {
-      "sha256": "4f9e18adb901d49cb6271b5ea16ae9a84eb981cb16b0f6e13faf8006837d13af",
+      "sha256": "044f873dcda42da3d1ddca2008e0ba19b818654c17613445df75e95a4e8fe293",
       "upstream_sha256": "9f7a408ad17392705751c58e4e56767ad4ba8db4b0d60bffbd32844ebf496d1a"
     },
     "pkg/chunk/cached_store_test.go": {
@@ -1124,11 +1124,11 @@
     "pkg/chunk/jm_fd_cache_test.go": "35b4c15d8164a22cc408e35cff2f5162142c4efb22d756a5c9b21ca59ef0fe01",
     "pkg/chunk/jm_free_ratio.go": "4efd9f16a1de3a242afa9b48948dc2a65e3ff1163b31f3ea2e9109e7128a5baf",
     "pkg/chunk/jm_free_ratio_test.go": "0ff3793105ec5f029c5802521321809cde6bfb7ad1eff7a763cbbc533fd33a52",
-    "pkg/chunk/jm_give_way.go": "beba2019b339cd37a228bbb802fb3118f543fd6c75989739da20cfa2b72d8d73",
-    "pkg/chunk/jm_give_way_test.go": "46d081bbab7c12e2d1c7c6c6af67e6428b06cb05c09dbaf6a4439426b115d267",
+    "pkg/chunk/jm_give_way.go": "cfd4405b79379d456fdeb97182e931e57a5ea757af08f6da4f6cc1631481c53f",
+    "pkg/chunk/jm_give_way_test.go": "5eb54b23401914a449ef51903c79dc312751c68db67a1243b57dc6e9fdfaf139",
     "pkg/chunk/jm_link_policy.go": "f53299cbcd4fd60f47e9bdeffc20269d117b63d18e2ba50f8a69ac787d063b64",
     "pkg/chunk/jm_link_policy_test.go": "cb5cca3ff0ac72a8929564127225e847e21a300067fb18fbbda885c2ea4c6cb3",
-    "pkg/chunk/jm_pin.go": "ab9eab896a6e968bfe28f001244ae882e0a1f852281f05fefe8cd4a51b097296",
+    "pkg/chunk/jm_pin.go": "fc56cf0467f6a359e4428c496572c22c426c7e63ff93e5385f2b167f13a6961c",
     "pkg/chunk/jm_pin_test.go": "0ac6a837d6c19f6910b22dd8885bd78c05da531accfbccdea2dc0059147188c8",
     "pkg/chunk/jm_prefetch_range_test.go": "9b965a63c81486c608ee92c03dfc28e241188aa3db531671839933b113986fa4",
     "pkg/chunk/jm_upload_lane.go": "b5723b388d774efab56c0839cd1fa5637f2c6cace7bc5f02bc00dd6f901640d5",
@@ -1305,7 +1305,7 @@
     "patches/0053-slow-link-is-no-error.patch": "bf935ce3483c70e13526a592748c8b0b158f94a7c2b74f988268e02be4e55cbd",
     "patches/0054-checksum-test-by-chance.patch": "8cfcabfb3d8b160e498dac9f6640095cec79e18707dd765eb3611bcec4c1a7e6",
     "patches/0055-flush-of-what-is-written-so-far.patch": "1416a46df129c0e58dd47c59d1d6cb11eae131842d35b4e187daab486436629c",
-    "patches/0059-a-pin-fetch-gives-way.patch": "35e5c84d6b1a475399d2aa3c56617a6224b73df73b23edba8d9bfe17bc7f9127"
+    "patches/0059-a-pin-fetch-gives-way.patch": "5bad72f49e598b162d14481fedfe96300b5d313085208cabcbb1c14e881c13db"
   },
   "scope": "All pkg/ and cmd/ files plus main.go, LICENSE, go.mod and go.sum from the verified module ZIP. Documentation, integration tests and SDK examples are not included. local_files are JuiceMount-owned source with no upstream counterpart.",
   "upstream_url": "https://github.com/juicedata/juicefs/tree/v1.3.1",

@@ -238,7 +238,7 @@ func (s *rSlice) ReadAt(ctx context.Context, page *Page, off int) (n int, err er
 
 	fst := time.Now()
 	loaded := false
-	block, err := s.store.group.Execute(key, func() (*Page, error) {
+	block, err := s.store.jmExecute(key, func() (*Page, error) { // JuiceMount patch 0059: a fetch that gave up is no answer
 		loaded = true
 		tmp := page
 		if boff > 0 || len(p) < blockSize {
@@ -1284,13 +1284,15 @@ func (store *cachedStore) PrefetchRange(ctx context.Context, id uint64, length i
 			continue
 		}
 		p := NewOffPage(r.blockSize(indx))
-		block, err := store.group.Execute(k, func() (*Page, error) {
+		wanted := store.giveWay.want(k) // JuiceMount patch 0059: a pin fetch of this block does not wait
+		block, err := store.jmExecute(k, func() (*Page, error) {
 			p.Acquire()
 			endFull := store.demand.beginFull(k) // --demand-first sees this whole-block download
 			err := store.load(k, p, false, false)
 			endFull(err)
 			return p, err
 		})
+		wanted()
 		if err == nil && block == p { // written after the singleflight ends, so waiters never wait on the disk
 			store.bcache.cache(k, block, true, !store.conf.OSCache)
 		}

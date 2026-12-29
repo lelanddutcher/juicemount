@@ -37,6 +37,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -821,10 +822,12 @@ func (store *cachedStore) jmPinBlock(ctx context.Context, m *cacheManager, key s
 	if size <= 0 || size > store.conf.BlockSize {
 		return errors.New("invalid block size in key " + key)
 	}
-	if err := jmPinDownloads.acquire(ctx); err != nil {
-		return err
+	if !jmGiveWayOn { // else the one that downloads the block takes it (jmPinAttempt)
+		if err := jmPinDownloads.acquire(ctx); err != nil {
+			return err
+		}
+		defer jmPinDownloads.release()
 	}
-	defer jmPinDownloads.release()
 	var err error
 	for attempt := 0; attempt < jmPinRetries; attempt++ {
 		if attempt > 0 {
@@ -850,18 +853,8 @@ func (store *cachedStore) jmPinBlock(ctx context.Context, m *cacheManager, key s
 // jmPinAttempt makes one attempt at a block. done is true when the attempt
 // ended the block (its error, if any, is final).
 func (store *cachedStore) jmPinAttempt(ctx context.Context, m *cacheManager, key string, size int, waitDemand bool, prog *JMPinProgress) (done bool, err error) {
-	release, err := m.jmRoomFor(key, size)
-	if err != nil {
-		return true, err
-	}
-	defer release()
-	// Reads that a person waits for go first, on a slow or metered link only
-	// (patch 0059). waitDemand is the rule before it (JM_PIN_GIVE_WAY=0).
-	if jmGiveWayOn {
-		if waited := store.giveWay.wait(ctx, key); waited > 0 && readTimelineOn {
-			readTimeline("rt jfs pin waits key=%s ms=%d", key, waited.Milliseconds())
-		}
-	}
+	// The rule before patch 0059 (JM_PIN_GIVE_WAY=0): reads of a part of a block go
+	// first on a slow or metered link.
 	if waitDemand {
 		store.demand.waitIdleCtx(ctx, key)
 	}
@@ -872,24 +865,68 @@ func (store *cachedStore) jmPinAttempt(ctx context.Context, m *cacheManager, key
 		prog.Done.Add(int64(size))
 		return true, nil
 	}
-	var fetched bool
-	p := NewOffPage(size)
-	defer p.Release()
+	var (
+		fetched bool
+		release func()
+		noRoom  error
+	)
+	defer func() {
+		if release != nil {
+			release()
+		}
+	}()
+	room := func() error {
+		release, noRoom = m.jmRoomFor(key, size)
+		return noRoom
+	}
 	// The same single flight as reads: a demand read of this block
-	// piggybacks on this download, and this fill on a read's.
-	block, err := store.group.Execute(key, func() (*Page, error) {
-		p.Acquire()
+	// piggybacks on this download, and this fill on a read's. Only the one that
+	// downloads has a place among the downloads, room and a page: a fill that
+	// joined another must not hold what the other waits for (patch 0059).
+	block, err := store.jmExecute(key, func() (*Page, error) {
+		gaveUp := func(err error) (*Page, error) {
+			return NewPage(nil), fmt.Errorf("%w: %w", errJMPinGaveUp, err)
+		}
+		var place *jmPlace
+		if jmGiveWayOn {
+			place = &jmPlace{g: store.giveWay, key: key}
+			defer place.give()
+			if err := store.jmPinReady(ctx, place); err != nil {
+				return gaveUp(err)
+			}
+		}
+		if err := room(); err != nil {
+			return gaveUp(err)
+		}
+		p := NewOffPage(size)
 		endFull := store.demand.beginFull(key)
-		err := store.jmPinLoad(ctx, key, p)
+		err := store.jmPinLoad(ctx, key, p, place)
 		endFull(err)
 		fetched = true
+		if cerr := ctx.Err(); cerr != nil && errors.Is(err, cerr) {
+			err = fmt.Errorf("%w: %w", errJMPinGaveUp, err)
+		}
 		return p, err
 	})
+	if err == nil && !fetched && m.jmOnDisk(key) { // the other one has written it
+		block.Release()
+		prog.Done.Add(int64(size))
+		return true, nil
+	}
+	if err == nil && release == nil {
+		err = room()
+	}
 	if err == nil {
-		err = m.jmCacheSync(key, block)
+		err = store.jmPinWrite(m, key, block)
 	}
 	block.Release()
+	if noRoom != nil {
+		return true, noRoom
+	}
 	if err != nil {
+		if cerr := ctx.Err(); cerr != nil {
+			return true, cerr
+		}
 		return false, err
 	}
 	if fetched {
