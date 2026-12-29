@@ -156,7 +156,7 @@ func (f *spoolReadFile) readAtLocked(p []byte, off int64) (int, error) {
 		if f.isAppleDouble {
 			readEnd = wend
 		}
-		moved, until := runAt(f.entry.movedLocked(), off)
+		moved, until := runAt(f.entry.awayLocked(), off)
 		part := p[:min(int64(len(p)), readEnd-off, until-off)]
 		var n int
 		var err error

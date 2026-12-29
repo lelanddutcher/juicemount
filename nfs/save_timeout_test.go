@@ -156,9 +156,12 @@ func (a *timeoutApp) dial() *macClient {
 	return &macClient{t: a.t, v: v, dirs: map[string][]byte{}}
 }
 
+// testCred is the credential of the calls of a macClient. A test of who_writes.go changes it.
+var testCred = rpc.NewAuthUnix("t", 0, 0).Auth()
+
 func hdr(proc uint32) rpc.Header {
 	return rpc.Header{Rpcvers: 2, Prog: nfsc.Nfs3Prog, Vers: nfsc.Nfs3Vers, Proc: proc,
-		Cred: rpc.NewAuthUnix("t", 0, 0).Auth(), Verf: rpc.AuthNull}
+		Cred: testCred, Verf: rpc.AuthNull}
 }
 
 // call sends args until the answer is not "try later".

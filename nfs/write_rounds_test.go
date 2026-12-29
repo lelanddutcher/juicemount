@@ -712,7 +712,7 @@ func TestTheLastRoundBringsTheDate(t *testing.T) {
 	var dated atomic.Int64
 	h.testAfterInPlaceMutation = func(string, string) { dated.Store(time.Now().UnixNano()) }
 	h.testOwnRun = func(uint64) ownRun {
-		return ownRun{process: 1, id: 1, born: true, end: fileState{dated.Load(), 1}}
+		return ownRun{process: 1, id: 1, born: true, end: ownFileState{dated.Load(), 1}}
 	}
 	free := r.holdLine("x")
 	answers := r.send(48, inFileOrder)

@@ -136,6 +136,9 @@ func onWrite(ctx context.Context, w *response, userHandle Handler) error {
 		if !billy.CapabilityCheck(fs, billy.WriteCapability) {
 			return &NFSStatusError{NFSStatusROFS, os.ErrPermission}
 		}
+		if s, ok := fs.(WriteSenderSetter); ok {
+			s.SetWriteSender(senderOf(w.req))
+		}
 		gatherer, _ := fs.(WriteGatherer)
 		if o, ok := fs.(WriteOrderer); ok {
 			var turn func()

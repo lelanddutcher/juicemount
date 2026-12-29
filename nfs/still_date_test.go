@@ -138,6 +138,7 @@ func TestTheMacKnowsTheDatesOfItsOwnWrites(t *testing.T) {
 			if end == first {
 				t.Error("the date never moved")
 			}
+			a.spool.sweepOnce(0) // the silence after which a large save gets its name
 			if left := a.uploaded(20 * time.Second); left != 0 {
 				t.Fatalf("%d saves left", left)
 			}
@@ -191,7 +192,7 @@ func TestWhenTheDateOfASaveMoves(t *testing.T) {
 		t.Helper()
 		time.Sleep(12 * time.Millisecond) // a tick of the disk's clock
 		heard := shown()
-		got, before, err := e.writeAt(make([]byte, n), end, callerPlace{}, func() bool { return newest })
+		got, before, err := e.writeAt(make([]byte, n), end, callerPlace{}, writeSender{}, func() bool { return newest })
 		if got > 0 && (!before.Date.Equal(heard) || before.Size != end) {
 			t.Errorf("a WRITE at %d says %v and %d bytes were before, clients heard %v", end, before.Date, before.Size, heard)
 		}

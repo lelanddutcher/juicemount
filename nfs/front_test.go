@@ -722,6 +722,38 @@ func TestLargeSaveMovesToThisMac(t *testing.T) {
 	})
 }
 
+// The file system calls a freed piece "data", so it looks like a piece that is still here.
+// "Save to this Mac" goes by our own record and takes it from the server.
+func TestLargeSaveComesBackWithoutTheWordOfTheDisk(t *testing.T) {
+	body := patternedPayload(testLarge, 1)
+	eachSmallRoom(t, func(t *testing.T, a *offlineApp) {
+		size := a.halfUp(body)
+		f, err := a.spool.FailedSaves()
+		if err != nil || len(f) != 1 {
+			t.Fatal(f, err)
+		}
+		rw, err := os.OpenFile(f[0].file, os.O_RDWR, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		holes := holesOf(rw, int64(size))
+		if len(holes) == 0 || holes[0].end < 4<<20 {
+			t.Fatalf("setup: nothing is freed: %v", holes)
+		}
+		if _, err := rw.WriteAt(make([]byte, 4<<20), holes[0].start); err != nil { // zeros, with blocks
+			t.Fatal(err)
+		}
+		_ = rw.Close()
+		res, err := a.spool.TakeOutKept(t.TempDir(), "Studio", keptAt)
+		if err != nil || len(res.Saved) != 1 {
+			t.Fatalf("%+v, %v", res, err)
+		}
+		if got, err := os.ReadFile(res.Saved[0].File); err != nil || !bytes.Equal(got, body[:size]) {
+			t.Errorf("the file on this Mac has %d bytes, and not those of the program (%v)", len(got), err)
+		}
+	})
+}
+
 // A person who deletes the failed save also gets rid of its part on the server.
 func TestLargeSaveIsDiscarded(t *testing.T) {
 	eachSmallRoom(t, func(t *testing.T, a *offlineApp) {
