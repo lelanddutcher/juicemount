@@ -91,7 +91,7 @@ func (l *feedLab) lastHeard() time.Time {
 
 func (l *feedLab) lastHeardOnDisk() time.Time {
 	l.t.Helper()
-	at, _ := l.rc.store.heardBefore(time.Now())
+	at, _, _, _, _ := l.rc.store.heardBefore(time.Now())
 	return time.Unix(0, at)
 }
 
@@ -463,4 +463,342 @@ func TestNoteVerifiedOwnChangePersistsAcrossRestart(t *testing.T) {
 			_ = s.Close()
 		})
 	}
+}
+
+// SAVE-71: last_heard is anchored to Redis TIME so +10m forward skew, -10m backward skew,
+// and same-clock runs all record and persist freshness in server time.
+func TestLastHeardServerTimeSkew(t *testing.T) {
+	for name, offset := range map[string]time.Duration{
+		"mac_10m_ahead_of_server":  -10 * time.Minute,
+		"mac_10m_behind_server":    +10 * time.Minute,
+		"same_clock_as_server":     0,
+	} {
+		t.Run(name, func(t *testing.T) {
+			settleNetprofileLAN(t)
+			oldSilence, oldPing, oldPause, oldStep := testFeedSilence, testFeedPing, feedRetryPause, feedStepTimeout
+			oldSpread := catchUpSpread
+			catchUpSpread = func() time.Duration { return 0 }
+			feedStepTimeout = time.Second
+			testFeedSilence, testFeedPing, feedRetryPause = 400*time.Millisecond, 60*time.Millisecond, 20*time.Millisecond
+			t.Cleanup(func() {
+				testFeedSilence, testFeedPing, feedRetryPause, feedStepTimeout = oldSilence, oldPing, oldPause, oldStep
+				catchUpSpread = oldSpread
+			})
+			db := filepath.Join(t.TempDir(), "m.db")
+			s, err := Open(db)
+			if err != nil {
+				t.Fatal(err)
+			}
+			srv := newFeedServer(t)
+			srv.set(func(fs *feedServer) { fs.clockOffset = offset })
+			tree := &feedTree{dirs: map[uint64]map[string]feedChild{}}
+			tree.put(1, "media", feedChild{inode: 10, dir: true})
+			tree.put(10, "a.mov", feedChild{inode: 11, size: 100})
+			rc, err := NewRedisClient("redis://"+srv.ln.Addr().String()+"/0", s)
+			if err != nil {
+				t.Fatal(err)
+			}
+			rc.testScanBatch = func(_ context.Context, _ string, _ string) ([]string, error) {
+				return tree.rows(), nil
+			}
+			rc.testReadDirRaw = tree.readDir
+			rc.testReadAttrs = tree.readAttrs
+			rc.Start()
+
+			wait := func(what string, ok func() bool) {
+				t.Helper()
+				for end := time.Now().Add(15 * time.Second); !ok(); time.Sleep(5 * time.Millisecond) {
+					if time.Now().After(end) {
+						t.Fatalf("timed out waiting for: %s", what)
+					}
+				}
+			}
+			wait("feed enabled", func() bool { return keyspaceEngagement(rc.engaged.Load()) == keyspaceEnabled })
+			wait("last_heard anchored to server time", func() bool {
+				s.heard.mu.Lock()
+				whole, at := s.heard.whole, s.heard.at
+				s.heard.mu.Unlock()
+				return whole && at > neverHeard
+			})
+
+			if gotOff, ok := s.ServerClockOffset(); !ok || (gotOff-offset).Abs() > 2*time.Second {
+				t.Fatalf("ServerClockOffset() = (%v, %v), want ~%v", gotOff, ok, offset)
+			}
+
+			// HeardUntil must be in server time (~now + offset), even when since is local time.Now().
+			nowLocal := time.Now()
+			wantServer := nowLocal.Add(offset)
+			heard := s.HeardUntil(11, nowLocal)
+			if diff := heard.Sub(wantServer).Abs(); diff > 5*time.Second {
+				t.Fatalf("HeardUntil = %v, want within 5s of server time %v (diff %v)", heard, wantServer, diff)
+			}
+			if heard.After(wantServer.Add(50 * time.Millisecond)) {
+				t.Fatalf("HeardUntil %v lies ahead of server time %v", heard, wantServer)
+			}
+
+			// NoteOwnChange must work under both +10m and -10m skew (heardJust in server time).
+			s.NoteOwnChange(42)
+			ownUntil := s.HeardUntil(42, time.Now().Add(time.Minute))
+			if diff := ownUntil.Sub(wantServer).Abs(); diff > 5*time.Second {
+				t.Fatalf("NoteOwnChange under skew %v: HeardUntil = %v, want ~%v", offset, ownUntil, wantServer)
+			}
+
+			rc.Stop()
+			savedAt := s.HeardUntil(11, time.Now().Add(time.Hour))
+			if err := s.Close(); err != nil {
+				t.Fatal(err)
+			}
+
+			// Restart offline: persisted server time must survive even when server time is
+			// +10m ahead of Mac A's local wall clock (mac_10m_behind_server).
+			s2, err := Open(db)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer s2.Close()
+			rc2, err := NewRedisClientDeferred("redis://127.0.0.1:1/1", s2)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer rc2.Stop()
+
+			afterRestart := s2.HeardUntil(11, time.Now())
+			if !afterRestart.Equal(savedAt) {
+				t.Fatalf("after restart: HeardUntil = %v, want persisted server time %v", afterRestart, savedAt)
+			}
+			// If offline started 1 minute before savedAt in local time, HeardUntil clamps to that server time.
+			earlierLocal := time.Now().Add(-time.Minute)
+			wantEarlierServer := earlierLocal.Round(0).Add(offset)
+			if got := s2.HeardUntil(11, earlierLocal); (got.Sub(wantEarlierServer)).Abs() > 2*time.Second {
+				t.Fatalf("after restart with earlier since: got %v, want ~%v", got, wantEarlierServer)
+			}
+		})
+	}
+}
+
+// SAVE-71: when Redis TIME is unavailable, last_heard must fail safe (not advance using
+// unverified local wall clock) and recover cleanly once TIME succeeds again.
+func TestLastHeardFailsSafeWhenRedisTimeUnavailable(t *testing.T) {
+	l := newFeedLab(t)
+	l.srv.set(func(s *feedServer) { s.noTime = true })
+	l.start()
+	time.Sleep(8 * testFeedPing)
+
+	if h := l.lastHeard(); h.UnixNano() > neverHeard {
+		t.Fatalf("last_heard advanced to %v while Redis TIME was unavailable", h)
+	}
+	if got := l.rc.store.HeardUntil(11, time.Now()); got.UnixNano() != neverHeard {
+		t.Fatalf("HeardUntil = %v while Redis TIME unavailable, want neverHeard", got)
+	}
+
+	// Re-enable Redis TIME with a -10m offset; feed should self-heal and anchor to server time.
+	l.srv.set(func(s *feedServer) {
+		s.noTime = false
+		s.clockOffset = -10 * time.Minute
+	})
+	l.wait("last_heard recovers when Redis TIME returns", func() bool {
+		return l.lastHeard().UnixNano() > neverHeard
+	})
+	want := time.Now().Add(-10 * time.Minute)
+	if diff := l.lastHeard().Sub(want).Abs(); diff > 5*time.Second {
+		t.Fatalf("recovered last_heard = %v, want ~%v", l.lastHeard(), want)
+	}
+}
+
+// SAVE-71: deterministic bounds, drift, sleep, server rollback, and restart safety checks.
+func TestLastHeardServerTimeBoundsAndDrift(t *testing.T) {
+	t.Run("wide_rtt_rejected", func(t *testing.T) {
+		s := openTestStore(t)
+		s.followServer()
+		t0 := time.Now()
+		if ok := s.NoteServerTime(t0, t0, t0.Add(serverTimeMaxRTT+time.Second)); ok {
+			t.Fatal("expected NoteServerTime to reject RTT > serverTimeMaxRTT")
+		}
+		if s.NoteHeardLocal(t0) {
+			t.Fatal("expected NoteHeardLocal to fail safe without valid TIME sample")
+		}
+	})
+
+	t.Run("stale_anchor_stops_advancing", func(t *testing.T) {
+		s := openTestStore(t)
+		base := time.Unix(1_750_000_000, 0).UTC()
+		cur := base
+		s.heard.clockNow = func() time.Time { return cur }
+		s.followServer()
+
+		// Anchor with -10m offset (Mac +10m ahead of server).
+		if !s.NoteServerTime(base, base.Add(-10*time.Minute), base.Add(2*time.Millisecond)) {
+			t.Fatal("NoteServerTime failed")
+		}
+		if !s.NoteHeardLocal(base.Add(time.Second)) {
+			t.Fatal("NoteHeardLocal should succeed with fresh anchor")
+		}
+		first := s.HeardUntil(7, base.Add(time.Hour))
+
+		// Advance past serverTimeMaxAge without refreshing TIME.
+		cur = base.Add(serverTimeMaxAge + time.Minute)
+		if !s.ServerTimeNeedsRefresh() {
+			t.Fatal("expected ServerTimeNeedsRefresh after max age")
+		}
+		if s.NoteHeardLocal(cur) {
+			t.Fatal("expected NoteHeardLocal to fail safe when anchor is stale")
+		}
+		if got := s.HeardUntil(7, cur.Add(time.Hour)); !got.Equal(first) {
+			t.Fatalf("HeardUntil advanced to %v while stale, want %v", got, first)
+		}
+	})
+
+	t.Run("server_clock_rollback_resets_safely", func(t *testing.T) {
+		db := filepath.Join(t.TempDir(), "m.db")
+		s, err := Open(db)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer s.Close()
+		base := time.Unix(1_750_000_000, 0).UTC()
+		cur := base
+		s.heard.clockNow = func() time.Time { return cur }
+		s.followServer()
+
+		if !s.NoteServerTime(base, base, base.Add(time.Millisecond)) {
+			t.Fatal("initial NoteServerTime failed")
+		}
+		if !s.NoteHeardLocal(base.Add(time.Second)) {
+			t.Fatal("initial NoteHeardLocal failed")
+		}
+		s.SaveHeard()
+
+		// Server clock jumps backward by 10 minutes.
+		cur = base.Add(10 * time.Second)
+		if !s.NoteServerTime(cur, base.Add(-10*time.Minute), cur.Add(time.Millisecond)) {
+			t.Fatal("rollback NoteServerTime failed")
+		}
+		if got := s.HeardUntil(7, cur.Add(time.Hour)); got.UnixNano() != neverHeard {
+			t.Fatalf("after server clock rollback, HeardUntil = %v, want neverHeard", got)
+		}
+		// Disk must also hold neverHeard, not the stale future time.
+		at, _, _, _, _ := s.heardBefore(cur)
+		if at != neverHeard {
+			t.Fatalf("persisted last_heard after rollback = %d, want neverHeard (%d)", at, neverHeard)
+		}
+		// Next answer advances cleanly in the new server time.
+		if !s.NoteHeardLocal(cur.Add(time.Second)) {
+			t.Fatal("NoteHeardLocal after rollback failed")
+		}
+		want := base.Add(-10*time.Minute + time.Second - time.Millisecond)
+		if got := s.HeardUntil(7, cur.Add(time.Hour)); !got.Equal(want) {
+			t.Fatalf("HeardUntil after recovery = %v, want %v", got, want)
+		}
+	})
+
+	t.Run("upgrade_from_skewed_legacy_record_resets", func(t *testing.T) {
+		db := filepath.Join(t.TempDir(), "m.db")
+		s, err := Open(db)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Legacy version wrote Mac A's local clock (which was +10m ahead of Redis).
+		now := time.Now()
+		s.NoteHeard(now.Add(-time.Second))
+		s.SaveHeard()
+		_ = s.Close()
+
+		s2, err := Open(db)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer s2.Close()
+		s2.followServer()
+		// Redis TIME reveals the server clock is 10 minutes behind Mac A's wall clock.
+		t0 := time.Now()
+		if !s2.NoteServerTime(t0, t0.Add(-10*time.Minute), t0.Add(time.Millisecond)) {
+			t.Fatal("NoteServerTime failed")
+		}
+		if got := s2.HeardUntil(7, time.Now().Add(time.Hour)); got.UnixNano() != neverHeard {
+			t.Fatalf("legacy skewed record not reset: HeardUntil = %v, want neverHeard", got)
+		}
+	})
+
+	t.Run("restart_after_local_clock_stepped_back_fails_safe", func(t *testing.T) {
+		db := filepath.Join(t.TempDir(), "m.db")
+		s, err := Open(db)
+		if err != nil {
+			t.Fatal(err)
+		}
+		base := time.Unix(1_750_000_000, 0).UTC()
+		s.heard.clockNow = func() time.Time { return base }
+		s.followServer()
+		s.NoteServerTime(base, base.Add(10*time.Minute), base.Add(time.Millisecond))
+		s.NoteHeardLocal(base.Add(time.Second))
+		s.SaveHeard()
+		_ = s.Close()
+
+		s2, err := Open(db)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer s2.Close()
+		// Local clock stepped back 5 minutes between runs.
+		s2.heard.clockNow = func() time.Time { return base.Add(-5 * time.Minute) }
+		s2.followServer()
+		if got := s2.HeardUntil(7, base); got.UnixNano() != neverHeard {
+			t.Fatalf("after backward clock step: HeardUntil = %v, want neverHeard", got)
+		}
+	})
+
+	t.Run("corrupted_srv_record_fails_safe", func(t *testing.T) {
+		db := filepath.Join(t.TempDir(), "m.db")
+		s, err := Open(db)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer s.Close()
+		if err := s.SetMeta(metaKeyLastHeard, strconv.FormatInt(time.Now().Add(-time.Minute).UnixNano(), 10)+" srv=notanumber"); err != nil {
+			t.Fatal(err)
+		}
+		s.followServer()
+		if got := s.HeardUntil(7, time.Now()); got.UnixNano() != neverHeard {
+			t.Fatalf("corrupted srv record: HeardUntil = %v, want neverHeard", got)
+		}
+	})
+
+	t.Run("monotonic_protects_against_wall_forward_jump_and_sleep", func(t *testing.T) {
+		s := openTestStore(t)
+		s.followServer()
+		// Real time.Now() has monotonic readings.
+		t0 := time.Now()
+		srv := t0.Add(-10 * time.Minute)
+		t1 := time.Now()
+		if !s.NoteServerTime(t0, srv, t1) {
+			t.Fatal("NoteServerTime failed")
+		}
+		// Simulate wallAt being 10 minutes earlier (equivalent to a +10m local wall jump
+		// or a 10m sleep after the anchor while monotonic clock only advanced ~10ms).
+		s.heard.mu.Lock()
+		s.heard.clock.wallAt = s.heard.clock.wallAt.Add(-10 * time.Minute)
+		s.heard.mu.Unlock()
+
+		if !s.ServerTimeNeedsRefresh() {
+			t.Fatal("expected ServerTimeNeedsRefresh on wall-vs-monotonic drift")
+		}
+		asked := time.Now()
+		if !s.NoteHeardLocal(asked) {
+			t.Fatal("NoteHeardLocal should still produce conservative monotonic lower bound")
+		}
+		got := s.HeardUntil(7, time.Now().Add(time.Hour))
+		// Must NOT jump forward by +10m; must stay near srv (~now - 10m).
+		if got.After(srv.Add(5 * time.Second)) {
+			t.Fatalf("wall jump pushed last_heard ahead to %v (srv=%v)", got, srv)
+		}
+	})
+
+	t.Run("time_failed_clears_unverified_own", func(t *testing.T) {
+		s := openTestStore(t)
+		s.followServer()
+		s.NoteUploaded(7)
+		s.NoteServerTimeFailed()
+		if got := s.HeardUntil(7, time.Now()); got.UnixNano() != neverHeard {
+			t.Fatalf("after NoteServerTimeFailed without synced TIME, HeardUntil = %v, want neverHeard", got)
+		}
+	})
 }
