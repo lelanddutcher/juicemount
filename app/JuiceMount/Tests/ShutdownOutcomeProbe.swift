@@ -25,6 +25,14 @@ struct ShutdownOutcomeProbe {
         check(outcome("network_volumes_permission_denied").reason == .networkVolumesPermissionDenied, "decode NV denied")
         check(outcome("fuse_admission_pending").reason == .fuseAdmissionPending, "decode admission pending")
         check(outcome("fuse_or_link_retained").reason == .fuseOrLinkRetained, "decode retained")
+        check(outcome("uploads_pending").reason == .uploadsPending, "decode uploads pending")
+        check(outcome("nfs_mount_retained").reason == .nfsMountRetained, "decode nfs retained")
+        let withMounts = ShutdownOutcome.resolve(
+            cResult: 0,
+            fetchedJSON: #"{"complete":false,"reason":"nfs_mount_retained","detail":"busy","remaining_mounts":["/Volumes/jmtest","/tmp/fuse"]}"#)
+        check(withMounts.reason == .nfsMountRetained && withMounts.remainingMounts == ["/Volumes/jmtest", "/tmp/fuse"], "decode remaining mounts")
+        check(ShutdownMessage.statusLine(withMounts).contains("/Volumes/jmtest"), "status line names remaining NFS mount")
+        check(ShutdownMessage.forOutcome(withMounts).body.contains("/tmp/fuse"), "body names remaining FUSE mount")
         check(outcome("brand_new").reason == .unknown("brand_new"), "unknown reason kept as unknown")
         check(outcome("network_volumes_permission_denied").detail == "d", "detail carried")
 

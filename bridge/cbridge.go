@@ -3494,31 +3494,56 @@ func stopServerSerializedWithDeadline(deadline time.Duration) bool {
 	return true
 }
 
+// lastQuiesceFailure remembers why the most recent quiesceServerSerialized
+// returned false so shutdownServer can surface an accurate Detail.
+var lastQuiesceFailure atomic.Value
+
+func recordQuiesceFailure(detail string) {
+	lastQuiesceFailure.Store(detail)
+}
+
+func lastQuiesceFailureText() string {
+	if v, ok := lastQuiesceFailure.Load().(string); ok {
+		return v
+	}
+	return ""
+}
+
 // Quiesce accepted work while keeping every dependency published and open.
 // A hard shutdown must also settle FUSE before final resource closure.
 // The caller holds globalLifecycleMu throughout both phases.
 func quiesceServerSerialized(deadline time.Duration) bool {
+	recordQuiesceFailure("")
+	end := time.Now().Add(deadline)
+	left := func() time.Duration {
+		rem := time.Until(end)
+		if rem < 0 {
+			return 0
+		}
+		return rem
+	}
+	fail := func(msg string) bool {
+		recordQuiesceFailure(msg)
+		jmlog.Error("shutdown incomplete: " + msg)
+		return false
+	}
 	globalMu.Lock()
 	mounted := globalMountPath != "" || globalNFSController != nil
 	globalMu.Unlock()
 	if mounted {
-		jmlog.Error("shutdown incomplete: NFS mount must be unmounted before handler teardown")
-		return false
+		return fail("NFS mount must be unmounted before handler teardown")
 	}
-	if !retireNFSMountFlights(deadline) {
-		jmlog.Error("shutdown incomplete: NFS mount attempt still in flight")
-		return false
+	if !retireNFSMountFlights(left()) {
+		return fail("NFS mount attempt still in flight")
 	}
 	globalMu.Lock()
 	mounted = globalMountPath != "" || globalNFSController != nil
 	globalMu.Unlock()
 	if mounted {
-		jmlog.Error("shutdown incomplete: NFS mount must be unmounted before handler teardown")
-		return false
+		return fail("NFS mount must be unmounted before handler teardown")
 	}
-	if !disarmNFSWriteVerifier("server stopped", nfsWriteVerifierDisarmTimeout) {
-		jmlog.Error("shutdown incomplete: NFS write verifier still owns mount")
-		return false
+	if !disarmNFSWriteVerifier("server stopped", minDuration(nfsWriteVerifierDisarmTimeout, left())) {
+		return fail("NFS write verifier still owns mount")
 	}
 
 	globalMu.Lock()
@@ -3530,20 +3555,17 @@ func quiesceServerSerialized(deadline time.Duration) bool {
 	sweepDone := globalSpoolSweepDone
 	globalStopPending = true
 	globalMu.Unlock()
-	if preStopOwnerLoop != nil && !preStopOwnerLoop.stopWithin(deadline) {
-		jmlog.Error("shutdown incomplete: selected owner recovery callback still owns handler stores")
-		return false
+	if preStopOwnerLoop != nil && !preStopOwnerLoop.stopWithin(left()) {
+		return fail("selected owner recovery callback still owns handler stores")
 	}
-	if preStopFUSE != nil && !preStopFUSE.QuiesceRemountCallbacks(deadline) {
-		jmlog.Error("shutdown incomplete: FUSE recovery callback still owns handler stores")
-		return false
+	if preStopFUSE != nil && !preStopFUSE.QuiesceRemountCallbacks(left()) {
+		return fail("FUSE recovery callback still owns handler stores")
 	}
 	if preStopServer != nil {
 		jmlog.Info("shutdown step", "component", "server.Stop")
 		_ = preStopServer.DisableStart()
-		if !preStopServer.QuiesceClients(deadline) {
-			jmlog.Error("shutdown incomplete: accepted NFS connections or RPCs still own handler stores")
-			return false
+		if !preStopServer.QuiesceClients(left()) {
+			return fail("accepted NFS connections or RPCs still own handler stores")
 		}
 	}
 	// Stop the dispatcher before waiting for boot's streamed-partial sweep.
@@ -3553,29 +3575,33 @@ func quiesceServerSerialized(deadline time.Duration) bool {
 		preStopDrainer.Stop(0)
 	}
 	if sweepDone != nil {
-		timer := time.NewTimer(deadline)
 		select {
 		case <-sweepDone:
-			timer.Stop()
-		case <-timer.C:
-			jmlog.Error("shutdown incomplete: stream-partial sweep still owns the spool")
-			return false
+		default:
+			rem := left()
+			if rem <= 0 {
+				return fail("stream-partial sweep still owns the spool")
+			}
+			timer := time.NewTimer(rem)
+			select {
+			case <-sweepDone:
+				timer.Stop()
+			case <-timer.C:
+				return fail("stream-partial sweep still owns the spool")
+			}
 		}
 	}
 	// Owned pin work retains a bound-cache ticket. Cancel and join it before
 	// StopHandler waits for those tickets, while spool/FUSE remain published.
-	if preStopPrefetcher != nil && !preStopPrefetcher.StopWithin(deadline) {
-		jmlog.Error("shutdown incomplete: prefetch work still owns pin store and FUSE")
-		return false
+	if preStopPrefetcher != nil && !preStopPrefetcher.StopWithin(left()) {
+		return fail("prefetch work still owns pin store and FUSE")
 	}
 	if preStopServer != nil {
-		if !preStopServer.Handler().StopHandler() {
-			jmlog.Error("shutdown incomplete: drainer still owns spool and metadata")
-			return false
+		if !preStopServer.Handler().StopHandlerWithDeadline(left()) {
+			return fail("handler or drainer still owns spool and metadata")
 		}
-	} else if preStopDrainer != nil && !preStopDrainer.Stop(deadline) {
-		jmlog.Error("shutdown incomplete: drainer still owns spool and metadata")
-		return false
+	} else if preStopDrainer != nil && !preStopDrainer.Stop(left()) {
+		return fail("drainer still owns spool and metadata")
 	}
 	return true
 }
@@ -3773,7 +3799,19 @@ func NFSServerStopMount() C.int {
 		jmlog.Error("StopMount desired state unavailable", "error", err)
 		return 0
 	}
-	if !retireNFSMountFlights(30 * time.Second) {
+	budget := shutdownOnlineBudget
+	if isShutdownOffline() {
+		budget = shutdownOfflineBudget
+	}
+	end := time.Now().Add(budget)
+	left := func() time.Duration {
+		rem := time.Until(end)
+		if rem < 0 {
+			return 0
+		}
+		return rem
+	}
+	if !retireNFSMountFlights(left()) {
 		jmlog.Error("StopMount incomplete: NFS mount attempt still in flight")
 		return 0
 	}
@@ -3800,7 +3838,7 @@ func NFSServerStopMount() C.int {
 	// The write-readiness verifier owns short-lived dd helpers that mutate the
 	// same hard mount. Retire it before unmount so it cannot hold the volume busy
 	// or race a replacement probe into the teardown window.
-	if !disarmNFSWriteVerifier("server stopping", nfsWriteVerifierDisarmTimeout) {
+	if !disarmNFSWriteVerifier("server stopping", minDuration(nfsWriteVerifierDisarmTimeout, left())) {
 		jmlog.Error("shutdown incomplete: NFS write verifier still owns mount")
 		return 0
 	}
@@ -3808,9 +3846,10 @@ func NFSServerStopMount() C.int {
 	// Step 1: unmount NFS while server is still alive so the kernel
 	// gets clean flush/getattr responses during the unmount handshake.
 	if mountPath != "" {
-		if !unmountAndClearNFS(mountPath, unmountNFS) {
+		if !unmountAndClearNFS(mountPath, func(p string) bool { return stopOwnedNFSMountWithin(p, left()) }) {
 			jmlog.Error("nfs unmount FAILED during StopMount",
 				"mount_point", mountPath,
+				"error", lastNFSStopErrorText(),
 				"hint", "server and mount retained for retry")
 			return 0
 		}
@@ -3820,7 +3859,7 @@ func NFSServerStopMount() C.int {
 	// the same drain that NFSServerStop does (which is what gives the
 	// "finish sync" semantic — the metadata sync goroutine and the
 	// in-flight RPC queue both drain cleanly here).
-	if !stopServerSerialized() {
+	if !stopServerSerializedWithDeadline(left()) {
 		return 0
 	}
 
@@ -3846,41 +3885,51 @@ func NFSServerShutdownForced() C.int {
 	return shutdownServer(true)
 }
 
-func spoolClearAfterUnmount(spool *jmnfs.SpoolStore) bool {
+func inspectSpoolClear(spool *jmnfs.SpoolStore) (clear bool, detail string) {
 	if spool == nil {
-		return true
+		return true, ""
 	}
 	// ListForStatus includes every non-done row, including historical failed
 	// rows that the UI intentionally hides after its relevance window.
 	rows, err := spool.Meta().ListForStatus(time.Now())
 	if err != nil {
-		jmlog.Warn("shutdown cannot verify spool after unmount", "error", err)
-		return false
+		jmlog.Warn("shutdown cannot verify spool", "error", err)
+		return false, "cannot verify spool: " + err.Error()
 	}
 	for _, row := range rows {
 		if row.DrainState != metadata.DrainDone {
-			jmlog.Warn("shutdown found unfinished upload after unmount",
+			jmlog.Warn("shutdown found unfinished upload",
 				"path", row.NFSPath, "state", row.DrainState)
-			return false
+			return false, fmt.Sprintf("unfinished upload %q (%s)", row.NFSPath, row.DrainState)
 		}
 	}
-	return true
+	return true, ""
 }
 
-func pendingSymlinksClearAfterUnmount(store *metadata.Store) bool {
+func spoolClearAfterUnmount(spool *jmnfs.SpoolStore) bool {
+	ok, _ := inspectSpoolClear(spool)
+	return ok
+}
+
+func inspectPendingSymlinksClear(store *metadata.Store) (clear bool, detail string) {
 	if store == nil {
-		return true
+		return true, ""
 	}
 	links, err := metadata.NewSpoolStore(store.DB()).ListPendingSymlinks()
 	if err != nil {
-		jmlog.Warn("shutdown cannot verify pending symlinks after unmount", "error", err)
-		return false
+		jmlog.Warn("shutdown cannot verify pending symlinks", "error", err)
+		return false, "cannot verify pending symlinks: " + err.Error()
 	}
 	if len(links) > 0 {
-		jmlog.Warn("shutdown found offline symlinks awaiting materialization after unmount", "count", len(links))
-		return false
+		jmlog.Warn("shutdown found offline symlinks awaiting materialization", "count", len(links))
+		return false, fmt.Sprintf("%d offline symlink(s) awaiting materialization", len(links))
 	}
-	return true
+	return true, ""
+}
+
+func pendingSymlinksClearAfterUnmount(store *metadata.Store) bool {
+	ok, _ := inspectPendingSymlinksClear(store)
+	return ok
 }
 
 func unmountAndClearNFS(mountPath string, unmount func(string) bool) bool {
@@ -3901,21 +3950,48 @@ var stopManagedFUSE = (*health.FUSEManager).Stop
 var recoverShutdownOwner = recoverServingShutdownOwner
 var stopSelectedOwner = (*ownerFacade).stop
 
+// Shutdown budgets (variables so regression tests can verify bounded
+// completion deterministically in milliseconds).
+var (
+	shutdownOnlineBudget     = 30 * time.Second
+	shutdownOfflineBudget    = 15 * time.Second
+	shutdownOfflineCutWait   = 2 * time.Second
+	shutdownOwnerStopOnline  = 90 * time.Second
+	shutdownOwnerStopOffline = 15 * time.Second
+)
+
+func minDuration(a, b time.Duration) time.Duration {
+	if a < b {
+		return a
+	}
+	return b
+}
+
+func maxDuration(a, b time.Duration) time.Duration {
+	if a > b {
+		return a
+	}
+	return b
+}
+
 // Typed reasons behind shutdown's Boolean C result. The C ABI stays 1 = done,
 // 0 = not done (Swift tests `!= 0`, so any new nonzero code would read as
 // success). The reason is kept here for the GUI to fetch and explain.
 const (
 	shutdownReasonComplete                 = "complete"
 	shutdownReasonIncomplete               = "incomplete"
+	shutdownReasonUploadsPending           = "uploads_pending"
+	shutdownReasonNFSMountRetained         = "nfs_mount_retained"
 	shutdownReasonFUSERetained             = "fuse_or_link_retained"
 	shutdownReasonFUSEAdmissionPending     = "fuse_admission_pending"
 	shutdownReasonNetworkVolumesNotGranted = "network_volumes_permission_denied"
 )
 
 type shutdownOutcome struct {
-	Complete bool   `json:"complete"`
-	Reason   string `json:"reason"`
-	Detail   string `json:"detail,omitempty"`
+	Complete        bool     `json:"complete"`
+	Reason          string   `json:"reason"`
+	Detail          string   `json:"detail,omitempty"`
+	RemainingMounts []string `json:"remaining_mounts,omitempty"`
 }
 
 var lastShutdown struct {
@@ -3935,6 +4011,66 @@ func lastShutdownOutcome() shutdownOutcome {
 	lastShutdown.Lock()
 	defer lastShutdown.Unlock()
 	return lastShutdown.outcome
+}
+
+// isShutdownOffline reports whether the serving engine currently knows the
+// backend is offline/unreachable so shutdown uses bounded offline waits and
+// cuts stalled offline engine/FUSE calls instead of hanging for minutes.
+func isShutdownOffline() bool {
+	if pin.IsOffline() {
+		return true
+	}
+	globalMu.Lock()
+	reach := globalReach
+	globalMu.Unlock()
+	return reach != nil && !reach.Reachable()
+}
+
+// remainingOwnedMounts returns every owned NFS or FUSE mount path currently
+// retained by this process, in deterministic order (NFS first, then FUSE).
+func remainingOwnedMounts() []string {
+	globalMu.Lock()
+	nfsPath := retainedNFSPathLocked()
+	fusePath := globalFUSEPath
+	if fusePath == "" && globalOwner != nil {
+		fusePath = globalOwner.mountPath()
+	}
+	if fusePath == "" && globalFUSE != nil {
+		fusePath = globalFUSE.MountPoint()
+	}
+	hasFUSE := globalFUSE != nil || globalOwner != nil || globalFUSEPath != ""
+	globalMu.Unlock()
+	var mounts []string
+	if nfsPath != "" {
+		mounts = append(mounts, nfsPath)
+	}
+	if hasFUSE && fusePath != "" && fusePath != nfsPath {
+		mounts = append(mounts, fusePath)
+	}
+	return mounts
+}
+
+func formatIncompleteDetail(detail string, mounts []string) string {
+	if len(mounts) == 0 {
+		return detail
+	}
+	suffix := "mounts still mounted: " + strings.Join(mounts, ", ")
+	if detail == "" {
+		return suffix
+	}
+	return detail + "; " + suffix
+}
+
+func recordIncompleteShutdown(reason, detail string) shutdownOutcome {
+	mounts := remainingOwnedMounts()
+	out := shutdownOutcome{
+		Complete:        false,
+		Reason:          reason,
+		Detail:          formatIncompleteDetail(detail, mounts),
+		RemainingMounts: mounts,
+	}
+	recordShutdownOutcome(out)
+	return out
 }
 
 // fuseRetainedOutcome types a retained-FUSE result. It accepts the owner's
@@ -3959,13 +4095,58 @@ func fuseRetainedOutcome(stopResult, fallback string) shutdownOutcome {
 func shutdownServer(allowPending bool) C.int {
 	globalLifecycleMu.Lock()
 	defer globalLifecycleMu.Unlock()
-	recordShutdownOutcome(shutdownOutcome{Reason: shutdownReasonIncomplete})
+	recordIncompleteShutdown(shutdownReasonIncomplete, "")
+
+	// Check pending local changes BEFORE mutating desired state, disarming
+	// remounts, or unmounting NFS: a refusal for unfinished uploads leaves
+	// the volume cleanly mounted and explicitly reports what remained.
+	if !allowPending {
+		globalMu.Lock()
+		spool := globalSpool
+		store := globalStore
+		sweepDone := globalSpoolSweepDone
+		globalMu.Unlock()
+		if sweepDone != nil {
+			select {
+			case <-sweepDone:
+			default:
+				jmlog.Warn("shutdown cannot verify spool while boot sweep is active")
+				recordIncompleteShutdown(shutdownReasonUploadsPending, "boot spool verification still active")
+				return 0
+			}
+		}
+		if clear, detail := inspectSpoolClear(spool); !clear {
+			recordIncompleteShutdown(shutdownReasonUploadsPending, detail)
+			return 0
+		}
+		if clear, detail := inspectPendingSymlinksClear(store); !clear {
+			recordIncompleteShutdown(shutdownReasonUploadsPending, detail)
+			return 0
+		}
+	}
+
+	offline := isShutdownOffline()
+	budget := shutdownOnlineBudget
+	if offline {
+		budget = shutdownOfflineBudget
+	}
+	end := time.Now().Add(budget)
+	left := func() time.Duration {
+		rem := time.Until(end)
+		if rem < 0 {
+			return 0
+		}
+		return rem
+	}
+
 	if _, err := stopServingDesired(); err != nil {
 		jmlog.Error("shutdown desired state unavailable", "error", err)
+		recordIncompleteShutdown(shutdownReasonIncomplete, "desired state unavailable: "+err.Error())
 		return 0
 	}
-	if !retireNFSMountFlights(30 * time.Second) {
+	if !retireNFSMountFlights(left()) {
 		jmlog.Error("shutdown incomplete: NFS mount attempt still in flight")
+		recordIncompleteShutdown(shutdownReasonNFSMountRetained, "NFS mount attempt still in flight")
 		return 0
 	}
 	// Snapshot briefly, then keep dependencies published while bounded
@@ -3985,6 +4166,7 @@ func shutdownServer(allowPending bool) C.int {
 		recovered, err := recoverShutdownOwner()
 		if err != nil {
 			jmlog.Error("shutdown original owner custody unavailable", "error", err)
+			recordIncompleteShutdown(shutdownReasonFUSERetained, "original owner custody unavailable: "+err.Error())
 			return 0
 		}
 		if recovered != nil {
@@ -4007,28 +4189,161 @@ func shutdownServer(allowPending bool) C.int {
 	}
 	// See NFSServerStopMount: verifier helpers must be gone before the first
 	// unmount syscall, while the NFS server is still alive to finish their RPCs.
-	if !disarmNFSWriteVerifier("server shutting down", nfsWriteVerifierDisarmTimeout) {
+	if !disarmNFSWriteVerifier("server shutting down", minDuration(nfsWriteVerifierDisarmTimeout, left())) {
 		jmlog.Error("shutdown incomplete: NFS write verifier still owns mount")
+		recordIncompleteShutdown(shutdownReasonNFSMountRetained, "NFS write verifier still owns mount")
 		return 0
 	}
 
 	// Prove NFS absence while its server is still available. Present or
 	// unknown occupancy keeps the serving stack alive for recovery.
 	if mountPath != "" {
-		if !unmountAndClearNFS(mountPath, unmountNFS) {
+		if !unmountAndClearNFS(mountPath, func(p string) bool { return stopOwnedNFSMountWithin(p, left()) }) {
+			detail := lastNFSStopErrorText()
+			if detail == "" {
+				detail = "NFS unmount failed"
+			}
 			jmlog.Error("nfs unmount FAILED during shutdown",
 				"mount_point", mountPath,
+				"error", detail,
 				"hint", "server and mount retained for retry")
+			recordIncompleteShutdown(shutdownReasonNFSMountRetained, detail)
 			return 0
 		}
 	}
+
+	engineStopped := false
+	fuseStopped := false
+	clearStoppedFUSE := func() {
+		globalMu.Lock()
+		globalFUSE = nil
+		globalOwner = nil
+		globalOwnerStopID = ""
+		globalFUSEBinary = ""
+		globalFUSEConfig = nil
+		globalFUSEPath = ""
+		globalMu.Unlock()
+		pin.SetFUSEIdentityPath("")
+		pin.SetBlockCacheMetricsAddr("")
+	}
+	stopFUSEOrOwner := func(fast bool) bool {
+		if fuseStopped {
+			return true
+		}
+		if fuse != nil {
+			if fast {
+				fuse.SetEndNow(true)
+			}
+			result := stopManagedFUSE(fuse)
+			if !result.Complete() {
+				outcome := fuseRetainedOutcome(result.String(), "")
+				recorded := recordIncompleteShutdown(outcome.Reason, outcome.Detail)
+				jmlog.Warn("shutdown incomplete: FUSE dependencies retained",
+					"result", result.String(), "reason", recorded.Reason,
+					"remaining_mounts", recorded.RemainingMounts)
+				return false
+			}
+			fuseStopped = true
+			clearStoppedFUSE()
+			return true
+		}
+		if owner != nil {
+			globalMu.Lock()
+			if globalOwnerStopID == "" {
+				id, err := randomOwnerID()
+				if err != nil {
+					globalMu.Unlock()
+					jmlog.Error("owner stop ID unavailable", "error", err)
+					recordIncompleteShutdown(shutdownReasonFUSERetained, "owner stop ID unavailable: "+err.Error())
+					return false
+				}
+				globalOwnerStopID = id
+			}
+			id := globalOwnerStopID
+			globalMu.Unlock()
+			if fast {
+				owner.setStopTimeout(minDuration(shutdownOwnerStopOffline, maxDuration(left(), time.Second)))
+			} else {
+				owner.setStopTimeout(0)
+			}
+			var result volumeOwnerReceipt
+			var err error
+			if confirmOwnerRetired(owner.intent) != nil {
+				result, err = stopSelectedOwner(owner, id)
+			}
+			if err != nil {
+				if result.OperationState == "error" {
+					globalMu.Lock()
+					if globalOwnerStopID == id {
+						globalOwnerStopID = ""
+					}
+					globalMu.Unlock()
+				}
+				outcome := fuseRetainedOutcome(result.StopResult, err.Error())
+				recorded := recordIncompleteShutdown(outcome.Reason, outcome.Detail)
+				jmlog.Warn("shutdown incomplete: selected owner retains FUSE or Link", "error", err,
+					"stop_result", result.StopResult, "reason", recorded.Reason,
+					"remaining_mounts", recorded.RemainingMounts)
+				return false
+			}
+			if err := owner.retire(); err != nil {
+				recordIncompleteShutdown(shutdownReasonFUSERetained, err.Error())
+				jmlog.Warn("shutdown incomplete: selected owner terminal settlement pending", "error", err)
+				return false
+			}
+			fuseStopped = true
+			clearStoppedFUSE()
+		}
+		return true
+	}
+
+	hasOfflineBackendToCut := func() bool {
+		return (!engineStopped && hasEngineHelper()) || (!fuseStopped && (fuse != nil || owner != nil))
+	}
+
+	// cutOfflineEngine ends the offline JuiceFS helper and/or FUSE mount when
+	// in-flight NFS RPCs or drainer uploads are stalled against an unreachable
+	// backend. NFS is already unmounted and local spool/online_mutations are
+	// durable on disk, so ending the offline backend unblocks stuck calls with
+	// an error without dropping any saved bytes.
+	cutOfflineEngine := func(why string) bool {
+		if !hasOfflineBackendToCut() {
+			return false
+		}
+		globalMu.Lock()
+		drainer := globalDrainer
+		globalMu.Unlock()
+		if drainer != nil {
+			drainer.Stop(0)
+		}
+		jmlog.Info("shutdown: ending offline engine before stalled work", "reason", why)
+		if !engineStopped {
+			stopEngineShadowWithFast(true)
+			engineStopped = true
+		}
+		return stopFUSEOrOwner(true)
+	}
+
 	if server != nil {
 		if err := server.DisableStart(); err != nil {
 			jmlog.Error("shutdown could not retire NFS listener", "error", err)
+			recordIncompleteShutdown(shutdownReasonIncomplete, "could not retire NFS listener: "+err.Error())
 			return 0
 		}
-		if !server.QuiesceClients(30 * time.Second) {
+		quiesced := false
+		if offline && hasOfflineBackendToCut() {
+			quiesced = server.QuiesceClients(minDuration(shutdownOfflineCutWait, left()))
+			if !quiesced && cutOfflineEngine("offline NFS RPCs stalled") {
+				quiesced = server.QuiesceClients(left())
+			}
+		} else {
+			quiesced = server.QuiesceClients(left())
+		}
+		if !quiesced {
 			jmlog.Error("shutdown incomplete: accepted NFS RPCs still active")
+			if lastShutdownOutcome().Reason == shutdownReasonIncomplete {
+				recordIncompleteShutdown(shutdownReasonIncomplete, "accepted NFS RPCs still active")
+			}
 			return 0
 		}
 	}
@@ -4036,74 +4351,45 @@ func shutdownServer(allowPending bool) C.int {
 		globalMu.Lock()
 		spool := globalSpool
 		store := globalStore
-		sweepDone := globalSpoolSweepDone
 		globalMu.Unlock()
-		if sweepDone != nil {
-			select {
-			case <-sweepDone:
-			default:
-				jmlog.Warn("shutdown cannot verify spool while boot sweep is active")
-				return 0
-			}
-		}
 		if !spoolClearAfterUnmount(spool) || !pendingSymlinksClearAfterUnmount(store) {
-			return 0
+			// A save arrived in the brief window between the pre-unmount check
+			// and NFS unmount. NFS is already unmounted and its listener is
+			// closed; finish teardown so finalizeQuiescent preserves the save
+			// on disk for the next launch rather than leaving FUSE orphaned.
+			jmlog.Warn("changes arrived during shutdown; they stay queued and upload after the next Start")
 		}
 	}
 
 	// Settle handler/drainer/callback work, but keep stores, Link and the
 	// actual manager published until the FUSE lifecycle also completes.
-	if !quiesceServerSerialized(30 * time.Second) {
+	quiescedServer := false
+	if offline && hasOfflineBackendToCut() {
+		quiescedServer = quiesceServerSerialized(minDuration(shutdownOfflineCutWait, left()))
+		if !quiescedServer && cutOfflineEngine("offline handler or drainer work stalled") {
+			quiescedServer = quiesceServerSerialized(left())
+		}
+	} else {
+		quiescedServer = quiesceServerSerialized(left())
+	}
+	if !quiescedServer {
+		if lastShutdownOutcome().Reason == shutdownReasonIncomplete {
+			detail := lastQuiesceFailureText()
+			if detail == "" {
+				detail = "handler or drainer still owns spool and metadata"
+			}
+			recordIncompleteShutdown(shutdownReasonIncomplete, detail)
+		}
 		return 0
 	}
 	// The NFS volume is gone and its handler quiesced: no engine call is in
 	// flight. Stop the helper before FUSE (engine-direct design 2.7).
-	stopEngineShadow()
-	if fuse != nil {
-		result := stopManagedFUSE(fuse)
-		if !result.Complete() {
-			outcome := fuseRetainedOutcome(result.String(), "")
-			recordShutdownOutcome(outcome)
-			jmlog.Warn("shutdown incomplete: FUSE dependencies retained", "result", result.String(), "reason", outcome.Reason)
-			return 0
-		}
-	} else if owner != nil {
-		globalMu.Lock()
-		if globalOwnerStopID == "" {
-			id, err := randomOwnerID()
-			if err != nil {
-				globalMu.Unlock()
-				jmlog.Error("owner stop ID unavailable", "error", err)
-				return 0
-			}
-			globalOwnerStopID = id
-		}
-		id := globalOwnerStopID
-		globalMu.Unlock()
-		var result volumeOwnerReceipt
-		var err error
-		if confirmOwnerRetired(owner.intent) != nil {
-			result, err = stopSelectedOwner(owner, id)
-		}
-		if err != nil {
-			if result.OperationState == "error" {
-				globalMu.Lock()
-				if globalOwnerStopID == id {
-					globalOwnerStopID = ""
-				}
-				globalMu.Unlock()
-			}
-			outcome := fuseRetainedOutcome(result.StopResult, err.Error())
-			recordShutdownOutcome(outcome)
-			jmlog.Warn("shutdown incomplete: selected owner retains FUSE or Link", "error", err,
-				"stop_result", result.StopResult, "reason", outcome.Reason)
-			return 0
-		}
-		if err := owner.retire(); err != nil {
-			recordShutdownOutcome(shutdownOutcome{Reason: shutdownReasonFUSERetained, Detail: err.Error()})
-			jmlog.Warn("shutdown incomplete: selected owner terminal settlement pending", "error", err)
-			return 0
-		}
+	if !engineStopped {
+		stopEngineShadowWithFast(offline)
+		engineStopped = true
+	}
+	if !stopFUSEOrOwner(offline) {
+		return 0
 	}
 	closeServerResourcesSerialized()
 	globalMu.Lock()
@@ -4128,6 +4414,13 @@ func shutdownServer(allowPending bool) C.int {
 	if node := takeGlobalLinkNode(); node != nil {
 		jmlog.Info("shutdown step", "component", "LinkNode.Stop")
 		node.Stop()
+	}
+
+	// Final invariant: never report complete (1) if any owned mount remains.
+	if rem := remainingOwnedMounts(); len(rem) > 0 {
+		jmlog.Error("shutdown refused to report complete while mounts remain", "remaining_mounts", rem)
+		recordIncompleteShutdown(shutdownReasonIncomplete, "owned mounts remain after teardown")
+		return 0
 	}
 
 	recordShutdownOutcome(shutdownOutcome{Complete: true, Reason: shutdownReasonComplete})

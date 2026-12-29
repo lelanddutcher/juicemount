@@ -2468,11 +2468,47 @@ func (h *JuiceMountHandler) evictStalePrefetched(ttl time.Duration) {
 // spool, and the spool's index/db are still needed during the drainer
 // drain-window. Old fdPool and verifierStop sweep after that.
 func (h *JuiceMountHandler) StopHandler() bool {
-	return h.stopHandlerWithDeadline(stopHandlerDeadline)
+	return h.StopHandlerWithDeadline(stopHandlerDeadline)
 }
 
-// stopHandlerDeadline bounds each StopHandler join stage.
+// StopHandlerWithDeadline bounds the entire StopHandler sequence within a
+// single shared deadline so offline teardown cannot multiply timeouts across
+// stages.
+func (h *JuiceMountHandler) StopHandlerWithDeadline(deadline time.Duration) bool {
+	return h.stopHandlerWithDeadline(deadline)
+}
+
+// stopHandlerDeadline bounds StopHandler as a single shared budget across all
+// join stages.
 const stopHandlerDeadline = 30 * time.Second
+
+func waitStopChannelUntil(ch <-chan struct{}, end time.Time) bool {
+	select {
+	case <-ch:
+		return true
+	default:
+	}
+	rem := time.Until(end)
+	if rem <= 0 {
+		return false
+	}
+	timer := time.NewTimer(rem)
+	defer timer.Stop()
+	select {
+	case <-ch:
+		return true
+	case <-timer.C:
+		return false
+	}
+}
+
+func stopRemaining(end time.Time) time.Duration {
+	rem := time.Until(end)
+	if rem < 0 {
+		return 0
+	}
+	return rem
+}
 
 func (h *JuiceMountHandler) stopHandlerWithDeadline(deadline time.Duration) bool {
 	h.stopMu.Lock()
@@ -2481,6 +2517,7 @@ func (h *JuiceMountHandler) stopHandlerWithDeadline(deadline time.Duration) bool
 		return true
 	}
 	h.endHiddenAll()
+	end := time.Now().Add(deadline)
 	previewDone := h.readahead.beginPreviewStop()
 	metadataDone := h.beginMetadataPreparationStop()
 	cacheDone := h.beginBoundCacheStop()
@@ -2491,42 +2528,30 @@ func (h *JuiceMountHandler) stopHandlerWithDeadline(deadline time.Duration) bool
 	if h.farStop != nil {
 		h.farStopOnce.Do(func() { close(h.farStop) })
 	}
-	select {
-	case <-h.edits.stop(): // each edit takes its temporary file away, which is a change of names
-	case <-time.After(deadline):
+	if !waitStopChannelUntil(h.edits.stop(), end) { // each edit takes its temporary file away, which is a change of names
 		return false
 	}
-	if !h.namespace.stop(deadline) {
+	if !h.namespace.stop(stopRemaining(end)) {
 		return false
 	}
-	if !h.continuations.stop(deadline) || !h.writeTurns.stop(deadline) {
+	if !h.continuations.stop(stopRemaining(end)) || !h.writeTurns.stop(stopRemaining(end)) {
 		return false
 	}
-	select {
-	case <-previewDone:
-	case <-time.After(deadline):
+	if !waitStopChannelUntil(previewDone, end) {
 		// Retain spool, FD pool, session, and store while source/proof owns them.
 		return false
 	}
-	select {
-	case <-metadataDone:
-	case <-time.After(deadline):
+	if !waitStopChannelUntil(metadataDone, end) {
 		// The original descriptor/Reader call still owns handler dependencies.
 		return false
 	}
-	select {
-	case <-cacheDone:
-	case <-time.After(deadline):
+	if !waitStopChannelUntil(cacheDone, end) {
 		return false
 	}
-	select {
-	case <-demandDone:
-	case <-time.After(deadline):
+	if !waitStopChannelUntil(demandDone, end) {
 		return false
 	}
-	select {
-	case <-refreshDone:
-	case <-time.After(deadline):
+	if !waitStopChannelUntil(refreshDone, end) {
 		// A refresh can still be publishing to the mirror. Keep every backing
 		// resource alive and retain closed admission until a later retry.
 		return false
@@ -2547,23 +2572,21 @@ func (h *JuiceMountHandler) stopHandlerWithDeadline(deadline time.Duration) bool
 	spool := h.spool.Load()
 	h.spoolLifecycleMu.Unlock()
 	if sweeperDone != nil {
-		select {
-		case <-sweeperDone:
-			h.spoolLifecycleMu.Lock()
-			h.spoolSweeperStop = nil
-			h.spoolSweeperDone = nil
-			h.spoolLifecycleMu.Unlock()
-		case <-time.After(deadline):
+		if !waitStopChannelUntil(sweeperDone, end) {
 			return false
 		}
+		h.spoolLifecycleMu.Lock()
+		h.spoolSweeperStop = nil
+		h.spoolSweeperDone = nil
+		h.spoolLifecycleMu.Unlock()
 	}
 	if drainer != nil {
-		if !drainer.Stop(deadline) {
+		if !drainer.Stop(stopRemaining(end)) {
 			return false
 		}
 	}
 	if spool != nil {
-		if !h.stopSpoolFinalization(spool, deadline) {
+		if !h.stopSpoolFinalization(spool, stopRemaining(end)) {
 			return false
 		}
 		spool.Stop()

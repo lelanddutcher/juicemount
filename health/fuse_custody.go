@@ -12,6 +12,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/lelanddutcher/juicemount/internal/cache/pin"
 	"github.com/lelanddutcher/juicemount/internal/fusecustody"
 	"github.com/lelanddutcher/juicemount/internal/mounttable"
 	"github.com/lelanddutcher/juicemount/internal/unmountd/client"
@@ -405,6 +406,35 @@ func (fm *FUSEManager) earlyHelperStopReady(r *MountReceipt) bool {
 	}
 }
 
+// SetEndNow asks Stop to bound FUSE detach and post-retirement child wait to
+// short offline durations because there is no reachable server to flush to.
+func (fm *FUSEManager) SetEndNow(on bool) {
+	if fm != nil {
+		fm.endNow.Store(on)
+	}
+}
+
+// EndNow reports whether short offline/forced FUSE teardown is requested.
+func (fm *FUSEManager) EndNow() bool { return fm != nil && fm.endNow.Load() }
+
+// briefStop reports when JuiceFS has no reachable backend worth waiting on.
+func (fm *FUSEManager) briefStop() bool { return pin.IsOffline() || fm.EndNow() }
+
+// StopWithin bounds FUSE teardown to the caller's remaining shutdown budget.
+func (fm *FUSEManager) StopWithin(budget time.Duration) FUSEStopResult {
+	joinWait := 10 * time.Second
+	lockWait := 2 * time.Second
+	if budget > 0 {
+		if budget < joinWait {
+			joinWait = budget
+		}
+		if budget < lockWait {
+			lockWait = budget
+		}
+	}
+	return fm.stopWithBounds(joinWait, lockWait)
+}
+
 // stopWithBounds is the deterministic test seam. The production Stop budgets
 // monitor/callback/helper settlement and lifecycle lock acquisition; no timeout
 // invokes a destructive fallback.
@@ -499,7 +529,11 @@ func (fm *FUSEManager) stopWithBounds(joinWait, lockWait time.Duration) FUSEStop
 			}
 		}
 		if r.custody != nil && !r.helper.proven() {
-			if err := r.custody.Detach(joinWait); err != nil {
+			detachWait := joinWait
+			if fm.briefStop() && detachWait > FUSEDetachWaitOffline {
+				detachWait = FUSEDetachWaitOffline
+			}
+			if err := r.custody.Detach(detachWait); err != nil {
 				// Descriptor detach retained (busy or lost): retire by fsid.
 				if herr := fm.retireViaHelper(r, client.RetireRequest{Liveness: childLiveness(r)}, joinWait); herr != nil {
 					return FUSEStopResult{FUSEInFlight, "retained FUSE detach pending: " + err.Error() + "; unmount helper: " + herr.Error()}
@@ -535,7 +569,11 @@ func (fm *FUSEManager) stopWithBounds(joinWait, lockWait time.Duration) FUSEStop
 			return FUSEStopResult{FUSEUnknown, "exact child waiter unavailable"}
 		}
 		if r.helper.proven() {
-			if err := awaitChildAfterRetire(r, joinWait); err != nil {
+			grace := FUSEChildKillAfterRetire
+			if fm.briefStop() && FUSEChildKillAfterRetireOffline < grace {
+				grace = FUSEChildKillAfterRetireOffline
+			}
+			if err := awaitChildAfterRetireGrace(r, joinWait, grace); err != nil {
 				return FUSEStopResult{FUSEInFlight, err.Error()}
 			}
 		} else if !waitFUSEChannel(r.waitDone, joinWait) {
@@ -635,9 +673,11 @@ var (
 	// alive after the helper proved its mount gone. Then, and only then, the
 	// parent sends SIGKILL to that unreaped child. JuiceFS never gets
 	// SIGTERM from us: it answers TERM with a pathname force-unmount.
-	FUSEChildKillAfterRetire  = 30 * time.Second
-	fuseHelperRegisterTimeout = 5 * time.Second
-	fuseNow                   = time.Now
+	FUSEChildKillAfterRetire        = 30 * time.Second
+	FUSEChildKillAfterRetireOffline = 2 * time.Second
+	FUSEDetachWaitOffline           = 3 * time.Second
+	fuseHelperRegisterTimeout       = 5 * time.Second
+	fuseNow                         = time.Now
 )
 
 // Helper receipt states (UnmountHelperStatus).
@@ -828,13 +868,17 @@ func pendingBeyondHandoff(r *MountReceipt) bool {
 // normally exits by itself. Only if it is still alive FUSEChildKillAfterRetire
 // after the proven absence does the parent SIGKILL its own unreaped child.
 func awaitChildAfterRetire(r *MountReceipt, joinWait time.Duration) error {
+	return awaitChildAfterRetireGrace(r, joinWait, FUSEChildKillAfterRetire)
+}
+
+func awaitChildAfterRetireGrace(r *MountReceipt, joinWait, grace time.Duration) error {
 	if waitFUSEChannel(r.waitDone, joinWait) {
 		return nil
 	}
 	r.helper.mu.Lock()
 	absentAt := r.helper.absentAt
 	r.helper.mu.Unlock()
-	if absentAt.IsZero() || fuseNow().Sub(absentAt) < FUSEChildKillAfterRetire {
+	if absentAt.IsZero() || fuseNow().Sub(absentAt) < grace {
 		return errors.New("waiting for the exact JuiceFS child to exit after helper retirement")
 	}
 	if r.process == nil {
@@ -850,7 +894,7 @@ func awaitChildAfterRetire(r *MountReceipt, joinWait time.Duration) error {
 	if err := r.process.Kill(); err != nil && !errors.Is(err, os.ErrProcessDone) {
 		return fmt.Errorf("SIGKILL exact JuiceFS child: %w", err)
 	}
-	log.Printf("[fuse] exact JuiceFS child %d still alive %v after helper retirement; sent SIGKILL", r.process.Pid, FUSEChildKillAfterRetire)
+	log.Printf("[fuse] exact JuiceFS child %d still alive %v after helper retirement; sent SIGKILL", r.process.Pid, grace)
 	if !waitFUSEChannel(r.waitDone, joinWait) {
 		return errors.New("exact JuiceFS child not joined after SIGKILL")
 	}

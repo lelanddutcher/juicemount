@@ -555,8 +555,7 @@ func (c *namespaceCoordinator) signalLocked() {
 }
 
 func (c *namespaceCoordinator) stop(timeout time.Duration) bool {
-	timer := time.NewTimer(timeout)
-	defer timer.Stop()
+	deadline := time.Now().Add(timeout)
 	for {
 		c.mu.Lock()
 		c.stopping = true
@@ -568,20 +567,34 @@ func (c *namespaceCoordinator) stop(timeout time.Duration) bool {
 		default:
 			close(c.quit)
 		}
-		if len(c.active) == 0 {
-			c.mu.Unlock()
-			return true
-		}
+		done := true
 		for op := range c.active {
 			if op.failed && !op.settling {
+				if op.settles {
+					// Failed in-place write or truncate whose intent row is
+					// durably recorded in online_mutations; settleLoop has
+					// stopped and next boot settles it when the server returns.
+					continue
+				}
 				c.mu.Unlock()
 				return false
 			}
+			done = false
+		}
+		if done {
+			c.mu.Unlock()
+			return true
 		}
 		changed := c.changed
 		c.mu.Unlock()
+		rem := time.Until(deadline)
+		if rem <= 0 {
+			return false
+		}
+		timer := time.NewTimer(rem)
 		select {
 		case <-changed:
+			timer.Stop()
 		case <-timer.C:
 			return false
 		}

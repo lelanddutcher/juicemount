@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/lelanddutcher/juicemount/internal/jmlog"
@@ -132,7 +133,30 @@ func currentOwnedNFSMount(path string) bool {
 	return found && same && c.Active()
 }
 
+// lastNFSStopError records why the most recent NFS unmount failed so shutdown
+// outcomes can explain which mount remained and why.
+var lastNFSStopError atomic.Value
+
+func recordNFSStopError(err string) {
+	lastNFSStopError.Store(err)
+}
+
+func lastNFSStopErrorText() string {
+	if v, ok := lastNFSStopError.Load().(string); ok {
+		return v
+	}
+	return ""
+}
+
 func stopOwnedNFSMount(path string) bool {
+	return stopOwnedNFSMountWithin(path, 30*time.Second)
+}
+
+func stopOwnedNFSMountWithin(path string, timeout time.Duration) bool {
+	recordNFSStopError("")
+	if timeout <= 0 {
+		timeout = 2 * time.Second
+	}
 	globalMu.Lock()
 	c := globalNFSController
 	globalMu.Unlock()
@@ -141,41 +165,67 @@ func stopOwnedNFSMount(path string) bool {
 		// Observed journal row is retired through the dead owner's helper
 		// receipt, never by path. Without that proof nothing changes.
 		if path != "" {
-			if retired, err := retireOrphanNFS(context.Background(), path); err != nil {
+			rctx, rcancel := context.WithTimeout(context.Background(), timeout)
+			retired, err := retireOrphanNFS(rctx, path)
+			rcancel()
+			if err != nil {
+				recordNFSStopError(err.Error())
 				jmlog.Warn("orphan NFS operation not retired by the unmount helper", "mount_point", path, "error", err.Error())
 			} else if retired {
 				jmlog.Info("orphan NFS operation retired by the unmount helper", "mount_point", path)
 			}
 		}
-		return unmountNFSWith(path, inspectConfiguredNFSMount, runProcessBounded)
+		if !unmountNFSWith(path, inspectConfiguredNFSMount, runProcessBounded) {
+			if lastNFSStopErrorText() == "" {
+				recordNFSStopError("kernel NFS mount ownership unproved or still mounted")
+			}
+			return false
+		}
+		return true
 	}
 	if path == "" || c.Path() != path {
+		recordNFSStopError("NFS mount path differs from owned controller")
 		return false
 	}
-	if err := c.Stop(context.Background(), 30*time.Second); err != nil {
+	stopCtx, stopCancel := context.WithTimeout(context.Background(), timeout)
+	err := c.Stop(stopCtx, timeout)
+	stopCancel()
+	if err != nil {
+		recordNFSStopError(err.Error())
+		jmlog.Warn("NFS mount unmount failed", "mount_point", path, "error", err.Error())
 		return false
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	obsTimeout := minDuration(2*time.Second, timeout)
+	ctx, cancel := context.WithTimeout(context.Background(), obsTimeout)
 	defer cancel()
 	snapshot, err := observeOwnedNFS(ctx)
 	if err != nil || snapshot.Version != 1 || snapshot.BootID == "" || snapshot.Entries == nil {
+		if err != nil {
+			recordNFSStopError("post-unmount observation failed: " + err.Error())
+		} else {
+			recordNFSStopError("post-unmount observation incomplete")
+		}
 		return false
 	}
 	r := c.Record()
 	if r != nil && snapshot.BootID != r.BootID {
+		recordNFSStopError("boot identity changed during unmount")
 		return false
 	}
 	for _, e := range snapshot.Entries {
 		if e.Path == path || strings.HasPrefix(e.Path, path+"/") {
+			recordNFSStopError("NFS mount still present after unmount: " + e.Path)
 			return false
 		}
 		if r != nil && (e.Source == r.Spec.Source || r.Mount != nil && e.FSID == r.Mount.FSID) {
+			recordNFSStopError("NFS mount source or fsid still present after unmount: " + e.Path)
 			return false
 		}
 	}
 	globalMu.Lock()
 	if globalNFSController != c {
 		globalMu.Unlock()
+		recordNFSStopError("NFS controller changed during unmount")
 		return false
 	}
 	globalNFSController = nil

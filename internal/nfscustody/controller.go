@@ -604,8 +604,16 @@ func (c *Controller) Stop(ctx context.Context, timeout time.Duration) error {
 	if c == nil {
 		return nil
 	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	deadline := time.Now().Add(timeout)
-	if err := c.lock(timeout); err != nil {
+	if ctxDeadline, ok := ctx.Deadline(); ok && ctxDeadline.Before(deadline) {
+		deadline = ctxDeadline
+	}
+	stopCtx, cancel := context.WithDeadline(ctx, deadline)
+	defer cancel()
+	if err := c.lock(time.Until(deadline)); err != nil {
 		return err
 	}
 	defer c.unlock()
@@ -622,7 +630,7 @@ func (c *Controller) Stop(ctx context.Context, timeout time.Duration) error {
 	if job != nil {
 		select {
 		case <-job:
-		case <-time.After(time.Until(deadline)):
+		case <-stopCtx.Done():
 			return errors.New("NFS creation job still active")
 		}
 	}
@@ -660,7 +668,7 @@ func (c *Controller) Stop(ctx context.Context, timeout time.Duration) error {
 				return fmt.Errorf("NFS directory provision outcome remains uncertain: %w", err)
 			}
 		}
-		fresh, err := c.observe(ctx)
+		fresh, err := c.observe(stopCtx)
 		if err != nil {
 			return err
 		}
@@ -674,7 +682,7 @@ func (c *Controller) Stop(ctx context.Context, timeout time.Duration) error {
 		if row != nil {
 			return errors.New("NFS mount exists without original command")
 		}
-		if err := c.creator.Retire(ctx, *r, func() error { return nil }); err != nil {
+		if err := c.creator.Retire(stopCtx, *r, func() error { return nil }); err != nil {
 			return err
 		}
 		c.mu.Lock()
@@ -684,10 +692,10 @@ func (c *Controller) Stop(ctx context.Context, timeout time.Duration) error {
 	}
 	select {
 	case <-done:
-	case <-time.After(time.Until(deadline)):
+	case <-stopCtx.Done():
 		return errors.New("original mount_nfs child still live")
 	}
-	fresh, err := c.observe(ctx)
+	fresh, err := c.observe(stopCtx)
 	if err != nil {
 		return err
 	}
@@ -741,9 +749,9 @@ func (c *Controller) Stop(ctx context.Context, timeout time.Duration) error {
 			if wait <= 0 {
 				return detachErr
 			}
-			hctx, cancel := context.WithTimeout(ctx, wait+time.Second)
+			hctx, hcancel := context.WithTimeout(stopCtx, wait+time.Second)
 			_, herr := c.RetireWithHelper(hctx, client.RetireRequest{Liveness: client.LivenessAlive}, wait)
-			cancel()
+			hcancel()
 			if herr != nil {
 				c.CancelHelperRetire()
 				return fmt.Errorf("%w; unmount helper: %v", detachErr, herr)
@@ -777,7 +785,7 @@ func (c *Controller) Stop(ctx context.Context, timeout time.Duration) error {
 		if !s.Detached() && proof == nil {
 			return errors.New("NFS custodian not detached")
 		}
-		absent, err := c.observe(ctx)
+		absent, err := c.observe(stopCtx)
 		if err != nil {
 			return err
 		}
@@ -820,7 +828,7 @@ func (c *Controller) Stop(ctx context.Context, timeout time.Duration) error {
 					return errors.New("original foreground mount failure proof lost")
 				}
 			}
-			independent, err := c.observe(ctx)
+			independent, err := c.observe(stopCtx)
 			if err != nil || independent.Version != 1 || independent.BootID != r.BootID || independent.Entries == nil {
 				return errors.New("independent NFS absence snapshot unavailable")
 			}
@@ -832,9 +840,9 @@ func (c *Controller) Stop(ctx context.Context, timeout time.Duration) error {
 		return nil
 	}
 	if proof != nil {
-		err = c.creator.RetireWithHelperProof(ctx, *r, *proof, settle)
+		err = c.creator.RetireWithHelperProof(stopCtx, *r, *proof, settle)
 	} else {
-		err = c.creator.Retire(ctx, *r, settle)
+		err = c.creator.Retire(stopCtx, *r, settle)
 	}
 	if err != nil {
 		return err
@@ -842,7 +850,11 @@ func (c *Controller) Stop(ctx context.Context, timeout time.Duration) error {
 	c.mu.Lock()
 	c.retired = true
 	c.mu.Unlock()
-	c.finishHelperReceipt(2 * time.Second)
+	finishWait := time.Until(deadline)
+	if finishWait > 2*time.Second {
+		finishWait = 2 * time.Second
+	}
+	c.finishHelperReceipt(finishWait)
 	return nil
 }
 
@@ -1198,7 +1210,7 @@ func (c *Controller) finishHelperReceipt(wait time.Duration) {
 	if lease == nil {
 		return
 	}
-	if proof == nil && h != nil && op != "" {
+	if proof == nil && wait > 0 && h != nil && op != "" {
 		ctx, cancel := context.WithTimeout(context.Background(), wait+time.Second)
 		out, err := h.Retire(ctx, op, client.RetireRequest{Liveness: client.LivenessAlive}, wait)
 		cancel()
@@ -1234,6 +1246,14 @@ func (c *Controller) abandonKeeper(s *Session, timeout time.Duration) error {
 	c.mu.Lock()
 	c.abandonedKeeper = true
 	c.mu.Unlock()
+	if timeout <= 0 {
+		select {
+		case <-s.waitDone:
+			return nil
+		default:
+			return errors.New("NFS custodian not joined after helper retirement")
+		}
+	}
 	t := time.NewTimer(timeout)
 	defer t.Stop()
 	select {

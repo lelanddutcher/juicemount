@@ -36,6 +36,25 @@ type ownerFacade struct {
 	// logicalRedisURL is the Redis endpoint this owner was claimed for
 	// (before any Link rewrite); "" for a facade rebuilt for recovery.
 	logicalRedisURL string
+	stopTimeout     time.Duration
+}
+
+func (f *ownerFacade) mountPath() string {
+	if f == nil {
+		return ""
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.claimed.MountPath
+}
+
+func (f *ownerFacade) setStopTimeout(d time.Duration) {
+	if f == nil {
+		return
+	}
+	f.mu.Lock()
+	f.stopTimeout = d
+	f.mu.Unlock()
 }
 
 // linkRedisLoopback returns the owner's loopback Redis proxy address when
@@ -541,7 +560,18 @@ func (f *ownerFacade) transportStatus() (string, uint64, uint64) {
 }
 
 func (f *ownerFacade) stop(id string) (volumeOwnerReceipt, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+	timeout := shutdownOwnerStopOnline
+	if pin.IsOffline() {
+		timeout = shutdownOwnerStopOffline
+	}
+	if f != nil {
+		f.mu.Lock()
+		if f.stopTimeout > 0 && f.stopTimeout < timeout {
+			timeout = f.stopTimeout
+		}
+		f.mu.Unlock()
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 	return selectedOwnerOperation(ctx, f.client.path, f.intent, "stop", id, nil, nil)
 }

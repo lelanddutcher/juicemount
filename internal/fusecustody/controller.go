@@ -59,6 +59,7 @@ type Session struct {
 	written   bool
 	detached  bool
 	released  bool
+	abandoned bool
 }
 
 func newSession(cmd *exec.Cmd, stdin io.WriteCloser, stdout io.ReadCloser, session string) *Session {
@@ -208,7 +209,7 @@ func (s *Session) Settled() bool {
 	case <-s.waitDone:
 		s.mu.Lock()
 		defer s.mu.Unlock()
-		return s.released && s.waitErr == nil && errors.Is(s.readerErr, io.EOF)
+		return s.abandoned || (s.released && s.waitErr == nil && errors.Is(s.readerErr, io.EOF))
 	default:
 		return false
 	}
@@ -383,5 +384,50 @@ func (s *Session) Release(timeout time.Duration) error {
 		return nil
 	case <-timer.C:
 		return errors.New("custody helper join pending")
+	}
+}
+
+// Abandon ends the custodian after the privileged unmount helper proved its
+// FUSE mount absent. A descriptor on an already-detached mount can never
+// report a descriptor detach; SIGKILL reaches only our exact unreaped child.
+func (s *Session) Abandon(timeout time.Duration) error {
+	if s == nil {
+		return nil
+	}
+	select {
+	case <-s.waitDone:
+		s.mu.Lock()
+		s.abandoned = true
+		s.mu.Unlock()
+		return nil
+	default:
+	}
+	if s.cmd == nil || s.cmd.Process == nil {
+		return errors.New("FUSE custodian exec handle missing")
+	}
+	if err := s.cmd.Process.Kill(); err != nil && !errors.Is(err, os.ErrProcessDone) {
+		return err
+	}
+	if timeout <= 0 {
+		select {
+		case <-s.waitDone:
+			s.mu.Lock()
+			s.abandoned = true
+			s.mu.Unlock()
+			return nil
+		default:
+			return errors.New("FUSE custodian not joined after helper retirement")
+		}
+	}
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case <-s.waitDone:
+		s.mu.Lock()
+		s.abandoned = true
+		s.mu.Unlock()
+		return nil
+	case <-timer.C:
+		return errors.New("FUSE custodian not joined after helper retirement")
 	}
 }

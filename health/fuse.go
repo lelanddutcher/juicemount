@@ -737,6 +737,7 @@ type FUSEManager struct {
 	stopCh              chan struct{}
 	done                chan struct{}
 	stopping            atomic.Bool
+	endNow              atomic.Bool
 	stopOnce            sync.Once
 	monitorState        atomic.Int32           // 0 unstarted, 1 running, 2 stopped before start
 	activeReceipt       *MountReceipt          // guarded by mu, including incomplete launches

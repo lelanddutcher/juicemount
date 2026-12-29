@@ -372,8 +372,18 @@ func dispatchServingRequest(req servicecontrol.Request) servicecontrol.Response 
 		result.Int = int(NFSServerStopMount())
 	case "shutdown":
 		result.Int = int(NFSServerShutdown())
+		if result.Int == 0 {
+			if data, err := json.Marshal(lastShutdownOutcome()); err == nil {
+				result.Text = string(data)
+			}
+		}
 	case "shutdown-forced":
 		result.Int = int(NFSServerShutdownForced())
+		if result.Int == 0 {
+			if data, err := json.Marshal(lastShutdownOutcome()); err == nil {
+				result.Text = string(data)
+			}
+		}
 	case "is-running":
 		result.Int = int(NFSServerIsRunning())
 	case "stats":
