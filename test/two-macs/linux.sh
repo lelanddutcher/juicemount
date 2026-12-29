@@ -5,7 +5,8 @@
 #                               at the same time, and a plain mount near the server
 #   linux.sh restart            both clients from nothing
 #   linux.sh run [drive.py's options] CASE...
-#   linux.sh link a|b near|far|cut
+#   linux.sh link a|b near|far|cut   far is 200 ms, or TWO_FAR_MS
+#   linux.sh counter            the commands and round trips that the server's Redis proxy has counted
 #   linux.sh logs DIR           copy the logs of both servers
 #   linux.sh down
 #
@@ -89,12 +90,12 @@ link() {
     case "$2" in
       cut) iptables -I INPUT -s "$1" -j DROP; iptables -I OUTPUT -d "$1" -j DROP ;;
       near) tc qdisc del dev eth0 root 2>/dev/null || true ;;
-      far) # 200 ms and 30 Mbit/s toward the server only; the driver stays near
+      far) # 200 ms (TWO_FAR_MS) and 30 Mbit/s toward the server only; the driver stays near
         tc qdisc replace dev eth0 root handle 1: prio bands 4 priomap 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
-        tc qdisc replace dev eth0 parent 1:4 handle 40: netem delay 200ms rate 30mbit limit 5000
+        tc qdisc replace dev eth0 parent 1:4 handle 40: netem delay "$3"ms rate 30mbit limit 5000
         tc filter replace dev eth0 parent 1: protocol ip prio 1 u32 match ip dst "$1" flowid 1:4 ;;
       *) exit 2 ;;
-    esac' sh "$NAS" "$2"
+    esac' sh "$NAS" "$2" "${TWO_FAR_MS:-200}"
 }
 
 run() {
@@ -102,7 +103,7 @@ run() {
   # this machine's own address in the clients' network
   at="$(ip -4 route show "$ED_NET.20.0/24" | sed -n 's/.* src \([0-9.]*\).*/\1/p'):${TWO_PORT:-47100}"
   place
-  python3 "$HERE/drive.py" --listen "$at" --token "$STATE/two.token" --link "$HERE/linux.sh link" "$@" &
+  python3 "$HERE/drive.py" --listen "$at" --token "$STATE/two.token" --link "$HERE/linux.sh link" --counter "$HERE/linux.sh counter" "$@" &
   pid=$!
   sleep 1
   for m in a b server; do docker exec -d -u "$(user "$m"):20" "$(box "$m")" python3 /var/agent.py "$m" /vol/two-macs "$at" /var/two.token; done
@@ -122,6 +123,7 @@ case "$cmd" in
   up) up ;;
   run) run "$@" ;;
   link) link "$@" ;;
+  counter) JMLAB_PROJECT="$ED_PROJECT" JMLAB_STATE_DIR="$ED_STATE" "$HERE/../remote-lab/lab.sh" proxy-counter ;;
   restart) place; restart ;;
   logs) logs "$@" ;;
   down)

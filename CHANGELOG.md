@@ -59,6 +59,22 @@
   worked on it, your save goes to a file of its own beside it, and the open window still
   showed the old name. Now the menu-bar icon gets an orange mark, and the menu names the
   file and shows both versions in Finder. This goes away when you open the other version.
+- A file that a teammate has just saved opens at once on another Mac. Before, a
+  new file was "no such file" there for about two seconds after it had reached
+  the server, and a file that was saved the way TextEdit does it for about one
+  second. With a slow connection it took three to seven seconds. The cause: the
+  server says only that a folder changed, and the app read that folder a moment
+  later (after 0.2 to 1.5 seconds, so that many changes cost one read). A program
+  that asked in between got the old list, and macOS keeps the answer "no such
+  file" for one to two seconds more. Now a question about a folder that is known
+  to have changed has that folder read at once. A question for a name that the
+  list lacks, for the folder itself and for its list waits for that read, for at
+  most 1.5 seconds. While a teammate copies into a folder, programs stand still for
+  at most 1.5 seconds in 20 for that folder, and for at most 4 seconds in 20 for
+  all folders together. Nobody waits for a folder that takes longer than that to
+  read, or when the server does not answer. Nothing more is asked of the server for a
+  folder that nobody changed. Nothing waits while this Mac saves or uploads itself, and nothing
+  changes offline.
 - A save that you make without a link, over a file that this Mac had read before,
   now goes to the server when the link is back. Versions 0.5.0 to 0.5.2 kept it on
   this Mac without an end, and the next save over the same file failed. Saves that

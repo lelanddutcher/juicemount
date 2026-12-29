@@ -35,14 +35,16 @@ def start(engine, user):
         os.symlink(STATE + "/.juicefs/cache", "/var/jfsCache")
     proxy = os.environ["ED_PROXY"] + ":6379/1"
     log = open(STATE + "/server.log", "ab")
+    more = dict(kv.split("=", 1) for kv in sys.argv[4:])
+    level = more.pop("TWO_LOG", "info")  # TWO_LOG=debug: every step of the server
     server = subprocess.Popen(
         ["/lab/bin/jm5", "--redis", "redis://%s:%s@%s" % (os.environ["ED_PRINCIPAL"], secret("mac.pass"), proxy), "--no-mount",
          "--listen", "127.0.0.1:%d" % PORT, "--metrics-addr", HTTP, "--db", STATE + "/metadata.db", "--fuse-path", STATE + "/fuse",
-         "--manager-minio-url", "http://%s:9000" % os.environ["ED_SILO"]],
+         "--manager-minio-url", "http://%s:9000" % os.environ["ED_SILO"], "--log-level", level],
         env={"HOME": STATE, "PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "JM_ENGINE": engine, "JM_SPOOL_ENABLE": "1", "JM_SPOOL_DIR": STATE + "/spool",
              # macFUSE keeps no names (novncache); the Linux kernel would, for 60 s.
              "JM_META_ENTRY_CACHE": "0s", "JM_META_DIR_ENTRY_CACHE": "0s", "JM_META_NEGATIVE_CACHE": "0s",
-             **dict(kv.split("=", 1) for kv in sys.argv[4:])},
+             **more},
         stdout=log, stderr=log, cwd=STATE, start_new_session=True, user=user, group=20, extra_groups=[])
     export, end = None, time.time() + 120
     while not export:
@@ -66,7 +68,9 @@ def start(engine, user):
 def mount():
     os.makedirs(VOL, exist_ok=True)
     subprocess.run(["juicefs", "mount", "-d", "redis://admin@%s:6379/1" % os.environ["ED_PROXY"], VOL, "--cache-dir", "/var/cache-two", "--cache-size", "4096",
-                    "--free-space-ratio", "0.01", "--no-usage-report", "--no-bgjob", "--log", "/var/server-view.log"],
+                    "--free-space-ratio", "0.01", "--no-usage-report", "--no-bgjob", "--log", "/var/server-view.log",
+                    # What the server has now, not what it had a second ago.
+                    "--attr-cache", "0", "--entry-cache", "0", "--dir-entry-cache", "0", "--negative-entry-cache", "0"],
                    env=dict(os.environ, META_PASSWORD=secret("admin.pass")), check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 

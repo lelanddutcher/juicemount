@@ -33,6 +33,7 @@ type namespaceCoordinator struct {
 	// not there. nil: with a mount that cannot be.
 	away  func() bool
 	turns *continuationGate // of the WRITEs in place; nil: no request waits (write_turn.go)
+	work  *ownWork          // counts the operations that are under way (fresh_folder.go); nil: nobody asks
 	// linkBack is when the app was last offline; nil: pin.OfflineEnded. Guarded by mu.
 	linkBack func() time.Time
 	// Tests install immutable phase barriers before starting any operations.
@@ -171,6 +172,7 @@ type namespaceOperation struct {
 	cut      bool // a truncate changed the file; stays set when the change is settled
 	poison   bool
 	failed   bool      // guarded by owner.mu
+	counted  bool      // guarded by owner.mu; owner.work counts it as under way
 	settling bool      // guarded by owner.mu; a settle loop works on the names
 	failedAt time.Time // the first time: the drainer can fail to settle it, and try again
 	// noHelper: the engine helper was not there when it failed, or later. backAt is
@@ -360,6 +362,10 @@ func (c *namespaceCoordinator) beginScoped(names []string, shallow bool) *namesp
 	}
 	op := &namespaceOperation{owner: c, shallow: shallow}
 	c.active[op] = clean
+	if c.work != nil {
+		c.work.begin()
+		op.counted = true
+	}
 	for name, epoch := range c.reads {
 		for _, held := range clean {
 			if namespaceConflict(name, false, held, shallow) {
@@ -406,6 +412,10 @@ func (op *namespaceOperation) checkpoint(phase, name string) {
 func (op *namespaceOperation) finish(err error) {
 	c := op.owner
 	c.mu.Lock()
+	if op.counted {
+		op.counted = false
+		c.work.end()
+	}
 	names, held := c.active[op]
 	// A failed publication after a mutation has no safe retry by name. The
 	// names stay held until the volume shows what they are (H8).

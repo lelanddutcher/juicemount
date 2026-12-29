@@ -148,6 +148,7 @@ type JuiceMountHandler struct {
 	heldUploads            heldUploads     // namespace_settle.go
 	continuations          continuationGate
 	writeTurns             continuationGate // write_turn.go
+	own                    ownWork          // this Mac's own name changes and uploads (fresh_folder.go)
 	gatherPace             gatherPace       // write_gather.go
 	mountIDs               mountIDs         // write_binding.go
 	refusedWrites          refusedWrites
@@ -1145,6 +1146,7 @@ func NewHandler(store *metadata.Store, fusePath string, opts ...HandlerOption) *
 		store.SetForegroundOwner(func(name string) bool {
 			return h.namespace.ownsForBackground(name) || h.spool.Load().waitsForServer(cleanNamespaceName(name))
 		})
+		h.namespace.work = &h.own
 		h.namespace.settle = h.settleNames
 		h.namespace.away = h.helperAway
 		h.writeTurns.limit = writeTurnWaiterCap
@@ -3731,6 +3733,7 @@ func (jfs *juiceFS) Lstat(filename string) (os.FileInfo, error) {
 	if err := jfs.handler.namespace.servingError(filename); err != nil {
 		return jfs.beforeTheWrite(filename, err)
 	}
+	jfs.handler.freshAbout(filename) // a teammate's change that is not read (fresh_folder.go)
 	if filename == "" || filename == "." || filename == "/" {
 		return jfs.rootFileInfo(), nil
 	}
@@ -3825,6 +3828,7 @@ func (jfs *juiceFS) ReadDir(dirname string) ([]os.FileInfo, error) {
 	if err := closedToPrograms(cleanNamespaceName(dir)); err != nil {
 		return nil, err
 	}
+	jfs.handler.freshFolder(dir, true) // a teammate's change that is not read (fresh_folder.go)
 	for range 2 {
 		mark := store.MovesEnded()
 		infos, err := jfs.readDir(dirname)
