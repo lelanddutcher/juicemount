@@ -294,6 +294,20 @@ func (h *JuiceMountHandler) endReplaced(name string) error {
 	return nil
 }
 
+// keepReplaced is endReplaced for a rename that the server has not made yet: the local copy
+// of the save stays until then (kept_saves.go).
+func (h *JuiceMountHandler) keepReplaced(name string) error {
+	spool := h.spool.Load()
+	if spool == nil {
+		return nil
+	}
+	if _, moved := spool.movedTo(name); !moved {
+		return h.endReplaced(name) // the server has the file under this name
+	}
+	_, err := spool.keepReplaced(name)
+	return err
+}
+
 // settleNames is the coordinator's settle: each name on its own.
 func (h *JuiceMountHandler) settleNames(names []string) error {
 	for _, name := range names {

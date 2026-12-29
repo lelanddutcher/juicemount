@@ -351,6 +351,7 @@ func (d *Drainer) drainDirect(rt drainRoute, row *metadata.SpoolRow, src *os.Fil
 		}
 		return true
 	}
+	d.spool.Meta().NoteSending(row.ID)
 	// resend: an earlier attempt may have sent the file.
 	ino, resend := d.directInode(row, false)
 	if resend {

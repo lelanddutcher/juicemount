@@ -63,7 +63,22 @@ type ownWrite struct {
 	// one: the first event under it brings the slices, and later only they are
 	// this change.
 	sig sliceSig
+	// ctimeNS, when it is not 0, is the date of the attributes that this change left.
+	// Another one: somebody changed the file since, whatever date they gave it.
+	ctimeNS int64
+	run     OwnRun // the run of changes that it belongs to; only with ctimeNS
 }
+
+// OwnRun is the changes of a file that one juicefs process made without a change of another
+// client in between. ID 0: not known.
+type OwnRun struct {
+	Process, ID uint64
+	Start, End  FileDates
+}
+
+// FileDates is a state of a file on the server: the date of its bytes and that of its
+// attributes, in nanoseconds. Each change sets the second one.
+type FileDates struct{ Mtime, Ctime int64 }
 
 type ownMark struct {
 	echoAt    time.Time
@@ -159,27 +174,28 @@ func (o *ownMarks) noteEcho(inode uint64) {
 }
 
 func (o *ownMarks) noteContent(inode uint64, size int64, from, to time.Time) {
-	o.note(inode, size, from, to, false)
+	o.note(ownWrite{size: size, fromNS: from.UnixNano(), toNS: to.UnixNano()}, inode, false)
 }
 
 // noteDone is noteContent after the change: an event can have used the mark
 // that was set before it, and what it brought stays.
 func (o *ownMarks) noteDone(inode uint64, size int64, date time.Time) {
-	o.note(inode, size, date, date, true)
+	o.note(ownWrite{size: size, fromNS: date.UnixNano(), toNS: date.UnixNano()}, inode, true)
 }
 
-func (o *ownMarks) note(inode uint64, size int64, from, to time.Time, done bool) {
+func (o *ownMarks) note(w ownWrite, inode uint64, done bool) {
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	now := o.clock()
 	mk := o.touchLocked(inode, now)
 	mk.contentAt = now
-	w := ownWrite{size, from.UnixNano(), to.UnixNano(), unknownSig}
+	w.sig = unknownSig
 	for i := 0; i < mk.n; i++ {
 		if old := &mk.writes[i]; old.size == w.size && old.fromNS == w.fromNS && old.toNS == w.toNS {
 			if !done {
 				old.sig = unknownSig // other bytes under the same date
 			}
+			old.ctimeNS, old.run = w.ctimeNS, w.run
 			return
 		}
 	}
@@ -248,6 +264,25 @@ func (o *ownMarks) renewEcho(inode uint64) {
 // same size, the mtime inside the interval JuiceFS stamped it in, and under one
 // exact date the same slices, as far as they are known.
 func (o *ownMarks) exact(inode uint64, size int64, mtime time.Time, sig sliceSig) bool {
+	return o.exactAt(inode, size, mtime, time.Time{}, sig)
+}
+
+// stateOf is our change that left this size and date, when its mark has the date of the
+// attributes too.
+func (o *ownMarks) stateOf(inode uint64, size int64, mtime time.Time) (ownWrite, bool) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	mk := o.m[inode]
+	for i := 0; mk != nil && i < mk.n; i++ {
+		if w := mk.writes[i]; w.ctimeNS != 0 && w.size == size && w.fromNS == mtime.UnixNano() {
+			return w, true
+		}
+	}
+	return ownWrite{}, false
+}
+
+// exactAt is exact for a caller that has read the date of the attributes too.
+func (o *ownMarks) exactAt(inode uint64, size int64, mtime, ctime time.Time, sig sliceSig) bool {
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	mk := o.m[inode]
@@ -258,6 +293,12 @@ func (o *ownMarks) exact(inode uint64, size int64, mtime time.Time, sig sliceSig
 	for i := 0; i < mk.n; i++ {
 		w := &mk.writes[i]
 		if w.size != size || ns < w.fromNS || w.toNS < ns {
+			continue
+		}
+		if w.ctimeNS != 0 && !ctime.IsZero() {
+			if w.ctimeNS == ctime.UnixNano() {
+				return true
+			}
 			continue
 		}
 		if w.fromNS == w.toNS && sig.known() {
@@ -350,9 +391,51 @@ func (s *Store) ownEchoGen(inode uint64) uint64 { return s.own.echoGen(inode) }
 
 func (s *Store) renewOwnEcho(inode uint64) { s.own.renewEcho(inode) }
 
-// ownBytes: Redis's size, mtime and slices of inode are exactly the Mac's own.
-func (s *Store) ownBytes(inode uint64, size int64, mtime time.Time, sig sliceSig) bool {
-	return s.own.exact(inode, size, mtime, sig)
+// NoteOwnState is NoteOwnContent for a change whose state on the server is known: it is the
+// end of run. So a change of a teammate who gives the file our date again is not taken for
+// ours.
+func (s *Store) NoteOwnState(path string, size int64, run OwnRun) {
+	if s == nil {
+		return
+	}
+	if e := s.ownFile(path); e != nil {
+		at := run.End
+		s.own.note(ownWrite{size: size, fromNS: at.Mtime, toNS: at.Mtime, ctimeNS: at.Ctime, run: run}, e.Inode, false)
+		s.attrObs.put(e.Inode, attrObs{mtimeNS: at.Mtime, ctimeNS: at.Ctime, sig: unknownSig}, false)
+	}
+}
+
+// SetOwnState sets the question for the last run of changes that this Mac made to a file.
+func (s *Store) SetOwnState(fn func(inode uint64) OwnRun) { s.ownState.Store(&fn) }
+
+// ownChangeOf decides about an event of a file with the size and the date that we know,
+// and whose slices do not tell whose change it is. An echo mark is only a guess: the event
+// of a teammate who gives the file our date again can come first. So where we know the state
+// that our change left, the server's state must be the one of our last change of any kind,
+// and nobody else may have changed the file between the two: it is the same run, or a
+// new one (another juicefs) that began at the state that we know.
+func (s *Store) ownChangeOf(inode uint64, size int64, mtime, ctime time.Time) bool {
+	ask := s.ownState.Load()
+	if ask == nil {
+		return s.takeOwnChange(inode)
+	}
+	ours, known := s.own.stateOf(inode, size, mtime)
+	if !known {
+		return s.takeOwnChange(inode)
+	}
+	now := (*ask)(inode)
+	if now.ID == 0 || now.End != (FileDates{mtime.UnixNano(), ctime.UnixNano()}) ||
+		(now.Process != ours.run.Process || now.ID != ours.run.ID) && now.Start != ours.run.End {
+		return false
+	}
+	s.takeOwnChange(inode)
+	return true
+}
+
+// ownBytes: Redis's size, dates and slices of inode are exactly the Mac's own. ctime is
+// zero when it was not read.
+func (s *Store) ownBytes(inode uint64, size int64, mtime, ctime time.Time, sig sliceSig) bool {
+	return s.own.exactAt(inode, size, mtime, ctime, sig)
 }
 
 // settleOwnMarks runs once a push row e is published (not skipped as
@@ -370,5 +453,5 @@ func (s *Store) OwnBytesMarked(path string, size int64, mtime time.Time) bool {
 		return false
 	}
 	e := s.ownFile(path)
-	return e != nil && s.ownBytes(e.Inode, size, mtime, unknownSig)
+	return e != nil && s.ownBytes(e.Inode, size, mtime, time.Time{}, unknownSig)
 }

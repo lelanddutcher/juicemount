@@ -57,11 +57,13 @@ import (
 // on an intr mount) and the same request repeated within the TTL. An
 // EXCLUSIVE CREATE has no such window: every new one carries a new verifier.
 //
-// The key also carries the RPC credential, but in production that separates
-// nothing: Mount offers only AUTH_NULL and the mount options set no sec=, so
-// macOS sends AUTH_NONE and every request shares one principal. Even under
-// AUTH_SYS, macOS sends an empty hostname, so the credential names a uid, not
-// a client. It is kept as defense in depth for an AUTH_SYS client.
+// The key also carries the RPC credential. Safety does not depend on it: a
+// mount that was made while the export offered AUTH_NULL alone sends AUTH_NONE,
+// and every request of it shares one principal. Under AUTH_SYS (export_auth.go)
+// macOS sends an empty hostname, so the credential names a uid and its groups,
+// not a client: two programs of one user still share a principal, and a call of
+// root (Finder's helper) and one of the person no longer do. A call that is
+// sent again carries the credential of the first, so it finds its record.
 //
 // The TTL follows the same client code. It waits NFS_TRYLATERDEL (4 s) before
 // the first resend and doubles the wait up to a 30 s cap. A resend that lands
@@ -142,8 +144,8 @@ func (c *completedMutations) take(key completedMutationKey) bool {
 }
 
 // SetMutationPrincipal scopes remembered late mutations to the RPC
-// credential that sent them (see completedMutations; under the production
-// AUTH_NULL export every request has the same one). It writes the receiver, so
+// credential that sent them (see completedMutations; every request of a mount
+// with AUTH_NONE has the same one). It writes the receiver, so
 // it relies on FromHandle returning a fresh filesystem value for every RPC. A
 // wrapper or cache that shared one value across requests would let concurrent
 // RPCs overwrite each other's principal.
