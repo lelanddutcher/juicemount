@@ -365,15 +365,29 @@ func (f *inPlaceFile) WriteAt(p []byte, off int64) (n int, err error) {
 // all of them: one flush for all. It reports how many bytes of each the helper took.
 // After a helper was lost all of them go to the next one again.
 func (f *inPlaceFile) WriteAll(parts []*gatherPart) (wrote []int, err error) {
+	wrote, _, err = f.WriteAllAttr(parts, nil)
+	return wrote, err
+}
+
+// WriteAllAttr is WriteAll, optionally capturing the handle's post-sync server
+// attributes before releasing the lane when wantAttr reports true.
+func (f *inPlaceFile) WriteAllAttr(parts []*gatherPart, wantAttr func() bool) (wrote []int, attr *EngineMetaAttr, err error) {
 	wrote = make([]int, len(parts))
 	err = f.change(func(ctx context.Context) error {
 		if err := putOn(ctx, f.h, parts, wrote); err != nil {
 			return err
 		}
-		_, err := onLane(ctx, func() (struct{}, error) { return struct{}{}, f.h.Sync(ctx, true) })
-		return err
+		if _, err := onLane(ctx, func() (struct{}, error) { return struct{}{}, f.h.Sync(ctx, true) }); err != nil {
+			return err
+		}
+		if wantAttr != nil && wantAttr() {
+			if a, statErr := onLane(ctx, func() (EngineMetaAttr, error) { return f.h.Stat(ctx) }); statErr == nil {
+				attr = &a
+			}
+		}
+		return nil
 	})
-	return wrote, err
+	return wrote, attr, err
 }
 
 // putOn gives the helper the parts, in the order of the list, through h. It reports in

@@ -26,12 +26,14 @@ type uploadedFile struct {
 	mtime time.Time
 	exact bool // the server has mtime to the nanosecond
 	at    time.Time
+	seq   uint64 // monotonic upload sequence
 }
 
 type uploadNotes struct {
-	mu  sync.Mutex
-	m   map[uint64]uploadedFile
-	now func() time.Time // tests only
+	mu      sync.Mutex
+	m       map[uint64]uploadedFile
+	nextSeq uint64
+	now     func() time.Time // tests only
 }
 
 func (u *uploadNotes) clock() time.Time {
@@ -47,6 +49,8 @@ func (u *uploadNotes) note(inode uint64, f uploadedFile) {
 	}
 	u.mu.Lock()
 	defer u.mu.Unlock()
+	u.nextSeq++
+	f.seq = u.nextSeq
 	f.at = u.clock()
 	if u.m == nil {
 		u.m = make(map[uint64]uploadedFile)
@@ -65,6 +69,12 @@ func (u *uploadNotes) note(inode uint64, f uploadedFile) {
 		}
 	}
 	u.m[inode] = f
+}
+
+func (u *uploadNotes) seq() uint64 {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	return u.nextSeq
 }
 
 func (u *uploadNotes) forget(inode uint64) {
@@ -92,16 +102,26 @@ func (u *uploadNotes) forgetIfChanged(inode uint64, name string, size int64, mti
 	delete(u.m, inode)
 }
 
+// UploadSeq returns the monotonic sequence number of the latest recorded upload note.
+func (s *Store) UploadSeq() uint64 {
+	return s.uploaded.seq()
+}
+
 // UploadedAs reports that the server's file inode at name, with this length and date,
 // is as an upload of this run left it. exact: the date is the server's own, to the
 // nanosecond. An upload whose date was not confirmed to the nanosecond does not
 // authorize replacement across the two-second window.
 func (s *Store) UploadedAs(name string, inode uint64, size int64, mtime time.Time, exact bool) bool {
+	return s.UploadedAsAfter(name, inode, size, mtime, exact, 0)
+}
+
+// UploadedAsAfter is UploadedAs restricted to uploads recorded strictly after afterSeq.
+func (s *Store) UploadedAsAfter(name string, inode uint64, size int64, mtime time.Time, exact bool, afterSeq uint64) bool {
 	u := &s.uploaded
 	u.mu.Lock()
 	defer u.mu.Unlock()
 	f, ok := u.m[inode]
-	if !ok || !f.exact || f.name != name || f.size != size || u.clock().Sub(f.at) >= uploadedKept {
+	if !ok || !f.exact || f.seq <= afterSeq || f.name != name || f.size != size || u.clock().Sub(f.at) >= uploadedKept {
 		return false
 	}
 	if exact {

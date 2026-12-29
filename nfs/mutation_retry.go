@@ -264,7 +264,7 @@ func (jfs *juiceFS) renameOnce(oldpath, newpath string, op *namespaceOperation) 
 		if now != nil && (source == nil || !jfs.handler.store.SameFile(source.Inode, now.Inode)) {
 			now = nil // a teammate's: the file went beside it
 		}
-		jfs.handler.firstTries.moved(oldpath, newpath, now)
+		jfs.handler.movedHere(oldpath, newpath, now)
 		return nil
 	})
 }

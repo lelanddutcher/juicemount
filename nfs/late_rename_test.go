@@ -2,6 +2,7 @@ package nfs
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"os"
@@ -14,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/lelanddutcher/juicemount/internal/liveness"
 	nfslib "github.com/lelanddutcher/juicemount/internal/nfs"
 	"github.com/lelanddutcher/juicemount/metadata"
 )
@@ -1251,4 +1253,696 @@ func TestBackupDate(t *testing.T) {
 			})
 		})
 	}
+}
+
+// TestLateRenameLinkDoubtPreservedMtime verifies that a teammate's same-length edit
+// that preserves mtime (cp -p / rsync --inplace -t) must never be lost even when
+// the first "try later" occurred during link doubt and skipped initial probing.
+// It also covers lazy evidence capture once doubt clears with no feed events,
+// and verifies no false conflict copy when neither peer nor feed touched the file.
+func TestLateRenameLinkDoubtPreservedMtime(t *testing.T) {
+	for _, mode := range []string{"quick", "doubt", "lazyCapture", "doubtNoFeedNoFalseConflict"} {
+		t.Run(mode, func(t *testing.T) {
+			askingApps(t, func(t *testing.T, a *offlineApp) {
+				t.Cleanup(liveness.NoDoubt)
+				a.onServer("/x", teamOld)
+				a.known("x")
+				a.hears("x")
+				a.onServer("/x.tmp", teamMine)
+				a.known("x.tmp")
+				h := a.srv.Handler()
+				original := h.shownRow("x")
+				op := a.own("x.tmp")
+				free := sync.OnceFunc(func() { op.finish(nil) })
+				t.Cleanup(free)
+				if mode != "quick" {
+					liveness.Unanswered(liveness.Now())
+					deadline := time.Now().Add(5 * time.Second)
+					for !liveness.InDoubt() && time.Now().Before(deadline) {
+						time.Sleep(20 * time.Millisecond)
+					}
+					if !liveness.InDoubt() {
+						t.Fatal("link never entered doubt")
+					}
+				}
+				err := a.fs().Rename("x.tmp", "x")
+				liveness.NoDoubt()
+				if !errors.Is(err, errFUSETimeout) {
+					t.Fatalf("first try: %v", err)
+				}
+				key := a.fs().mutationKey("rename", "x.tmp", "x")
+				was, _ := h.firstTries.of(key)
+				if mode != "quick" && was.destInfo.probed {
+					t.Fatal("expected unprobed dest during link doubt")
+				}
+				if mode == "lazyCapture" {
+					// Link recovered with no feed event for x: a fast retry while still held
+					// must lazily capture server evidence before any peer edit arrives.
+					if err := a.fs().Rename("x.tmp", "x"); !errors.Is(err, errFUSETimeout) {
+						t.Fatalf("lazy capture retry: %v", err)
+					}
+					was, _ = h.firstTries.of(key)
+					if !was.destInfo.probed || !was.destInfo.hasHash {
+						t.Fatalf("lazy capture did not populate evidence: probed=%t hasHash=%t", was.destInfo.probed, was.destInfo.hasHash)
+					}
+				}
+				if mode == "doubtNoFeedNoFalseConflict" {
+					free()
+					if err := a.asksAgain(func() error { return a.fs().Rename("x.tmp", "x") }); err != nil {
+						t.Fatal(err)
+					}
+					untilTrue(t, "drain", func() bool { a.send(); return a.waiting() == 0 })
+					names, read := a.server()
+					if len(names) != 1 || !bytes.Equal(read("x"), teamMine) {
+						t.Fatalf("unexpected conflict without feed touch: names=%v len(x)=%d", names, len(read("x")))
+					}
+					return
+				}
+				same := patternedPayload(len(teamOld), 7)
+				a.writtenInto("x", same)
+				a.dated("x", original.Mtime)
+				a.hears("x")
+				if mode == "doubt" {
+					// An extra retry while held must latch divergence and never let the
+					// pre-doubt upload note of x clear the latch on the next retry.
+					if err := a.fs().Rename("x.tmp", "x"); !errors.Is(err, errFUSETimeout) {
+						t.Fatalf("extra retry: %v", err)
+					}
+				}
+				free()
+				if err := a.asksAgain(func() error { return a.fs().Rename("x.tmp", "x") }); err != nil {
+					t.Fatal(err)
+				}
+				untilTrue(t, "drain", func() bool { a.send(); return a.waiting() == 0 })
+				names, read := a.server()
+				if !a.serverKeeps(same) || !a.serverKeeps(teamMine) {
+					t.Errorf("missing version: x=%d peer=%t mine=%t names=%v", len(read("x")), a.serverKeeps(same), a.serverKeeps(teamMine), names)
+				}
+			})
+		})
+	}
+}
+
+// TestLateRenameArrivingMidCut verifies that when a rename arrives while an in-place
+// cut or write is already in flight and a teammate writes inside that operation,
+// neither mount nor direct may silently advance over the teammate's bytes.
+func TestLateRenameArrivingMidCut(t *testing.T) {
+	for _, how := range []string{"peer", "noPeer"} {
+		t.Run("cut/"+how, func(t *testing.T) {
+			askingApps(t, func(t *testing.T, a *offlineApp) {
+				a.onServer("/x", teamOld)
+				a.known("x")
+				a.hears("x")
+				a.onServer("/x.tmp", teamMine)
+				a.known("x.tmp")
+				h := a.srv.Handler()
+				st, fh := a.c.lookup("/x")
+				if st != stOK {
+					t.Fatal(st)
+				}
+				want := patternedPayload(1000, 8)
+				var free func()
+				var hookErr error
+				h.testAfterInPlaceMutation = func(name, kind string) {
+					op := a.own("x.tmp")
+					free = sync.OnceFunc(func() { op.finish(nil) })
+					if err := a.fs().Rename("x.tmp", "x"); !errors.Is(err, errFUSETimeout) {
+						hookErr = err
+					}
+					if how == "peer" {
+						a.writtenInto("x", want)
+					}
+				}
+				if !a.c.cutAt(fh, 1000) {
+					t.Fatal("cut")
+				}
+				h.testAfterInPlaceMutation = nil
+				if free == nil {
+					t.Fatal("hook missed")
+				}
+				t.Cleanup(free)
+				if hookErr != nil {
+					t.Fatalf("first try inside cut: %v", hookErr)
+				}
+				a.hears("x")
+				free()
+				if err := a.asksAgain(func() error { return a.fs().Rename("x.tmp", "x") }); err != nil {
+					t.Fatal(err)
+				}
+				untilTrue(t, "drain", func() bool { a.send(); return a.waiting() == 0 })
+				names, read := a.server()
+				if how == "noPeer" {
+					if a.cl != nil && (len(names) != 1 || !bytes.Equal(read("x"), teamMine)) {
+						t.Errorf("direct noPeer control: x=%d names=%v", len(read("x")), names)
+					}
+					return
+				}
+				if !a.serverKeeps(want) || !a.serverKeeps(teamMine) {
+					t.Errorf("missing version: x=%d peer=%t mine=%t names=%v", len(read("x")), a.serverKeeps(want), a.serverKeeps(teamMine), names)
+				}
+			})
+		})
+	}
+
+	t.Run("writePeer/mount", func(t *testing.T) {
+		a := startOfflineApp(t)
+		a.asks()
+		a.onServer("/x", teamOld)
+		a.known("x")
+		a.hears("x")
+		a.onServer("/x.tmp", teamMine)
+		a.known("x.tmp")
+		h := a.srv.Handler()
+		st, fh := a.c.lookup("/x")
+		if st != stOK {
+			t.Fatal(st)
+		}
+		minePart := patternedPayload(1000, 4)
+		// Teammate writes other bytes [2000..7000) while leaving our [0..1000)
+		// intact and stamping mtime inside [from, to]: only refusing to advance
+		// on mount without a pre-op digest preserves the teammate's bytes.
+		want := bytes.Clone(teamOld)
+		copy(want[:len(minePart)], minePart)
+		copy(want[2000:], patternedPayload(len(want)-2000, 9))
+		var free func()
+		var hookErr error
+		h.testAfterInPlaceMutation = func(name, kind string) {
+			op := a.own("x.tmp")
+			free = sync.OnceFunc(func() { op.finish(nil) })
+			if err := a.fs().Rename("x.tmp", "x"); !errors.Is(err, errFUSETimeout) {
+				hookErr = err
+			}
+			a.writtenInto("x", want)
+			now := time.Now()
+			a.dated("x", now)
+		}
+		if !a.c.fill(fh, minePart) {
+			t.Fatal("write")
+		}
+		h.testAfterInPlaceMutation = nil
+		if free == nil {
+			t.Fatal("hook missed")
+		}
+		t.Cleanup(free)
+		if hookErr != nil {
+			t.Fatalf("first try inside write: %v", hookErr)
+		}
+		a.hears("x")
+		free()
+		if err := a.asksAgain(func() error { return a.fs().Rename("x.tmp", "x") }); err != nil {
+			t.Fatal(err)
+		}
+		untilTrue(t, "drain", func() bool { a.send(); return a.waiting() == 0 })
+		names, read := a.server()
+		if !a.serverKeeps(want) || !a.serverKeeps(teamMine) {
+			t.Errorf("missing version on mount mid-write: x=%d peer=%t mine=%t names=%v", len(read("x")), a.serverKeeps(want), a.serverKeeps(teamMine), names)
+		}
+	})
+
+	// Direct mid-write part verification: a rename arrives during
+	// fsync while a teammate overwrites the written range before Sync finishes.
+	t.Run("writePeerPartMismatch/direct", func(t *testing.T) {
+		a := startOfflineDirectApp(t)
+		a.asks()
+		a.onServer("/x", teamOld)
+		a.known("x")
+		a.hears("x")
+		a.onServer("/x.tmp", teamMine)
+		a.known("x.tmp")
+		st, fh := a.c.lookup("/x")
+		if st != stOK {
+			t.Fatal(st)
+		}
+		want := patternedPayload(len(teamOld), 11)
+		var free func()
+		var hookErr error
+		var once sync.Once
+		hook := func(opName string) {
+			if opName != "fsync" {
+				return
+			}
+			once.Do(func() {
+				op := a.own("x.tmp")
+				free = sync.OnceFunc(func() { op.finish(nil) })
+				if err := a.fs().Rename("x.tmp", "x"); !errors.Is(err, errFUSETimeout) {
+					hookErr = err
+				}
+				a.writtenInto("x", want)
+			})
+		}
+		a.onBytes.Store(&hook)
+		if a.c.writeOnceAt(fh, 0, patternedPayload(1000, 4)) != stOK {
+			t.Fatal("write")
+		}
+		a.onBytes.Store(nil)
+		if free == nil {
+			t.Fatal("fsync hook missed")
+		}
+		t.Cleanup(free)
+		if hookErr != nil {
+			t.Fatalf("first try during fsync: %v", hookErr)
+		}
+		a.hears("x")
+		free()
+		if err := a.asksAgain(func() error { return a.fs().Rename("x.tmp", "x") }); err != nil {
+			t.Fatal(err)
+		}
+		untilTrue(t, "drain", func() bool { a.send(); return a.waiting() == 0 })
+		names, read := a.server()
+		if !a.serverKeeps(want) || !a.serverKeeps(teamMine) {
+			t.Errorf("missing version on direct mid-write part mismatch: x=%d peer=%t mine=%t names=%v", len(read("x")), a.serverKeeps(want), a.serverKeeps(teamMine), names)
+		}
+	})
+}
+
+// TestLateRenameTrackedWriteSpeedAndHashTimeout verifies that:
+// 1. Writing 16 MiB in 256 KiB WRITEs into a tracked file must stay near baseline
+//    speed (no O(N^2) double full-file reads per WRITE), while still catching peer
+//    corruptions of untouched blocks both before an overlapping write and at rename.
+// 2. hashServerFileBounded must respect lateRenameProbeTimeout and report "changed"
+//    on timeout rather than blocking RENAME indefinitely.
+func TestLateRenameTrackedWriteSpeedAndHashTimeout(t *testing.T) {
+	t.Run("trackedWriteSpeed", func(t *testing.T) {
+		askingApps(t, func(t *testing.T, a *offlineApp) {
+			const size = 16 << 20
+			a.onServer("/x", patternedPayload(size, 1))
+			a.known("x")
+			a.hears("x")
+			a.onServer("/x.tmp", patternedPayload(size, 2))
+			a.known("x.tmp")
+			a.hears("x.tmp")
+
+			st, fh := a.c.lookup("/x.tmp")
+			if st != stOK {
+				t.Fatal(st)
+			}
+			bodyFree := patternedPayload(size, 8)
+			start := time.Now()
+			longestFree, _, ok := a.c.writeAt(fh, 0, bodyFree)
+			if !ok || a.c.commit(fh) != stOK {
+				t.Fatal("free write")
+			}
+			freeDur := time.Since(start)
+
+			op := a.own("x.tmp")
+			freeOp := sync.OnceFunc(func() { op.finish(nil) })
+			t.Cleanup(freeOp)
+			firstStart := time.Now()
+			err := a.fs().Rename("x.tmp", "x")
+			firstDur := time.Since(firstStart)
+			if !errors.Is(err, errFUSETimeout) {
+				t.Fatalf("first try: %v", err)
+			}
+			freeOp()
+
+			bodyTracked := patternedPayload(size, 9)
+			start = time.Now()
+			longestTracked, _, ok := a.c.writeAt(fh, 0, bodyTracked)
+			if !ok || a.c.commit(fh) != stOK {
+				t.Fatal("tracked write")
+			}
+			trackedDur := time.Since(start)
+			t.Logf("PERF 16MiB 256KiB WRITEs: firstTry=%v free=%v (max=%v) tracked=%v (max=%v)",
+				firstDur, freeDur, longestFree, trackedDur, longestTracked)
+
+			// Previously tracked took ~2.5s (>20x free). With per-block proofs it
+			// must stay well under 6x free (and under 1.5s even on a busy CI box).
+			ceiling := max(6*freeDur, 1500*time.Millisecond)
+			if trackedDur > ceiling {
+				t.Errorf("tracked 16 MiB write too slow: %v > ceiling %v (free %v)", trackedDur, ceiling, freeDur)
+			}
+		})
+	})
+
+	t.Run("untouchedBlockCorruptionCaught", func(t *testing.T) {
+		askingApps(t, func(t *testing.T, a *offlineApp) {
+			const size = 1 << 20 // 4 blocks of 256 KiB
+			orig := patternedPayload(size, 1)
+			a.onServer("/x", orig)
+			a.known("x")
+			a.hears("x")
+			a.onServer("/x.tmp", teamMine)
+			a.known("x.tmp")
+			st, fh := a.c.lookup("/x")
+			if st != stOK {
+				t.Fatal(st)
+			}
+			free := sync.OnceFunc(a.asksOnce("x.tmp", "x"))
+			t.Cleanup(free)
+
+			// Write block 0 while a teammate secretly corrupts untouched block 2 inside the write.
+			h := a.srv.Handler()
+			corrupted := bytes.Clone(orig)
+			copy(corrupted[:256<<10], patternedPayload(256<<10, 5))
+			copy(corrupted[2*(256<<10):3*(256<<10)], patternedPayload(256<<10, 12))
+			h.testAfterInPlaceMutation = func(name, kind string) {
+				a.writtenInto("x", corrupted)
+			}
+			if a.c.writeOnceAt(fh, 0, patternedPayload(256<<10, 5)) != stOK {
+				t.Fatal("write block 0")
+			}
+			h.testAfterInPlaceMutation = nil
+			a.hears("x")
+			free()
+			if err := a.asksAgain(func() error { return a.fs().Rename("x.tmp", "x") }); err != nil {
+				t.Fatal(err)
+			}
+			untilTrue(t, "drain", func() bool { a.send(); return a.waiting() == 0 })
+			names, read := a.server()
+			if !a.serverKeeps(corrupted) || !a.serverKeeps(teamMine) {
+				t.Errorf("untouched-block corruption lost: x=%d peer=%t mine=%t names=%v", len(read("x")), a.serverKeeps(corrupted), a.serverKeeps(teamMine), names)
+			}
+		})
+	})
+
+	t.Run("hashTimeoutReturnsChanged", func(t *testing.T) {
+		askingApps(t, func(t *testing.T, a *offlineApp) {
+			a.onServer("/x", teamOld)
+			a.known("x")
+			a.hears("x")
+			a.onServer("/x.tmp", teamMine)
+			a.known("x.tmp")
+			h := a.srv.Handler()
+			original := h.shownRow("x")
+			free := sync.OnceFunc(a.asksOnce("x.tmp", "x"))
+			t.Cleanup(free)
+			// Advance ctime without changing mtime so contentChangedOnServer must hash.
+			a.dated("x", original.Mtime)
+			a.hears("x")
+
+			// Simulate a blocking FUSE/server read syscall that cannot observe ctx.Done().
+			delay := func(_ context.Context, _ string) {
+				time.Sleep(800 * time.Millisecond)
+			}
+			testHashServerReadDelay.Store(&delay)
+			t.Cleanup(func() { testHashServerReadDelay.Store(nil) })
+
+			start := time.Now()
+			_, theirs := a.fs().teammateSince("x.tmp", "x", "x")
+			took := time.Since(start)
+			if !theirs {
+				t.Fatal("hash timeout must conservatively report changed")
+			}
+			if took > 600*time.Millisecond {
+				t.Fatalf("hash timeout took %v, want bounded near %v", took, lateRenameProbeTimeout)
+			}
+		})
+	})
+}
+
+type stubSoFarHandle struct {
+	WriteHandle
+	canMark bool
+}
+
+func (s stubSoFarHandle) CanMark() bool                              { return s.canMark }
+func (s stubSoFarHandle) MarkSoFar(context.Context) (uint64, error)  { return 0, nil }
+func (s stubSoFarHandle) SentSoFar(context.Context, uint64) error    { return nil }
+func (s stubSoFarHandle) KeptSoFar(context.Context, uint64) error    { return nil }
+
+// TestLateRenameRuleGuards closes coverage on every late-rename safety rule
+// (sameVersion inexact guard, theirs latch in advanceTracked and teammateSince,
+// BulkInsert/publishEntryLocked upload-note invalidation, noteMovedAway nil guard,
+// changedHereVerified latch guard, goesInRounds off while tracked, showInPlaceDate
+// exact-date follow, and CompleteOnlineMutationDated upload-note invalidation).
+func TestLateRenameRuleGuards(t *testing.T) {
+	t.Run("inexactRememberedDate", func(t *testing.T) {
+		askingApps(t, func(t *testing.T, a *offlineApp) {
+			a.onServer("/x", teamOld)
+			a.known("x")
+			a.hears("x")
+			a.onServer("/x.tmp", teamMine)
+			a.known("x.tmp")
+			h := a.srv.Handler()
+			cur := h.shownRow("x")
+			inexact := *cur
+			inexact.Mtime = time.Unix(cur.Mtime.Unix(), 0)
+			inexact.MtimeNsecKnown = false
+			exactLater := *cur
+			exactLater.Mtime = inexact.Mtime.Add(time.Second)
+			exactLater.MtimeNsecKnown = true
+			if h.sameVersion(&inexact, &exactLater) {
+				t.Fatal("inexact remembered date matched an exact server date 1s later")
+			}
+			// End-to-end: remember an inexact row, peer updates x within 1s (exact).
+			key := a.fs().mutationKey("rename", "x.tmp", "x")
+			h.firstTries.put(key, firstTry{dest: &inexact}, 0, true)
+			peer := patternedPayload(len(teamOld), 7)
+			a.writtenInto("x", peer)
+			a.dated("x", exactLater.Mtime)
+			a.hears("x")
+			if err := a.asksAgain(func() error { return a.fs().Rename("x.tmp", "x") }); err != nil {
+				t.Fatal(err)
+			}
+			untilTrue(t, "drain", func() bool { a.send(); return a.waiting() == 0 })
+			if !a.serverKeeps(peer) || !a.serverKeeps(teamMine) {
+				t.Fatal("inexact remembered date allowed overwriting peer version within 1s")
+			}
+		})
+	})
+
+	t.Run("theirsLatchOfflineTouchBack", func(t *testing.T) {
+		onBothEngines(t, func(t *testing.T, start func(*testing.T) *offlineApp) {
+			a := start(t)
+			a.asks()
+			a.onServer("/x", teamOld)
+			a.known("x")
+			a.hears("x")
+			a.onServer("/x.tmp", teamMine)
+			a.known("x.tmp")
+			h := a.srv.Handler()
+			original := h.shownRow("x")
+			free := sync.OnceFunc(a.asksOnce("x.tmp", "x"))
+			t.Cleanup(free)
+
+			same := patternedPayload(len(teamOld), 7)
+			a.writtenInto("x", same)
+			a.dated("x", original.Mtime.Add(time.Hour))
+			a.hears("x")
+			// Retry observes the new date and latches theirs.
+			if err := a.fs().Rename("x.tmp", "x"); !errors.Is(err, errFUSETimeout) {
+				t.Fatalf("latch retry: %v", err)
+			}
+			// Touch x back to its original mtime, then go offline so server content
+			// probing is disabled: only the theirs latch protects same.
+			a.setDate("x", original.Mtime)
+			a.hears("x")
+			a.offline()
+			if _, theirs := a.fs().teammateSince("x.tmp", "x", "x"); !theirs {
+				t.Fatal("teammateSince did not honor theirs latch while offline")
+			}
+			free()
+			if err := a.asksAgain(func() error { return a.fs().Rename("x.tmp", "x") }); err != nil {
+				t.Fatal(err)
+			}
+			a.online()
+			untilTrue(t, "drain", func() bool { a.send(); return a.waiting() == 0 })
+			names, read := a.server()
+			if !a.serverKeeps(same) || !a.serverKeeps(teamMine) {
+				t.Errorf("offline touchBack lost peer version: x=%d peer=%t mine=%t names=%v", len(read("x")), a.serverKeeps(same), a.serverKeeps(teamMine), names)
+			}
+		})
+	})
+
+	t.Run("advanceTrackedKeepsLatch", func(t *testing.T) {
+		a := startOfflineApp(t)
+		a.asks()
+		a.onServer("/x", teamOld)
+		a.known("x")
+		a.hears("x")
+		h := a.srv.Handler()
+		first := h.shownRow("x")
+		latched := trackedInfo{theirs: true, latchedUploadSeq: h.store.UploadSeq()}
+
+		// A non-regular entry (folder/symlink) at x must never clear a latched theirs.
+		dirRow := *first
+		dirRow.IsDir, dirRow.Mode, dirRow.Inode = true, os.ModeDir|0o755, first.Inode+1000
+		_, nextInfo := h.advanceTracked("x", first, latched, &dirRow)
+		if !nextInfo.theirs {
+			t.Fatal("advanceTracked cleared theirs latch on non-regular entry")
+		}
+		// A stale upload note recorded before the latch must never clear theirs,
+		// even if another row's tuple matches an older upload.
+		other := *first
+		other.Size = first.Size + 1
+		_, nextInfo = h.advanceTracked("x", &other, latched, first)
+		if !nextInfo.theirs {
+			t.Fatal("advanceTracked cleared theirs latch using pre-latch upload note")
+		}
+	})
+
+	t.Run("publishEntryForgetsUploadNote", func(t *testing.T) {
+		a := startOfflineApp(t)
+		a.asks()
+		a.onServer("/x", teamOld)
+		a.known("x")
+		a.hears("x")
+		h := a.srv.Handler()
+		orig := h.shownRow("x")
+		ino := h.fileOf(orig.Inode)
+		if !a.store.UploadedAs("x", ino, orig.Size, orig.Mtime, true) {
+			t.Fatal("upload note missing")
+		}
+		// BulkInsert goes through publishEntryLocked.
+		peer := metadata.MakeEntry("x", false, orig.Size, orig.Mtime.Add(time.Hour), orig.Inode)
+		peer.MtimeNsecKnown = true
+		if err := a.store.BulkInsert([]*metadata.Entry{peer}, 10); err != nil {
+			t.Fatal(err)
+		}
+		if a.store.UploadedAs("x", ino, orig.Size, orig.Mtime, true) {
+			t.Fatal("BulkInsert/publishEntryLocked kept stale upload note after change")
+		}
+	})
+
+	t.Run("noteMovedAwayNilGuard", func(t *testing.T) {
+		a := startOfflineApp(t)
+		h := a.srv.Handler()
+		// Must not panic when shown.entry is nil and save does not wait.
+		h.noteMovedAway("x", "x.sb-old", shownFile{})
+	})
+
+	t.Run("changedHereVerifiedRefusesLatched", func(t *testing.T) {
+		askingApps(t, func(t *testing.T, a *offlineApp) {
+			a.onServer("/x", teamOld)
+			a.known("x")
+			a.hears("x")
+			a.onServer("/x.tmp", teamMine)
+			a.known("x.tmp")
+			h := a.srv.Handler()
+			original := h.shownRow("x")
+			free := sync.OnceFunc(a.asksOnce("x.tmp", "x"))
+			t.Cleanup(free)
+
+			same := patternedPayload(len(teamOld), 7)
+			a.writtenInto("x", same)
+			a.dated("x", original.Mtime.Add(time.Hour))
+			a.hears("x")
+			if err := a.fs().Rename("x.tmp", "x"); !errors.Is(err, errFUSETimeout) {
+				t.Fatalf("latch retry: %v", err)
+			}
+			// Touch x back to original.Mtime so sameVersion(was, before) is true,
+			// then perform a verified in-place cut: changedHereVerified must refuse
+			// to advance or clear the latched theirs state.
+			a.setDate("x", original.Mtime)
+			a.hears("x")
+			st, fh := a.c.lookup("/x")
+			if st != stOK || !a.c.cutAt(fh, 1000) {
+				t.Fatal("cut")
+			}
+			a.hears("x")
+			key := a.fs().mutationKey("rename", "x.tmp", "x")
+			was, _ := h.firstTries.of(key)
+			if !was.destInfo.theirs {
+				t.Fatal("changedHereVerified cleared theirs latch")
+			}
+			free()
+			if err := a.asksAgain(func() error { return a.fs().Rename("x.tmp", "x") }); err != nil {
+				t.Fatal(err)
+			}
+			untilTrue(t, "drain", func() bool { a.send(); return a.waiting() == 0 })
+			names, read := a.server()
+			if !a.serverKeeps(same[:1000]) || !a.serverKeeps(teamMine) {
+				t.Errorf("latched peer cut lost: x=%d peer=%t mine=%t names=%v", len(read("x")), a.serverKeeps(same[:1000]), a.serverKeeps(teamMine), names)
+			}
+		})
+	})
+
+	t.Run("goesInRoundsOffWhileTracked", func(t *testing.T) {
+		a := startOfflineApp(t)
+		h := a.srv.Handler()
+		wf := &writeFile{
+			handler: h,
+			name:    "x",
+			file:    42,
+			inPlace: &inPlaceFile{h: stubSoFarHandle{canMark: true}},
+		}
+		lead := &writeLead{name: "x"}
+		if !wf.goesInRounds(lead, true, false, true) {
+			t.Fatal("goesInRounds should be true when not tracked")
+		}
+		key := completedMutationKey{op: "rename", from: "x.tmp", to: "x"}
+		h.firstTries.put(key, firstTry{}, 0, true)
+		if wf.goesInRounds(lead, true, false, true) {
+			t.Fatal("goesInRounds must be false while firstTries tracks the file")
+		}
+		h.firstTries.answered(key, nil)
+		if !wf.goesInRounds(lead, true, false, true) {
+			t.Fatal("goesInRounds should re-enable after rename is no longer tracked")
+		}
+	})
+
+	t.Run("showInPlaceDateAdvances", func(t *testing.T) {
+		askingApps(t, func(t *testing.T, a *offlineApp) {
+			a.onServer("/x", teamOld)
+			a.known("x")
+			a.hears("x")
+			a.onServer("/x.tmp", teamMine)
+			a.known("x.tmp")
+			h := a.srv.Handler()
+			st, fh := a.c.lookup("/x")
+			if st != stOK {
+				t.Fatal(st)
+			}
+			// Wait a few ms (< 1s) so inPlaceDates throttles the displayed mtime
+			// on an unstable WRITE and leaves MtimeNsecKnown == false until COMMIT.
+			// On Linux tmpfs, stamp with time.Now() as JuiceFS does so coarse kernel
+			// jiffies do not stamp slightly before from.
+			if a.cl == nil {
+				h.testAfterInPlaceMutation = func(name, _ string) {
+					now := time.Now()
+					if err := os.Chtimes(filepath.Join(a.nas, name), now, now); err != nil {
+						t.Error(err)
+					}
+				}
+			}
+			time.Sleep(15 * time.Millisecond)
+			if a.c.writeOnceAt(fh, 0, patternedPayload(1000, 5)) != stOK {
+				t.Fatal("unstable write")
+			}
+			h.testAfterInPlaceMutation = nil
+			if row := h.shownRow("x"); row == nil || row.MtimeNsecKnown {
+				t.Fatalf("expected throttled inexact mtime before COMMIT, got %+v", row)
+			}
+			free := sync.OnceFunc(a.asksOnce("x.tmp", "x"))
+			t.Cleanup(free)
+			// COMMIT runs showInPlaceDate, advancing both mirror and firstTries to
+			// the exact post-write date so the waiting rename replaces x cleanly.
+			if a.c.commit(fh) != stOK {
+				t.Fatal("commit")
+			}
+			if row := h.shownRow("x"); row == nil || !row.MtimeNsecKnown {
+				t.Fatalf("expected exact mtime after COMMIT, got %+v", row)
+			}
+			free()
+			if err := a.asksAgain(func() error { return a.fs().Rename("x.tmp", "x") }); err != nil {
+				t.Fatal(err)
+			}
+			untilTrue(t, "drain", func() bool { a.send(); return a.waiting() == 0 })
+			names, read := a.server()
+			if len(names) != 1 || !bytes.Equal(read("x"), teamMine) {
+				t.Fatalf("showInPlaceDate did not advance waiting rename: x=%d names=%v", len(read("x")), names)
+			}
+		})
+	})
+
+	t.Run("inPlaceMutationForgetsUploadNote", func(t *testing.T) {
+		askingApps(t, func(t *testing.T, a *offlineApp) {
+			a.onServer("/x", teamOld)
+			a.known("x")
+			a.hears("x")
+			h := a.srv.Handler()
+			orig := h.shownRow("x")
+			ino := h.fileOf(orig.Inode)
+			if !a.store.UploadedAs("x", ino, orig.Size, orig.Mtime, true) {
+				t.Fatal("upload note missing before in-place write")
+			}
+			st, fh := a.c.lookup("/x")
+			if st != stOK || !a.c.fill(fh, patternedPayload(1000, 6)) {
+				t.Fatal("in-place write")
+			}
+			if a.store.UploadedAs("x", ino, orig.Size, orig.Mtime, true) {
+				t.Fatal("CompleteOnlineMutationDated did not forget upload note")
+			}
+		})
+	})
 }

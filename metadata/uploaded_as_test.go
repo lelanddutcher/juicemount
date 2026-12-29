@@ -1,6 +1,7 @@
 package metadata
 
 import (
+	"path/filepath"
 	"testing"
 	"time"
 )
@@ -64,5 +65,100 @@ func TestUploadedAs(t *testing.T) {
 	}
 	if !s.UploadedAs("n", uint64(100+uploadedMax+9), 1, date, false) {
 		t.Error("the newest upload has no note")
+	}
+	seq := s.UploadSeq()
+	if s.UploadedAsAfter("n", uint64(100+uploadedMax+9), 1, date, false, seq) {
+		t.Error("upload note recorded at or before afterSeq cleared a newer latch")
+	}
+	s.uploaded.note(uint64(100+uploadedMax+9), uploadedFile{name: "n", size: 1, mtime: date, exact: true})
+	if !s.UploadedAsAfter("n", uint64(100+uploadedMax+9), 1, date, false, seq) {
+		t.Error("newer upload note did not satisfy UploadedAsAfter")
+	}
+}
+
+// TestUploadedAsStoreLifecycle verifies that publishEntryLocked (via BulkInsert,
+// PublishExpected, and Insert) forgets stale upload notes when a row changes,
+// CompleteOnlineMutationDated forgets upload notes on in-place edits, and
+// FeedTouchSeq advances on non-local feed updates but not on local mutations.
+func TestUploadedAsStoreLifecycle(t *testing.T) {
+	s, err := Open(filepath.Join(t.TempDir(), "meta.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+
+	t0 := time.Unix(1_700_000_000, 123_456_789)
+	seed := MakeEntry("x", false, 100, t0, 40)
+	seed.MtimeNsecKnown = true
+	if err := s.Insert(seed); err != nil {
+		t.Fatal(err)
+	}
+	seq0 := s.FeedTouchSeq(40)
+	if seq0 == 0 {
+		t.Fatal("non-local Insert did not advance FeedTouchSeq")
+	}
+
+	// BulkInsert (publishEntryLocked) with changed mtime must forget the upload note.
+	s.uploaded.note(40, uploadedFile{name: "x", size: 100, mtime: t0, exact: true})
+	if !s.UploadedAs("x", 40, 100, t0, true) {
+		t.Fatal("note missing before BulkInsert")
+	}
+	peer := MakeEntry("x", false, 100, t0.Add(time.Hour), 40)
+	peer.MtimeNsecKnown = true
+	if err := s.BulkInsert([]*Entry{peer}, 10); err != nil {
+		t.Fatal(err)
+	}
+	if s.UploadedAs("x", 40, 100, t0, true) {
+		t.Fatal("BulkInsert/publishEntryLocked did not forget stale upload note")
+	}
+	seq1 := s.FeedTouchSeq(40)
+	if seq1 <= seq0 {
+		t.Fatalf("BulkInsert did not advance FeedTouchSeq: before=%d after=%d", seq0, seq1)
+	}
+
+	// PublishExpected (publishEntryLocked) with changed size must forget the upload note.
+	tok, err := s.CaptureMirror("x")
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.uploaded.note(40, uploadedFile{name: "x", size: 100, mtime: t0.Add(time.Hour), exact: true})
+	grown := MakeEntry("x", false, 200, t0.Add(time.Hour), 40)
+	grown.MtimeNsecKnown = true
+	if _, err := s.PublishExpected(tok, grown); err != nil {
+		t.Fatal(err)
+	}
+	if s.UploadedAs("x", 40, 100, t0.Add(time.Hour), true) {
+		t.Fatal("PublishExpected/publishEntryLocked did not forget stale upload note")
+	}
+
+	// CompleteOnlineMutationDated must forget the upload note even if size/mtime match,
+	// and must not advance FeedTouchSeq (it is a local mutation, not a feed event).
+	tok, err = s.CaptureMirror("x")
+	if err != nil {
+		t.Fatal(err)
+	}
+	m, err := s.BeginOnlineMutation(tok, OnlineMutation{
+		Kind:            "write",
+		Path:            "x",
+		BackingIdentity: "0:40",
+		MountGeneration: "test",
+		OldEOF:          200,
+		TargetEOF:       200,
+		WriteOffset:     0,
+		WriteLength:     10,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.uploaded.note(40, uploadedFile{name: "x", size: 200, mtime: t0.Add(time.Hour), exact: true})
+	seqBeforeLocal := s.FeedTouchSeq(40)
+	if _, err := s.CompleteOnlineMutationDated(m, t0.Add(time.Hour), true); err != nil {
+		t.Fatal(err)
+	}
+	if s.UploadedAs("x", 40, 200, t0.Add(time.Hour), true) {
+		t.Fatal("CompleteOnlineMutationDated did not forget upload note")
+	}
+	if got := s.FeedTouchSeq(40); got != seqBeforeLocal {
+		t.Fatalf("local CompleteOnlineMutationDated bumped FeedTouchSeq: before=%d after=%d", seqBeforeLocal, got)
 	}
 }
