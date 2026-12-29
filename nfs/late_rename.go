@@ -247,16 +247,19 @@ func (f *firstTries) answered(key completedMutationKey, err error) bool {
 // moved says that this Mac renamed from to to, which now shows row. nil: it shows another
 // file than the one that was renamed.
 func (f *firstTries) moved(from, to string, row *metadata.Entry) {
-	f.movedWithInfo(from, to, row, trackedInfo{})
+	f.movedWithInfo(from, to, row, trackedInfo{}, false)
 }
 
-func (f *firstTries) movedWithInfo(from, to string, row *metadata.Entry, info trackedInfo) {
+func (f *firstTries) movedWithInfo(from, to string, row *metadata.Entry, info trackedInfo, heldFrom bool) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.told++
 	for key, was := range f.all {
 		switch {
 		case key.to == from:
+			if heldFrom {
+				continue // the server's file still holds from (hidden_names.go)
+			}
 			was.dest, was.destInfo = nil, trackedInfo{}
 		case row == nil:
 			continue
@@ -524,7 +527,7 @@ func (h *JuiceMountHandler) movedHere(from, to string, row *metadata.Entry) {
 			}
 		}
 	}
-	h.firstTries.movedWithInfo(from, to, row, info)
+	h.firstTries.movedWithInfo(from, to, row, info, h.heldName(from) != nil)
 }
 
 // uploadedHere advances waiting remembered renames when a verified upload of name
@@ -688,7 +691,7 @@ func (jfs *juiceFS) tries(from, to string, try func() error) error {
 	firstTime := false
 	for looks := 0; ; looks++ {
 		told := h.firstTries.words()
-		source, dest := h.shownRow(from), h.shownRow(to)
+		source, dest := h.shownRow(from), h.shownOrHeldRow(to)
 		var next firstTry
 		if was, again := h.firstTries.of(key); again {
 			firstTime = false
@@ -949,6 +952,23 @@ func (h *JuiceMountHandler) shownRow(name string) *metadata.Entry {
 	return &kept
 }
 
+func (h *JuiceMountHandler) shownOrHeldRow(name string) *metadata.Entry {
+	if row := h.shownRow(name); row != nil {
+		return row
+	}
+	if k := h.heldName(name); k != nil && k.base.Kind != metadata.SpoolBaseAtomicConflict {
+		return &metadata.Entry{
+			Path:           name,
+			Mode:           0o644,
+			Inode:          k.file,
+			Size:           k.base.Len,
+			Mtime:          time.Unix(0, k.base.MtimeNs),
+			MtimeNsecKnown: k.base.MtimeNs != 0,
+		}
+	}
+	return nil
+}
+
 // advanceTracked returns what to keep for name at a later try: the tracked row and
 // its divergence/content info. Once divergence is observed, it stays latched until
 // a verified whole-file replacement by this Mac clears it.
@@ -1124,6 +1144,21 @@ func (jfs *juiceFS) teammateSince(from, to, name string) (first *metadata.Entry,
 		first, info = was.source, was.sourceInfo
 	}
 	now := h.store.LookupByPath(name)
+	if now == nil && name == to {
+		if k := h.heldName(name); k != nil {
+			if k.base.Kind == metadata.SpoolBaseAtomicConflict {
+				return first, true, nil
+			}
+			now = &metadata.Entry{
+				Path:           name,
+				Mode:           0o644,
+				Inode:          k.file,
+				Size:           k.base.Len,
+				Mtime:          time.Unix(0, k.base.MtimeNs),
+				MtimeNsecKnown: k.base.MtimeNs != 0,
+			}
+		}
+	}
 	if now == nil || !now.Mode.IsRegular() {
 		return first, false, nil
 	}

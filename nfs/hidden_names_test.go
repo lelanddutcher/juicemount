@@ -1635,3 +1635,242 @@ func TestSettleAttrDropsWaitingChangeAfterTeammateEdit(t *testing.T) {
 		assertServerHasBytes(t, a, peer)
 	})
 }
+
+// SAVE-92 regression: an open file replaced by a teammate (unopened on this Mac) gets a
+// hidden name before the app renames its saved tmp file into place. Whether the tmp file
+// already drained (save.waits == false) or is still waiting (save.waits == true), the
+// teammate keeps x on both server and mirror, our save lands in a conflict copy beside x,
+// and closing the hidden name leaves x intact.
+func TestHiddenHoldOverUnopenedTeammatePreservesBothVersions(t *testing.T) {
+	for _, drained := range []bool{true, false} {
+		mode := "waiting_tmp"
+		if drained {
+			mode = "drained_tmp"
+		}
+		t.Run(mode, func(t *testing.T) {
+			eachEngine(t, func(t *testing.T, a *offlineApp) {
+				a.openOld("x")
+				if _, _, err := a.c.read("/x"); err != nil {
+					t.Fatalf("read initial /x: %v", err)
+				}
+				if !drained {
+					a.uploads(false)
+				}
+				a.ok("save tmp", a.c.save("/x.tmp", stayNew))
+				if drained {
+					a.uploadsAll()
+				}
+				peer := patternedPayload(len(stayOld)+17, 41)
+				a.arrive("x", peer)
+				h := a.srv.Handler()
+				if !h.unopened(h.shownRow("x")) {
+					t.Fatal("precondition: expected teammate's x to be unopened")
+				}
+				a.hides("x")
+				k := h.heldName("x")
+				if k == nil || k.base.Kind != metadata.SpoolBaseAtomicConflict {
+					t.Fatalf("held x = %+v, want SpoolBaseAtomicConflict hold", k)
+				}
+				a.ok("rename tmp over x", a.c.rename("/x.tmp", "/x"))
+				a.uploadsAll()
+				if h.heldName("x") != nil {
+					t.Fatal("hold on x was not ended after rename")
+				}
+				a.closesOld()
+				a.uploadsAll()
+
+				names, read := a.server()
+				if len(names) != 2 || !bytes.Equal(read("x"), peer) || !a.serverKeeps(stayNew) {
+					t.Fatalf("server state after close: names=%v x=%d wantPeer=%d hasMine=%v",
+						names, len(read("x")), len(peer), a.serverKeeps(stayNew))
+				}
+				_, gotMirror, err := a.c.read("/x")
+				if err != nil || !bytes.Equal(gotMirror, peer) {
+					t.Fatalf("mirror /x: len=%d err=%v, want peer len=%d", len(gotMirror), err, len(peer))
+				}
+			})
+		})
+	}
+}
+
+// SAVE-92 regression (srcTheirs trigger): even when lastUsed has no entry for x, a
+// retried hidden rename after JUKEBOX where a teammate replaced x between tries records
+// an atomic-conflict hold so the follow-up rename never overwrites the teammate's file.
+func TestHiddenHoldOverSrcTheirsRetryPreservesBothVersions(t *testing.T) {
+	for _, drained := range []bool{true, false} {
+		mode := "waiting_tmp"
+		if drained {
+			mode = "drained_tmp"
+		}
+		t.Run(mode, func(t *testing.T) {
+			eachEngine(t, func(t *testing.T, a *offlineApp) {
+				a.openOld("x")
+				h := a.srv.Handler()
+				h.used.forget("x", false)
+
+				if !drained {
+					a.uploads(false)
+				}
+				a.ok("save tmp", a.c.save("/x.tmp", stayNew))
+				if drained {
+					a.uploadsAll()
+				}
+				peer := patternedPayload(len(stayOld)+23, 43)
+				op := a.own("x")
+				a.lateRename("x", macHidden, func() { op.finish(nil) }, func() {
+					a.arrive("x", peer)
+					if h.unopened(h.shownRow("x")) {
+						t.Error("precondition: expected h.unopened(x) == false so srcTheirs alone triggers")
+					}
+				})
+				k := h.heldName("x")
+				if k == nil || k.base.Kind != metadata.SpoolBaseAtomicConflict {
+					t.Fatalf("held x = %+v, want SpoolBaseAtomicConflict hold", k)
+				}
+				a.ok("rename tmp over x", a.c.rename("/x.tmp", "/x"))
+				a.uploadsAll()
+				a.closesOld()
+				a.uploadsAll()
+
+				names, read := a.server()
+				if len(names) != 2 || !bytes.Equal(read("x"), peer) || !a.serverKeeps(stayNew) {
+					t.Fatalf("server state: names=%v x=%d wantPeer=%d hasMine=%v",
+						names, len(read("x")), len(peer), a.serverKeeps(stayNew))
+				}
+				_, gotMirror, err := a.c.read("/x")
+				if err != nil || !bytes.Equal(gotMirror, peer) {
+					t.Fatalf("mirror /x: len=%d err=%v, want peer len=%d", len(gotMirror), err, len(peer))
+				}
+			})
+		})
+	}
+}
+
+// SAVE-92 regression (late == true with normal hold): if the rename of x.tmp -> x was
+// already latched as theirs (late == true) while x holds a normal SpoolBaseReplace hold,
+// both save.waits == true and save.waits == false must still publish to a conflict copy.
+func TestHiddenHoldWithLateFlagPreservesBothVersions(t *testing.T) {
+	for _, drained := range []bool{true, false} {
+		mode := "waiting_tmp"
+		if drained {
+			mode = "drained_tmp"
+		}
+		t.Run(mode, func(t *testing.T) {
+			eachEngine(t, func(t *testing.T, a *offlineApp) {
+				a.openOld("x")
+				h := a.srv.Handler()
+				if !drained {
+					a.uploads(false)
+				}
+				a.ok("save tmp", a.c.save("/x.tmp", stayNew))
+				if drained {
+					a.uploadsAll()
+				}
+				// Hold x.tmp so the first try of x.tmp -> x hits JUKEBOX on stayOld;
+				// meanwhile teammate replaces x, this Mac reads peer x, and hides x with
+				// a normal SpoolBaseReplace hold while firstTries still has late == true.
+				peer := patternedPayload(len(stayOld)+29, 47)
+				op := a.own("x.tmp")
+				a.lateRename("x.tmp", "x", func() { op.finish(nil) }, func() {
+					a.arrive("x", peer)
+					if _, _, err := a.c.read("/x"); err != nil {
+						t.Errorf("read peer /x: %v", err)
+					}
+					a.hides("x")
+					k := h.heldName("x")
+					if k == nil || k.base.Kind != metadata.SpoolBaseReplace {
+						t.Errorf("precondition: held x = %+v, want normal SpoolBaseReplace hold", k)
+					}
+				})
+				a.uploadsAll()
+				a.closesOld()
+				a.uploadsAll()
+
+				names, read := a.server()
+				if len(names) != 2 || !bytes.Equal(read("x"), peer) || !a.serverKeeps(stayNew) {
+					t.Fatalf("server state: names=%v x=%d wantPeer=%d hasMine=%v",
+						names, len(read("x")), len(peer), a.serverKeeps(stayNew))
+				}
+				_, gotMirror, err := a.c.read("/x")
+				if err != nil || !bytes.Equal(gotMirror, peer) {
+					t.Fatalf("mirror /x: len=%d err=%v, want peer len=%d", len(gotMirror), err, len(peer))
+				}
+			})
+		})
+	}
+}
+
+// SAVE-92 regression: atomic-conflict hidden holds survive an app restart, and the
+// no-teammate-edit control (late4.txt) still replaces x cleanly with zero conflict copies.
+func TestHiddenHoldAtomicConflictRestartAndCleanControl(t *testing.T) {
+	t.Run("restart_keeps_atomic_conflict_hold", func(t *testing.T) {
+		eachEngine(t, func(t *testing.T, a *offlineApp) {
+			a.openOld("x")
+			if _, _, err := a.c.read("/x"); err != nil {
+				t.Fatalf("read initial /x: %v", err)
+			}
+			a.ok("save tmp", a.c.save("/x.tmp", stayNew))
+			a.uploadsAll()
+			peer := patternedPayload(len(stayOld)+31, 53)
+			a.arrive("x", peer)
+			a.hides("x")
+			a.dies()
+
+			h := a.srv.Handler()
+			k := h.heldName("x")
+			if k == nil || k.base.Kind != metadata.SpoolBaseAtomicConflict {
+				t.Fatalf("recovered held x = %+v, want SpoolBaseAtomicConflict", k)
+			}
+			a.ok("rename tmp over x after restart", a.c.rename("/x.tmp", "/x"))
+			a.uploadsAll()
+			a.closesOld()
+			a.uploadsAll()
+
+			names, read := a.server()
+			if len(names) != 2 || !bytes.Equal(read("x"), peer) || !a.serverKeeps(stayNew) {
+				t.Fatalf("server state after restart: names=%v x=%d wantPeer=%d hasMine=%v",
+					names, len(read("x")), len(peer), a.serverKeeps(stayNew))
+			}
+		})
+	})
+
+	for _, drained := range []bool{true, false} {
+		mode := "control_waiting_tmp"
+		if drained {
+			mode = "control_drained_tmp"
+		}
+		t.Run(mode, func(t *testing.T) {
+			eachEngine(t, func(t *testing.T, a *offlineApp) {
+				a.openOld("x")
+				if _, _, err := a.c.read("/x"); err != nil {
+					t.Fatalf("read initial /x: %v", err)
+				}
+				if !drained {
+					a.uploads(false)
+				}
+				a.ok("save tmp", a.c.save("/x.tmp", stayNew))
+				if drained {
+					a.uploadsAll()
+				}
+				a.hides("x")
+				k := a.srv.Handler().heldName("x")
+				if k == nil || k.base.Kind != metadata.SpoolBaseReplace {
+					t.Fatalf("control held x = %+v, want SpoolBaseReplace", k)
+				}
+				a.ok("rename tmp over x", a.c.rename("/x.tmp", "/x"))
+				a.uploadsAll()
+				a.closesOld()
+				a.uploadsAll()
+
+				names, read := a.server()
+				if len(names) != 1 || !bytes.Equal(read("x"), stayNew) {
+					t.Fatalf("control server state: names=%v x=%d want=%d", names, len(read("x")), len(stayNew))
+				}
+				_, gotMirror, err := a.c.read("/x")
+				if err != nil || !bytes.Equal(gotMirror, stayNew) {
+					t.Fatalf("control mirror /x: len=%d err=%v, want %d", len(gotMirror), err, len(stayNew))
+				}
+			})
+		})
+	}
+}
