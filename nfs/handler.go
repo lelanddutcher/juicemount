@@ -2590,7 +2590,7 @@ func (h *JuiceMountHandler) Mount(ctx context.Context, conn net.Conn, req nfslib
 	if h.ExportPath() == "" || string(req.Dirpath) != h.ExportPath() {
 		return nfslib.MountStatusErrAcces, nil, nil
 	}
-	return nfslib.MountStatusOk, &juiceFS{handler: h}, []nfslib.AuthFlavor{nfslib.AuthFlavorNull}
+	return nfslib.MountStatusOk, &juiceFS{handler: h}, exportAuth()
 }
 
 // Change returns the change interface (for write ops).
@@ -3271,6 +3271,15 @@ type juiceFS struct {
 	hasTurn bool
 	// lead: that turn can take the WRITEs behind it along (write_gather.go).
 	lead *writeLead
+	// senderUID is the user that the credential of a WRITE names, if senderNamed
+	// (who_writes.go). Nothing is given or refused by it.
+	senderUID   uint32
+	senderNamed bool
+}
+
+// SetWriteSender implements internal/nfs.WriteSenderSetter.
+func (jfs *juiceFS) SetWriteSender(uid uint32, named bool) {
+	jfs.senderUID, jfs.senderNamed = uid, named
 }
 
 // deletedHandleFS represents a recently-unlinked AppleDouble file or removed
@@ -4677,6 +4686,7 @@ func (jfs *juiceFS) openFileBound(filename string, flag int, perm os.FileMode, c
 			}
 			if save, ok := f.(*spoolWriteFile); ok {
 				save.file, save.place = jfs.file, jfs.place
+				save.sender = writeSender{file: jfs.file, uid: jfs.senderUID, named: jfs.senderNamed}
 			}
 			if wf, ok := f.(*writeFile); ok {
 				wf.file, wf.lead = jfs.file, jfs.lead
@@ -5349,11 +5359,13 @@ func (jfs *juiceFS) commitFile(path string, write bool, sync func(*SpoolEntry) e
 	if spool := jfs.handler.spool.Load(); spool == nil {
 	} else if e, ok := spool.Index().Lookup(path); ok {
 		start := time.Now()
+		asked := e.askAtCommit()
 		err := sync(e)
 		// #105: mark committed so the sweeper finalizes even a large entry on the
 		// short idle — a Premiere save/export close finalizes ~seconds after its
 		// COMMIT instead of waiting the full window (safe via the reopen-defer).
-		e.MarkCommitted()
+		closed := asked.closedNow(spool)
+		e.markCommitted(closed)
 		// #105 COMMIT instrumentation: capture macOS's COMMIT cadence on a real
 		// export. written_end = how many bytes the client has asked to make
 		// durable; since_last_write_ms distinguishes a close-time COMMIT (large,
@@ -5365,7 +5377,9 @@ func (jfs *juiceFS) commitFile(path string, write bool, sync func(*SpoolEntry) e
 			"path", path,
 			"written_end", e.WrittenEnd(),
 			"since_last_write_ms", time.Since(e.LastWrite()).Milliseconds(),
-			"sync_ms", time.Since(start).Milliseconds())
+			"sync_ms", time.Since(start).Milliseconds(),
+			"asked", asked != nil, // who has the file open (askAtCommit)
+			"nobody_has_it", closed)
 		return err
 	}
 	if !write { // the answer to a WRITE brings the date itself (TellDate)

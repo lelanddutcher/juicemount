@@ -2599,6 +2599,7 @@ func nfsServerStartSerialized(configJSON *C.char, recovery *servingDesiredRecord
 						globalSpool = spool
 						globalDrainer = drainer
 						globalDrainerAtomic.Store(drainer)
+						spool.SetOpenFiles(openFilesOfVolume)
 						srv.Handler().SetSpool(spool, drainer)
 						// QA-30 Layer D: spare live spool paths from reconcile prune.
 						// The reconciler has already started, but cannot reach its first

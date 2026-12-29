@@ -115,7 +115,19 @@ func (c *nfsCalls) commitOf(t *timedCalls, fh []byte) error {
 	return err
 }
 
-// writeParts sends the parts from first to last of body, copyAtOnce at a time.
+// dateOf sets the date of a file, as cp -p and Finder do after the last byte. The app
+// takes it for a sign that the file is complete.
+func (c *nfsCalls) dateOf(t *timedCalls, fh []byte, at time.Time) error {
+	_, err := c.asMac(t, "SETATTR", &struct {
+		rpc.Header
+		FH    []byte
+		Attr  nfsc.Sattr3
+		Guard uint32
+	}{nfsHeader(nfsc.NFSProc3SetAttr), fh, nfsc.Sattr3{Mtime: nfsc.SetTime{SetIt: nfsc.SetToClientTime,
+		Time: nfsc.NFS3Time{Seconds: uint32(at.Unix()), Nseconds: uint32(at.Nanosecond())}}}, 0})
+	return err
+}
+
 // writeParts sends body[first*each:last*each] in WRITEs of each bytes.
 func (c *nfsCalls) writeParts(t *timedCalls, fh, body []byte, each, first, last int) error {
 	parts, errs := make(chan int), make(chan error, copyAtOnce)
@@ -303,14 +315,17 @@ func caseLongCopy(l *lab, r *result) {
 	fh, err := calls.lookupIn(dir, film)
 	must(err, "the copy")
 	seen := look(rel, false)
+	if !l.over {
+		// Before allow, which holds the lock while it sums the file: else the first look
+		// can come between the two and count "no such file" as a half file.
+		seen.mu.Lock()
+		seen.ok["stat "+filepath.Join(watchDir, rel)+": no such file or directory"] = true
+		seen.mu.Unlock()
+	}
 	seen.allow(body)
 	if l.over {
 		seen.allow(old)
 		must(calls.empty(fh), "empty the file")
-	} else {
-		seen.mu.Lock()
-		seen.ok["stat "+filepath.Join(watchDir, rel)+": no such file or directory"] = true
-		seen.mu.Unlock()
 	}
 	stop := make(chan struct{})
 	beside := calls.besides(t, root, dir, other, film, stop)
@@ -327,6 +342,9 @@ func caseLongCopy(l *lab, r *result) {
 		if werr == nil {
 			werr = calls.commitOf(t, fh)
 		}
+		if werr == nil && l.dated && n == l.pauses {
+			werr = calls.dateOf(t, fh, begin.Add(-time.Hour))
+		}
 		active += time.Since(step)
 		logf("part %d of %d after %.1f s, %.1f MB sent on the link", n+1, l.pauses+1, time.Since(begin).Seconds(), float64(sentBytes()-sent)/1e6)
 	}
@@ -338,8 +356,8 @@ func caseLongCopy(l *lab, r *result) {
 
 	// The upload of a file of this size alone takes size/rate.
 	own := time.Duration(0)
-	if l.profile == "thin-far" {
-		own = time.Duration(float64(size) * 8 / 10e6 * float64(time.Second))
+	if mbit := map[string]float64{"thin-far": 10, "far-20": 20, "far-100": 100}[l.profile]; mbit != 0 {
+		own = time.Duration(float64(size) * 8 / (mbit * 1e6) * float64(time.Second))
 	}
 	r.set("seconds_of_one_upload_at_full_rate", round(own.Seconds()))
 	whole := false
@@ -371,7 +389,7 @@ func caseLongCopy(l *lab, r *result) {
 	t.mu.Unlock()
 	sort.Strings(kinds)
 	for _, what := range kinds {
-		if what == "WRITE" || what == "COMMIT" {
+		if what == "WRITE" || what == "COMMIT" || what == "SETATTR" {
 			continue
 		}
 		longest, over, n, later := t.longest(what)
@@ -385,6 +403,7 @@ func caseLongCopy(l *lab, r *result) {
 	r.check("the volume and other files answer", len(slow) == 0, "%s", strings.Join(slow, "; "))
 	looks, bad, what := seen.end()
 	r.set("looks_at_the_server", looks)
+	r.set("looks_that_saw_a_half_file", bad)
 	r.check("nobody sees a half file", bad == 0, "%d of %d looks: %s", bad, looks, what)
 	drained := l.drained(l.drainLimit())
 	entries, _ := os.ReadDir(filepath.Join(mate, l.dir))

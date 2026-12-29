@@ -25,8 +25,13 @@ import (
 // arrived there are freed. When the save has ended and the front has all of it, the front
 // takes the name in one rename. Until then every Mac sees the old file, or no file.
 //
-//	moved   the ranges whose newest bytes are only in the front
+//	moved   the ranges whose newest bytes are in the front
+//	away    the part of moved that is only there: this Mac reads it from the front
 //	freed   the ranges of the local copy that have no block, and no room taken
+//
+// What is moved and not away is kept: the local copy has those bytes too, and a read needs
+// no link. A save that goes up ahead of its name keeps its blocks while there is room
+// (front_early.go).
 //
 // Rules:
 //
@@ -82,6 +87,7 @@ var (
 const (
 	savedFrontGone = "A part of this save was on the server already, in a hidden file, and that file is not there any more. The rest is on this Mac. Save the file again."
 	savedHalfUp    = "This save was not finished when the app stopped. A part of it is on the server, in a hidden file, and the rest is on this Mac. \"Save to this Mac\" puts the two together."
+	savedNoName    = "The app stopped before this file had its name on the server, and nothing shows whether the program had written all of it. \"Save to this Mac\" gives you the file. Check it, and copy it to the volume again."
 )
 
 // front is the hidden file of one save. What has no other word is guarded by
@@ -89,8 +95,11 @@ const (
 type front struct {
 	ino    atomic.Uint64 // 0: not made yet. It is set once, with step held
 	moved  []spoolExtent
-	placed bool  // it has the name of the save, or gets it now
-	again  int64 // bytes that were moved, and then written again
+	away   []spoolExtent // of moved: the blocks here are freed, or a start found them so
+	freed  bool          // blocks of moved are freed, or can be: the record says so first
+	placed bool          // it has the name of the save, or gets it now
+	ahead  bool          // a piece went up because the save seemed to have ended (front_early.go)
+	again  int64         // bytes that were moved, and then written again
 
 	// While a piece goes up: what it is, and what WRITEs changed of it.
 	sending []spoolExtent
@@ -106,8 +115,10 @@ type front struct {
 	idle atomic.Pointer[time.Timer] // closes w and r
 }
 
+// newFront is the front that a record names. Only the front is proven to have what it
+// moved (loadFront), so all of that is away.
 func newFront(ino uint64, moved []spoolExtent, placed bool) *front {
-	f := &front{moved: moved, placed: placed}
+	f := &front{moved: moved, away: moved, freed: len(moved) != 0, placed: placed}
 	f.ino.Store(ino)
 	return f
 }
@@ -119,8 +130,10 @@ type frontWork struct {
 	wake    chan struct{}
 	busy    sync.Map // local copies whose front is made or written at this moment
 	sweep   sideJob
-	dirty   atomic.Bool  // a front can have lost its save
-	rate    atomic.Int64 // bytes that a piece brought to the server in a second
+	dirty   atomic.Bool               // a front can have lost its save
+	rate    atomic.Int64              // bytes that a piece brought to the server in a second
+	idle    atomic.Int64              // the sweeper's idle time, in ns; 0: no sweeper runs (front_early.go)
+	left    atomic.Pointer[time.Time] // the last ordinary unmount (front_early.go)
 }
 
 func (s *SpoolStore) wakeFronts() {
@@ -171,6 +184,13 @@ func (e *SpoolEntry) writtenLocked(off, end int64) {
 	if e.front != nil {
 		e.front.again += sharedBytes(e.front.moved, off, end)
 		e.front.moved = cutExtent(e.front.moved, off, end)
+		e.front.away = cutExtent(e.front.away, off, end)
+		if e.front.ahead {
+			// That silence was a pause. The program pauses again, so the next one must be
+			// longer before bytes go up for it (quietTime): each time costs a small piece.
+			e.front.ahead = false
+			e.wrongEnds++
+		}
 	}
 }
 
@@ -209,6 +229,7 @@ func (e *SpoolEntry) cutLocked(size int64) int64 {
 	if e.front != nil {
 		e.changesLocked(size, e.writtenEnd)
 		e.front.moved = cutExtent(e.front.moved, size, e.writtenEnd)
+		e.front.away = cutExtent(e.front.away, size, e.writtenEnd)
 	}
 	return e.writtenEnd - size - none
 }

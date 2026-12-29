@@ -128,6 +128,44 @@
   of the app the program goes on; after a power cut the part that came is in the list
   of failed saves, and "Save to this Mac" puts it together. A file that fits is saved
   as before.
+- A save ends when its program closes the file. NFS has no "close", so the app took
+  silence for the end: a program that paused for longer than 45 s with its file open
+  still showed teammates half of it, and a file from a program that gave no sign of
+  its end waited 45 s for its name. Now the app asks macOS which programs have a file
+  of the volume open for writing. While one has, a new file gets no name on the server
+  and an old file is not replaced, however long the program is silent; the bytes go
+  up meanwhile into a hidden file. When the program has closed it, the file gets its
+  name about five seconds later, also a large one from a program that gives no sign of
+  its end. macOS keeps some files of its own background programs secret (the places you
+  were at, Screen Time). The app knows that these are not files of the volume, so they do not
+  hold a save back. A program that flushes its file, closes it later without a change and
+  runs on gives no sign of that close, and a drive that was mounted again tells
+  nothing about the old one: those saves end by silence, counted from the close. This
+  holds for a file from 1 MiB on whose program the
+  app can see; every other save ends by silence as before: a smaller file, a lock or
+  log file, a copy by the Finder (its helper belongs to another user), and a program
+  that was gone before the app could look. A file that stays open and silent for ten
+  minutes goes up as it is, so that a render or a recording that runs for hours is
+  on the server; one that got its last name or its date, as a project that an editor
+  keeps open, goes up after 45 s. The status names the program that a save waits
+  for. For this the drive is mounted with the kind of login that names the
+  user of each call (AUTH_SYS); a mount that the app kept over an update has the old
+  kind, and ends its saves by silence until the next mount. `JM_NFS_AUTH=null` in the
+  app's environment goes back to the old kind for every mount.
+- A program that pauses in the middle of a large new file no longer shows teammates
+  half of it. NFS has no "close": a flush and five seconds of silence counted as the
+  end of a save, so the half file got its name on the server, and teammates watched it
+  grow for a minute. Now a file of more than 16 MiB that shows no sign of its end goes
+  up after the same silence as before, but into a hidden file, and gets its name after
+  45 s of silence. A program that goes on in that time loses nothing: only what it
+  changes goes up again. Signs of an end are a date that the program sets (Finder,
+  `cp -p`, rsync), a new name, and an ordinary unmount; a file with one of them gets
+  its name as fast as before. A large file from a program that gives no sign, such as a
+  plain `cp`, is seen by teammates up to 40 s later than before on a fast link. The Mac
+  itself shows the file all the time and reads it from its own disk. Smaller files are
+  saved as before. When the Mac loses power in such a wait, the file is in the
+  list of failed saves, also when the program had written all of it: the app cannot know
+  that. "Save to this Mac" gives it back. Check it, and copy it to the volume again.
 - "Cancel Quit" works again when you quit from JuiceMount's menu while a program has a
   file open. The button did not react, and the countdown went on until the volume was
   ejected by force.

@@ -45,6 +45,7 @@ type spoolWriteFile struct {
 	handler *JuiceMountHandler
 	file    uint64 // of the request that opened it: juiceFS.file
 	place   callerPlace
+	sender  writeSender // who sent that request (who_writes.go)
 
 	mu  sync.Mutex
 	pos int64 // logical seek position for Write/Read
@@ -93,7 +94,7 @@ func (f *spoolWriteFile) WriteAt(p []byte, off int64) (int, error) {
 
 // WriteAtDated implements internal/nfs.DatedWriter.
 func (f *spoolWriteFile) WriteAtDated(p []byte, off int64, newest func() bool) (int, nfslib.Heard, error) {
-	n, before, err := f.entry.writeAt(p, off, f.place, newest)
+	n, before, err := f.entry.writeAt(p, off, f.place, f.sender, newest)
 	if errors.Is(err, errRoomLater) {
 		// The client waits before it sends the WRITE again, longer than the save's idle
 		// time. Closed before that, the save would go up with a gap.
