@@ -82,19 +82,21 @@ type Reader struct {
 	mappingMaxAge atomic.Int64
 	// Each witness was observed in the same Redis EVAL as its chunk mapping.
 	// Legacy snapshots have no witness and can serve bytes, never terminal EOF.
-	attrWitness     map[string]ResidentAttr
-	inodeAttr       map[uint64]ResidentAttr // O(1) cross-chunk coherence guard
-	inodeCtime      map[uint64]seenCtime    // known_version.go
-	resetEpoch      uint64
-	remoteSuspended bool
-	remoteEpoch     uint64
-	inodeEpoch      map[uint64]uint64
-	usedMu          sync.Mutex                              // taken after sliceMu, never before it
-	used            map[uint64]time.Time                    // last read or publication of a file's lists; see trimMappings
-	mappingAsker    *gather.Asker[mappingKey, mappingAsked] // the questions of RenewMappings and NeedMappings
-	mappingTrips    sync.WaitGroup                          // their round trips
-	compareEpoch    uint64                                  // with compareFrom: see revalidateMappingsForSession
-	compareFrom     time.Time                               // zero: compare every mapping
+	attrWitness      map[string]ResidentAttr
+	inodeAttr        map[uint64]ResidentAttr // O(1) cross-chunk coherence guard
+	inodeCtime       map[uint64]seenCtime    // known_version.go
+	resetEpoch       uint64
+	remoteSuspended  bool
+	remoteEpoch      uint64
+	inodeEpoch       map[uint64]uint64
+	usedMu           sync.Mutex                              // taken after sliceMu, never before it
+	used             map[uint64]time.Time                    // last read or publication of a file's lists; see trimMappings
+	usedRestored     map[uint64]struct{}                     // inodes whose used time came from a snapshot and have not been read in this process
+	lastTouchedInode uint64                                  // avoids redundant touch-persist wakes during sequential reads of one file
+	mappingAsker     *gather.Asker[mappingKey, mappingAsked] // the questions of RenewMappings and NeedMappings
+	mappingTrips     sync.WaitGroup                          // their round trips
+	compareEpoch     uint64                                  // with compareFrom: see revalidateMappingsForSession
+	compareFrom      time.Time                               // zero: compare every mapping
 
 	// Only one Redis fetch per chunk may be in flight. Without this, the first
 	// concurrent NFS reads after an invalidation stampede the remote metadata
@@ -114,11 +116,13 @@ type Reader struct {
 	mappingPath string
 	// Serialize every snapshot writer before it captures RAM state. A delayed
 	// debounce write must never rename an older capture over a completed flush.
-	mappingWriteMu sync.Mutex
-	mappingPersist chan struct{}
-	mappingStop    chan struct{}
-	pinnedInodes   atomic.Pointer[func() (map[uint64]struct{}, error)] // see trimMappings
-	mappingWG      sync.WaitGroup
+	mappingWriteMu        sync.Mutex
+	mappingPersist        chan struct{}
+	touchPersist          chan struct{}
+	mappingStop           chan struct{}
+	mappingSnapshotWrites atomic.Int64
+	pinnedInodes          atomic.Pointer[func() (map[uint64]struct{}, error)] // see trimMappings
+	mappingWG             sync.WaitGroup
 	// Test-only rendezvous after atomic remote observations, before publication.
 	testBeforeRevalidatePublish func()
 	// Test-only rendezvous when a foreground lookup joins a preparation flight.
@@ -153,6 +157,7 @@ type mappingSnapshot struct {
 	CacheDir string
 	Entries  map[string][]SliceInfo
 	Attrs    map[string]ResidentAttr
+	LastUsed map[uint64]int64 // UnixNano wall-clock last-use per inode (optional; backward/forward compatible with v2)
 }
 
 // ResidentAttr is a same-observation JuiceFS inode attribute, not a claim
@@ -333,6 +338,7 @@ func (r *Reader) settleCompared(batch []comparedMapping, at time.Time) (kept, di
 	r.sliceMu.Lock()
 	changedInodes := make(map[uint64]struct{})
 	conflictInodes := make(map[uint64]struct{})
+	discardedInodes := make(map[uint64]struct{})
 	observedByInode := make(map[uint64]ResidentAttr)
 	for _, m := range batch {
 		current, ok := r.sliceCache[m.key]
@@ -362,6 +368,7 @@ func (r *Reader) settleCompared(batch []comparedMapping, at time.Time) (kept, di
 			// this mapping. Revoke its token when revalidation learns that
 			// the remote slice changed, even if the mirror row is unchanged.
 			changedInodes[m.inode] = struct{}{}
+			discardedInodes[m.inode] = struct{}{}
 			discarded++
 		} else {
 			if bound && r.attrWitness[m.key] != m.observed {
@@ -389,6 +396,26 @@ func (r *Reader) settleCompared(batch []comparedMapping, at time.Time) (kept, di
 	for inode, attr := range observedByInode {
 		if _, conflict := conflictInodes[inode]; !conflict && attr.Valid {
 			r.inodeAttr[inode] = attr
+		}
+	}
+	if len(discardedInodes) > 0 {
+		for key := range r.sliceCache {
+			if text, _, ok := strings.Cut(key, "_"); ok {
+				if inode, err := strconv.ParseUint(text, 10, 64); err == nil {
+					delete(discardedInodes, inode)
+				}
+			}
+		}
+		if len(discardedInodes) > 0 {
+			r.usedMu.Lock()
+			for inode := range discardedInodes {
+				delete(r.used, inode)
+				delete(r.usedRestored, inode)
+				if r.lastTouchedInode == inode {
+					r.lastTouchedInode = 0
+				}
+			}
+			r.usedMu.Unlock()
 		}
 	}
 	r.sliceMu.Unlock()
@@ -525,6 +552,7 @@ func (r *Reader) SetMappingSnapshotPath(snapshotPath string) error {
 		_ = os.Remove(snapshotPath)
 	}
 	r.mappingPersist = make(chan struct{}, 1)
+	r.touchPersist = make(chan struct{}, 1)
 	r.mappingStop = make(chan struct{})
 	r.mappingWG.Add(1)
 	go r.mappingPersistLoop()
@@ -580,12 +608,14 @@ func (r *Reader) loadMappingSnapshot() (int, error) {
 	clear(r.attrWitness)
 	clear(r.inodeAttr)
 	clear(r.inodeCtime)
+	presentInodes := make(map[uint64]struct{}, len(validated))
 	conflicting := make(map[uint64]struct{})
 	for key, slices := range validated {
 		r.sliceCache[key] = slices
+		inodeText, _, _ := strings.Cut(key, "_")
+		inode, _ := strconv.ParseUint(inodeText, 10, 64)
+		presentInodes[inode] = struct{}{}
 		if attr := snapshot.Attrs[key]; attr.Valid && attr.Size >= 0 && attr.MtimeNS >= 0 {
-			inodeText, _, _ := strings.Cut(key, "_")
-			inode, _ := strconv.ParseUint(inodeText, 10, 64)
 			if prior, found := r.inodeAttr[inode]; found && prior != attr {
 				conflicting[inode] = struct{}{}
 			} else {
@@ -598,6 +628,7 @@ func (r *Reader) loadMappingSnapshot() (int, error) {
 		r.clearInodeWitnessLocked(inode)
 		delete(r.inodeAttr, inode)
 	}
+	r.restoreLastUsedLocked(presentInodes, snapshot.LastUsed)
 	r.sliceMu.Unlock()
 	return len(validated), nil
 }
@@ -622,10 +653,33 @@ func (r *Reader) scheduleMappingPersist() {
 	}
 }
 
+func (r *Reader) scheduleTouchPersist() {
+	if r == nil || r.touchPersist == nil || r.stopped.Load() {
+		return
+	}
+	select {
+	case r.touchPersist <- struct{}{}:
+	default:
+	}
+}
+
 func (r *Reader) mappingPersistLoop() {
 	defer r.mappingWG.Done()
 	var timer *time.Timer
 	var timerC <-chan time.Time
+	var touchTimer *time.Timer
+	var touchTimerC <-chan time.Time
+	stopTouch := func() {
+		if touchTimer != nil {
+			if !touchTimer.Stop() {
+				select {
+				case <-touchTimer.C:
+				default:
+				}
+			}
+		}
+		touchTimerC = nil
+	}
 	bound := mappingBound{limit: mappingMaxLists}
 	for {
 		select {
@@ -643,16 +697,39 @@ func (r *Reader) mappingPersistLoop() {
 				timer.Reset(time.Second)
 			}
 			timerC = timer.C
+		case <-r.touchPersist:
+			// Bound write amplification for read-only LRU updates: schedule at
+			// most one flush per mappingTouchPersistInterval without resetting
+			// on every touch, and defer to any pending mappingPersist flush.
+			if timerC == nil && touchTimerC == nil {
+				interval := mappingTouchPersistInterval
+				if interval <= 0 {
+					interval = 30 * time.Second
+				}
+				if touchTimer == nil {
+					touchTimer = time.NewTimer(interval)
+				} else {
+					touchTimer.Reset(interval)
+				}
+				touchTimerC = touchTimer.C
+			}
 		case <-timerC:
+			stopTouch()
 			bound.apply(r, true)
 			if err := r.persistMappingSnapshot(); err != nil {
 				log.Printf("cache: persist mapping snapshot: %v", err)
 			}
 			timerC = nil
+		case <-touchTimerC:
+			touchTimerC = nil
+			if err := r.persistMappingSnapshot(); err != nil {
+				log.Printf("cache: persist mapping snapshot (lru): %v", err)
+			}
 		case <-r.mappingStop:
 			if timer != nil {
 				timer.Stop()
 			}
+			stopTouch()
 			if err := r.persistMappingSnapshot(); err != nil {
 				log.Printf("cache: final mapping snapshot persist: %v", err)
 			}
@@ -694,12 +771,19 @@ func (r *Reader) writeMappingSnapshot(requireExistingParent bool) error {
 	r.sliceMu.RLock()
 	entries := make(map[string][]SliceInfo, len(r.sliceCache))
 	attrs := make(map[string]ResidentAttr, len(r.attrWitness))
+	liveInodes := make(map[uint64]struct{}, len(r.sliceCache))
 	for key, slices := range r.sliceCache {
 		entries[key] = append([]SliceInfo(nil), slices...)
 		if attr := r.attrWitness[key]; attr.Valid {
 			attrs[key] = attr
 		}
+		if text, _, ok := strings.Cut(key, "_"); ok {
+			if inode, err := strconv.ParseUint(text, 10, 64); err == nil && inode > 0 {
+				liveInodes[inode] = struct{}{}
+			}
+		}
 	}
+	lastUsed := r.snapshotLastUsedLocked(liveInodes)
 	r.sliceMu.RUnlock()
 	if r.testAfterMappingSnapshotCapture != nil {
 		r.testAfterMappingSnapshotCapture()
@@ -742,7 +826,7 @@ func (r *Reader) writeMappingSnapshot(requireExistingParent bool) error {
 		cleanup()
 		return err
 	}
-	snapshot := mappingSnapshot{Version: mappingVersion, Binding: r.binding, CacheDir: r.cacheDir, Entries: entries, Attrs: attrs}
+	snapshot := mappingSnapshot{Version: mappingVersion, Binding: r.binding, CacheDir: r.cacheDir, Entries: entries, Attrs: attrs, LastUsed: lastUsed}
 	writer := bufio.NewWriter(tmp)
 	if err := gob.NewEncoder(writer).Encode(snapshot); err != nil {
 		cleanup()
@@ -815,6 +899,7 @@ func (r *Reader) writeMappingSnapshot(requireExistingParent bool) error {
 	if !installedCurrent() {
 		return ErrMappingIdentity
 	}
+	r.mappingSnapshotWrites.Add(1)
 	return tmp.Close()
 }
 
@@ -1276,6 +1361,10 @@ func (r *Reader) lookupSlices(ctx context.Context, inode uint64, chunkIndex int6
 // fetch. It reports whether the snapshot must be written again. Caller holds
 // sliceMu for writing and has compared the generation of its fetch.
 func (r *Reader) publishMappingLocked(inode uint64, key string, slices []SliceInfo, attr ResidentAttr, fetchedAt time.Time) bool {
+	return r.publishMappingLockedWithTouch(inode, key, slices, attr, fetchedAt, true)
+}
+
+func (r *Reader) publishMappingLockedWithTouch(inode uint64, key string, slices []SliceInfo, attr ResidentAttr, fetchedAt time.Time, touch bool) bool {
 	attrChanged := false
 	if prior, known := r.inodeAttr[inode]; known && prior != attr {
 		r.clearInodeWitnessLocked(inode)
@@ -1288,7 +1377,9 @@ func (r *Reader) publishMappingLocked(inode uint64, key string, slices []SliceIn
 	oldWitness, hadWitness := r.attrWitness[key]
 	r.sliceCache[key] = slices
 	r.sliceFetched[key] = fetchedAt
-	r.touch(inode)
+	if touch {
+		r.touch(inode)
+	}
 	if attr.Valid {
 		r.attrWitness[key] = attr
 		r.inodeAttr[inode] = attr
@@ -1330,6 +1421,10 @@ func (r *Reader) InvalidateSliceCache(inode uint64) {
 	delete(r.inodeCtime, inode)
 	r.usedMu.Lock()
 	delete(r.used, inode)
+	delete(r.usedRestored, inode)
+	if r.lastTouchedInode == inode {
+		r.lastTouchedInode = 0
+	}
 	r.usedMu.Unlock()
 	// Remove all chunk entries for this inode
 	for key := range r.sliceCache {
@@ -1364,6 +1459,8 @@ func (r *Reader) InvalidateAll() {
 	clear(r.inodeEpoch)
 	r.usedMu.Lock()
 	clear(r.used)
+	clear(r.usedRestored)
+	r.lastTouchedInode = 0
 	r.usedMu.Unlock()
 	clear(r.sliceCache)
 	clear(r.sliceFetched)

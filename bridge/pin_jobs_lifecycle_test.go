@@ -366,3 +366,39 @@ func TestReverifyRetainsCapturedOwnerThroughFinalStoreEffect(t *testing.T) {
 		t.Fatal("stopped owner admitted reverify")
 	}
 }
+
+func TestPinWalkRecordsBackendRootInode(t *testing.T) {
+	ps, pf := pinJobFixture(t)
+	store, err := metadata.Open(filepath.Join(t.TempDir(), "meta.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	dir := metadata.MakeEntry("projects/shoot", true, 0, time.Unix(1700000000, 0), 777)
+	if err := store.Insert(dir); err != nil {
+		t.Fatal(err)
+	}
+	fuseRoot := t.TempDir()
+	shootDir := filepath.Join(fuseRoot, "projects", "shoot")
+	if err := os.MkdirAll(shootDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(shootDir, "clip.mov"), []byte("hello"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	res := pinRootResultWithStore("/Volumes/zpool/projects/shoot", ps, pf, nil, store, "/Volumes/zpool", fuseRoot)
+	if !res.OK || !res.Scanning {
+		t.Fatalf("pinRootResultWithStore = %+v", res)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		roots, err := ps.TrackedRoots()
+		if err == nil && len(roots) == 1 && roots[0].RootPath == "/Volumes/zpool/projects/shoot" && roots[0].RootInode == 777 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("root inode not recorded: roots=%+v err=%v", roots, err)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}

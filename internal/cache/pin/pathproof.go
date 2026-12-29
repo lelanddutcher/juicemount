@@ -13,6 +13,7 @@ import (
 	"context"
 	"slices"
 	"strings"
+	"time"
 )
 
 // PathAnswer is what the server says about the path of a Ready pin.
@@ -52,17 +53,35 @@ const (
 	pathProofSweepThin = 64
 )
 
+// pathProofRetryBase is the initial backoff before retrying a guard pass whose
+// tail got PathNoAnswer (timeout or silent server) while online. Backoff doubles
+// up to the guard loop interval so transient outages retry promptly without
+// flooding Redis during a prolonged disconnect.
+var pathProofRetryBase = 5 * time.Second
+
+type pathProofOutcome struct {
+	proven      int
+	refused     int
+	unanswered  int
+	retryNeeded bool
+}
+
 // provePaths gives outdated Ready pins a new proof, and looks at some others. A
 // pin that the server refuses goes back to the workers; its row keeps the inode,
 // so its blocks stay pinned.
 func (p *Prefetcher) provePaths(ctx context.Context) (proven, refused int) {
+	out := p.provePathsWithOutcome(ctx)
+	return out.proven, out.refused
+}
+
+func (p *Prefetcher) provePathsWithOutcome(ctx context.Context) (out pathProofOutcome) {
 	prover, ok := p.provider.(pathProver)
 	if !ok || p.refuseFUSEContentReads || ctx.Err() != nil {
-		return 0, 0
+		return out
 	}
 	entries, err := p.store.All()
 	if err != nil {
-		return 0, 0
+		return out
 	}
 	var outdated, fine []Entry
 	for _, e := range entries {
@@ -78,42 +97,103 @@ func (p *Prefetcher) provePaths(ctx context.Context) (proven, refused int) {
 	if p.workersForFill() == 1 { // the link class says slow or metered
 		sweep = pathProofSweepThin
 	}
-	turn := p.takeTurn(outdated, &p.pathCursor, pathProofBatch)
-	turn = append(turn, p.takeTurn(fine, &p.sweepCursor, sweep)...)
+	outdatedTurn := p.peekTurn(outdated, &p.pathCursor, pathProofBatch)
+	fineTurn := p.peekTurn(fine, &p.sweepCursor, sweep)
+	turn := slices.Concat(outdatedTurn, fineTurn)
 	if len(turn) == 0 {
-		return 0, 0
+		return out
 	}
-	for i, answer := range prover.ProvePaths(ctx, turn) {
+	answers := prover.ProvePaths(ctx, turn)
+	for i := range turn {
+		answer := PathNoAnswer
+		if i < len(answers) {
+			answer = answers[i]
+		}
 		switch answer {
 		case PathProven:
-			proven++
+			out.proven++
 		case PathRefused:
 			if changed, err := p.store.RequeueForRepair(turn[i]); err == nil && changed {
-				refused++
+				out.refused++
 			}
+		default:
+			out.unanswered++
 		}
 	}
-	if refused > 0 {
+	// Advance each cursor only as far as the server actually answered, so a
+	// silent or timed-out pass does not skip those pins for a full 2.5+ hour
+	// rotation. Advancing to the last answered entry in the batch also ensures a
+	// single unprovable entry (e.g. a hard link returning PathNoAnswer) in the
+	// middle of an answered batch never starves later pins.
+	outdatedEnd := min(len(answers), len(outdatedTurn))
+	outdatedDone := len(outdatedTurn) == 0 || p.advanceTurnCursor(&p.pathCursor, outdatedTurn, answers[:outdatedEnd])
+	var fineAnswers []PathAnswer
+	if len(answers) > len(outdatedTurn) {
+		fineAnswers = answers[len(outdatedTurn):min(len(answers), len(turn))]
+	}
+	fineDone := len(fineTurn) == 0 || p.advanceTurnCursor(&p.sweepCursor, fineTurn, fineAnswers)
+	out.retryNeeded = !outdatedDone || !fineDone
+	if out.refused > 0 {
 		p.Wake()
 	}
-	return proven, refused
+	return out
 }
 
-// takeTurn picks up to n entries in the order of their paths, from where the last
-// turn ended. So a folder that changes all the time cannot keep the others waiting.
-func (p *Prefetcher) takeTurn(entries []Entry, cursor *string, n int) []Entry {
-	if len(entries) == 0 {
+// peekTurn picks up to n entries in the order of their paths, from where the
+// last answered turn ended, without advancing cursor yet.
+func (p *Prefetcher) peekTurn(entries []Entry, cursor *string, n int) []Entry {
+	if len(entries) == 0 || n <= 0 {
 		return nil
 	}
 	slices.SortFunc(entries, func(a, b Entry) int { return strings.Compare(a.Path, b.Path) })
 	p.pinMu.Lock()
-	defer p.pinMu.Unlock()
-	from, found := slices.BinarySearchFunc(entries, *cursor, func(e Entry, last string) int { return strings.Compare(e.Path, last) })
+	last := *cursor
+	p.pinMu.Unlock()
+	from, found := slices.BinarySearchFunc(entries, last, func(e Entry, last string) int { return strings.Compare(e.Path, last) })
 	if found {
 		from++
 	}
 	turn := slices.Concat(entries[from:], entries[:from])
-	turn = turn[:min(len(turn), n)]
-	*cursor = turn[len(turn)-1].Path
-	return turn
+	return turn[:min(len(turn), n)]
+}
+
+// advanceTurnCursor moves cursor to the last entry in turn that received a real
+// answer (PathProven or PathRefused). It reports true when the last entry in
+// turn was answered (so no unanswered tail remains to retry).
+func (p *Prefetcher) advanceTurnCursor(cursor *string, turn []Entry, answers []PathAnswer) bool {
+	if len(turn) == 0 {
+		return true
+	}
+	lastAnswered := -1
+	for i := min(len(turn), len(answers)) - 1; i >= 0; i-- {
+		if answers[i] == PathProven || answers[i] == PathRefused {
+			lastAnswered = i
+			break
+		}
+	}
+	if lastAnswered < 0 {
+		return false
+	}
+	p.pinMu.Lock()
+	*cursor = turn[lastAnswered].Path
+	p.pinMu.Unlock()
+	return lastAnswered == len(turn)-1
+}
+
+// pathProofRetryDelay computes the bounded backoff for retrying an unanswered
+// guard pass, or 0 when the regular guard interval is sooner.
+func pathProofRetryDelay(attempt int, interval time.Duration) time.Duration {
+	if attempt <= 0 || interval <= 0 {
+		return 0
+	}
+	base := pathProofRetryBase
+	if base <= 0 {
+		base = 5 * time.Second
+	}
+	shift := min(attempt-1, 6)
+	delay := base << shift
+	if delay <= 0 || delay >= interval {
+		return 0
+	}
+	return delay
 }

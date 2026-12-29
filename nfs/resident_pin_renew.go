@@ -162,6 +162,7 @@ func (p *OwnedPinProvider) provePathBatch(ctx context.Context, b *cacheBinding, 
 			answer.Err == nil && !metadata.CachePathProofMatches(selected, observed[n], answer.Proof):
 			refused = append(refused, observed[n])
 			out[asked[n]] = pin.PathRefused
+			p.noteRootSuspect(entries[asked[n]].PinRoot)
 		case answer.Err != nil:
 		case p.provenAlready(b, entries[asked[n]], observed[n]) || b.paths.ConfirmCachePathContext(ctx, selected, observed[n], answer.Proof) == nil:
 			if live, ok := p.authority(entries[asked[n]]); ok && live.token.Valid() {

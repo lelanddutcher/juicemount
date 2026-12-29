@@ -1,8 +1,11 @@
 package cache
 
 import (
+	"bytes"
+	"encoding/gob"
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"testing"
 	"time"
@@ -201,5 +204,248 @@ func TestTrimMappingsLetsReadersIn(t *testing.T) {
 	<-done
 	if len(seen) < 5 {
 		t.Fatalf("a reader saw only these numbers of lists: %v", seen)
+	}
+}
+
+// Last-use ordering survives restarts so relaunch trims cold mappings rather
+// than evicting hot working-set entries at random, independent of inode order
+// and immediately after relaunch (without waiting mappingTrimKeep).
+func TestTrimMappingsPersistsLRUAcrossRestart(t *testing.T) {
+	snap := filepath.Join(t.TempDir(), "mappings.gob")
+	r := NewReader(t.TempDir(), DefaultBlockSize, nil)
+	r.used = map[uint64]time.Time{}
+	// Assign timestamps in REVERSE inode order (highest inode 4099 is coldest,
+	// lowest inode 100 is hottest) and within the last 500ms (< mappingTrimKeep)
+	// so neither inode tie-breaking nor wall-clock age can mask the persisted
+	// LRU order or the restored-not-live rule.
+	start := time.Now().Add(-500 * time.Millisecond)
+	for rank := range 4000 { // rank 0 = coldest, rank 3999 = hottest
+		inode := uint64(4099 - rank)
+		key := fmt.Sprintf("%d_0", inode)
+		r.sliceCache[key] = []SliceInfo{{SliceID: inode, Size: 4096, Len: 4096}}
+		r.sliceFetched[key] = time.Now()
+		r.used[inode] = start.Add(time.Duration(rank) * 100 * time.Microsecond)
+	}
+	if err := r.SetMappingSnapshotPath(snap); err != nil {
+		t.Fatal(err)
+	}
+	r.Stop() // final persist writes LastUsed
+
+	// Relaunch immediately (with default mappingTrimKeep = 2s intact):
+	// restored timestamps must order eviction without falsely marking idle
+	// restored files as actively open.
+	r2 := NewReader(r.cacheDir, DefaultBlockSize, nil)
+	if err := r2.SetMappingSnapshotPath(snap); err != nil {
+		t.Fatal(err)
+	}
+	// Touch cold file (rank 5 -> inode 4094) after restart -> jumps ahead.
+	coldTouched := uint64(4099 - 5)
+	r2.touch(coldTouched)
+	// Add 100 new files -> total 4100 > 4096, trims down to 3072.
+	for i := range 100 {
+		inode := uint64(5000 + i)
+		key := fmt.Sprintf("%d_0", inode)
+		r2.sliceMu.Lock()
+		r2.sliceCache[key] = []SliceInfo{{SliceID: inode, Size: 4096, Len: 4096}}
+		r2.sliceFetched[key] = time.Now()
+		r2.sliceMu.Unlock()
+		r2.touch(inode)
+	}
+	r2.SetPinnedInodes(noPins)
+	r2.trimMappings(4096)
+
+	coldKept, hotKept, newKept := 0, 0, 0
+	for rank := range 1000 {
+		if r2.HasChunkMapping(uint64(4099-rank), 0) {
+			coldKept++
+		}
+	}
+	for rank := 3000; rank < 4000; rank++ {
+		if r2.HasChunkMapping(uint64(4099-rank), 0) {
+			hotKept++
+		}
+	}
+	for i := range 100 {
+		if r2.HasChunkMapping(uint64(5000+i), 0) {
+			newKept++
+		}
+	}
+	t.Logf("AFTER_B(restart_lru): total_left=%d cold_kept=%d/1000 hot_kept=%d/1000 new_kept=%d/100 touched_cold=%v",
+		r2.mappingCount(), coldKept, hotKept, newKept, r2.HasChunkMapping(coldTouched, 0))
+	if r2.mappingCount() != 3072 {
+		t.Fatalf("total_left = %d, want 3072 (restored idle files must trim immediately)", r2.mappingCount())
+	}
+	if !r2.HasChunkMapping(coldTouched, 0) {
+		t.Fatalf("cold file %d touched after restart was evicted", coldTouched)
+	}
+	if coldKept != 1 { // only touched cold file among coldest 1000
+		t.Fatalf("cold_kept = %d, want 1 (only touched file)", coldKept)
+	}
+	if hotKept != 1000 || newKept != 100 {
+		t.Fatalf("hot_kept=%d/1000 new_kept=%d/100", hotKept, newKept)
+	}
+	// Second restart must preserve ordering of surviving entries too.
+	r2.Stop()
+	r3 := NewReader(r.cacheDir, DefaultBlockSize, nil)
+	t.Cleanup(r3.Stop)
+	if err := r3.SetMappingSnapshotPath(snap); err != nil {
+		t.Fatal(err)
+	}
+	hottestInode, midInode := uint64(4099-3999), uint64(4099-1500)
+	if !r3.lastUse(hottestInode).After(r3.lastUse(midInode)) {
+		t.Fatalf("ordering lost across second restart: hot=%v mid=%v", r3.lastUse(hottestInode), r3.lastUse(midInode))
+	}
+}
+
+// Legacy v2 snapshots without LastUsed load cleanly, and backward wall-clock
+// jumps across a restart preserve relative LRU ordering without stalling trim.
+func TestTrimMappingsLegacyMigrationAndClockSkew(t *testing.T) {
+	t.Run("legacy v2 without LastUsed", func(t *testing.T) {
+		cacheDir := t.TempDir()
+		snap := filepath.Join(t.TempDir(), "legacy-v2.gob")
+		s := mappingSnapshot{
+			Version:  mappingVersion,
+			CacheDir: cacheDir,
+			Entries: map[string][]SliceInfo{
+				"100_0": {{SliceID: 1, Size: 4096, Len: 4096}},
+				"101_0": {{SliceID: 2, Size: 4096, Len: 4096}},
+				"102_0": {{SliceID: 3, Size: 4096, Len: 4096}},
+				"103_0": {{SliceID: 4, Size: 4096, Len: 4096}},
+			},
+		}
+		var buf bytes.Buffer
+		if err := gob.NewEncoder(&buf).Encode(s); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(snap, buf.Bytes(), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		r := NewReader(cacheDir, DefaultBlockSize, nil)
+		t.Cleanup(r.Stop)
+		if err := r.SetMappingSnapshotPath(snap); err != nil {
+			t.Fatalf("legacy v2 snapshot failed to load: %v", err)
+		}
+		r.touch(101)
+		r.SetPinnedInodes(noPins)
+		r.trimMappings(2) // trims down to 1 (or keeps touched 101 + highest inode)
+		if !r.HasChunkMapping(101, 0) {
+			t.Fatal("touched file 101 was evicted from migrated legacy snapshot")
+		}
+		if r.HasChunkMapping(100, 0) {
+			t.Fatal("coldest legacy file 100 was not evicted deterministically")
+		}
+	})
+
+	t.Run("backward clock jump preserves order", func(t *testing.T) {
+		cacheDir := t.TempDir()
+		snap := filepath.Join(t.TempDir(), "skew.gob")
+		future := time.Now().Add(2 * time.Hour)
+		s := mappingSnapshot{
+			Version:  mappingVersion,
+			CacheDir: cacheDir,
+			Entries:  make(map[string][]SliceInfo, 20),
+			LastUsed: make(map[uint64]int64, 20),
+		}
+		for i := range 20 {
+			s.Entries[fmt.Sprintf("%d_0", 200+i)] = []SliceInfo{{SliceID: uint64(i + 1), Size: 4096, Len: 4096}}
+			s.LastUsed[uint64(200+i)] = future.Add(time.Duration(i) * time.Second).UnixNano()
+		}
+		var buf bytes.Buffer
+		if err := gob.NewEncoder(&buf).Encode(s); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(snap, buf.Bytes(), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		r := NewReader(cacheDir, DefaultBlockSize, nil)
+		t.Cleanup(r.Stop)
+		if err := r.SetMappingSnapshotPath(snap); err != nil {
+			t.Fatal(err)
+		}
+		r.SetPinnedInodes(noPins)
+		r.trimMappings(12) // target 9 left -> drops 200..210, keeps 211..219
+		for i := range 20 {
+			want := i >= 11
+			if got := r.HasChunkMapping(uint64(200+i), 0); got != want {
+				t.Fatalf("skew file %d: kept=%v, want=%v", 200+i, got, want)
+			}
+		}
+	})
+}
+
+// Read-only touches bound snapshot write amplification: sequential reads of one
+// file cause zero extra writes, and rapid reads across many files flush at most
+// once per mappingTouchPersistInterval.
+func TestTouchPersistBoundedWriteAmplification(t *testing.T) {
+	oldInterval := mappingTouchPersistInterval
+	mappingTouchPersistInterval = 80 * time.Millisecond
+	t.Cleanup(func() { mappingTouchPersistInterval = oldInterval })
+
+	snap := filepath.Join(t.TempDir(), "lru-amp.gob")
+	r := NewReader(t.TempDir(), DefaultBlockSize, nil)
+	r.sliceMu.Lock()
+	for i := range 200 {
+		r.sliceCache[fmt.Sprintf("%d_0", 100+i)] = []SliceInfo{{SliceID: uint64(i + 1), Size: 4096, Len: 4096}}
+	}
+	r.sliceMu.Unlock()
+	if err := r.SetMappingSnapshotPath(snap); err != nil {
+		t.Fatal(err)
+	}
+	// First, many reads of the SAME file (playback) should cause at most 1 flush.
+	for range 500 {
+		r.touch(100)
+	}
+	time.Sleep(150 * time.Millisecond)
+	writesAfterSame := r.mappingSnapshotWrites.Load()
+	if writesAfterSame > 1 {
+		t.Fatalf("sequential reads of one file caused %d snapshot writes, want <= 1", writesAfterSame)
+	}
+	// Next, rapid reads of 200 different files over 120 ms must still coalesce
+	// into at most 2 bounded flushes, never per-touch writes.
+	beforeBurst := r.mappingSnapshotWrites.Load()
+	for i := range 200 {
+		r.touch(uint64(100 + i))
+		if i%50 == 0 {
+			time.Sleep(30 * time.Millisecond)
+		}
+	}
+	time.Sleep(120 * time.Millisecond)
+	burstWrites := r.mappingSnapshotWrites.Load() - beforeBurst
+	if burstWrites < 1 || burstWrites > 4 {
+		t.Fatalf("200-file touch burst caused %d snapshot writes, want 1..4", burstWrites)
+	}
+	r.Stop()
+
+	// Reload and confirm the burst's final ordering reached disk.
+	r2 := NewReader(r.cacheDir, DefaultBlockSize, nil)
+	t.Cleanup(r2.Stop)
+	if err := r2.SetMappingSnapshotPath(snap); err != nil {
+		t.Fatal(err)
+	}
+	if !r2.lastUse(299).After(r2.lastUse(100)) {
+		t.Fatalf("persisted LRU missed burst order: 299=%v 100=%v", r2.lastUse(299), r2.lastUse(100))
+	}
+}
+
+// settleCompared drops r.used when a file's last cached mapping is discarded,
+// keeping the LRU map free of stale entries.
+func TestSettleComparedCleansUpDroppedUsedEntry(t *testing.T) {
+	r := NewReader(t.TempDir(), DefaultBlockSize, nil)
+	t.Cleanup(r.Stop)
+	r.sliceCache["100_0"] = []SliceInfo{{SliceID: 1, Size: 4096, Len: 4096}}
+	r.sliceCache["101_0"] = []SliceInfo{{SliceID: 2, Size: 4096, Len: 4096}}
+	r.sliceCache["101_1"] = []SliceInfo{{SliceID: 3, Size: 4096, Len: 4096}}
+	r.touch(100)
+	r.touch(101)
+	batch := []comparedMapping{
+		{key: "100_0", inode: 100, slices: []SliceInfo{{SliceID: 1, Size: 4096, Len: 4096}}, differs: true},
+		{key: "101_0", inode: 101, slices: []SliceInfo{{SliceID: 2, Size: 4096, Len: 4096}}, differs: true},
+	}
+	r.settleCompared(batch, time.Now())
+	if !r.lastUse(100).IsZero() {
+		t.Fatalf("discarded inode 100 kept stale used entry: %v", r.lastUse(100))
+	}
+	if r.lastUse(101).IsZero() {
+		t.Fatal("inode 101 with remaining chunk 101_1 lost its used entry")
 	}
 }

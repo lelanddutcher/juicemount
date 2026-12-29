@@ -5083,13 +5083,19 @@ func NFSServerPin(rootPath *C.char) *C.char {
 	fusePath := globalFUSEPath
 	prefetcher := globalPrefetcher
 	rc := globalRC
+	store := globalStore
 	globalMu.Unlock()
 
-	return jsonStr(pinRootResult(C.GoString(rootPath), pinStore, prefetcher, rc, mountPath, fusePath))
+	return jsonStr(pinRootResultWithStore(C.GoString(rootPath), pinStore, prefetcher, rc, store, mountPath, fusePath))
 }
 
 func pinRootResult(root string, pinStore *pin.Store, prefetcher *pin.Prefetcher,
 	rc *metadata.RedisClient, mountPath, fusePath string) PinResult {
+	return pinRootResultWithStore(root, pinStore, prefetcher, rc, nil, mountPath, fusePath)
+}
+
+func pinRootResultWithStore(root string, pinStore *pin.Store, prefetcher *pin.Prefetcher,
+	rc *metadata.RedisClient, store *metadata.Store, mountPath, fusePath string) PinResult {
 	if pinStore == nil {
 		return PinResult{Error: "pin store not initialized"}
 	}
@@ -5103,7 +5109,7 @@ func pinRootResult(root string, pinStore *pin.Store, prefetcher *pin.Prefetcher,
 	if prefetcher == nil {
 		return PinResult{Error: "prefetcher not running"}
 	}
-	if !schedulePinWalk(prefetcher, pinStore, rc, root, walkPath, mountPath, fusePath) {
+	if !schedulePinWalkWithStore(prefetcher, pinStore, rc, store, root, walkPath, mountPath, fusePath) {
 		return PinResult{Error: "prefetcher stopping"}
 	}
 	return PinResult{OK: true, Scanning: true}
@@ -5112,8 +5118,43 @@ func pinRootResult(root string, pinStore *pin.Store, prefetcher *pin.Prefetcher,
 // schedulePinWalk admits the complete scan, SQL insert and metadata warm under
 // the captured prefetcher's stop join. The marker is cleared on every exit.
 func schedulePinWalk(pf *pin.Prefetcher, ps *pin.Store, rc *metadata.RedisClient, root, walkPath, mountPath, fusePath string) bool {
-	return schedulePinWalkWith(pf, root, walkPath, mountPath, fusePath, pin.CountFilesUnder, ps.PinMany,
-		func(ctx context.Context) { warmPinnedMetadata(ctx, rc, root, mountPath) })
+	return schedulePinWalkWithStore(pf, ps, rc, nil, root, walkPath, mountPath, fusePath)
+}
+
+func recordPinRootInode(ps *pin.Store, store *metadata.Store, root, mountPath string) uint64 {
+	if ps == nil || store == nil {
+		return 0
+	}
+	rel := metaRelPath(root, mountPath)
+	if rel == "" || rel == "." {
+		return 0
+	}
+	ino := store.FolderNumberQuiet(rel)
+	if ino == 0 {
+		if ent := store.LookupByPath(rel); ent != nil && ent.Inode > 1 && !ent.LocalOnly && !metadata.IsSyntheticInode(ent.Inode) {
+			ino = ent.Inode
+		}
+	}
+	if ino > 1 && !metadata.IsSyntheticInode(ino) {
+		_ = ps.EnsureRootInode(root, ino)
+		return ino
+	}
+	return 0
+}
+
+func schedulePinWalkWithStore(pf *pin.Prefetcher, ps *pin.Store, rc *metadata.RedisClient, store *metadata.Store, root, walkPath, mountPath, fusePath string) bool {
+	return schedulePinWalkWith(pf, root, walkPath, mountPath, fusePath, pin.CountFilesUnder,
+		func(entries []pin.Entry) error {
+			if err := ps.PinMany(entries); err != nil {
+				return err
+			}
+			recordPinRootInode(ps, store, root, mountPath)
+			return nil
+		},
+		func(ctx context.Context) {
+			warmPinnedMetadata(ctx, rc, root, mountPath)
+			recordPinRootInode(ps, store, root, mountPath)
+		})
 }
 
 // The injected operations let lifecycle tests hold the real scheduling path at

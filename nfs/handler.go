@@ -87,6 +87,7 @@ type JuiceMountHandler struct {
 	testRenameObserved func()                               // before a rename captures the rows it read
 	testUploadedLook   func()                               // before uploadedAt asks the volume
 	pinStore           atomic.Pointer[pin.Store]            // optional; gates reads when offline mode is on
+	pinProvider        atomic.Pointer[OwnedPinProvider]     // optional; follows pinned folder renames
 	presence           atomic.Pointer[PresenceTracker]      // optional; who-has-this-open (Tier-1 #3)
 	thumbWarmer        atomic.Pointer[ThumbWarmer]          // optional (#1 hydration pack); nil-safe
 	sidecar            *sidecarCache                        // `._` AppleDouble body cache (nav crux); nil-safe
@@ -1114,6 +1115,7 @@ func NewHandler(store *metadata.Store, fusePath string, opts ...HandlerOption) *
 		store.SetOnSubtreeRenamed(func(oldDir, newDir string) {
 			h.invalidatePooledFDTree(oldDir)
 			h.invalidatePooledFDTree(newDir)
+			h.notePinSubtreeMoved(oldDir, newDir)
 		})
 		// A teammate's folder rename: descriptors opened by the old names while
 		// the rows moved, and the record of a partly listed folder.
@@ -1121,6 +1123,7 @@ func NewHandler(store *metadata.Store, fusePath string, opts ...HandlerOption) *
 			h.invalidatePooledReadFDTree(oldDir)
 			h.renameDirListingTree(oldDir, newDir)
 			h.moveWriteSize(oldDir, newDir, true)
+			h.notePinSubtreeMoved(oldDir, newDir)
 		})
 		store.SetOnDrainUploaded(h.uploadedHere)
 		// R1: REMOTE mutations (a peer, the farm, OpenLoupe — this is an
@@ -1454,6 +1457,18 @@ func (h *JuiceMountHandler) SetPinStore(ps *pin.Store, mountPoint string) {
 	mp := mountPoint
 	h.mountPoint.Store(&mp)
 	h.pinStore.Store(ps)
+	if ps == nil {
+		h.pinProvider.Store(nil)
+	}
+}
+
+func (h *JuiceMountHandler) notePinSubtreeMoved(oldDir, newDir string) {
+	if h == nil {
+		return
+	}
+	if p := h.pinProvider.Load(); p != nil {
+		p.NoteSubtreeMoved(oldDir, newDir)
+	}
 }
 
 // SetThumbWarmer attaches the #1 hydration-pack warmer (optional; the
