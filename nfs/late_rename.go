@@ -162,10 +162,11 @@ type trackedInfo struct {
 // firstTry is what this Mac showed at the names of a rename when a program first asked
 // for it. nil: nothing.
 type firstTry struct {
-	source, dest *metadata.Entry
-	sourceInfo   trackedInfo
-	destInfo     trackedInfo
-	at           time.Time // of the last answer
+	source, dest  *metadata.Entry
+	sourceInfo    trackedInfo
+	destInfo      trackedInfo
+	firstInFlight bool      // true until the client has actually been told "try later"
+	at            time.Time // of the last answer
 }
 
 type firstTries struct {
@@ -236,6 +237,7 @@ func (f *firstTries) answered(key completedMutationKey, err error) bool {
 		delete(f.all, key)
 		return false
 	}
+	was.firstInFlight = false
 	was.at = f.clock()
 	f.all[key] = was
 	return true
@@ -623,10 +625,12 @@ func (jfs *juiceFS) tries(from, to string, try func() error) error {
 		var next firstTry
 		if was, again := h.firstTries.of(key); again {
 			firstTime = false
+			next.firstInFlight = was.firstInFlight
 			next.source, next.sourceInfo = h.advanceTracked(from, was.source, was.sourceInfo, source)
 			next.dest, next.destInfo = h.advanceTracked(to, was.dest, was.destInfo, dest)
 		} else {
 			firstTime = true
+			next.firstInFlight = true
 			next.source, next.sourceInfo = source, h.initialTrackedInfo(from, source)
 			next.dest, next.destInfo = dest, h.initialTrackedInfo(to, dest)
 		}
@@ -992,7 +996,7 @@ func (h *JuiceMountHandler) contentChangedOnServer(key completedMutationKey, nam
 func (jfs *juiceFS) teammateSince(from, to, name string) (first *metadata.Entry, yes bool) {
 	h, key := jfs.handler, jfs.mutationKey("rename", from, to)
 	was, ok := h.firstTries.of(key)
-	if !ok {
+	if !ok || was.firstInFlight {
 		return nil, false
 	}
 	info := was.destInfo
