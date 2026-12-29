@@ -129,7 +129,7 @@ func (d *Drainer) restoreName(rt drainRoute, name string) error {
 		return nil
 	}
 	st, err := settleLook(d, rt, name)
-	if err != nil || st.Mode&unix.S_IFMT != unix.S_IFREG {
+	if err != nil || (st.Mode&unix.S_IFMT != unix.S_IFREG && st.Mode&unix.S_IFMT != unix.S_IFDIR) {
 		return err // the list follows by itself
 	}
 	if spool, _ := d.instanceID(); b.spool != spool &&

@@ -6616,7 +6616,7 @@ func (jfs *juiceFS) remove(filename string, rmdir bool, op *namespaceOperation) 
 	stays := func() error { return nil }
 	if offline {
 		var err error
-		if skipBackendRemove, stays, err = jfs.handler.removeOffline(filename, save); err != nil {
+		if skipBackendRemove, stays, err = jfs.handler.removeOffline(filename, rmdir, save); err != nil {
 			return err
 		}
 	}
@@ -6693,9 +6693,16 @@ func (jfs *juiceFS) remove(filename string, rmdir bool, op *namespaceOperation) 
 		done(removeErr)
 		if save.doneAlone(gone, removeErr) {
 			skipBackendRemove, removeErr = true, nil
-		} else if !rmdir && endedOffline(gone, removeErr) && !os.IsNotExist(removeErr) {
+		} else if endedOffline(gone, removeErr) && !os.IsNotExist(removeErr) {
 			// It can have happened. This Mac goes on, and the server follows.
-			if alone, _, err := jfs.handler.deleteAlone(filename, e, save, true); err != nil {
+			var alone bool
+			var err error
+			if rmdir {
+				alone, _, err = jfs.handler.deleteEmptyDirAlone(filename, e, true)
+			} else {
+				alone, _, err = jfs.handler.deleteAlone(filename, e, save, true)
+			}
+			if err != nil {
 				removeErr = errors.Join(removeErr, err)
 			} else if alone {
 				skipBackendRemove, removeErr, waits = true, nil, true
@@ -6836,6 +6843,7 @@ func (jfs *juiceFS) mkdirAll(dirname string, perm os.FileMode, op *namespaceOper
 	// parent of each spooled file — when the files inside it drain after
 	// reconnect. So an offline copy spools cleanly and the tree appears for the
 	// user; the backend catches up online.
+	var e *metadata.Entry
 	if !pin.IsOffline() {
 		// A pending parent (spooled MKDIR, no reserved number left for this
 		// child) is created first with its own reserved inode. A plain
@@ -6848,10 +6856,23 @@ func (jfs *juiceFS) mkdirAll(dirname string, perm os.FileMode, op *namespaceOper
 		}
 		// The namespace runner bounds the RPC, retaining the worker on timeout.
 		// A second try does no harm: a folder that is there is what was asked for.
-		_, err := askAgainOn(op, func() error { return jfs.handler.fsMkdirAll(dirname, perm) },
-			func() (became, error) { return asBefore, nil })
+		created := false
+		_, err := askAgainOn(op, func() error {
+			c, merr := jfs.handler.fsMkdirAllCreated(dirname, perm)
+			if merr == nil && c {
+				created = true
+			}
+			return merr
+		}, func() (became, error) { return asBefore, nil })
 		if err != nil {
 			return err
+		}
+		if created {
+			defer func() {
+				if spool := jfs.handler.spool.Load(); spool != nil && e != nil && !syntheticInode(e.Inode) {
+					spool.noteOwnDir(e.Inode)
+				}
+			}()
 		}
 	}
 	op.mutated = true
@@ -6884,7 +6905,7 @@ func (jfs *juiceFS) mkdirAll(dirname string, perm os.FileMode, op *namespaceOper
 	if inode == 0 {
 		inode = jfs.handler.nextSyntheticInode()
 	}
-	e := metadata.MakeEntry(dirname, true, 0, now, inode)
+	e = metadata.MakeEntry(dirname, true, 0, now, inode)
 	e.LocalOnly = true
 	op.checkpoint("publish", dirname)
 	jfs.handler.noteSingleChildInsert(dirname)

@@ -336,7 +336,7 @@ func init() {
 		}
 		return ren(from, to)
 	}
-	mkd, sym := mountMkdirAll, mountSymlink
+	mkd1, mkd, sym := mountMkdir, mountMkdirAll, mountSymlink
 	made := func(change func() error) error { // a folder or a link
 		if a := offlineAppNow.Load(); a != nil && a.cut.Load() && a.didIt.Load() {
 			a.behindTheLink(change)
@@ -345,6 +345,9 @@ func init() {
 			return syscall.EIO
 		}
 		return change()
+	}
+	mountMkdir = func(name string, perm os.FileMode) error {
+		return made(func() error { return mkd1(name, perm) })
 	}
 	mountMkdirAll = func(name string, perm os.FileMode) error {
 		return made(func() error { return mkd(name, perm) })
@@ -376,6 +379,16 @@ func init() {
 		}
 	}
 	drainRenameNoReplace, drainRenameReplace = dead(drainRenameNoReplace), dead(drainRenameReplace)
+	rmd := mountRmdir
+	mountRmdir = func(name string) error {
+		if a := offlineAppNow.Load(); a != nil && a.cut.Load() && a.didIt.Load() {
+			a.behindTheLink(func() error { return rmd(name) })
+		}
+		if hangs(true) {
+			return &os.PathError{Op: "rmdir", Path: name, Err: syscall.EIO}
+		}
+		return rmd(name)
+	}
 	mountRemove = func(name string) error {
 		if a := offlineAppNow.Load(); a != nil && a.cut.Load() && a.didIt.Load() {
 			a.behindTheLink(func() error { return rem(name) })

@@ -180,7 +180,9 @@ func (h *JuiceMountHandler) writeParent(ctx context.Context, me MetaEngine, rel 
 // Calls that go through the mount. Tests put a mount there that does not answer.
 var (
 	mountRename, mountRemove, mountOpen = defaultMountRename, defaultMountRemove, os.OpenFile
-	mountMkdirAll, mountSymlink         = defaultMountMkdirAll, defaultMountSymlink
+	mountMkdir, mountMkdirAll           = defaultMountMkdir, defaultMountMkdirAll
+	mountSymlink                        = defaultMountSymlink
+	mountRmdir                          = defaultMountRmdir
 )
 
 // fsRename is os.Rename of two volume paths.
@@ -395,6 +397,13 @@ func (h *JuiceMountHandler) fsRemoveOver(rel string, over *metadata.FileNow) err
 
 // fsMkdirAll is os.MkdirAll of a volume path.
 func (h *JuiceMountHandler) fsMkdirAll(rel string, perm os.FileMode) error {
+	_, err := h.fsMkdirAllCreated(rel, perm)
+	return err
+}
+
+// fsMkdirAllCreated is fsMkdirAll that also reports whether this call actually
+// created the leaf folder (as opposed to finding one already there).
+func (h *JuiceMountHandler) fsMkdirAllCreated(rel string, perm os.FileMode) (bool, error) {
 	me, we := h.writeRoute()
 	if we == nil {
 		clean := ""
@@ -402,33 +411,63 @@ func (h *JuiceMountHandler) fsMkdirAll(rel string, perm os.FileMode) error {
 			var err error
 			clean, err = writeRel(rel, true)
 			if err != nil {
-				return &os.PathError{Op: "mkdir", Path: path.Join(h.fusePath, rel), Err: err}
+				return false, &os.PathError{Op: "mkdir", Path: path.Join(h.fusePath, rel), Err: err}
 			}
 		}
 		ensurePinnedRoot(h.fusePath)
-		return mountMkdirAll(path.Join(h.fusePath, clean), perm)
+		if clean == "" {
+			return false, mountMkdirAll(h.fusePath, perm)
+		}
+		full := path.Join(h.fusePath, clean)
+		err := mountMkdir(full, perm)
+		if err == nil {
+			return true, nil
+		}
+		if errors.Is(err, os.ErrExist) {
+			if fi, lerr := os.Lstat(full); lerr == nil && fi.IsDir() {
+				return false, nil
+			}
+			return false, mountMkdirAll(full, perm)
+		}
+		if errors.Is(err, os.ErrNotExist) {
+			if err := mountMkdirAll(full, perm); err != nil {
+				return false, err
+			}
+			return true, nil
+		}
+		return false, err
 	}
 	ctx, cancel := foregroundCtx()
 	defer cancel()
-	return whenFree(ctx, func() error { return foregroundErr(h.engineMkdirAll(ctx, me, we, rel, perm)) })
+	var created bool
+	err := whenFree(ctx, func() error {
+		var merr error
+		created, merr = h.engineMkdirAll(ctx, me, we, rel, perm)
+		return foregroundErr(merr)
+	})
+	return created, err
 }
 
 // engineMkdirAll makes each missing folder of rel in turn. A name that is a
 // file, or a link to one, is ENOTDIR; a link to a folder is followed.
-func (h *JuiceMountHandler) engineMkdirAll(ctx context.Context, me MetaEngine, we WriteEngine, rel string, perm os.FileMode) error {
+func (h *JuiceMountHandler) engineMkdirAll(ctx context.Context, me MetaEngine, we WriteEngine, rel string, perm os.FileMode) (bool, error) {
 	rel, err := writeRel(rel, true)
 	if err != nil {
-		return err
+		return false, err
 	}
 	_, cur, err := h.metaResolve(ctx, me, "", true)
 	if err != nil {
-		return err
+		return false, err
 	}
-	for _, seg := range metaSegments(rel) {
+	segs := metaSegments(rel)
+	leafCreated := false
+	for i, seg := range segs {
 		a, err := me.Lookup(ctx, cur, seg)
 		if errors.Is(err, os.ErrNotExist) {
 			if a, err = we.Mkdir(ctx, cur, seg, uint16(perm.Perm())); errors.Is(err, syscall.EEXIST) {
 				a, err = me.Lookup(ctx, cur, seg) // a peer made it first
+			} else if err == nil && i == len(segs)-1 {
+				leafCreated = true
 			}
 		}
 		next := NodeRef{Ino: a.Ino, RelPath: path.Join(cur.RelPath, seg)}
@@ -442,11 +481,11 @@ func (h *JuiceMountHandler) engineMkdirAll(ctx context.Context, me MetaEngine, w
 			err = syscall.ENOTDIR
 		}
 		if err != nil {
-			return err
+			return false, err
 		}
 		cur = next
 	}
-	return nil
+	return leafCreated, nil
 }
 
 // fsSymlink is os.Symlink(target, rel).
@@ -632,7 +671,8 @@ func (d *Drainer) nsMkdirAll(r drainRoute, rel string, perm os.FileMode) error {
 	}
 	ctx, cancel := writeCtx()
 	defer cancel()
-	return d.ns.engineMkdirAll(ctx, r.me, r.we, rel, perm)
+	_, err := d.ns.engineMkdirAll(ctx, r.me, r.we, rel, perm)
+	return err
 }
 
 func (d *Drainer) nsSymlink(r drainRoute, target, rel string) error {

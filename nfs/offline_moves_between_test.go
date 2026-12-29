@@ -35,7 +35,7 @@ var (
 var settleHook atomic.Pointer[func(after bool, call, name string) error]
 
 func init() {
-	look, ren, unl := settleLook, settleRename, settleUnlink
+	look, ren, unl, rmd, rdir := settleLook, settleRename, settleUnlink, settleRmdir, settleReadDir
 	around := func(call, name string, do func() error) error {
 		hook := settleHook.Load()
 		if hook == nil {
@@ -59,6 +59,13 @@ func init() {
 	}
 	settleUnlink = func(d *Drainer, rt drainRoute, name string) error {
 		return around("unlink", name, func() error { return unl(d, rt, name) })
+	}
+	settleRmdir = func(d *Drainer, rt drainRoute, name string) error {
+		return around("rmdir", name, func() error { return rmd(d, rt, name) })
+	}
+	settleReadDir = func(d *Drainer, rt drainRoute, name string) (ents []os.DirEntry, err error) {
+		err = around("readdir", name, func() (err error) { ents, err = rdir(d, rt, name); return err })
+		return ents, err
 	}
 }
 
