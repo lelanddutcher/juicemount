@@ -129,6 +129,9 @@ func TestJMControlRescueTrash(t *testing.T) {
 		{"trash destName", encodeJMRescueTrashBody(1, trashDir, 30, 1, "1-30-a", ".trash"), syscall.EPERM},
 		{"dotdot destName", encodeJMRescueTrashBody(1, trashDir, 30, 20, "20-30-a", ".."), syscall.EINVAL},
 		{"trailing bytes", append(encodeJMRescueTrashBody(1, trashDir, 30, 20, "20-30-a", "b"), 0), syscall.EINVAL},
+		{"root bad orig parent 0", encodeJMRescueTrashBody(1, trashDir, 30, 1, "0-30-a", "b"), syscall.EINVAL},
+		{"root mismatched ino", encodeJMRescueTrashBody(1, trashDir, 30, 1, "42-99-a", "b"), syscall.EINVAL},
+		{"root empty orig name", encodeJMRescueTrashBody(1, trashDir, 30, 1, "42-30-", "b"), syscall.EINVAL},
 	}
 	for _, tc := range badCases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -143,6 +146,16 @@ func TestJMControlRescueTrash(t *testing.T) {
 				t.Fatal("invalid body reached Meta")
 			}
 		})
+	}
+
+	// Subdir mount root: destParent=1 with trashName="<subdirIno>-<expectedIno>-<name>"
+	// passes VFS wire validation and reaches Meta.JMRescueTrash (which checks m.checkRoot).
+	subdirBody := encodeJMRescueTrashBody(1, trashDir, 30, 1, "42-30-legit.txt", "legit-conflict.txt")
+	if st := ValidateJMControlPayload(meta.JMRescueTrash, subdirBody); st != 0 {
+		t.Fatalf("subdir root payload rejected by VFS validation: %v", st)
+	}
+	if rep := send(subdirBody); !bytes.Equal(rep, []byte{jmRescueTrashReplyMark, 0}) {
+		t.Fatalf("subdir root reply: %x want a700", rep)
 	}
 
 	// Non-supporting Meta returns ENOTSUP.

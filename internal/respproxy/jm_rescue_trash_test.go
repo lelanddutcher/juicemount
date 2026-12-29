@@ -9,6 +9,7 @@ package respproxy
 import (
 	"context"
 	"encoding/binary"
+	"encoding/json"
 	"fmt"
 	"syscall"
 	"testing"
@@ -213,6 +214,108 @@ func TestJMRescueTrashControlMessageThroughProxy(t *testing.T) {
 	noRefusals(t, r, "mac1", "JMRescueTrash control message")
 	if got := db.HGet(ctx, "d3", conflictLeaf).Val(); got != mkEntry(typeFile, uint64(oldIno)) {
 		t.Fatalf("d3 missing rescued file: %q", got)
+	}
+	projectBIntact(t, db)
+}
+
+// F3: On a DirStats: true volume with an active session flushing dirStats behind
+// enforcing respproxy, JMRescueTrash must update destParent dirStats only and
+// never touch trashDir dirStats (zero JMDENY BG_ONLY denials, zero underflow).
+func TestJMRescueTrashDirStatsThroughProxy(t *testing.T) {
+	r, db := cleanupScopeRig(t, 1)
+	ctx := context.Background()
+
+	// Enable DirStats in volume setting (matching production JuiceFS format).
+	raw, err := db.Get(ctx, "setting").Bytes()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var format meta.Format
+	if err := json.Unmarshal(raw, &format); err != nil {
+		t.Fatal(err)
+	}
+	format.DirStats = true
+	updated, err := json.Marshal(format)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Set(ctx, "setting", updated, 0).Err(); err != nil {
+		t.Fatal(err)
+	}
+
+	// mac1 client with active background dirStat flushing (NewSession).
+	ma := scopeClient(t, r, "mac1", func(c *meta.Config) {
+		c.NoBGJob = false
+		c.DirStatFlushPeriod = 50 * time.Millisecond
+		c.OneOwner = true
+	})
+	if err := ma.NewSession(false); err != nil {
+		t.Fatalf("mac1 NewSession: %v", err)
+	}
+	t.Cleanup(func() { _ = ma.CloseSession() })
+
+	ra, ok := ma.(jmTrashRescuer)
+	if !ok {
+		t.Fatal("meta client lacks JMRescueTrash")
+	}
+	userCtx := meta.NewContext(100, 501, []uint32{20})
+
+	var oldIno, stageIno meta.Ino
+	if st := ma.Create(userCtx, 3, "clip.mov", 0o644, 0, 0, &oldIno, &meta.Attr{}); st != 0 {
+		t.Fatalf("create clip.mov: %v", st)
+	}
+	var sid0 uint64
+	if st := ma.NewSlice(userCtx, &sid0); st != 0 {
+		t.Fatal(st)
+	}
+	if st := ma.Write(userCtx, oldIno, 0, 0, meta.Slice{Id: sid0, Size: 8192, Len: 8192}, time.Now()); st != 0 {
+		t.Fatal(st)
+	}
+	if st := ma.Create(userCtx, 3, "stage.tmp", 0o644, 0, 0, &stageIno, &meta.Attr{}); st != 0 {
+		t.Fatal(st)
+	}
+	if st := ma.Rename(userCtx, 3, "stage.tmp", 3, "clip.mov", 0, nil, nil); st != 0 {
+		t.Fatal(st)
+	}
+	var oldAttr meta.Attr
+	if st := ma.GetAttr(userCtx, oldIno, &oldAttr); st != 0 || !oldAttr.Parent.IsTrash() {
+		t.Fatalf("not in trash: st=%v parent=%d", st, oldAttr.Parent)
+	}
+	trashDir := oldAttr.Parent
+
+	// Direct-Redis peer flushes a late write into the trashed inode.
+	peerConf := meta.DefaultConf()
+	peerConf.Retries = 0
+	peerConf.MaxDeletes = 0
+	peerConf.NoBGJob = true
+	peer := meta.NewClient(fmt.Sprintf("redis://%s/%d", r.tp.Proxy.cfg.Upstream, testDB), peerConf)
+	t.Cleanup(func() { _ = peer.Shutdown() })
+	if _, err := peer.Load(false); err != nil {
+		t.Fatal(err)
+	}
+	var sid1 uint64
+	if st := peer.NewSlice(userCtx, &sid1); st != 0 {
+		t.Fatal(st)
+	}
+	if st := peer.Write(userCtx, oldIno, 0, 8192, meta.Slice{Id: sid1, Size: 4096, Len: 4096}, time.Now()); st != 0 {
+		t.Fatal(st)
+	}
+
+	trashLeaf := fmt.Sprintf("3-%d-clip.mov", oldIno)
+	conflictLeaf := "clip (conflict teammate 2026-10-06 140309).mov"
+	if st := ra.JMRescueTrash(userCtx, trashDir, trashLeaf, oldIno, 3, conflictLeaf, &meta.Attr{}); st != 0 {
+		t.Fatalf("JMRescueTrash with DirStats:true: %v", st)
+	}
+
+	// Wait for at least two DirStatFlushPeriod ticks so doFlushDirStat runs against respproxy.
+	time.Sleep(250 * time.Millisecond)
+
+	noRefusals(t, r, "mac1", "JMRescueTrash + DirStats flush")
+	if v, err := db.HGet(ctx, "dirUsedInodes", inoStr(uint64(trashDir))).Int64(); err == nil && v < 0 {
+		t.Fatalf("trashDir dirUsedInodes underflowed to %d", v)
+	}
+	if v, err := db.HGet(ctx, "dirUsedSpace", inoStr(uint64(trashDir))).Int64(); err == nil && v < 0 {
+		t.Fatalf("trashDir dirUsedSpace underflowed to %d", v)
 	}
 	projectBIntact(t, db)
 }

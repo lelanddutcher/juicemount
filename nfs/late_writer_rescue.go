@@ -1,6 +1,7 @@
 package nfs
 
 import (
+	"container/list"
 	"context"
 	"encoding/binary"
 	"errors"
@@ -11,6 +12,8 @@ import (
 	"sync/atomic"
 	"syscall"
 	"time"
+
+	"golang.org/x/sys/unix"
 
 	"github.com/lelanddutcher/juicemount/internal/cache/pin"
 	"github.com/lelanddutcher/juicemount/internal/enginehost"
@@ -42,12 +45,13 @@ import (
 const jfsMsgRescueTrash = 1113
 
 const (
-	rescueTrashVersion     = 1
-	rescueTrashReplyMarker = 0xA7
-	lateWriterWatchMax     = 4096
-	lateWriterMaxAge       = 5 * time.Minute
-	lateWriterOfflineRetry = 5 * time.Second
-	lateWriterCheckTimeout = 10 * time.Second
+	rescueTrashVersion      = 1
+	rescueTrashReplyMarker  = 0xA7
+	lateWriterWatchMax      = 4096
+	lateWriterMaxAge        = 5 * time.Minute
+	lateWriterOfflineRetry  = 5 * time.Second
+	lateWriterCheckTimeout  = 10 * time.Second
+	lateWriterRescueTimeout = 15 * time.Second
 )
 
 var (
@@ -83,7 +87,8 @@ type lateWriterItem struct {
 type lateWriterWatch struct {
 	checkMu  sync.Mutex // serializes check cycles; always acquired before mu
 	mu       sync.Mutex
-	items    []*lateWriterItem
+	order    list.List                // FIFO insertion order of *lateWriterItem
+	elems    map[uint64]*list.Element // inode -> element in order (O(1) dedup/evict)
 	inFlight int
 	wake     chan struct{}
 	running  bool
@@ -93,7 +98,7 @@ type lateWriterWatch struct {
 	// Per-drainer test hooks (nil in production). Guarded by mu.
 	delays  []time.Duration
 	inspect func(ctx context.Context, inode uint64) (metadata.InodeState, error)
-	rescue  func(trashDir, expectedIno, destParent uint64, trashName, destName string) error
+	rescue  func(ctx context.Context, trashDir, expectedIno, destParent uint64, trashName, destName string) error
 }
 
 func (w *lateWriterWatch) stopAccepting() {
@@ -115,7 +120,32 @@ func (w *lateWriterWatch) waitAll() {
 func (w *lateWriterWatch) pendingCount() int {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	return len(w.items)
+	return len(w.elems)
+}
+
+// upsertLocked inserts or replaces item in O(1), evicting the oldest element
+// when at capacity. Caller holds w.mu.
+func (w *lateWriterWatch) upsertLocked(item *lateWriterItem, replaceExisting bool) {
+	if w.elems == nil {
+		w.elems = make(map[uint64]*list.Element)
+	}
+	ino := item.target.old.Inode
+	if existing, ok := w.elems[ino]; ok {
+		if !replaceExisting {
+			return
+		}
+		existing.Value = item
+		w.order.MoveToBack(existing)
+		return
+	}
+	if len(w.elems) >= lateWriterWatchMax {
+		if front := w.order.Front(); front != nil {
+			old := front.Value.(*lateWriterItem)
+			delete(w.elems, old.target.old.Inode)
+			w.order.Remove(front)
+		}
+	}
+	w.elems[ino] = w.order.PushBack(item)
 }
 
 // trashEntryName matches JuiceFS baseMeta.trashEntry (<parent>-<ino>-<name>,
@@ -173,20 +203,7 @@ func (d *Drainer) watchReplacedInode(t replacedTarget) {
 	if w.wake == nil {
 		w.wake = make(chan struct{}, 1)
 	}
-	replacedExisting := false
-	for i, existing := range w.items {
-		if existing.target.old.Inode == t.old.Inode {
-			w.items[i] = item
-			replacedExisting = true
-			break
-		}
-	}
-	if !replacedExisting {
-		if len(w.items) >= lateWriterWatchMax {
-			w.items = w.items[1:]
-		}
-		w.items = append(w.items, item)
-	}
+	w.upsertLocked(item, true)
 	if !w.running {
 		w.running = true
 		w.wg.Add(1)
@@ -204,13 +221,13 @@ func (d *Drainer) runLateWriterWatch() {
 	defer w.wg.Done()
 	for {
 		w.mu.Lock()
-		if w.stopping || (len(w.items) == 0 && w.inFlight == 0) {
+		if w.stopping || (len(w.elems) == 0 && w.inFlight == 0) {
 			w.running = false
 			w.mu.Unlock()
 			return
 		}
 		wake := w.wake
-		if len(w.items) == 0 {
+		if len(w.elems) == 0 {
 			w.mu.Unlock()
 			select {
 			case <-d.stop:
@@ -222,9 +239,10 @@ func (d *Drainer) runLateWriterWatch() {
 				continue
 			}
 		}
-		next := w.items[0].nextCheck
-		for _, it := range w.items[1:] {
-			if it.nextCheck.Before(next) {
+		first := w.order.Front()
+		next := first.Value.(*lateWriterItem).nextCheck
+		for el := first.Next(); el != nil; el = el.Next() {
+			if it := el.Value.(*lateWriterItem); it.nextCheck.Before(next) {
 				next = it.nextCheck
 			}
 		}
@@ -278,15 +296,16 @@ func (d *Drainer) processDueLateWriters(forceAll bool) {
 		return
 	}
 	var due []*lateWriterItem
-	remaining := w.items[:0]
-	for _, it := range w.items {
+	for el := w.order.Front(); el != nil; {
+		next := el.Next()
+		it := el.Value.(*lateWriterItem)
 		if forceAll || !it.nextCheck.After(now) {
 			due = append(due, it)
-		} else {
-			remaining = append(remaining, it)
+			delete(w.elems, it.target.old.Inode)
+			w.order.Remove(el)
 		}
+		el = next
 	}
-	w.items = remaining
 	if len(due) == 0 {
 		w.mu.Unlock()
 		return
@@ -310,18 +329,12 @@ loop:
 	w.inFlight -= len(due)
 	if !w.stopping {
 		for _, it := range requeue {
-			dup := false
-			for _, cur := range w.items {
-				if cur.target.old.Inode == it.target.old.Inode {
-					dup = true
-					break
-				}
+			if len(w.elems) >= lateWriterWatchMax {
+				break
 			}
-			if !dup && len(w.items) < lateWriterWatchMax {
-				w.items = append(w.items, it)
-			}
+			w.upsertLocked(it, false)
 		}
-		if len(w.items) > 0 && !w.running {
+		if len(w.elems) > 0 && !w.running {
 			if w.wake == nil {
 				w.wake = make(chan struct{}, 1)
 			}
@@ -339,6 +352,24 @@ loop:
 	w.mu.Unlock()
 }
 
+// stopBoundContext returns a context bounded by timeout that is canceled
+// immediately if d.stop closes.
+func (d *Drainer) stopBoundContext(timeout time.Duration) (context.Context, context.CancelFunc) {
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	stopDone := make(chan struct{})
+	go func() {
+		select {
+		case <-d.stop:
+			cancel()
+		case <-stopDone:
+		}
+	}()
+	return ctx, func() {
+		close(stopDone)
+		cancel()
+	}
+}
+
 // checkOneLateWriter inspects one watched displaced inode. It returns true when
 // watching should end (rescued, no longer in trash, expired, or schedule done).
 func (d *Drainer) checkOneLateWriter(it *lateWriterItem, now time.Time) bool {
@@ -349,18 +380,11 @@ func (d *Drainer) checkOneLateWriter(it *lateWriterItem, now time.Time) bool {
 		it.nextCheck = now.Add(lateWriterOfflineRetry)
 		return false
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), lateWriterCheckTimeout)
+	ctx, cancel := d.stopBoundContext(lateWriterCheckTimeout)
 	defer cancel()
-	go func() {
-		select {
-		case <-d.stop:
-			cancel()
-		case <-ctx.Done():
-		}
-	}()
 	st, err := d.inspectDisplacedInode(ctx, it.target.old.Inode)
 	if err != nil {
-		if errors.Is(err, errLateWriterNoRedis) || now.After(it.deadline) {
+		if errors.Is(err, errLateWriterNoRedis) || errors.Is(err, context.Canceled) || now.After(it.deadline) {
 			return true
 		}
 		it.nextCheck = now.Add(lateWriterOfflineRetry)
@@ -381,8 +405,10 @@ func (d *Drainer) checkOneLateWriter(it *lateWriterItem, now time.Time) bool {
 		it.nextCheck = now.Add(it.delays[it.step])
 		return false
 	}
-	rescued, retry := d.rescueLateWriter(ctx, it.target, st)
-	if rescued || !retry || now.After(it.deadline) {
+	rctx, rcancel := d.stopBoundContext(lateWriterRescueTimeout)
+	defer rcancel()
+	rescued, retry := d.rescueLateWriter(rctx, it.target, st)
+	if rescued || !retry || rctx.Err() != nil || now.After(it.deadline) {
 		return true
 	}
 	it.nextCheck = now.Add(lateWriterOfflineRetry)
@@ -406,53 +432,144 @@ func (d *Drainer) inspectDisplacedInode(ctx context.Context, inode uint64) (meta
 	return rc.InodeState(ctx, inode)
 }
 
-func (d *Drainer) callRescueTrash(trashDir, expectedIno, destParent uint64, trashName, destName string) error {
+func (d *Drainer) callRescueTrash(ctx context.Context, trashDir, expectedIno, destParent uint64, trashName, destName string) error {
 	d.lateWriters.mu.Lock()
 	fn := d.lateWriters.rescue
 	d.lateWriters.mu.Unlock()
 	if fn != nil {
-		return fn(trashDir, expectedIno, destParent, trashName, destName)
+		return fn(ctx, trashDir, expectedIno, destParent, trashName, destName)
 	}
-	return d.ns.tellRescueTrash(trashDir, expectedIno, destParent, trashName, destName)
+	return d.ns.tellRescueTrash(ctx, trashDir, expectedIno, destParent, trashName, destName)
+}
+
+// currentParentPath resolves the live path of target.parentIno so a folder
+// renamed or replaced by a teammate after replacement never blocks rescue or
+// misdirects conflict-copy naming and mirror refresh. verified is true only
+// when dirPath is confirmed to currently point at target.parentIno.
+func (d *Drainer) currentParentPath(ctx context.Context, rt drainRoute, target replacedTarget) (dirPath string, verified bool) {
+	if target.parentIno == directRootInode {
+		return "", true
+	}
+	checkDir := func(p string) bool {
+		if p == "" || p == "." {
+			return false
+		}
+		st, err := d.nsLstatUnix(rt, p)
+		return err == nil && st.Mode&unix.S_IFMT == unix.S_IFDIR && uint64(st.Ino) == target.parentIno //nolint:unconvert // int types differ on Darwin
+	}
+	// Try mirror's current path for parentIno first.
+	var candidate string
+	if d.ns != nil && d.ns.store != nil {
+		if e := d.ns.store.LookupByInode(target.parentIno); e != nil && e.IsDir && !syntheticInode(e.Inode) {
+			candidate = e.Path
+		}
+	}
+	if candidate == "" {
+		dir := path.Dir(target.nfsPath)
+		if dir != "." && dir != "" && dir != "/" {
+			candidate = dir
+		}
+	}
+	if candidate != "" && checkDir(candidate) {
+		return candidate, true
+	}
+	// The folder may have been renamed or replaced by a file/new dir on the
+	// server; ask Redis where target.parentIno lives now.
+	if d.ns != nil {
+		if rc := d.ns.redisClient.Load(); rc != nil {
+			if place, err := rc.WhereIsFolder(ctx, target.parentIno); err == nil && place.Path != "" {
+				return place.Path, true
+			}
+		}
+	}
+	return candidate, false
+}
+
+func joinInFolder(dirPath, leaf string) string {
+	if dirPath == "" || dirPath == "." || dirPath == "/" {
+		return leaf
+	}
+	return path.Join(dirPath, leaf)
 }
 
 func (d *Drainer) rescueLateWriter(ctx context.Context, target replacedTarget, st metadata.InodeState) (rescued, retry bool) {
 	rt := d.nsRoute()
 	trashLeaf := trashEntryName(target.parentIno, target.old.Inode, target.destName)
+	dirPath, verified := d.currentParentPath(ctx, rt, target)
+	origPath := joinInFolder(dirPath, target.destName)
+	if !verified && target.nfsPath != "" {
+		origPath = target.nfsPath
+	}
+
+	trashDirs := st.TrashDirs
+	if len(trashDirs) == 0 {
+		trashDirs = []uint64{st.TrashDir}
+	}
+
 	for n := 1; n <= besideNames; n++ {
-		copied := conflictName(target.nfsPath, "teammate", n)
-		if d.spool != nil {
+		if ctx.Err() != nil {
+			return false, false
+		}
+		copied := conflictName(origPath, "teammate", n)
+		if verified && d.spool != nil {
 			free, err := d.nameIsFree(rt, copied)
-			if err != nil {
-				return false, true
-			}
-			if !free {
+			switch {
+			case err == nil && !free:
 				continue
+			case err == nil:
+			case errors.Is(err, syscall.ENOTDIR), errors.Is(err, os.ErrNotExist):
+				// Parent moved or was replaced between currentParentPath and
+				// nameIsFree: do not block inode-addressed JMRescueTrash, which
+				// enforces RenameNoReplace atomically on target.parentIno.
+				verified = false
+			default:
+				return false, true
 			}
 		}
 		var op *namespaceOperation
-		if d.ns != nil {
+		if verified && d.ns != nil {
 			op = d.ns.namespace.begin([]string{copied})
 			if op == nil {
 				return false, true
 			}
 		}
-		err := d.callRescueTrash(st.TrashDir, target.old.Inode, target.parentIno, trashLeaf, path.Base(copied))
+		var err error
+		for _, tdir := range trashDirs {
+			err = d.callRescueTrash(ctx, tdir, target.old.Inode, target.parentIno, trashLeaf, path.Base(copied))
+			if !errors.Is(err, os.ErrNotExist) {
+				break
+			}
+		}
 		if op != nil {
 			op.finish(nil)
 		}
 		switch {
 		case err == nil:
+			if !verified {
+				if p, ok := d.currentParentPath(ctx, rt, target); ok {
+					dirPath, verified = p, true
+					origPath = joinInFolder(dirPath, target.destName)
+					copied = joinInFolder(dirPath, path.Base(copied))
+				}
+			}
 			d.metrics.LateWritersRescued.Add(1)
 			jmlog.Warn("drain: a teammate wrote into a replaced file after upload; rescued it from trash as a conflict copy",
-				"path", target.nfsPath, "conflict_copy", path.Base(copied),
+				"path", origPath, "conflict_copy", path.Base(copied),
 				"inode", target.old.Inode, "old_size", target.old.Size, "new_size", st.Size)
 			if d.spool != nil {
-				d.spool.noteKeptVersion(target.nfsPath, copied, target.old.Inode)
+				d.spool.noteKeptVersion(origPath, copied, target.old.Inode)
 			}
 			if d.ns != nil && d.ns.store != nil {
-				d.ns.dropNameCaches(copied)
-				if serr := d.ns.showServersFile(d, rt, copied, d.backendPath(copied)); serr != nil {
+				shown := false
+				if verified {
+					d.ns.dropNameCaches(copied)
+					if serr := d.ns.showServersFile(d, rt, copied, d.backendPath(copied)); serr == nil {
+						if row := d.ns.store.LookupByPath(copied); row != nil && row.Inode == target.old.Inode {
+							shown = true
+						}
+					}
+				}
+				if !shown {
 					d.ns.showAgain(copied)
 					if rc := d.ns.redisClient.Load(); rc != nil {
 						rc.RereadFile(ctx, target.old.Inode, target.parentIno, copied)
@@ -462,13 +579,15 @@ func (d *Drainer) rescueLateWriter(ctx context.Context, target replacedTarget, s
 			return true, false
 		case errors.Is(err, os.ErrExist):
 			continue
+		case errors.Is(err, context.Canceled):
+			return false, false
 		case errors.Is(err, os.ErrNotExist):
 			return false, false
 		case errors.Is(err, errControlUnsupported):
 			return false, false
-		case errors.Is(err, syscall.EACCES), errors.Is(err, syscall.EROFS), errors.Is(err, syscall.EINVAL), errors.Is(err, syscall.EPERM):
+		case errors.Is(err, syscall.EACCES), errors.Is(err, syscall.EROFS), errors.Is(err, syscall.EINVAL), errors.Is(err, syscall.EPERM), errors.Is(err, syscall.ENAMETOOLONG):
 			jmlog.Warn("drain: could not rescue late-written file from trash",
-				"path", target.nfsPath, "inode", target.old.Inode, "error", err.Error())
+				"path", origPath, "inode", target.old.Inode, "error", err.Error())
 			return false, false
 		case errors.Is(err, enginehost.ErrNoPlace):
 			return false, true
@@ -482,9 +601,17 @@ func (d *Drainer) rescueLateWriter(ctx context.Context, target replacedTarget, s
 
 // tellRescueTrash sends JMRescueTrash (cmd 1113, patch 0060) to the juicefs
 // process that serves writes for this Mac (FUSE mount or DirectEngine helper).
-func (h *JuiceMountHandler) tellRescueTrash(trashDir, expectedIno, destParent uint64, trashName, destName string) error {
+// It honors ctx cancellation immediately so Drainer.Stop never blocks behind a
+// slow or wedged control channel.
+func (h *JuiceMountHandler) tellRescueTrash(ctx context.Context, trashDir, expectedIno, destParent uint64, trashName, destName string) error {
 	if h == nil {
 		return errControlUnsupported
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 	if len(trashName) == 0 || len(trashName) > maxNameBytes || len(destName) == 0 || len(destName) > maxNameBytes {
 		return syscall.EINVAL
@@ -502,19 +629,53 @@ func (h *JuiceMountHandler) tellRescueTrash(trashDir, expectedIno, destParent ui
 	msg = append(msg, byte(len(destName)))
 	msg = append(msg, destName...)
 
-	var ch controlChannel = engineControl{h.engine, ControlQuick}
-	if h.engine == nil {
-		ch = refreshJFSControl(h.fusePath)
-	}
 	want := func(got []byte) int {
 		if len(got) >= 1 && got[0] != rescueTrashReplyMarker {
 			return 1 // older juicefs without patch 0060: one errno byte
 		}
 		return 2
 	}
-	reply, err := exchangeOver(ch, msg, 2, want, retainedWriteTimeout())
+
+	rctx, cancel := context.WithTimeout(ctx, lateWriterRescueTimeout)
+	defer cancel()
+
+	type exchangeResult struct {
+		reply []byte
+		err   error
+	}
+	done := make(chan exchangeResult, 1)
+	go func() {
+		var rep []byte
+		var err error
+		if h.engine != nil {
+			rep, err = h.engine.Control(rctx, ControlQuick, msg, 2, want)
+		} else {
+			to := lateWriterRescueTimeout
+			if dl, ok := rctx.Deadline(); ok {
+				if rem := time.Until(dl); rem < to {
+					to = rem
+				}
+			}
+			if to <= 0 {
+				err = context.DeadlineExceeded
+			} else {
+				rep, err = exchangeOver(refreshJFSControl(h.fusePath), msg, 2, want, to)
+			}
+		}
+		done <- exchangeResult{rep, err}
+	}()
+
+	var reply []byte
+	var err error
+	select {
+	case res := <-done:
+		reply, err = res.reply, res.err
+	case <-rctx.Done():
+		return rctx.Err()
+	}
+
 	switch {
-	case controlFileMissing(err), errors.Is(err, syscall.ENOSYS), errors.Is(err, errControlUnsupported), errors.Is(err, syscall.EINVAL):
+	case controlFileMissing(err), errors.Is(err, syscall.ENOSYS), errors.Is(err, errControlUnsupported):
 		err = errControlUnsupported
 	case err != nil:
 		return err

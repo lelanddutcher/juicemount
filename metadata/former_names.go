@@ -8,6 +8,7 @@ import (
 	"errors"
 	"os"
 	"path"
+	"slices"
 	"strconv"
 	"time"
 
@@ -80,16 +81,19 @@ func (rc *RedisClient) OnVolume(ctx context.Context, inode uint64) (exists bool,
 
 // InodeState describes an inode as Redis stores it at this moment. TrashDir is
 // non-zero (> juicefsTrash) only when the file is in an hourly trash directory
-// and has no live link outside the trash.
+// and has no live link outside the trash. TrashDirs lists every hourly trash
+// directory holding the inode (descending) when a hard-linked file spans
+// multiple trash hours with no live link.
 type InodeState struct {
-	Exists   bool
-	Regular  bool
-	Parent   uint64
-	TrashDir uint64
-	Nlink    uint64
-	Size     int64
-	MtimeNs  int64
-	CtimeNs  int64
+	Exists    bool
+	Regular   bool
+	Parent    uint64
+	TrashDir  uint64
+	TrashDirs []uint64
+	Nlink     uint64
+	Size      int64
+	MtimeNs   int64
+	CtimeNs   int64
 }
 
 // InodeState reads the raw Redis attributes of inode directly, without caches.
@@ -150,7 +154,7 @@ func (rc *RedisClient) InodeState(ctx context.Context, inode uint64) (InodeState
 			if perr != nil {
 				return InodeState{}, perr
 			}
-			var trashDir uint64
+			var trashDirs []uint64
 			hasLive := false
 			for k, v := range parents {
 				cnt, cerr := strconv.ParseInt(v, 10, 64)
@@ -162,15 +166,25 @@ func (rc *RedisClient) InodeState(ctx context.Context, inode uint64) (InodeState
 					continue
 				}
 				if p > juicefsTrash {
-					if trashDir == 0 || p > trashDir {
-						trashDir = p
-					}
+					trashDirs = append(trashDirs, p)
 				} else if p > 0 {
 					hasLive = true
 				}
 			}
-			if !hasLive && trashDir > juicefsTrash {
-				st.TrashDir = trashDir
+			if !hasLive && len(trashDirs) > 0 {
+				slices.SortFunc(trashDirs, func(a, b uint64) int {
+					if a > b {
+						return -1
+					}
+					if a < b {
+						return 1
+					}
+					return 0
+				})
+				st.TrashDir = trashDirs[0]
+				if len(trashDirs) > 1 {
+					st.TrashDirs = trashDirs
+				}
 			}
 		}
 	}

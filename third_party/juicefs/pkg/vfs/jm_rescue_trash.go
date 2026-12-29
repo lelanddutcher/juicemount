@@ -11,7 +11,7 @@
  *   expectedIno (8 bytes)  = regular file inode (> RootInode, < TrashInode)
  *   destParent (8 bytes)   = original parent directory inode (>= RootInode, < TrashInode)
  *   trashNameLen (1 byte)  = 1..255
- *   trashName              = "<destParent>-<expectedIno>-<name>" (truncated to 255 bytes if needed)
+ *   trashName              = "<resolvedDestParent>-<expectedIno>-<name>" (truncated to 255 bytes if needed)
  *   destNameLen (1 byte)   = 1..255
  *   destName               = conflict copy filename in destParent
  *
@@ -29,6 +29,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"io"
+	"strconv"
 	"strings"
 	"syscall"
 
@@ -75,9 +76,27 @@ func parseJMRescueTrash(payload []byte) (trashDir, expectedIno, destParent Ino, 
 		return 0, 0, 0, "", "", syscall.EINVAL
 	}
 	trashName = string(tBytes)
-	prefix := fmt.Sprintf("%d-%d-", destParent, expectedIno)
-	if !strings.HasPrefix(trashName, prefix) || len(trashName) <= len(prefix) {
-		return 0, 0, 0, "", "", syscall.EINVAL
+	if destParent != rootID {
+		prefix := fmt.Sprintf("%d-%d-", destParent, expectedIno)
+		if !strings.HasPrefix(trashName, prefix) || len(trashName) <= len(prefix) {
+			return 0, 0, 0, "", "", syscall.EINVAL
+		}
+	} else {
+		// When destParent == rootID, --subdir mounts resolve rootID to m.root
+		// inside meta.JMRescueTrash. Validate the "<parentIno>-<expectedIno>-<name>"
+		// syntax here; meta.JMRescueTrash enforces exact equality with m.checkRoot(destParent).
+		parts := strings.SplitN(trashName, "-", 3)
+		if len(parts) != 3 || parts[2] == "" {
+			return 0, 0, 0, "", "", syscall.EINVAL
+		}
+		origParent, err := strconv.ParseUint(parts[0], 10, 64)
+		if err != nil || IsBadJMMetaInode(Ino(origParent)) {
+			return 0, 0, 0, "", "", syscall.EINVAL
+		}
+		origIno, err := strconv.ParseUint(parts[1], 10, 64)
+		if err != nil || Ino(origIno) != expectedIno {
+			return 0, 0, 0, "", "", syscall.EINVAL
+		}
 	}
 	if st = ValidateJMMutateName(destParent, dBytes); st != 0 {
 		return 0, 0, 0, "", "", st
@@ -102,6 +121,11 @@ func (v *VFS) jmRescueTrashMsg(ctx meta.Context, r *utils.Buffer, out io.Writer)
 			var attr meta.Attr
 			st = rescuer.JMRescueTrash(ctx, trashDir, trashName, expectedIno, destParent, destName, &attr)
 			if st == 0 {
+				if dr, ok := v.reader.(*dataReader); ok {
+					dr.jmRefresh(expectedIno, attr.Length, nil)
+				} else if v.reader != nil {
+					v.reader.Truncate(expectedIno, attr.Length)
+				}
 				v.invalidateDirHandle(destParent, destName, expectedIno, &attr)
 				if v.InvalidateEntry != nil {
 					if inv := v.InvalidateEntry(destParent, destName); inv != 0 {

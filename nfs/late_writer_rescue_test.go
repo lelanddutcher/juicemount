@@ -287,7 +287,7 @@ func TestPostRenameLateWriterRescuedOnDrain(t *testing.T) {
 				st, _ := tc.lateWrite(oldNow, tk)
 				return st, nil
 			}
-			e.d.lateWriters.rescue = func(trashDir, expectedIno, destParent uint64, trashName, destName string) error {
+			e.d.lateWriters.rescue = func(_ context.Context, trashDir, expectedIno, destParent uint64, trashName, destName string) error {
 				mu.Lock()
 				calls = append(calls, rescueCall{trashDir, expectedIno, destParent, trashName, destName})
 				mu.Unlock()
@@ -379,7 +379,7 @@ func TestPostRenameLateWriterRescuedOnDrain(t *testing.T) {
 				st, _ := tc.lateWrite(oldNow, tk)
 				return st, nil
 			}
-			f.drainer.lateWriters.rescue = func(trashDir, expectedIno, destParent uint64, trashName, destName string) error {
+			f.drainer.lateWriters.rescue = func(_ context.Context, trashDir, expectedIno, destParent uint64, trashName, destName string) error {
 				mu.Lock()
 				calls = append(calls, rescueCall{trashDir, expectedIno, destParent, trashName, destName})
 				mu.Unlock()
@@ -476,7 +476,7 @@ func TestPostRenameUnchangedTrashedFileNotRescued(t *testing.T) {
 						Nlink: 1, Size: oldNow.Size, MtimeNs: oldNow.MtimeNs, CtimeNs: oldNow.CtimeNs + 5,
 					}, nil
 				}
-				d.lateWriters.rescue = func(_, _, _ uint64, _, _ string) error {
+				d.lateWriters.rescue = func(_ context.Context, _, _, _ uint64, _, _ string) error {
 					rescueCalls.Add(1)
 					return nil
 				}
@@ -509,7 +509,7 @@ func TestPostRenameUnchangedTrashedFileNotRescued(t *testing.T) {
 						Nlink: 1, Size: oldNow.Size, MtimeNs: oldNow.MtimeNs, CtimeNs: oldNow.CtimeNs + 5,
 					}, nil
 				}
-				d.lateWriters.rescue = func(_, _, _ uint64, _, _ string) error {
+				d.lateWriters.rescue = func(_ context.Context, _, _, _ uint64, _, _ string) error {
 					rescueCalls.Add(1)
 					return nil
 				}
@@ -560,7 +560,7 @@ func TestPostRenameLateWriterEdgeCases(t *testing.T) {
 				Nlink: 1, Size: 200, MtimeNs: 5000 * 1e9, CtimeNs: 5000 * 1e9,
 			}, nil
 		}
-		f.drainer.lateWriters.rescue = func(_, _, _ uint64, _, destName string) error {
+		f.drainer.lateWriters.rescue = func(_ context.Context, _, _, _ uint64, _, destName string) error {
 			attempted = append(attempted, destName)
 			if len(attempted) == 1 {
 				return os.ErrExist
@@ -594,7 +594,7 @@ func TestPostRenameLateWriterEdgeCases(t *testing.T) {
 				Nlink: 2, Size: 999, MtimeNs: 9000 * 1e9, CtimeNs: 9000 * 1e9,
 			}, nil
 		}
-		f.drainer.lateWriters.rescue = func(_, _, _ uint64, _, _ string) error {
+		f.drainer.lateWriters.rescue = func(_ context.Context, _, _, _ uint64, _, _ string) error {
 			rescueCalls.Add(1)
 			return nil
 		}
@@ -624,7 +624,7 @@ func TestPostRenameLateWriterEdgeCases(t *testing.T) {
 				Nlink: 1, Size: 200, MtimeNs: 5000 * 1e9, CtimeNs: 5000 * 1e9,
 			}, nil
 		}
-		f.drainer.lateWriters.rescue = func(_, _, _ uint64, _, _ string) error {
+		f.drainer.lateWriters.rescue = func(_ context.Context, _, _, _ uint64, _, _ string) error {
 			rescueCalls.Add(1)
 			return errControlUnsupported
 		}
@@ -697,7 +697,7 @@ func TestPostRenameLateWriterOnForegroundRenameKnown(t *testing.T) {
 				Nlink: 1, Size: int64(len(teamOld)) + 256, MtimeNs: time.Now().UnixNano(), CtimeNs: time.Now().UnixNano(),
 			}, nil
 		}
-		d.lateWriters.rescue = func(trashDir, expectedIno, destParent uint64, trashName, destName string) error {
+		d.lateWriters.rescue = func(_ context.Context, trashDir, expectedIno, destParent uint64, trashName, destName string) error {
 			mu.Lock()
 			rescuedIno = expectedIno
 			rescuedName = destName
@@ -779,6 +779,7 @@ func TestTellRescueTrashWireContract(t *testing.T) {
 		{"empty_reply", nil, nil, errControlLost},
 		{"wrong_marker", []byte{0x55, 0}, nil, errControlLost},
 		{"enosys_transport", nil, syscall.ENOSYS, errControlUnsupported},
+		{"direct_einval_not_unsupported", nil, syscall.EINVAL, syscall.EINVAL},
 		{"transient_eio", nil, syscall.EIO, syscall.EIO},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -788,13 +789,16 @@ func TestTellRescueTrashWireContract(t *testing.T) {
 			h := &JuiceMountHandler{engine: eng}
 
 			trashDir := uint64(0x7FFFFFFF10000001)
-			err := h.tellRescueTrash(trashDir, 99, 42, "42-99-clip.mov", "clip (conflict teammate 2026-10-06 140309).mov")
+			err := h.tellRescueTrash(context.Background(), trashDir, 99, 42, "42-99-clip.mov", "clip (conflict teammate 2026-10-06 140309).mov")
 			if tc.wantErr == nil {
 				if err != nil {
 					t.Fatalf("got err %v, want nil", err)
 				}
 			} else if !errors.Is(err, tc.wantErr) {
 				t.Fatalf("got err %v, want %v", err, tc.wantErr)
+			}
+			if tc.name == "direct_einval_not_unsupported" && errors.Is(err, errControlUnsupported) {
+				t.Fatalf("direct EINVAL was misclassified as errControlUnsupported")
 			}
 			if len(cl.got) < 27 || cl.got[0] != rescueTrashVersion ||
 				binary.BigEndian.Uint64(cl.got[1:9]) != trashDir ||
@@ -862,7 +866,7 @@ func TestTellRescueTrashMatchesJuiceFSVFS(t *testing.T) {
 
 		trashDir := uint64(jfsmeta.TrashInode + 12)
 		ret = 0
-		if err := h.tellRescueTrash(trashDir, 77, 20, "20-77-clip.mov", "clip (conflict teammate 2026-10-06 140309).mov"); err != nil {
+		if err := h.tellRescueTrash(context.Background(), trashDir, 77, 20, "20-77-clip.mov", "clip (conflict teammate 2026-10-06 140309).mov"); err != nil {
 			t.Fatalf("rescue ok: %v", err)
 		}
 		if uint64(gotTrashDir) != trashDir || gotExpected != 77 || gotParent != 20 ||
@@ -874,11 +878,11 @@ func TestTellRescueTrashMatchesJuiceFSVFS(t *testing.T) {
 			t.Fatalf("InvalidateEntry got (%d, %q)", invParent, invName)
 		}
 		ret = syscall.EEXIST
-		if err := h.tellRescueTrash(trashDir, 77, 20, "20-77-clip.mov", "taken.mov"); !errors.Is(err, os.ErrExist) {
+		if err := h.tellRescueTrash(context.Background(), trashDir, 77, 20, "20-77-clip.mov", "taken.mov"); !errors.Is(err, os.ErrExist) {
 			t.Fatalf("EEXIST = %v, want os.ErrExist", err)
 		}
 		ret = syscall.ENOENT
-		if err := h.tellRescueTrash(trashDir, 77, 20, "20-77-clip.mov", "gone.mov"); !errors.Is(err, os.ErrNotExist) {
+		if err := h.tellRescueTrash(context.Background(), trashDir, 77, 20, "20-77-clip.mov", "gone.mov"); !errors.Is(err, os.ErrNotExist) {
 			t.Fatalf("ENOENT = %v, want os.ErrNotExist", err)
 		}
 	})
@@ -1040,4 +1044,286 @@ func TestTellRescueTrashMatchesJuiceFSVFS(t *testing.T) {
 		}
 		_ = fmt.Sprint(fc)
 	})
+}
+
+// F4: When a teammate renames destParent (or replaces its old path with a
+// regular file) after our replacing rename, rescueLateWriter must still rescue
+// by parentIno, never get blocked by ENOTDIR, resolve the new parent path when
+// Redis is available, and refresh the mirror cleanly.
+func TestPostRenameLateWriterWhenDestParentRenamed(t *testing.T) {
+	const trashHour = uint64(0x7FFFFFFF10000000 + 88)
+
+	t.Run("parent_replaced_by_file_still_rescues", func(t *testing.T) {
+		fixConflictClock(t)
+		f := newPubDirectFixture(t, "")
+		// Rename folder "w" (ino 60) -> "w_renamed" and create a regular file at "w".
+		f.cl.mu.Lock()
+		delete(f.cl.children[1], "w")
+		f.cl.children[1]["w_renamed"] = 60
+		fileAtW := f.cl.add(1, "w", wire.Attr{
+			Type: 1, Mode: 0o644, Uid: uint32(os.Geteuid()), Gid: uint32(os.Getegid()),
+			Nlink: 1, Size: 12, Mtime: 3000 * 1e9, Ctime: 3000 * 1e9,
+		})
+		f.cl.data[fileAtW.Inode] = []byte("regular-file")
+		f.cl.mu.Unlock()
+
+		var rescuedParent, rescuedIno uint64
+		var rescuedName string
+		f.drainer.lateWriters.mu.Lock()
+		f.drainer.lateWriters.delays = []time.Duration{time.Hour}
+		f.drainer.lateWriters.inspect = func(_ context.Context, _ uint64) (metadata.InodeState, error) {
+			return metadata.InodeState{
+				Exists: true, Regular: true, Parent: trashHour, TrashDir: trashHour,
+				Nlink: 1, Size: 500, MtimeNs: 5000 * 1e9, CtimeNs: 5000 * 1e9,
+			}, nil
+		}
+		f.drainer.lateWriters.rescue = func(_ context.Context, _, expectedIno, destParent uint64, _, destName string) error {
+			rescuedIno = expectedIno
+			rescuedParent = destParent
+			rescuedName = destName
+			return nil
+		}
+		f.drainer.lateWriters.mu.Unlock()
+
+		f.drainer.watchReplacedInode(replacedTarget{
+			nfsPath: "w/doc.txt", dest: "w/doc.txt", parentIno: 60, destName: "doc.txt",
+			old: metadata.FileNow{Inode: 701, Regular: true, Size: 100, MtimeNs: 3000 * 1e9, CtimeNs: 3000 * 1e9},
+		})
+		f.drainer.checkLateWritersNow()
+
+		if got := f.drainer.metrics.LateWritersRescued.Load(); got != 1 {
+			t.Fatalf("LateWritersRescued = %d, want 1 (ENOTDIR blocked rescue!)", got)
+		}
+		if rescuedParent != 60 || rescuedIno != 701 || !strings.Contains(rescuedName, "(conflict teammate ") {
+			t.Fatalf("rescue args = (parent=%d ino=%d name=%q)", rescuedParent, rescuedIno, rescuedName)
+		}
+	})
+
+	t.Run("parent_renamed_live_redis_resolves_where_is_folder", func(t *testing.T) {
+		redisURL := os.Getenv("JM_TEST_REDIS_URL")
+		if redisURL == "" {
+			t.Skip("set JM_TEST_REDIS_URL to run live JuiceFS+Redis renamed-parent E2E")
+		}
+		fixConflictClock(t)
+		m := jfsmeta.NewClient(redisURL, &jfsmeta.Config{Retries: 3, Strict: true})
+		if err := m.Reset(); err != nil {
+			t.Fatal(err)
+		}
+		if err := m.Init(&jfsmeta.Format{Name: "jm-save27-f4", BlockSize: 4096, Capacity: 1 << 30, TrashDays: 1}, true); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = m.Shutdown() })
+
+		bg := jfsmeta.Background()
+		var dirW, oldIno, stageIno, fileW jfsmeta.Ino
+		var oldAttr jfsmeta.Attr
+		if st := m.Mkdir(bg, jfsmeta.RootInode, "w", 0o777, 0, 0, &dirW, &jfsmeta.Attr{}); st != 0 {
+			t.Fatal(st)
+		}
+		if st := m.Create(bg, dirW, "clip.mov", 0o666, 0, 0, &oldIno, &oldAttr); st != 0 {
+			t.Fatal(st)
+		}
+		var s0 uint64
+		if st := m.NewSlice(bg, &s0); st != 0 {
+			t.Fatal(st)
+		}
+		if st := m.Write(bg, oldIno, 0, 0, jfsmeta.Slice{Id: s0, Size: 16, Len: 16}, time.Unix(1700000000, 0)); st != 0 {
+			t.Fatal(st)
+		}
+		_ = m.GetAttr(bg, oldIno, &oldAttr)
+		if st := m.Create(bg, dirW, "stage.tmp", 0o666, 0, 0, &stageIno, &jfsmeta.Attr{}); st != 0 {
+			t.Fatal(st)
+		}
+		if st := m.Rename(bg, dirW, "stage.tmp", dirW, "clip.mov", 0, nil, nil); st != 0 {
+			t.Fatal(st)
+		}
+		// Teammate renames w -> w_renamed, puts a regular file at "w", AND flushes a late write to oldIno!
+		if st := m.Rename(bg, jfsmeta.RootInode, "w", jfsmeta.RootInode, "w_renamed", 0, nil, nil); st != 0 {
+			t.Fatal(st)
+		}
+		if st := m.Create(bg, jfsmeta.RootInode, "w", 0o644, 0, 0, &fileW, &jfsmeta.Attr{}); st != 0 {
+			t.Fatal(st)
+		}
+		var sLate uint64
+		if st := m.NewSlice(bg, &sLate); st != 0 {
+			t.Fatal(st)
+		}
+		if st := m.Write(bg, oldIno, 0, 16, jfsmeta.Slice{Id: sLate, Size: 40, Len: 40}, time.Unix(1700000010, 0)); st != 0 {
+			t.Fatal(st)
+		}
+
+		v := &jfsvfs.VFS{Meta: m}
+		door := &vfsRescueControlDoor{pubDoorClient: newPubDoorClient(), v: v}
+		// Mirror the renamed state on the door so nsLstatUnix("w") sees a regular file (ENOTDIR on w/...).
+		door.mu.Lock()
+		delete(door.children[1], "w")
+		door.children[1]["w_renamed"] = uint64(dirW)
+		door.attrs[uint64(dirW)] = wire.Attr{Inode: uint64(dirW), Type: 2, Mode: 0o777, Nlink: 2}
+		door.children[uint64(dirW)] = map[string]uint64{}
+		door.add(1, "w", wire.Attr{Type: 1, Mode: 0o644, Nlink: 1, Size: 4})
+		door.mu.Unlock()
+
+		eng := newDirectEngine(newDSource(door, enginehost.Status{State: enginehost.StateReady}))
+		t.Cleanup(func() { _ = eng.Close() })
+
+		store := newMetaPathStore(t)
+		if err := metadata.InitSpoolSchema(store.DB()); err != nil {
+			t.Fatal(err)
+		}
+		// Stale mirror still thinks dirW is at "w".
+		if err := store.Insert(metadata.MakeEntry("w", true, 0, time.Now(), uint64(dirW))); err != nil {
+			t.Fatal(err)
+		}
+		h := NewHandler(store, "", WithEngine(eng))
+		t.Cleanup(func() { h.StopHandler() })
+		rc, err := metadata.NewRedisClient(redisURL, store)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { rc.Stop() })
+		h.redisClient.Store(rc)
+
+		spool, err := NewSpoolStore(t.TempDir(), 0, metadata.NewSpoolStore(store.DB()))
+		if err != nil {
+			t.Fatal(err)
+		}
+		d, err := NewDrainer(spool, DrainerConfig{Engine: eng})
+		if err != nil {
+			t.Fatal(err)
+		}
+		h.SetSpool(spool, d)
+		t.Cleanup(func() { _ = d.Stop(5 * time.Second) })
+
+		d.lateWriters.mu.Lock()
+		d.lateWriters.delays = []time.Duration{time.Hour}
+		d.lateWriters.mu.Unlock()
+		d.watchReplacedInode(replacedTarget{
+			nfsPath: "w/clip.mov", dest: "w/clip.mov", parentIno: uint64(dirW), destName: "clip.mov",
+			old: metadata.FileNow{
+				Inode: uint64(oldIno), Regular: true, Size: int64(oldAttr.Length),
+				MtimeNs: oldAttr.Mtime*1e9 + int64(oldAttr.Mtimensec), CtimeNs: oldAttr.Ctime*1e9 + int64(oldAttr.Ctimensec),
+			},
+		})
+		d.checkLateWritersNow()
+
+		if got := d.metrics.LateWritersRescued.Load(); got != 1 {
+			t.Fatalf("LateWritersRescued = %d, want 1", got)
+		}
+		// file_conflicts must record the live renamed path w_renamed/...
+		fc := wentBeside(t, spool, "w_renamed/clip.mov")
+		if !strings.HasPrefix(fc.Copy, "w_renamed/clip (conflict teammate ") {
+			t.Fatalf("conflict copy path = %q, want w_renamed/...", fc.Copy)
+		}
+		var gotIno jfsmeta.Ino
+		var gotAttr jfsmeta.Attr
+		if st := m.Lookup(bg, dirW, path.Base(fc.Copy), &gotIno, &gotAttr, false); st != 0 || gotIno != oldIno || gotAttr.Length != 56 {
+			t.Fatalf("lookup rescued in w_renamed: ino=%d len=%d st=%v", gotIno, gotAttr.Length, st)
+		}
+	})
+}
+
+type blockingRescueControlClient struct {
+	*pubDoorClient
+	entered chan struct{}
+	once    sync.Once
+}
+
+func (c *blockingRescueControlClient) Control(ctx context.Context, cmd uint32, p []byte) ([]byte, error) {
+	if cmd == jfsMsgRescueTrash {
+		c.once.Do(func() { close(c.entered) })
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
+	return c.pubDoorClient.Control(ctx, cmd, p)
+}
+
+// F5: Drainer.Stop must cancel an in-flight tellRescueTrash immediately (never
+// hanging for retainedWriteTimeout), and 4,096 watched items must requeue in
+// O(N) without O(N^2) quadratic stalls.
+func TestPostRenameLateWriterStopCancelsBlockedRescue(t *testing.T) {
+	const trashHour = uint64(0x7FFFFFFF10000000 + 33)
+	cl := &blockingRescueControlClient{pubDoorClient: newPubDoorClient(), entered: make(chan struct{})}
+	eng := newDirectEngine(newDSource(cl, enginehost.Status{State: enginehost.StateReady}))
+	t.Cleanup(func() { _ = eng.Close() })
+
+	store := newMetaPathStore(t)
+	if err := metadata.InitSpoolSchema(store.DB()); err != nil {
+		t.Fatal(err)
+	}
+	h := NewHandler(store, "", WithEngine(eng))
+	t.Cleanup(func() { h.StopHandler() })
+	spool, err := NewSpoolStore(t.TempDir(), 0, metadata.NewSpoolStore(store.DB()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	d, err := NewDrainer(spool, DrainerConfig{Engine: eng})
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.SetSpool(spool, d)
+
+	d.lateWriters.mu.Lock()
+	d.lateWriters.delays = []time.Duration{time.Millisecond}
+	d.lateWriters.inspect = func(_ context.Context, _ uint64) (metadata.InodeState, error) {
+		return metadata.InodeState{
+			Exists: true, Regular: true, Parent: trashHour, TrashDir: trashHour,
+			Nlink: 1, Size: 500, MtimeNs: 5000 * 1e9, CtimeNs: 5000 * 1e9,
+		}, nil
+	}
+	d.lateWriters.mu.Unlock()
+
+	d.watchReplacedInode(replacedTarget{
+		nfsPath: "doc.txt", dest: "doc.txt", parentIno: directRootInode, destName: "doc.txt",
+		old: metadata.FileNow{Inode: 801, Regular: true, Size: 100, MtimeNs: 3000 * 1e9, CtimeNs: 3000 * 1e9},
+	})
+
+	select {
+	case <-cl.entered:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for blocked tellRescueTrash to start")
+	}
+
+	start := time.Now()
+	if !d.Stop(500 * time.Millisecond) {
+		t.Fatalf("Drainer.Stop hung while tellRescueTrash was blocked (elapsed=%s)", time.Since(start))
+	}
+	if elapsed := time.Since(start); elapsed > 400*time.Millisecond {
+		t.Fatalf("Drainer.Stop took too long to cancel blocked rescue: %s", elapsed)
+	}
+}
+
+func TestPostRenameLateWriter4kBurstRequeuePerformance(t *testing.T) {
+	const trashHour = uint64(0x7FFFFFFF10000000 + 66)
+	f := newPubDirectFixture(t, "")
+	f.drainer.lateWriters.mu.Lock()
+	f.drainer.lateWriters.delays = []time.Duration{time.Hour, time.Hour}
+	f.drainer.lateWriters.inspect = func(_ context.Context, inode uint64) (metadata.InodeState, error) {
+		return metadata.InodeState{
+			Exists: true, Regular: true, Parent: trashHour, TrashDir: trashHour,
+			Nlink: 1, Size: 100, MtimeNs: 3000 * 1e9, CtimeNs: 3000 * 1e9,
+		}, nil
+	}
+	f.drainer.lateWriters.mu.Unlock()
+
+	// Enroll more than lateWriterWatchMax to exercise O(1) FIFO cap eviction.
+	for i := uint64(1); i <= lateWriterWatchMax+200; i++ {
+		f.drainer.watchReplacedInode(replacedTarget{
+			nfsPath: "w/doc.txt", dest: "w/doc.txt", parentIno: 60, destName: "doc.txt",
+			old: metadata.FileNow{Inode: 10000 + i, Regular: true, Size: 100, MtimeNs: 3000 * 1e9, CtimeNs: 3000 * 1e9},
+		})
+	}
+	if got := f.drainer.lateWriters.pendingCount(); got != lateWriterWatchMax {
+		t.Fatalf("pendingCount = %d, want cap %d", got, lateWriterWatchMax)
+	}
+
+	start := time.Now()
+	f.drainer.checkLateWritersNow()
+	dur := time.Since(start)
+	if got := f.drainer.lateWriters.pendingCount(); got != lateWriterWatchMax {
+		t.Fatalf("pendingCount after requeue = %d, want %d", got, lateWriterWatchMax)
+	}
+	if dur > 2*time.Second {
+		t.Fatalf("4k requeue cycle took %s (expected linear O(N), well under 2s)", dur)
+	}
+	t.Logf("4k burst full requeue cycle completed in %s", dur)
 }
