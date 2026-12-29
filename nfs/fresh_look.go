@@ -399,10 +399,6 @@ func (d *Drainer) showsOther(name string, e *metadata.Entry, now metadata.FileNo
 	if !syntheticInode(file) {
 		return file, file != now.Inode, false
 	}
-	if e.LocalOnly {
-		sent, err := d.spool.Meta().UploadedInode(name, e.Size)
-		return file, err != nil || sent == 0 || sent != now.Inode, false
-	}
 	if e.MtimeNsecKnown {
 		return file, false, false
 	}

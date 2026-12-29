@@ -765,3 +765,67 @@ func TestTellUnlinkNowMatchesJuiceFSVFS(t *testing.T) {
 		}
 	})
 }
+
+// F1 regression: after uploading a file whose row is still LocalOnly, restarting, and
+// renaming it on this Mac, deleting or saving over the renamed file must succeed
+// (never silently keep the own delete or create a false conflict copy).
+func TestDeleteOwnUploadedFileAfterRestartAndRename(t *testing.T) {
+	eachEngine(t, func(t *testing.T, a *offlineApp) {
+		a.volumeCompares()
+		a.onServer("/a.json", teamOld)
+		a.restart()
+		a.move("a.json", "b.json")
+		was := deletesKept.Load()
+		if st := a.c.remove("/b.json"); st != stOK {
+			t.Fatalf("remove: status %d", st)
+		}
+		if n := deletesKept.Load() - was; n != 0 {
+			t.Errorf("%d deletes kept this Mac's own file", n)
+		}
+		a.ends(map[string][]byte{})
+	})
+}
+
+func TestSaveOverOwnFileAfterRestartAndRename(t *testing.T) {
+	eachEngine(t, func(t *testing.T, a *offlineApp) {
+		a.volumeCompares()
+		a.onServer("/a.json", teamOld)
+		a.restart()
+		a.move("a.json", "b.json")
+		a.saveByRename("b.json", teamMine)
+		a.ends(map[string][]byte{"b.json": teamMine})
+	})
+}
+
+func TestSaveInPlaceOwnFileAfterRestartAndRename(t *testing.T) {
+	eachEngine(t, func(t *testing.T, a *offlineApp) {
+		a.volumeCompares()
+		a.onServer("/a.json", teamOld)
+		a.restart()
+		a.move("a.json", "b.json")
+		a.onServer("/b.json", teamMine)
+		a.ends(map[string][]byte{"b.json": teamMine})
+	})
+}
+
+// F2 guard: on older JuiceFS without what=3 (fallback by name on FUSE), when a teammate
+// replaces the file with an empty folder, REMOVE must leave the teammate's folder intact.
+func TestFallbackLeavesTeammatesFolder(t *testing.T) {
+	eachEngine(t, func(t *testing.T, a *offlineApp) {
+		if a.cl != nil {
+			t.Skip("fuse only")
+		}
+		a.onServer("/x.json", teamOld)
+		a.known("x.json")
+		was := tellUnlink
+		tellUnlink = func(h *JuiceMountHandler, what byte, parent uint64, name string, fields ...uint64) error {
+			return errControlUnsupported
+		}
+		t.Cleanup(func() { tellUnlink = was })
+		a.replaceWithEmptyDir("x.json")
+		_ = a.c.remove("/x.json")
+		if !a.serverIsDir("x.json") {
+			t.Errorf("the teammate's folder x.json was removed")
+		}
+	})
+}
