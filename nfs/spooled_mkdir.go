@@ -1345,7 +1345,11 @@ func (d *Drainer) nsMkdirInFolder(rt drainRoute, rel string, wantParent uint64, 
 		if chmod {
 			followStep("before-mkdir-chmod", rel, "")
 			createdRef := NodeRef{Ino: created.Ino, RelPath: rel}
-			if cerr := rt.setAttr(mutationOpTimeout(), createdRef, EngineSetAttr{Set: wire.SetAttrMode, Mode: uint16(perm.Perm())}); cerr != nil {
+			targetMode := uint16(perm.Perm())
+			if created.Mode&os.ModeSetgid != 0 {
+				targetMode |= unix.S_ISGID
+			}
+			if cerr := rt.setAttr(mutationOpTimeout(), createdRef, EngineSetAttr{Set: wire.SetAttrMode, Mode: targetMode}); cerr != nil {
 				// Re-check parent before reporting chmod failure: parent may have moved.
 				pa2, _, err2 := d.ns.metaResolve(ctx, rt.me, dir, true)
 				if err2 != nil || !pa2.Mode.IsDir() || pa2.Ino != wantParent {
@@ -1353,6 +1357,7 @@ func (d *Drainer) nsMkdirInFolder(rt drainRoute, rel string, wantParent uint64, 
 				}
 				return mkdirInFolderResult{}, cerr
 			}
+			created.Mode = (created.Mode &^ os.ModePerm) | perm.Perm()
 		}
 		pa2, _, err2 := d.ns.metaResolve(ctx, rt.me, dir, true)
 		if err2 != nil || !pa2.Mode.IsDir() || pa2.Ino != wantParent {
@@ -1423,7 +1428,8 @@ func (d *Drainer) nsMkdirInFolder(rt drainRoute, rel string, wantParent uint64, 
 	if uint64(cst.Dev) != uint64(pst.Dev) { //nolint:unconvert // int types differ on Darwin
 		return mkdirInFolderResult{}, syscall.EXDEV
 	}
-	if cerr := unix.Fchmod(childfd, uint32(perm.Perm())); cerr != nil {
+	targetMode := uint32(perm.Perm()) | (uint32(cst.Mode) & unix.S_ISGID) //nolint:unconvert // mode_t width differs on Darwin
+	if cerr := unix.Fchmod(childfd, targetMode); cerr != nil {
 		if fi, serr := os.Stat(parentPath); serr != nil || !fi.IsDir() || statInode(fi) != wantParent {
 			return mkdirInFolderResult{parentMismatch: true}, nil
 		}
@@ -1449,7 +1455,7 @@ func (d *Drainer) nsMkdirInFolder(rt drainRoute, rel string, wantParent uint64, 
 	published = true
 	if chmod {
 		followStep("before-mkdir-chmod", rel, "")
-		if cerr := unix.Fchmod(childfd, uint32(perm.Perm())); cerr != nil {
+		if cerr := unix.Fchmod(childfd, targetMode); cerr != nil {
 			if fi, serr := os.Stat(parentPath); serr != nil || !fi.IsDir() || statInode(fi) != wantParent {
 				return mkdirInFolderResult{parentMismatch: true}, nil
 			}
@@ -1459,9 +1465,13 @@ func (d *Drainer) nsMkdirInFolder(rt drainRoute, rel string, wantParent uint64, 
 	if fi, serr := os.Stat(parentPath); serr != nil || !fi.IsDir() || statInode(fi) != wantParent {
 		return mkdirInFolderResult{parentMismatch: true}, nil
 	}
+	gotMode := os.ModeDir | perm.Perm()
+	if cst.Mode&unix.S_ISGID != 0 {
+		gotMode |= os.ModeSetgid
+	}
 	return mkdirInFolderResult{
 		ino:  uint64(cst.Ino), //nolint:unconvert // int types differ on Darwin
-		mode: os.ModeDir | perm.Perm(),
+		mode: gotMode,
 	}, nil
 }
 
@@ -1517,13 +1527,18 @@ func (d *Drainer) inspectExistingDirDirect(ctx context.Context, rt drainRoute, p
 	}
 	if canChmodExisting && madeWith(childAttr.Mode.Perm(), perm.Perm()) && childAttr.Mode.Perm() != perm.Perm() {
 		followStep("before-mkdir-chmod", rel, "")
-		if cerr := rt.setAttr(mutationOpTimeout(), NodeRef{Ino: childAttr.Ino, RelPath: rel}, EngineSetAttr{Set: wire.SetAttrMode, Mode: uint16(perm.Perm())}); cerr != nil {
+		targetMode := uint16(perm.Perm())
+		if childAttr.Mode&os.ModeSetgid != 0 {
+			targetMode |= unix.S_ISGID
+		}
+		if cerr := rt.setAttr(mutationOpTimeout(), NodeRef{Ino: childAttr.Ino, RelPath: rel}, EngineSetAttr{Set: wire.SetAttrMode, Mode: targetMode}); cerr != nil {
 			pa3, _, err3 := d.ns.metaResolve(ctx, rt.me, dir, true)
 			if err3 != nil || !pa3.Mode.IsDir() || pa3.Ino != wantParent {
 				return mkdirInFolderResult{parentMismatch: true}, nil
 			}
 			return mkdirInFolderResult{}, cerr
 		}
+		childAttr.Mode = (childAttr.Mode &^ os.ModePerm) | perm.Perm()
 		pa3, _, err3 := d.ns.metaResolve(ctx, rt.me, dir, true)
 		if err3 != nil || !pa3.Mode.IsDir() || pa3.Ino != wantParent {
 			return mkdirInFolderResult{parentMismatch: true}, nil
@@ -1563,7 +1578,7 @@ func (d *Drainer) inspectExistingDirMount(dirfd int, pst *unix.Stat_t, parentPat
 			ferr = syscall.ESTALE
 		}
 		if ferr == nil {
-			ferr = unix.Fchmod(childfd, uint32(perm.Perm()))
+			ferr = unix.Fchmod(childfd, uint32(perm.Perm())|(uint32(cst2.Mode)&unix.S_ISGID)) //nolint:unconvert // mode_t width differs on Darwin
 		}
 		_ = unix.Close(childfd)
 		if ferr != nil {
@@ -1572,6 +1587,7 @@ func (d *Drainer) inspectExistingDirMount(dirfd int, pst *unix.Stat_t, parentPat
 			}
 			return mkdirInFolderResult{}, ferr
 		}
+		cmode = (cmode &^ os.ModePerm) | perm.Perm()
 		if fi, serr := os.Stat(parentPath); serr != nil || !fi.IsDir() || statInode(fi) != wantParent {
 			return mkdirInFolderResult{parentMismatch: true}, nil
 		}

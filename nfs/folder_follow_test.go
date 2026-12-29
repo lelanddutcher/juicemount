@@ -2494,3 +2494,23 @@ func TestStageSweepRetainsRescanAcrossRestartBeforeFollow(t *testing.T) {
 		t.Errorf("orphan at out survived process restart before follow, done=%v", d.sweep.done.Load())
 	}
 }
+
+func TestMkdirInFolderKeepsPeerEmptyDir(t *testing.T) {
+	onFollowApp(t, 0, func(t *testing.T, a *followApp) {
+		a.folders("in")
+		p := inodeOfPath(t, a.volume("in"))
+		if err := os.Mkdir(a.volume("in/sub"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		peer := inodeOfPath(t, a.volume("in/sub"))
+		d := a.drainer
+		res, err := d.nsMkdirInFolder(d.nsRoute(), "in/sub", p, 0o755, false, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		now := inodeOfPath(t, a.volume("in/sub"))
+		if now != peer || !res.existed || res.ino != peer {
+			t.Errorf("peer empty folder replaced: peer=%d now=%d res=%+v", peer, now, res)
+		}
+	})
+}
