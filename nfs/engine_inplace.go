@@ -365,29 +365,15 @@ func (f *inPlaceFile) WriteAt(p []byte, off int64) (n int, err error) {
 // all of them: one flush for all. It reports how many bytes of each the helper took.
 // After a helper was lost all of them go to the next one again.
 func (f *inPlaceFile) WriteAll(parts []*gatherPart) (wrote []int, err error) {
-	wrote, _, err = f.WriteAllAttr(parts, nil)
-	return wrote, err
-}
-
-// WriteAllAttr is WriteAll, optionally capturing the handle's post-sync server
-// attributes before releasing the lane when wantAttr reports true.
-func (f *inPlaceFile) WriteAllAttr(parts []*gatherPart, wantAttr func() bool) (wrote []int, attr *EngineMetaAttr, err error) {
 	wrote = make([]int, len(parts))
 	err = f.change(func(ctx context.Context) error {
 		if err := putOn(ctx, f.h, parts, wrote); err != nil {
 			return err
 		}
-		if _, err := onLane(ctx, func() (struct{}, error) { return struct{}{}, f.h.Sync(ctx, true) }); err != nil {
-			return err
-		}
-		if wantAttr != nil && wantAttr() {
-			if a, statErr := onLane(ctx, func() (EngineMetaAttr, error) { return f.h.Stat(ctx) }); statErr == nil {
-				attr = &a
-			}
-		}
-		return nil
+		_, err := onLane(ctx, func() (struct{}, error) { return struct{}{}, f.h.Sync(ctx, true) })
+		return err
 	})
-	return wrote, attr, err
+	return wrote, err
 }
 
 // putOn gives the helper the parts, in the order of the list, through h. It reports in
@@ -497,21 +483,12 @@ func (f *inPlaceFile) once(ctx context.Context, err error) error {
 
 // Truncate gives the file a new length.
 func (f *inPlaceFile) Truncate(size int64) error {
-	_, err := f.TruncateAttr(size)
-	return err
-}
-
-// TruncateAttr gives the file a new length and returns the server's post-op attributes.
-func (f *inPlaceFile) TruncateAttr(size int64) (EngineMetaAttr, error) {
-	var attr EngineMetaAttr
-	err := f.change(func(ctx context.Context) error {
-		var err error
-		attr, err = onLane(ctx, func() (EngineMetaAttr, error) {
+	return f.change(func(ctx context.Context) error {
+		_, err := onLane(ctx, func() (EngineMetaAttr, error) {
 			return f.eng.SetAttr(ctx, NodeRef{Ino: f.ino}, EngineSetAttr{Set: wire.SetAttrSize, Size: uint64(size)})
 		})
 		return err
 	})
-	return attr, err
 }
 
 func (f *inPlaceFile) ReadAt(p []byte, off int64) (n int, err error) {

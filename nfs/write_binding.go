@@ -1,7 +1,6 @@
 package nfs
 
 import (
-	"bytes"
 	"crypto/sha256"
 	"errors"
 	"fmt"
@@ -380,20 +379,16 @@ func (f *writeFile) verifyMutation(m metadata.OnlineMutation) error {
 // write or truncate produced the exact post-operation server state (no racing
 // teammate edited the file between the mutation and publication).
 // Expected block digests are computed only while a waiting rename in firstTries
-// already tracks f.name before the mutation starts; on the direct engine, if a
-// rename arrives while a write/cut is in flight, setAttr/syncAttr and parts
-// verify the exact server post-op state. On the mount engine without a pre-op
-// digest, we never advance from a coarse time window.
+// already tracks f.name before the mutation starts. Without a pre-op digest,
+// neither mount nor direct advances remembered renames.
 type inPlaceProof struct {
 	before         *metadata.Entry
 	preExact       *metadata.Entry
+	preCtimeNs     int64
 	expectedBlocks *trackedBlocks
 	checkBlocks    []int
 	unverified     bool
 	hasExpected    bool
-	parts          []*gatherPart
-	setAttr        *EngineMetaAttr
-	syncAttr       *EngineMetaAttr
 }
 
 func (f *writeFile) readRangeForProof(off, size int64) ([]byte, error) {
@@ -514,14 +509,15 @@ func (f *writeFile) prepareTruncateProof(oldEOF, size int64) *inPlaceProof {
 	if before == nil || size < 0 || size > comparedInACall {
 		return nil
 	}
+	preCtimeNs := fileCtimeNs(preInfo)
 	info, hasInfo := f.handler.firstTries.trackedEvidenceFor(f.name, before, preExact, f.handler.matchesTrackedBefore)
-	if hasInfo && !info.probed && info.wantEvidence && f.handler.store.FeedTouchSeq(before.Inode) != info.feedSeq {
+	if hasInfo && !info.probed && info.wantEvidence && (info.trackedAtNs == 0 || preCtimeNs == 0 || preCtimeNs >= info.trackedAtNs) {
 		f.handler.firstTries.latchTheirsAll(f.name, f.handler.store.UploadSeq())
 		return nil
 	}
 	var baseBlocks *trackedBlocks
 	if hasInfo && !info.unverified && info.blocks != nil && info.blocks.size == oldEOF &&
-		info.ctimeNs != 0 && fileCtimeNs(preInfo) == info.ctimeNs {
+		info.ctimeNs != 0 && preCtimeNs == info.ctimeNs {
 		baseBlocks = info.blocks
 	} else {
 		curBlocks, wholeHash, err := f.hashFileBlocks(oldEOF)
@@ -571,6 +567,7 @@ func (f *writeFile) prepareTruncateProof(oldEOF, size int64) *inPlaceProof {
 	return &inPlaceProof{
 		before:         before,
 		preExact:       preExact,
+		preCtimeNs:     preCtimeNs,
 		expectedBlocks: &trackedBlocks{size: size, hashes: nextHashes},
 		checkBlocks:    checkBlocks,
 		unverified:     len(checkBlocks) < newCount,
@@ -583,15 +580,16 @@ func (f *writeFile) prepareWriteProof(oldEOF, targetEOF int64, parts []*gatherPa
 	if before == nil || targetEOF < 0 || targetEOF > comparedInACall {
 		return nil
 	}
+	preCtimeNs := fileCtimeNs(preInfo)
 	info, hasInfo := f.handler.firstTries.trackedEvidenceFor(f.name, before, preExact, f.handler.matchesTrackedBefore)
-	if hasInfo && !info.probed && info.wantEvidence && f.handler.store.FeedTouchSeq(before.Inode) != info.feedSeq {
+	if hasInfo && !info.probed && info.wantEvidence && (info.trackedAtNs == 0 || preCtimeNs == 0 || preCtimeNs >= info.trackedAtNs) {
 		f.handler.firstTries.latchTheirsAll(f.name, f.handler.store.UploadSeq())
 		return nil
 	}
 	var baseBlocks *trackedBlocks
 	baseUnverified := false
 	if hasInfo && info.blocks != nil && info.blocks.size == oldEOF &&
-		info.ctimeNs != 0 && fileCtimeNs(preInfo) == info.ctimeNs {
+		info.ctimeNs != 0 && preCtimeNs == info.ctimeNs {
 		baseBlocks = info.blocks
 		baseUnverified = info.unverified
 	} else {
@@ -680,6 +678,7 @@ func (f *writeFile) prepareWriteProof(oldEOF, targetEOF int64, parts []*gatherPa
 	return &inPlaceProof{
 		before:         before,
 		preExact:       preExact,
+		preCtimeNs:     preCtimeNs,
 		expectedBlocks: &trackedBlocks{size: targetEOF, hashes: nextHashes},
 		checkBlocks:    touched,
 		unverified:     baseUnverified || len(touched) < newCount,
@@ -687,14 +686,17 @@ func (f *writeFile) prepareWriteProof(oldEOF, targetEOF int64, parts []*gatherPa
 	}
 }
 
-func (f *writeFile) verifyAndAdvanceLateRename(m metadata.OnlineMutation, before, e *metadata.Entry, from, to time.Time, proof *inPlaceProof) {
+func (f *writeFile) verifyAndAdvanceLateRename(m metadata.OnlineMutation, before, e *metadata.Entry, proof *inPlaceProof) {
 	if !f.handler.firstTries.tracks(f.name) {
 		return
 	}
-	var useBefore *metadata.Entry
-	if proof != nil && proof.before != nil {
-		useBefore = proof.before
-	} else {
+	if proof == nil || !proof.hasExpected || proof.expectedBlocks == nil {
+		// Without a pre-op digest on either mount or direct, never advance
+		// remembered renames from a post-op stat or coarse time window.
+		return
+	}
+	useBefore := proof.before
+	if useBefore == nil {
 		useBefore = before
 	}
 	if useBefore == nil {
@@ -707,62 +709,17 @@ func (f *writeFile) verifyAndAdvanceLateRename(m metadata.OnlineMutation, before
 	if err != nil || !oneFile(f.identity, postInfo) || postInfo.Size() != m.TargetEOF {
 		return
 	}
-	if proof != nil && proof.setAttr != nil {
-		if !postInfo.ModTime().Equal(proof.setAttr.Mtime) || fileCtimeNs(postInfo) != proof.setAttr.Ctime.UnixNano() {
+	for _, b := range proof.checkBlocks {
+		blockStart := int64(b) * proofBlockSize
+		blockLen := clampProofBlockLen(m.TargetEOF - blockStart)
+		got, err := f.readRangeForProof(blockStart, blockLen)
+		if err != nil {
 			return
 		}
-	}
-	var postBlocks *trackedBlocks
-	unverified := false
-	switch {
-	case proof != nil && proof.hasExpected && proof.expectedBlocks != nil:
-		for _, b := range proof.checkBlocks {
-			blockStart := int64(b) * proofBlockSize
-			blockLen := clampProofBlockLen(m.TargetEOF - blockStart)
-			got, err := f.readRangeForProof(blockStart, blockLen)
-			if err != nil {
-				return
-			}
-			if sha256.Sum256(got) != proof.expectedBlocks.hashes[b] {
-				f.handler.firstTries.latchTheirsAll(f.name, f.handler.store.UploadSeq())
-				return
-			}
-		}
-		postBlocks = proof.expectedBlocks
-		unverified = proof.unverified
-	case f.inPlace != nil && proof != nil && proof.syncAttr != nil && len(proof.parts) > 0:
-		// Direct write where a rename arrived while WriteAll was in flight:
-		// require exact post-sync server mtime/ctime match and every written range.
-		if !postInfo.ModTime().Equal(proof.syncAttr.Mtime) || fileCtimeNs(postInfo) != proof.syncAttr.Ctime.UnixNano() {
+		if sha256.Sum256(got) != proof.expectedBlocks.hashes[b] {
+			f.handler.firstTries.latchTheirsAll(f.name, f.handler.store.UploadSeq())
 			return
 		}
-		at := postInfo.ModTime()
-		if from.IsZero() || to.Before(from) || at.Before(from) || at.After(to) {
-			return
-		}
-		for _, part := range proof.parts {
-			got, err := f.readRangeForProof(part.off, int64(len(part.data)))
-			if err != nil || !bytes.Equal(got, part.data) {
-				return
-			}
-		}
-		if m.TargetEOF >= 0 && m.TargetEOF <= comparedInACall {
-			if blocks, _, err := f.hashFileBlocks(m.TargetEOF); err == nil {
-				postBlocks = blocks
-			}
-		}
-	case f.inPlace != nil && proof != nil && proof.setAttr != nil:
-		// Direct truncate where a rename arrived while SetAttr was in flight:
-		// setAttr already matched postInfo's exact Mtime and Ctime above.
-		if m.TargetEOF >= 0 && m.TargetEOF <= comparedInACall {
-			if blocks, _, err := f.hashFileBlocks(m.TargetEOF); err == nil {
-				postBlocks = blocks
-			}
-		}
-	default:
-		// Without a pre-op digest on the mount engine (or exact server post-op
-		// identity on direct), never advance from a coarse time window.
-		return
 	}
 	if f.inPlace != nil {
 		f.inPlace.seen = nil
@@ -775,11 +732,7 @@ func (f *writeFile) verifyAndAdvanceLateRename(m metadata.OnlineMutation, before
 	confirmed := *e
 	confirmed.Mtime = postInfo.ModTime()
 	confirmed.MtimeNsecKnown = true
-	var preExact *metadata.Entry
-	if proof != nil {
-		preExact = proof.preExact
-	}
-	f.handler.changedHereVerified(f.name, useBefore, preExact, &confirmed, fileCtimeNs(postInfo), postBlocks, unverified)
+	f.handler.changedHereVerified(f.name, useBefore, proof.preExact, proof.preCtimeNs, &confirmed, fileCtimeNs(postInfo), proof.expectedBlocks, proof.unverified)
 }
 
 // publishMutation publishes an in-place WRITE or truncate. from and to
@@ -819,7 +772,7 @@ func (f *writeFile) publishMutation(m metadata.OnlineMutation, from, to time.Tim
 	if err != nil {
 		return err
 	}
-	f.verifyAndAdvanceLateRename(m, before, e, from, to, proof) // late_rename.go
+	f.verifyAndAdvanceLateRename(m, before, e, proof) // late_rename.go
 	f.handler.inPlaceDates.wrote(e, at)
 	f.handler.setInPlaceSize(f.name, e.Size, e.Inode)
 	f.handler.invalidateReadCaches(f.name)
@@ -939,16 +892,7 @@ func (f *writeFile) truncateOwned(size int64, op *namespaceOperation) error {
 		proof = f.prepareTruncateProof(oldEOF, size)
 	}
 	from := time.Now()
-	if f.inPlace != nil {
-		attr, err := f.inPlace.TruncateAttr(size)
-		if err != nil {
-			return err
-		}
-		if proof == nil {
-			proof = &inPlaceProof{}
-		}
-		proof.setAttr = &attr
-	} else if err := f.setLength(size); err != nil {
+	if err := f.setLength(size); err != nil {
 		return err
 	}
 	op.mutated, op.cut = true, true
@@ -978,13 +922,13 @@ func (f *writeFile) truncateOwned(size int64, op *namespaceOperation) error {
 // put writes the parts, in the order of the list, and reports how many bytes of each
 // it wrote. Without a mount the server has them then, all at once. unplaced: the one
 // part goes to where the file's own position is.
-func (f *writeFile) put(parts []*gatherPart, unplaced bool, wantAttr func() bool) (wrote []int, attr *EngineMetaAttr, err error) {
+func (f *writeFile) put(parts []*gatherPart, unplaced bool) (wrote []int, err error) {
 	if f.inPlace != nil {
-		wrote, attr, err = f.inPlace.WriteAllAttr(parts, wantAttr)
+		wrote, err = f.inPlace.WriteAll(parts)
 		if unplaced {
 			f.inPlace.pos = parts[0].off + int64(wrote[0])
 		}
-		return wrote, attr, err
+		return wrote, err
 	}
 	wrote = make([]int, len(parts))
 	for i, part := range parts {
@@ -1000,7 +944,7 @@ func (f *writeFile) put(parts []*gatherPart, unplaced bool, wantAttr func() bool
 			break
 		}
 	}
-	return wrote, nil, err
+	return wrote, err
 }
 
 func (f *writeFile) setLength(size int64) error {
@@ -1027,7 +971,7 @@ func (f *writeFile) writeBound(p []byte, off int64, positioned bool) (n int, err
 		req.AnnounceWrite(uint64(off), uint32(len(p)))
 	}
 	defer func() { f.note(err); req.noteWait(err) }()
-	op := f.handler.namespace.begin([]string{f.name})
+	op := f.handler.namespace.beginInPlaceWrite([]string{f.name})
 	if op == nil {
 		return 0, f.handler.namespace.refusal(f.name)
 	}
@@ -1117,17 +1061,8 @@ func (f *writeFile) writeBound(p []byte, off int64, positioned bool) (n int, err
 	var proof *inPlaceProof
 	if f.handler.firstTries.tracks(f.name) {
 		proof = f.prepareWriteProof(oldEOF, m.TargetEOF, parts)
-	} else if f.inPlace != nil {
-		proof = &inPlaceProof{parts: parts}
 	}
-	var wantAttr func() bool
-	if f.inPlace != nil && (proof == nil || !proof.hasExpected) {
-		wantAttr = func() bool { return f.handler.firstTries.tracks(f.name) }
-	}
-	wrote, syncAttr, err := f.put(parts, !positioned, wantAttr)
-	if syncAttr != nil && proof != nil && !proof.hasExpected {
-		proof.syncAttr = syncAttr
-	}
+	wrote, err := f.put(parts, !positioned)
 	if n, err = f.noted(op, parts, wrote, own, err); err != nil {
 		return n, err
 	}

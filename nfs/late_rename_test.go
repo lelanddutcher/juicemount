@@ -1392,8 +1392,11 @@ func TestLateRenameArrivingMidCut(t *testing.T) {
 				untilTrue(t, "drain", func() bool { a.send(); return a.waiting() == 0 })
 				names, read := a.server()
 				if how == "noPeer" {
-					if a.cl != nil && (len(names) != 1 || !bytes.Equal(read("x"), teamMine)) {
-						t.Errorf("direct noPeer control: x=%d names=%v", len(read("x")), names)
+					// Without a pre-op digest neither mount nor direct advances
+					// remembered renames; a conflict copy is expected and both
+					// the local cut result and the save are preserved.
+					if !a.serverKeeps(teamMine) {
+						t.Errorf("noPeer control lost save: x=%d names=%v", len(read("x")), names)
 					}
 					return
 				}
@@ -1944,5 +1947,437 @@ func TestLateRenameRuleGuards(t *testing.T) {
 				t.Fatal("CompleteOnlineMutationDated did not forget upload note")
 			}
 		})
+	})
+
+	t.Run("unprobedOfflineFeedFallback", func(t *testing.T) {
+		a := startOfflineApp(t)
+		a.asks()
+		a.onServer("/x", teamOld)
+		a.known("x")
+		a.hears("x")
+		a.onServer("/x.tmp", teamMine)
+		a.known("x.tmp")
+		h := a.srv.Handler()
+		row := h.shownRow("x")
+		info := h.initialTrackedInfo("x", row)
+		a.offline()
+		if h.unprobedChangedOnServer("x", row, info) {
+			t.Fatal("unprobedChangedOnServer returned true offline with no feed touch")
+		}
+		a.online()
+		a.hears("x")
+		a.offline()
+		if !h.unprobedChangedOnServer("x", row, info) {
+			t.Fatal("unprobedChangedOnServer ignored feed touch while offline")
+		}
+	})
+}
+
+func enterLinkDoubt(t *testing.T) {
+	t.Helper()
+	liveness.Unanswered(liveness.Now())
+	deadline := time.Now().Add(5 * time.Second)
+	for !liveness.InDoubt() && time.Now().Before(deadline) {
+		time.Sleep(20 * time.Millisecond)
+	}
+	if !liveness.InDoubt() {
+		t.Fatal("link never entered doubt")
+	}
+}
+
+// TestLateRenameFeedLagAfterDoubt verifies that when the first rename try runs
+// during link doubt (skipping initial evidence capture), a teammate's same-length
+// mtime-preserving rewrite during doubt is never captured as our baseline on a
+// subsequent fast retry after recovery, even when the feed lags behind the retry.
+func TestLateRenameFeedLagAfterDoubt(t *testing.T) {
+	for _, how := range []string{"feedLag", "control"} {
+		t.Run(how, func(t *testing.T) {
+			askingApps(t, func(t *testing.T, a *offlineApp) {
+				t.Cleanup(liveness.NoDoubt)
+				a.onServer("/x", teamOld)
+				a.known("x")
+				a.hears("x")
+				a.onServer("/x.tmp", teamMine)
+				a.known("x.tmp")
+				h := a.srv.Handler()
+				original := h.shownRow("x")
+				op := a.own("x.tmp")
+				free := sync.OnceFunc(func() { op.finish(nil) })
+				t.Cleanup(free)
+				enterLinkDoubt(t)
+				if err := a.fs().Rename("x.tmp", "x"); !errors.Is(err, errFUSETimeout) {
+					t.Fatalf("first try: %v", err)
+				}
+				key := a.fs().mutationKey("rename", "x.tmp", "x")
+				same := patternedPayload(len(teamOld), 7)
+				a.writtenInto("x", same)
+				a.dated("x", original.Mtime)
+				liveness.NoDoubt()
+				if how == "control" {
+					a.hears("x")
+				}
+				if err := a.fs().Rename("x.tmp", "x"); !errors.Is(err, errFUSETimeout) {
+					t.Fatalf("fast retry: %v", err)
+				}
+				was, _ := h.firstTries.of(key)
+				if !was.destInfo.theirs {
+					t.Fatalf("expected lazy capture to latch theirs after doubt rewrite: probed=%t hash=%t theirs=%t",
+						was.destInfo.probed, was.destInfo.hasHash, was.destInfo.theirs)
+				}
+				a.hears("x")
+				free()
+				if err := a.asksAgain(func() error { return a.fs().Rename("x.tmp", "x") }); err != nil {
+					t.Fatal(err)
+				}
+				untilTrue(t, "drain", func() bool { a.send(); return a.waiting() == 0 })
+				names, read := a.server()
+				if !a.serverKeeps(same) || !a.serverKeeps(teamMine) {
+					t.Errorf("missing version: x=%d peer=%t mine=%t names=%v", len(read("x")), a.serverKeeps(same), a.serverKeeps(teamMine), names)
+				}
+			})
+		})
+	}
+}
+
+// TestLateRenameRetryInDoubt verifies that when evidence was captured on the first
+// try and a teammate rewrites x keeping length and mtime, a retry executing while
+// the link is in doubt fails closed rather than skipping the content check.
+func TestLateRenameRetryInDoubt(t *testing.T) {
+	askingApps(t, func(t *testing.T, a *offlineApp) {
+		t.Cleanup(liveness.NoDoubt)
+		a.onServer("/x", teamOld)
+		a.known("x")
+		a.hears("x")
+		a.onServer("/x.tmp", teamMine)
+		a.known("x.tmp")
+		h := a.srv.Handler()
+		original := h.shownRow("x")
+		free := sync.OnceFunc(a.asksOnce("x.tmp", "x"))
+		t.Cleanup(free)
+		same := patternedPayload(len(teamOld), 7)
+		a.writtenInto("x", same)
+		a.dated("x", original.Mtime)
+		a.hears("x")
+		free()
+		enterLinkDoubt(t)
+		err := a.fs().Rename("x.tmp", "x")
+		liveness.NoDoubt()
+		if err != nil {
+			if err := a.asksAgain(func() error { return a.fs().Rename("x.tmp", "x") }); err != nil {
+				t.Fatal(err)
+			}
+		}
+		untilTrue(t, "drain", func() bool { a.send(); return a.waiting() == 0 })
+		names, read := a.server()
+		if !a.serverKeeps(same) || !a.serverKeeps(teamMine) {
+			t.Errorf("missing version: x=%d peer=%t mine=%t names=%v", len(read("x")), a.serverKeeps(same), a.serverKeeps(teamMine), names)
+		}
+	})
+}
+
+// TestLateRenameMidFlushPeerOtherBytesDirect verifies that on the direct engine,
+// when a rename arrives during the flush of this Mac's WRITE of [0,1000) and a
+// teammate concurrently edits untouched bytes [2000,7000) keeping [0,1000) intact,
+// the teammate's bytes survive the rename as a conflict copy.
+func TestLateRenameMidFlushPeerOtherBytesDirect(t *testing.T) {
+	for _, how := range []string{"peer", "noPeer"} {
+		t.Run(how, func(t *testing.T) {
+			a := startOfflineDirectApp(t)
+			a.asks()
+			a.onServer("/x", teamOld)
+			a.known("x")
+			a.hears("x")
+			a.onServer("/x.tmp", teamMine)
+			a.known("x.tmp")
+			st, fh := a.c.lookup("/x")
+			if st != stOK {
+				t.Fatal(st)
+			}
+			minePart := patternedPayload(1000, 4)
+			want := bytes.Clone(teamOld)
+			copy(want[:1000], minePart)
+			copy(want[2000:], patternedPayload(len(want)-2000, 9))
+			var free func()
+			var hookErr error
+			var once sync.Once
+			hook := func(opName string) {
+				if opName != "fsync" {
+					return
+				}
+				once.Do(func() {
+					op := a.own("x.tmp")
+					free = sync.OnceFunc(func() { op.finish(nil) })
+					if err := a.fs().Rename("x.tmp", "x"); !errors.Is(err, errFUSETimeout) {
+						hookErr = err
+					}
+					if how == "peer" {
+						a.writtenInto("x", want)
+					}
+				})
+			}
+			a.onBytes.Store(&hook)
+			if a.c.writeOnceAt(fh, 0, minePart) != stOK {
+				t.Fatal("write")
+			}
+			a.onBytes.Store(nil)
+			if free == nil {
+				t.Fatal("fsync hook missed")
+			}
+			t.Cleanup(free)
+			if hookErr != nil {
+				t.Fatalf("first try during fsync: %v", hookErr)
+			}
+			a.hears("x")
+			free()
+			if err := a.asksAgain(func() error { return a.fs().Rename("x.tmp", "x") }); err != nil {
+				t.Fatal(err)
+			}
+			untilTrue(t, "drain", func() bool { a.send(); return a.waiting() == 0 })
+			names, read := a.server()
+			if how == "noPeer" {
+				if !a.serverKeeps(teamMine) {
+					t.Errorf("noPeer lost save: names=%v x=%d", names, len(read("x")))
+				}
+				return
+			}
+			if !a.serverKeeps(want) || !a.serverKeeps(teamMine) {
+				t.Errorf("missing version: x=%d peer=%t mine=%t names=%v", len(read("x")), a.serverKeeps(want), a.serverKeeps(teamMine), names)
+			}
+		})
+	}
+}
+
+// TestLateRenameUnchangedRowAfterDoubtNoFalseConflict verifies that after a first
+// rename try during link doubt, re-delivering x's unchanged row via feed echo,
+// reconcile, or stat does not produce a false conflict copy.
+func TestLateRenameUnchangedRowAfterDoubtNoFalseConflict(t *testing.T) {
+	for _, how := range []string{"sameRowAgain", "statAgain", "noFeed"} {
+		t.Run(how, func(t *testing.T) {
+			askingApps(t, func(t *testing.T, a *offlineApp) {
+				t.Cleanup(liveness.NoDoubt)
+				a.onServer("/x", teamOld)
+				a.known("x")
+				a.hears("x")
+				a.onServer("/x.tmp", teamMine)
+				a.known("x.tmp")
+				op := a.own("x.tmp")
+				free := sync.OnceFunc(func() { op.finish(nil) })
+				t.Cleanup(free)
+				enterLinkDoubt(t)
+				if err := a.fs().Rename("x.tmp", "x"); !errors.Is(err, errFUSETimeout) {
+					t.Fatalf("first try: %v", err)
+				}
+				liveness.NoDoubt()
+				switch how {
+				case "sameRowAgain":
+					a.hears("x")
+				case "statAgain":
+					_, _, _ = a.c.read("/x")
+				}
+				free()
+				if err := a.asksAgain(func() error { return a.fs().Rename("x.tmp", "x") }); err != nil {
+					t.Fatal(err)
+				}
+				untilTrue(t, "drain", func() bool { a.send(); return a.waiting() == 0 })
+				names, read := a.server()
+				if len(names) != 1 || !bytes.Equal(read("x"), teamMine) {
+					t.Errorf("false conflict copy: names=%v len(x)=%d", names, len(read("x")))
+				}
+			})
+		})
+	}
+}
+
+// TestLateRenameBlockEdgeSeries exercises a series of local in-place writes and
+// cuts across partial blocks, sparse gaps past unaligned EOF, block edges, and
+// growing/shrinking truncates. Own-only edits must produce no false conflict copy;
+// a teammate edit to an untouched block afterwards must be preserved.
+func TestLateRenameBlockEdgeSeries(t *testing.T) {
+	const K = 1 << 10
+	steps := []struct {
+		name string
+		off  int64
+		data int
+		cut  uint64
+	}{
+		{"partialInBlock1", 300 * K, 100, 0},
+		{"crossBlock0to1", 250 * K, 20 * K, 0},
+		{"sparsePastEOF", 1536 * K, 100, 0},
+		{"rewriteSameBlock", 1536*K + 10, 50, 0},
+		{"cutMidBlock", 0, 0, 400 * K},
+		{"growCut", 0, 0, 1024*K + 5},
+		{"writeAtOldEOFEdge", 400*K - 3, 10, 0},
+		{"cutToBlockEdge", 0, 0, 512 * K},
+		{"writeAfterEdgeCut", 600 * K, 7, 0},
+	}
+	for _, how := range []string{"own", "peer"} {
+		t.Run(how, func(t *testing.T) {
+			askingApps(t, func(t *testing.T, a *offlineApp) {
+				body := patternedPayload(600*K, 3)
+				a.onServer("/x", body)
+				a.known("x")
+				a.hears("x")
+				a.onServer("/x.tmp", teamMine)
+				a.known("x.tmp")
+				h := a.srv.Handler()
+				free := sync.OnceFunc(a.asksOnce("x.tmp", "x"))
+				t.Cleanup(free)
+				key := a.fs().mutationKey("rename", "x.tmp", "x")
+				st, fh := a.c.lookup("/x")
+				if st != stOK {
+					t.Fatal(st)
+				}
+				model := bytes.Clone(body)
+				for i, s := range steps {
+					if s.data > 0 {
+						p := patternedPayload(s.data, byte(20+i))
+						if a.c.writeOnceAt(fh, uint64(s.off), p) != stOK {
+							t.Fatalf("%s: write", s.name)
+						}
+						if end := s.off + int64(len(p)); end > int64(len(model)) {
+							model = append(model, make([]byte, end-int64(len(model)))...)
+						}
+						copy(model[s.off:], p)
+					} else {
+						if !a.c.cutAt(fh, s.cut) {
+							t.Fatalf("%s: cut", s.name)
+						}
+						if int(s.cut) <= len(model) {
+							model = model[:s.cut]
+						} else {
+							model = append(model, make([]byte, int(s.cut)-len(model))...)
+						}
+					}
+					was, _ := h.firstTries.of(key)
+					if was.destInfo.theirs {
+						t.Errorf("%s: own step latched theirs", s.name)
+					}
+				}
+				if a.c.commit(fh) != stOK {
+					t.Fatal("commit")
+				}
+				_, read := a.server()
+				if !bytes.Equal(read("x"), model) {
+					t.Fatalf("model differs from server: %d vs %d", len(read("x")), len(model))
+				}
+				want := model
+				if how == "peer" {
+					shown := h.shownRow("x")
+					want = bytes.Clone(model)
+					want[100*K] ^= 0xff // block 0, never touched by the series
+					a.writtenInto("x", want)
+					a.dated("x", shown.Mtime)
+					a.hears("x")
+				}
+				free()
+				if err := a.asksAgain(func() error { return a.fs().Rename("x.tmp", "x") }); err != nil {
+					t.Fatal(err)
+				}
+				untilTrue(t, "drain", func() bool { a.send(); return a.waiting() == 0 })
+				names, read2 := a.server()
+				if how == "own" {
+					if len(names) != 1 || !bytes.Equal(read2("x"), teamMine) {
+						t.Errorf("own series gave a copy: names=%v len(x)=%d", names, len(read2("x")))
+					}
+					return
+				}
+				if !a.serverKeeps(want) || !a.serverKeeps(teamMine) {
+					t.Errorf("missing version: names=%v peer=%t mine=%t", names, a.serverKeeps(want), a.serverKeeps(teamMine))
+				}
+			})
+		})
+	}
+}
+
+// TestLateRenameDeferredBlockCheckOnNextWrite verifies that when a teammate edits
+// an untouched block (block 2) while this Mac writes block 0, this Mac's subsequent
+// write into block 2 detects the unexpected block digest and preserves the teammate's
+// remaining bytes in block 2.
+func TestLateRenameDeferredBlockCheckOnNextWrite(t *testing.T) {
+	askingApps(t, func(t *testing.T, a *offlineApp) {
+		const B = 256 << 10
+		orig := patternedPayload(4*B, 1)
+		a.onServer("/x", orig)
+		a.known("x")
+		a.hears("x")
+		a.onServer("/x.tmp", teamMine)
+		a.known("x.tmp")
+		h := a.srv.Handler()
+		free := sync.OnceFunc(a.asksOnce("x.tmp", "x"))
+		t.Cleanup(free)
+		st, fh := a.c.lookup("/x")
+		if st != stOK {
+			t.Fatal(st)
+		}
+		w1 := patternedPayload(B, 5)
+		theirs := bytes.Clone(orig)
+		copy(theirs[:B], w1)
+		copy(theirs[2*B:3*B], patternedPayload(B, 12))
+		h.testAfterInPlaceMutation = func(name, kind string) { a.writtenInto("x", theirs) }
+		if a.c.writeOnceAt(fh, 0, w1) != stOK {
+			t.Fatal("write 1")
+		}
+		h.testAfterInPlaceMutation = nil
+		w2 := patternedPayload(10, 6)
+		if a.c.writeOnceAt(fh, 2*B+5, w2) != stOK {
+			t.Fatal("write 2")
+		}
+		after := bytes.Clone(theirs)
+		copy(after[2*B+5:], w2)
+		a.hears("x")
+		free()
+		if err := a.asksAgain(func() error { return a.fs().Rename("x.tmp", "x") }); err != nil {
+			t.Fatal(err)
+		}
+		untilTrue(t, "drain", func() bool { a.send(); return a.waiting() == 0 })
+		names, _ := a.server()
+		if !a.serverKeeps(after) || !a.serverKeeps(teamMine) {
+			t.Errorf("teammate's block-2 bytes lost: names=%v peer=%t mine=%t", names, a.serverKeeps(after), a.serverKeeps(teamMine))
+		}
+	})
+}
+
+// TestLateRenameCutAfterPartialWriteCatchesPeer verifies that when a teammate edits
+// block 1 during this Mac's write of block 0, a subsequent truncate into block 1
+// does not trust unverified cached blocks and preserves the teammate's bytes.
+func TestLateRenameCutAfterPartialWriteCatchesPeer(t *testing.T) {
+	askingApps(t, func(t *testing.T, a *offlineApp) {
+		const B = 256 << 10
+		orig := patternedPayload(4*B, 1)
+		a.onServer("/x", orig)
+		a.known("x")
+		a.hears("x")
+		a.onServer("/x.tmp", teamMine)
+		a.known("x.tmp")
+		h := a.srv.Handler()
+		free := sync.OnceFunc(a.asksOnce("x.tmp", "x"))
+		t.Cleanup(free)
+		st, fh := a.c.lookup("/x")
+		if st != stOK {
+			t.Fatal(st)
+		}
+		w1 := patternedPayload(B, 5)
+		theirs := bytes.Clone(orig)
+		copy(theirs[:B], w1)
+		copy(theirs[B:B+100], patternedPayload(100, 12))
+		h.testAfterInPlaceMutation = func(name, kind string) { a.writtenInto("x", theirs) }
+		if a.c.writeOnceAt(fh, 0, w1) != stOK {
+			t.Fatal("write 1")
+		}
+		h.testAfterInPlaceMutation = nil
+		if !a.c.cutAt(fh, B+200) {
+			t.Fatal("cut")
+		}
+		after := bytes.Clone(theirs[:B+200])
+		a.hears("x")
+		free()
+		if err := a.asksAgain(func() error { return a.fs().Rename("x.tmp", "x") }); err != nil {
+			t.Fatal(err)
+		}
+		untilTrue(t, "drain", func() bool { a.send(); return a.waiting() == 0 })
+		names, _ := a.server()
+		if !a.serverKeeps(after) || !a.serverKeeps(teamMine) {
+			t.Errorf("teammate's block-1 bytes lost: names=%v peer=%t mine=%t", names, a.serverKeeps(after), a.serverKeeps(teamMine))
+		}
 	})
 }

@@ -1542,7 +1542,7 @@ func (h *JuiceMountHandler) SetSpool(spool *SpoolStore, drainer *Drainer) {
 		// FUSE yet. Without this, Stat reports the Create-time size 0 until
 		// the next Redis reconcile.
 		drainer.SetOnDrainAdmission(func(name string) *namespaceOperation {
-			return h.namespace.begin([]string{name})
+			return h.namespace.beginDrain([]string{name})
 		})
 		drainer.SetOnDirAdmission(func(name string) *namespaceOperation {
 			return h.namespace.beginShallow([]string{name})
@@ -8493,7 +8493,7 @@ func (f *writeFile) Unlock() error { return nil }
 // The per-path lock orders its syscall and CAS against writes and closes.
 func (f *writeFile) Truncate(size int64) (err error) {
 	defer func() { f.note(err); f.request().noteWait(err) }()
-	op := f.handler.namespace.begin([]string{f.name})
+	op := f.handler.namespace.beginInPlaceWrite([]string{f.name})
 	if op == nil {
 		return f.handler.namespace.refusal(f.name)
 	}
@@ -8523,7 +8523,7 @@ func (f *writeFile) Close() error {
 	if f.closed {
 		return os.ErrClosed
 	}
-	op := f.handler.namespace.begin([]string{f.name})
+	op := f.handler.namespace.beginInPlaceWrite([]string{f.name})
 	if op == nil {
 		f.release()
 		if f.done.Load() && !f.failed.Load() {
