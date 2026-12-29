@@ -359,6 +359,13 @@ func init() {
 	dead := func(rename func(from, to string) error) func(from, to string) error {
 		return func(from, to string) error {
 			a := offlineAppNow.Load()
+			if a != nil && a.cl == nil {
+				if f := a.atRename.Load(); f != nil {
+					if err := (*f)(); err != nil {
+						return &os.LinkError{Op: "rename", Old: from, New: to, Err: err}
+					}
+				}
+			}
 			if a == nil || !a.cut.Load() || a.cl != nil {
 				return rename(from, to)
 			}

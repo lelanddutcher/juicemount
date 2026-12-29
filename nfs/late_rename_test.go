@@ -450,6 +450,9 @@ func TestAChangeBetweenTwoTriesIsNoTeammates(t *testing.T) {
 			{"moved away and back", func() { did("moves", a.c.rename("/x", "/y") && a.c.rename("/y", "/x")) }},
 		}
 		for _, s := range append(inPlace, whole...) {
+			if _, _, err := a.c.read("/x"); err != nil {
+				t.Fatalf("read /x before %s: %v", s.what, err)
+			}
 			asks()
 			s.do()
 			arrived()

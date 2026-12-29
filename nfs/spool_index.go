@@ -1,9 +1,11 @@
 package nfs
 
 import (
+	"path"
 	"slices"
 	"strings"
 	"sync"
+	"time"
 )
 
 // SpoolIndex is a path → *SpoolEntry in-memory lookup table.
@@ -207,6 +209,11 @@ func (idx *SpoolIndex) Rotate(moves []spoolIndexRotate) {
 		if mv.newID != 0 {
 			mv.entry.id = mv.newID
 			mv.entry.cohortID.Store(mv.newID)
+		}
+		// A sign of its end (endSignLocked): its own new name, not a folder above it.
+		if path.Base(mv.entry.nfsPath) != path.Base(mv.newPath) {
+			mv.entry.rec.renamed = true
+			mv.entry.who.signed = time.Now()
 		}
 		mv.entry.nfsPath = mv.newPath
 		if !kept[i] || mv.drop {
