@@ -8580,9 +8580,6 @@ func (f *billyFile) Truncate(size int64) error {
 	return f.File.Truncate(size)
 }
 
-// Read overrides *os.File.Read to enforce the read-time offline gate on
-// un-pinned files. Pinned files fall through; ReadAt below is the bounded NFS
-// data path (#43) — Read (no offset) isn't used for NFS READ RPCs.
 func (f *billyFile) noteRead(n int, readErr error) {
 	if f == nil || f.handler == nil || f.File == nil {
 		return
@@ -8602,6 +8599,9 @@ func (f *billyFile) noteRead(n int, readErr error) {
 	}
 }
 
+// Read overrides *os.File.Read to enforce the read-time offline gate on
+// un-pinned files. Pinned files fall through; ReadAt below is the bounded NFS
+// data path (#43) — Read (no offset) isn't used for NFS READ RPCs.
 func (f *billyFile) Read(p []byte) (int, error) {
 	r, err := f.handler.beginReadAdmission(f.name)
 	if err != nil {

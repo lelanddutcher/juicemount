@@ -848,3 +848,89 @@ func TestLastUsedBoundsAndConcurrency(t *testing.T) {
 		}
 	})
 }
+
+// Offline rename of an already-uploaded temp file over a teammate's unread version
+// (moveAlone with a destination) must keep both versions once back online.
+func TestSaveOverUnopenedOfflineRenameUploaded(t *testing.T) {
+	v1 := patternedPayload(5000, 1)
+	theirs := patternedPayload(6000, 9)
+	mine := patternedPayload(4800, 3)
+	eachEngine(t, func(t *testing.T, a *offlineApp) {
+		a.attachVolumeRedis()
+		fixConflictClock(t)
+		for _, inPlace := range []bool{false, true} {
+			dir := "or0"
+			if inPlace {
+				dir = "or1"
+			}
+			rel := dir + "/doc.txt"
+			a.sub(t, dir, func(t *testing.T) {
+				a.putDirectOnServer(rel, v1)
+				if _, _, err := a.c.read("/" + rel); err != nil {
+					t.Fatal(err)
+				}
+				if !a.c.save("/"+rel+".tmp", mine) {
+					t.Fatal("save tmp")
+				}
+				a.waitDrained()
+				a.teammateEdit(rel, theirs, inPlace)
+				a.offline()
+				if !a.c.rename("/"+rel+".tmp", "/"+rel) {
+					t.Fatalf("offline rename: %v", a.c.log)
+				}
+				a.online()
+				a.expectBothVersions(dir, "doc.txt", theirs, mine)
+			})
+		}
+	})
+}
+
+// A teammate's same-size in-place edit less than 2 s after the version this Mac read
+// must still be kept when the mirror row has nanosecond mtime precision.
+func TestSaveOverUnopenedSameSecondExactMtime(t *testing.T) {
+	v1 := patternedPayload(5000, 1)
+	theirs := patternedPayload(5000, 9)
+	mine := patternedPayload(4800, 3)
+	eachEngine(t, func(t *testing.T, a *offlineApp) {
+		a.attachVolumeRedis()
+		fixConflictClock(t)
+		dir := "sub2s"
+		rel := dir + "/doc.txt"
+		a.putDirectOnServer(rel, v1)
+		if _, _, err := a.c.read("/" + rel); err != nil {
+			t.Fatal(err)
+		}
+		if a.cl == nil {
+			full := filepath.Join(a.nas, rel)
+			before, err := os.Lstat(full)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(full, theirs, 0o644); err != nil {
+				t.Fatal(err)
+			}
+			at := before.ModTime().Add(700 * time.Millisecond)
+			if err := os.Chtimes(full, at, at); err != nil {
+				t.Fatal(err)
+			}
+		} else {
+			a.cl.mu.Lock()
+			ino, ok := a.cl.resolveInoLocked(rel)
+			if !ok {
+				a.cl.mu.Unlock()
+				t.Fatalf("direct server missing %s", rel)
+			}
+			attr := a.cl.attrs[ino]
+			next := attr.Mtime + int64(700*time.Millisecond)
+			attr.Size = uint64(len(theirs))
+			attr.Mtime = next
+			attr.Ctime = next
+			a.cl.attrs[ino] = attr
+			a.cl.data[ino] = bytes.Clone(theirs)
+			a.cl.mu.Unlock()
+		}
+		a.syncMirror(rel)
+		a.saveByRename(rel, mine)
+		a.expectBothVersions(dir, "doc.txt", theirs, mine)
+	})
+}
