@@ -251,6 +251,10 @@ func (jfs *juiceFS) madeByATry(name, target string) (bool, error) {
 
 // renameOnce is rename with replay of a late success.
 func (jfs *juiceFS) renameOnce(oldpath, newpath string, op *namespaceOperation) error {
+	if oldpath == newpath { // nothing changes; a rename would delete a save that waits
+		_, err := jfs.Lstat(oldpath)
+		return err
+	}
 	return jfs.replayOrRun(op, jfs.mutationKey("rename", oldpath, newpath), nil, func() error {
 		source := jfs.handler.store.LookupByPath(strings.TrimPrefix(oldpath, "/"))
 		waits := source != nil && source.IsDir && jfs.waitsHere(oldpath) // rename flushes for a single save

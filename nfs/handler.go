@@ -41,6 +41,7 @@ type JuiceMountHandler struct {
 	// resends: the requests of the run before a crash (internal/nfs/resend_log.go).
 	resends        *nfslib.ResendLog
 	export         exportIdentity // immutable for this handler/server lifetime
+	edits          fileEdits      // edit_file.go
 	store          *metadata.Store
 	fusePath       string                 // path to hidden JuiceFS FUSE mount
 	mountPoint     atomic.Pointer[string] // user-facing NFS mount; published with pinStore
@@ -1635,6 +1636,11 @@ func (h *JuiceMountHandler) SetSpool(spool *SpoolStore, drainer *Drainer) {
 	h.spool.Store(spool)
 	h.store.SetMovedHere(spool.onlyMoved)
 	if spool != nil {
+		for _, name := range spool.editLeft {
+			if err := h.store.Delete(name); err != nil {
+				jmlog.Warn("the temporary file of an edit stays in the list", "path", name, "error", err.Error())
+			}
+		}
 		if saves := spool.takeRenamedSaves(); len(saves) > 0 {
 			go h.settleRenamedSaves(spool, saves)
 		}
@@ -2461,6 +2467,11 @@ func (h *JuiceMountHandler) stopHandlerWithDeadline(deadline time.Duration) bool
 	refreshDone := h.beginDirRefreshStop()
 	h.continuations.beginStop()
 	h.writeTurns.beginStop()
+	select {
+	case <-h.edits.stop(): // each edit takes its temporary file away, which is a change of names
+	case <-time.After(deadline):
+		return false
+	}
 	if !h.namespace.stop(deadline) {
 		return false
 	}
@@ -5843,10 +5854,6 @@ func (jfs *juiceFS) rename(oldpath, newpath string, op *namespaceOperation) erro
 					jmlog.Warn("a rename failed here, and the server can still follow it", "old", oldpath, "new", newpath, "error", err.Error())
 				}
 			}
-		} else if pendingSource {
-			if err := spool.moveFolder(oldpath, newpath); err != nil {
-				return err
-			}
 		}
 		rowMoved, err := jfs.handler.keepSent(oldpath, save, newpath, known, offline, alone)
 		if err != nil {
@@ -5859,30 +5866,35 @@ func (jfs *juiceFS) rename(oldpath, newpath string, op *namespaceOperation) erro
 		// boot, which are deliberately NOT re-indexed (RecoverOnBoot): a
 		// rename over such a row left its stale drain queued, able to land
 		// after ours and overwrite the renamed file with the replaced file's
-		// bytes. CancelForDelete is a no-op when nothing exists (same
-		// unconditional pattern as Remove).
-		changed, cancelErr := spool.cancelForDelete(newpath)
-		op.mutated = changed
-		if cancelErr != nil {
-			stays()
-			return cancelErr
-		}
-		n, needSignal, err := spool.migrateForRename(oldpath, newpath, known)
+		// bytes. This is a no-op when nothing exists (same unconditional
+		// pattern as Remove).
+		//
+		// It is one step with the migration. The replaced save can be the only
+		// copy of a text that the renamed file has too: a program reads it,
+		// writes a new file and renames that. In two steps, a crash or a full
+		// disk between them left that text under a temporary name.
+		n, needSignal, replaced, removeReplaced, err := spool.renameOver(oldpath, newpath, known)
 		rowMoved()
 		if err != nil {
 			stays()
-			op.poison = true // a failed durable migration needs recovery
 			jmlog.Warn("rename: spool migration failed — failing RPC",
 				"old", oldpath, "new", newpath, "error", err.Error())
-			return err
+			return err // nothing has changed yet
 		}
 		migrated = n
-		op.mutated = op.mutated || n > 0
+		op.mutated = replaced || n > 0
+		if pendingSource && alone == nil {
+			op.mutated = true
+			if err := spool.moveFolder(oldpath, newpath); err != nil {
+				return err
+			}
+		}
 		if oldEntry == nil || !oldEntry.IsDir {
 			// The save has its new name on disk. The rest of the rename is not
 			// flushed: the start after a power cut ends it (settleRenamedSaves).
 			jfs.flushNames(n > 0, newpath)
 		}
+		_ = removeReplaced() // it says so in the log; the rename is made
 		if needSignal {
 			// Wake the drainer only AFTER our FUSE rename below. Waking it
 			// here raced us: draining a just-migrated entry MkdirAll's the
@@ -6063,6 +6075,11 @@ func (jfs *juiceFS) rename(oldpath, newpath string, op *namespaceOperation) erro
 	if oldEntry != nil && !oldEntry.IsDir && !skipFUSERename {
 		jfs.handler.store.NoteOwnChange(jfs.handler.numberOnServer(oldEntry)) // the new name moved its change time
 	}
+	if migrated == 0 {
+		if err := jfs.handler.endReplaced(newpath); err != nil {
+			return err
+		}
+	}
 	if oldEntry == nil || (destEntry != nil && !jfs.handler.store.SameFile(oldEntry.Inode, destEntry.Inode)) {
 		jfs.handler.noteEnded(destEntry)
 		jfs.handler.dropAttrs(destEntry) // the file that is there now came with its own
@@ -6204,6 +6221,10 @@ func (jfs *juiceFS) rename(oldpath, newpath string, op *namespaceOperation) erro
 		// 0644 regular file — re-clobbering the type the clone above preserved.
 		if alone != nil || beside {
 			return nil // it has not happened for anybody else yet
+		}
+		if migrated > 0 && uploaded == nil && here && jfs.handler.rowOfAnother(newpath, oldEntry, save) {
+			op.settle = func() error { return jfs.handler.settleName(newpath) }
+			return op.settle()
 		}
 		jfs.handler.publishEvent(metadata.MetadataEvent{
 			Op: "rename", Path: newpath, OldPath: oldpath,

@@ -3354,6 +3354,34 @@ func (s *Store) SetMeta(key, value string) error {
 	return nil
 }
 
+// DeleteMeta removes a value of the store_meta table.
+func (s *Store) DeleteMeta(key string) error {
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+	if _, err := s.db.Exec(`DELETE FROM store_meta WHERE key = ?`, key); err != nil {
+		return fmt.Errorf("delete meta %q: %w", key, err)
+	}
+	return nil
+}
+
+// MetaUnder returns the values of the store_meta table whose keys begin with prefix.
+func (s *Store) MetaUnder(prefix string) (map[string]string, error) {
+	rows, err := s.db.Query(`SELECT key, value FROM store_meta WHERE substr(key, 1, length(?1)) = ?1`, prefix)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[string]string{}
+	for rows.Next() {
+		var key, value string
+		if err := rows.Scan(&key, &value); err != nil {
+			return nil, err
+		}
+		out[key] = value
+	}
+	return out, rows.Err()
+}
+
 // AllPaths returns every path in the store (used for reconciliation diffing).
 func (s *Store) AllPaths() (map[string]struct{}, error) {
 	rows, err := s.db.Query(`SELECT path FROM entries WHERE local_only = 0`)
