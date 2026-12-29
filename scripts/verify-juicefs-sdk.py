@@ -87,6 +87,7 @@ PATCH_FILES = {
         "pkg/chunk/cached_store.go", "pkg/object/encrypt.go", "pkg/vfs/writer.go"],
     "patches/0054-checksum-test-by-chance.patch": ["pkg/object/checksum_test.go"],
     "patches/0055-flush-of-what-is-written-so-far.patch": ["pkg/vfs/writer.go"],
+    "patches/0058-compare-in-the-unlink.patch": ["pkg/meta/interface.go", "pkg/meta/redis.go", "pkg/vfs/internal.go"],
 }
 VERSION_PACKAGE = "github.com/juicedata/juicefs/pkg/version"
 

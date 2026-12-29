@@ -33,6 +33,7 @@ type offlineApp struct {
 	nas   string
 	cut   atomic.Bool
 	calls atomic.Int64 // changes of names that went to the mount without a link
+	looks atomic.Int64 // looks (lstat) that went to the mount without a link
 	hang  time.Duration
 	cl    *cutClient // the engine without a mount, or nil
 	// late, when set, is what the engine without a mount says to a rename at the
@@ -60,6 +61,9 @@ type offlineApp struct {
 	atRename atomic.Pointer[func() error]
 	// onRemove, when set, runs before each delete that reaches the server.
 	onRemove atomic.Pointer[func(name string)]
+	// atRemove, when set, runs just before the mount deletes the file at its path. Its
+	// error is the server's.
+	atRemove atomic.Pointer[func(name string) error]
 	cfg      Config // of the next start
 	forced   bool   // a restart ejects the volume by force
 	untold   bool   // a restart does not say how the volume went away
@@ -91,8 +95,24 @@ func (c *cutClient) dead(change bool) bool {
 	return true
 }
 
-// Control makes the folders that the app asks for.
+// Control makes the folders that the app asks for, and gates atomic conditional
+// unlinks (1112 what=3) behind the same link faults as Unlink.
 func (c *cutClient) Control(ctx context.Context, cmd uint32, p []byte) ([]byte, error) {
+	if cmd == jfsMsgUnlinkExpect && len(p) > 41 && p[0] == unlinkExpectNow {
+		if c.a.busy.Add(-1) >= 0 {
+			return nil, enginehost.ErrNoPlace
+		}
+		if c.a.cut.Load() && c.a.didIt.Load() {
+			c.a.behindTheLink(func() error {
+				_, err := c.pubDoorClient.Control(ctx, cmd, p)
+				return err
+			})
+		}
+		if c.dead(true) {
+			return nil, syscall.EIO
+		}
+		c.a.removes(string(p[41:]))
+	}
 	return (&pinDoorClient{pubDoorClient: c.pubDoorClient}).Control(ctx, cmd, p)
 }
 
@@ -250,6 +270,9 @@ func init() {
 	}
 	kernelLstat = func(name string, st *unix.Stat_t) error {
 		if hangs(false) {
+			if a := offlineAppNow.Load(); a != nil {
+				a.looks.Add(1)
+			}
 			return unix.EIO
 		}
 		return lst(name, st)
@@ -306,6 +329,13 @@ func init() {
 		}
 	}
 	drainRenameNoReplace, drainRenameReplace = dead(drainRenameNoReplace), dead(drainRenameReplace)
+	tu := tellUnlink
+	tellUnlink = func(h *JuiceMountHandler, what byte, parent uint64, name string, fields ...uint64) error {
+		if a := offlineAppNow.Load(); a != nil && a.cl == nil && a.cut.Load() && what == unlinkExpectNow {
+			return errControlUnsupported // folder stand-in has no .control; let mountRemove simulate the link cut
+		}
+		return tu(h, what, parent, name, fields...)
+	}
 	mountRemove = func(name string) error {
 		if a := offlineAppNow.Load(); a != nil && a.cut.Load() && a.didIt.Load() {
 			a.behindTheLink(func() error { return rem(name) })
@@ -315,6 +345,11 @@ func init() {
 		}
 		if a := offlineAppNow.Load(); a != nil {
 			a.removes(filepath.Base(name))
+			if f := a.atRemove.Load(); f != nil {
+				if err := (*f)(name); err != nil {
+					return &os.PathError{Op: "remove", Path: name, Err: err}
+				}
+			}
 		}
 		return rem(name)
 	}
@@ -853,11 +888,19 @@ func TestLinkDiesDuringAChangeOfALocalSave(t *testing.T) {
 	} {
 		pin.SetOffline(false)
 		a.link(false)
-		calls := a.calls.Load()
+		calls, looks := a.calls.Load(), a.looks.Load()
 		time.AfterFunc(300*time.Millisecond, func() { pin.SetOffline(true) })
 		a.c.end = time.Now().Add(10 * time.Second)
-		if st := change(); st != stOK || a.calls.Load() != calls+1 {
-			t.Errorf("%s: %d after %d calls\n%s", what, st, a.calls.Load()-calls, strings.Join(a.c.log, "\n"))
+		st := change()
+		gotCalls, gotLooks := a.calls.Load()-calls, a.looks.Load()-looks
+		ok := gotCalls == 1
+		if what == "remove" {
+			// A retried SpoolBaseAbsent delete inspects the server before unlinking,
+			// so the dead mount is hit by the look rather than an unchecked remove.
+			ok = gotLooks == 1 && gotCalls == 0
+		}
+		if st != stOK || !ok {
+			t.Errorf("%s: %d after %d calls, %d looks\n%s", what, st, gotCalls, gotLooks, strings.Join(a.c.log, "\n"))
 		}
 		if held := a.held(); len(held) > 0 {
 			t.Errorf("%s: names are held: %q", what, held)

@@ -227,6 +227,29 @@ class Agent:
     def op_unlink(self, c):
         os.unlink(self.path(c["path"]))
 
+    def op_rmseen(self, c):
+        """Read the file, then delete it: says which save the person saw."""
+        try:
+            with open(self.path(c["path"]), "rb") as f:
+                seen = verify(f.read())
+        except FileNotFoundError:
+            return {"saw": "gone"}
+        time.sleep(c.get("think", 0))
+        last = None
+        if c.get("again"):  # what the Mac shows just before the delete
+            try:
+                with open(self.path(c["path"]), "rb") as f:
+                    v = verify(f.read())
+                last = v.get("bad") or v["id"]
+            except FileNotFoundError:
+                last = "gone"
+        began = now()
+        try:
+            os.unlink(self.path(c["path"]))
+        except OSError as e:
+            return {"saw": seen.get("bad") or seen["id"], "last": last, "began": began, "err": self.word(e)}
+        return {"saw": seen.get("bad") or seen["id"], "last": last, "began": began}
+
     def op_rmtree(self, c):
         shutil.rmtree(self.path(c["path"]))
 

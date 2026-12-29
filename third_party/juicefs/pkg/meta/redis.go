@@ -98,6 +98,8 @@ type redisMeta struct {
 	jmAhead jmAhead
 	// JuiceMount (patch 0048): what a rename may replace.
 	jmExpect jmRenameExpects
+	// JuiceMount (patch 0058): what an unlink may remove.
+	jmUnlink jmUnlinkExpects
 	// JuiceMount (patch 0051): the client that waits for a dead link (jm_link.go).
 	jmWaiting redis.UniversalClient
 }
@@ -1574,6 +1576,10 @@ func (m *redisMeta) doMknod(ctx Context, parent Ino, name string, _type uint8, m
 }
 
 func (m *redisMeta) doUnlink(ctx Context, parent Ino, name string, attr *Attr, skipCheckTrash ...bool) syscall.Errno {
+	return m.doUnlinkWant(ctx, parent, name, attr, nil, skipCheckTrash...)
+}
+
+func (m *redisMeta) doUnlinkWant(ctx Context, parent Ino, name string, attr *Attr, want *JMRenameExpectation, skipCheckTrash ...bool) syscall.Errno {
 	var trash, inode Ino
 	if !(len(skipCheckTrash) == 1 && skipCheckTrash[0]) {
 		if st := m.checkTrash(parent, &trash); st != 0 {
@@ -1589,6 +1595,10 @@ func (m *redisMeta) doUnlink(ctx Context, parent Ino, name string, attr *Attr, s
 	var _type uint8
 	var opened bool
 	var newSpace, newInode int64
+	asked := name // JuiceMount (patch 0058): what the caller said ends with this unlink
+	if want == nil {
+		defer m.jmUnlink.forget(parent, asked)
+	}
 	err := m.txn(ctx, func(tx *redis.Tx) error {
 		opened = false
 		*attr = Attr{}
@@ -1606,6 +1616,9 @@ func (m *redisMeta) doUnlink(ctx Context, parent Ino, name string, attr *Attr, s
 		}
 		_type, inode = m.parseEntry(buf)
 		if _type == TypeDirectory {
+			if want != nil {
+				return syscall.EBUSY
+			}
 			return syscall.EPERM
 		}
 		if err := tx.Watch(ctx, m.inodeKey(inode)).Err(); err != nil {
@@ -1640,6 +1653,9 @@ func (m *redisMeta) doUnlink(ctx Context, parent Ino, name string, attr *Attr, s
 		}
 		if rs[1] != nil {
 			m.parseAttr([]byte(rs[1].(string)), attr)
+			if !m.jmMayUnlink(parent, asked, inode, attr, want) { // JuiceMount (patch 0058)
+				return syscall.EBUSY
+			}
 			if pattr.Mode&01000 != 0 && !m.jmOwns(ctx, &pattr) && !m.jmOwns(ctx, attr) {
 				return syscall.EACCES
 			}
@@ -1661,10 +1677,16 @@ func (m *redisMeta) doUnlink(ctx Context, parent Ino, name string, attr *Attr, s
 				attr.Parent = trash
 			}
 		} else {
+			if !m.jmMayUnlink(parent, asked, inode, nil, want) { // JuiceMount (patch 0058)
+				return syscall.EBUSY
+			}
 			logger.Warnf("no attribute for inode %d (%d, %s)", inode, parent, name)
 			trash = 0
 		}
 
+		if jmBeforeUnlinkExec != nil { // JuiceMount (patch 0058): tests
+			jmBeforeUnlinkExec()
+		}
 		_, err = tx.TxPipelined(ctx, func(pipe redis.Pipeliner) error {
 			pipe.HDel(ctx, m.entryKey(parent), name)
 			if updateParent {

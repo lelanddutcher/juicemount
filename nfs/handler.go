@@ -42,6 +42,9 @@ type JuiceMountHandler struct {
 	resends        *nfslib.ResendLog
 	export         exportIdentity // immutable for this handler/server lifetime
 	edits          fileEdits      // edit_file.go
+	keptUnshownMu  sync.Mutex
+	keptUnshown    map[string]uint64
+	keptUnshownN   atomic.Int64
 	store          *metadata.Store
 	fusePath       string                 // path to hidden JuiceFS FUSE mount
 	mountPoint     atomic.Pointer[string] // user-facing NFS mount; published with pinStore
@@ -3375,6 +3378,7 @@ func (jfs *juiceFS) cacheProbeHit(e *metadata.Entry) bool {
 }
 
 func (jfs *juiceFS) entryToFileInfo(e *metadata.Entry) os.FileInfo {
+	jfs.handler.markShown(e.Path)
 	if e != nil && e.IsDir {
 		mtime := jfs.handler.store.DirectoryVisibilityMtime(e.Path, e.Mtime)
 		return e.FileInfoWithModTime(mtime)
@@ -6350,13 +6354,22 @@ func (jfs *juiceFS) remove(filename string, rmdir bool, op *namespaceOperation) 
 	op.checkpoint("remove", filename)
 	var removeErr error
 	taken := false // a teammate has a new file at the name by now
+	kept := false  // that file had the name already: the delete left it (delete_known.go)
 	if !skipBackendRemove {
 		var gone bool
 		done := jfs.handler.ownChange(filename)
-		gone, removeErr = askAgain(func() error { return jfs.handler.removeKnown(filename, save) }, func() (is became, _ error) {
+		gone, removeErr = askAgain(func() error {
+			if rmdir {
+				return jfs.handler.fsRemove(filename)
+			}
+			return jfs.handler.removeKnown(filename, e, save)
+		}, func() (is became, _ error) {
 			is, taken = jfs.handler.deleteBecame(filename, e, jfs.handler.numberOf(filename, e, save))
 			return is, nil
 		})
+		if errors.Is(removeErr, errTheirs) {
+			kept, taken, removeErr = true, true, nil
+		}
 		done(removeErr)
 		if save.doneAlone(gone, removeErr) {
 			skipBackendRemove, removeErr = true, nil
@@ -6375,7 +6388,7 @@ func (jfs *juiceFS) remove(filename string, rmdir bool, op *namespaceOperation) 
 		return removeErr
 	}
 	op.mutated = true
-	if removeErr == nil && (!skipBackendRemove || waits) {
+	if removeErr == nil && (!skipBackendRemove || waits) && !kept {
 		jfs.handler.noteEnded(e)
 	}
 	op.checkpoint("publish", filename)
@@ -6383,19 +6396,21 @@ func (jfs *juiceFS) remove(filename string, rmdir bool, op *namespaceOperation) 
 		op.settle = func() error { return jfs.handler.store.Delete(filename) } // the volume has no part in it
 	}
 
-	// Evict the live namespace immediately AFTER the dentry is gone. The
-	// deleted shadow keeps a retained NFS handle safe without relisting the old
-	// generation; the durable delete can then serialize behind a bulk insert
-	// without exposing the name to a back-to-back CREATE.
-	jfs.handler.store.DeleteFromCacheForUnlink(filename)
-	if err := jfs.handler.store.Delete(filename); err != nil {
-		return err
+	if !kept {
+		// Evict the live namespace immediately AFTER the dentry is gone. The
+		// deleted shadow keeps a retained NFS handle safe without relisting the old
+		// generation; the durable delete can then serialize behind a bulk insert
+		// without exposing the name to a back-to-back CREATE.
+		jfs.handler.store.DeleteFromCacheForUnlink(filename)
+		if err := jfs.handler.store.Delete(filename); err != nil {
+			return err
+		}
 	}
 	jfs.handler.dropAttrs(e) // they were for this one, not for the next one with its name
 
 	// The backing name is gone: a folder later created here starts with no
 	// listing record. A file has none.
-	if e == nil || e.IsDir {
+	if !kept && (e == nil || e.IsDir) {
 		jfs.handler.clearDirListingTree(filename)
 	}
 
@@ -6419,8 +6434,11 @@ func (jfs *juiceFS) remove(filename string, rmdir bool, op *namespaceOperation) 
 	// Rename already carries/clears the mark (see Rename); Remove never did.
 	jfs.handler.clearWriteSize(filename)
 	jfs.handler.inPlaceHoles.forget(filename)
-	if spool := jfs.handler.spool.Load(); spool != nil && !skipBackendRemove {
+	if spool := jfs.handler.spool.Load(); spool != nil && !skipBackendRemove && !kept {
 		spool.conflicts.over(filename, true)
+	}
+	if kept {
+		jfs.handler.keptTheirs(filename)
 	}
 
 	// Publish delete event. It goes by the name, and other Macs would drop a teammate's

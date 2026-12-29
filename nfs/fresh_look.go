@@ -406,14 +406,23 @@ func (d *Drainer) showsOther(name string, e *metadata.Entry, now metadata.FileNo
 	return file, err != nil || sent != 0 && sent != now.Inode, false
 }
 
-// sameDate reports whether the mirror's row has the date mtimeNs. A row without
-// nanoseconds is this Mac's own note of a change (an upload, a write), and can be
-// some moments off until Redis's word arrives.
+// sameDate reports whether the mirror's row has the date mtimeNs. A confirmed
+// whole-second row matches only that whole second; a confirmed row stamped with
+// non-zero nanoseconds while MtimeNsecKnown is false accepts mtimeNs at or
+// shortly before e.Mtime, never a later edit after e.Mtime. Only an unconfirmed
+// local note (LocalOnly) allows the +-2 s window until Redis's word arrives.
 func sameDate(e *metadata.Entry, mtimeNs int64) bool {
 	if e.MtimeNsecKnown {
 		return e.Mtime.UnixNano() == mtimeNs
 	}
-	return time.Unix(0, mtimeNs).Sub(e.Mtime).Abs() <= 2*time.Second
+	if e.LocalOnly {
+		return time.Unix(0, mtimeNs).Sub(e.Mtime).Abs() <= 2*time.Second
+	}
+	if e.Mtime.Nanosecond() == 0 {
+		return time.Unix(0, mtimeNs).Unix() == e.Mtime.Unix()
+	}
+	diff := time.Unix(0, mtimeNs).Sub(e.Mtime)
+	return diff <= 0 && diff >= -time.Second
 }
 
 // placedNow reports whether now is the file of an upload that has its name and

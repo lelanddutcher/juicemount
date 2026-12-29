@@ -15,6 +15,7 @@ import (
 	"github.com/juicedata/juicefs/pkg/jmengine/wire"
 	"github.com/lelanddutcher/juicemount/internal/cache/pin"
 	"github.com/lelanddutcher/juicemount/internal/enginehost"
+	"github.com/lelanddutcher/juicemount/metadata"
 	"golang.org/x/sys/unix"
 )
 
@@ -325,10 +326,35 @@ func splitWriteRel(rel string) (dir, base string, err error) {
 }
 
 // fsRemove is os.Remove: a directory by rmdir, anything else by unlink.
-func (h *JuiceMountHandler) fsRemove(rel string) error {
+func (h *JuiceMountHandler) fsRemove(rel string) error { return h.fsRemoveOver(rel, nil) }
+
+// fsRemoveOver is fsRemove that removes only the file over (nil: whatever has the
+// name). errNameTaken: the name has another file, and nothing was removed
+// (delete_known.go).
+func (h *JuiceMountHandler) fsRemoveOver(rel string, over *metadata.FileNow) error {
 	me, we := h.writeRoute()
 	if we == nil {
-		return mountRemove(path.Join(h.fusePath, rel))
+		full := path.Join(h.fusePath, rel)
+		if over == nil {
+			return mountRemove(full)
+		}
+		fallback := func() error {
+			var st unix.Stat_t
+			if unix.Lstat(full, &st) == nil && st.Mode&unix.S_IFMT == unix.S_IFDIR {
+				return errNameTaken
+			}
+			return mountRemove(full)
+		}
+		parent, ok := h.folderNumber(path.Dir(rel))
+		if !ok {
+			uncheckedDelete(rel, "the server's number of the folder is not known")
+			return fallback()
+		}
+		ctx, cancel := foregroundCtx()
+		defer cancel()
+		return whenFree(ctx, func() error {
+			return h.unlinkOver(parent, path.Base(rel), *over, fallback)
+		})
 	}
 	ctx, cancel := foregroundCtx()
 	defer cancel()
@@ -341,10 +367,15 @@ func (h *JuiceMountHandler) fsRemove(rel string) error {
 		switch {
 		case err != nil:
 			return notSent(err)
-		case a.Mode.IsDir():
-			return foregroundErr(we.Rmdir(ctx, parent, base))
+		case over == nil:
+			if a.Mode.IsDir() {
+				return foregroundErr(we.Rmdir(ctx, parent, base))
+			}
+			return foregroundErr(we.Unlink(ctx, parent, base))
+		case !a.Mode.IsRegular() || a.Ino != over.Inode || a.Size != over.Size || a.Mtime.UnixNano() != over.MtimeNs || (over.CtimeNs != 0 && a.Ctime.UnixNano() != over.CtimeNs):
+			return errNameTaken // the look says it already
 		}
-		return foregroundErr(we.Unlink(ctx, parent, base))
+		return h.unlinkOver(parent.Ino, base, *over, func() error { return foregroundErr(we.Unlink(ctx, parent, base)) })
 	})
 }
 
