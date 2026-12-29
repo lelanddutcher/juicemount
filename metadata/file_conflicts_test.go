@@ -135,3 +135,35 @@ func TestRetireConflictCopies(t *testing.T) {
 		t.Errorf("failed saves: %q %v", left, err)
 	}
 }
+
+// An unread teammate file with no conflict copy yet is returned by UnseenFileConflicts
+// so later saves go beside it, but hidden from ListFileConflicts so the menu shows no
+// phantom conflict entry.
+func TestUnreadFileWithoutCopyIsUnseenAndNotListed(t *testing.T) {
+	s := NewSpoolStore(openTestDB(t))
+	if err := s.NoteFileConflict(FileConflict{Path: "x", There: 42, Unseen: true}); err != nil {
+		t.Fatal(err)
+	}
+	if list := openConflicts(t, s); len(list) != 1 || list[0].Path != "x" || list[0].There != 42 || list[0].Copy != "" {
+		t.Fatalf("unseen = %+v, want one unread marker for x", list)
+	}
+	if listed, err := s.ListFileConflicts(20); err != nil || len(listed) != 0 {
+		t.Fatalf("ListFileConflicts = %+v, %v; want empty for empty copy", listed, err)
+	}
+	// A real conflict later supersedes the unread marker and appears in the menu.
+	if err := s.NoteFileConflict(FileConflict{Path: "x", Copy: "x (conflict 1)", There: 42, Unseen: true, RowID: 7}); err != nil {
+		t.Fatal(err)
+	}
+	if list := openConflicts(t, s); len(list) != 1 || list[0].Copy != "x (conflict 1)" {
+		t.Fatalf("unseen after real conflict = %+v", list)
+	}
+	if listed, err := s.ListFileConflicts(20); err != nil || len(listed) != 1 || listed[0].Copy != "x (conflict 1)" {
+		t.Fatalf("ListFileConflicts after real conflict = %+v, %v", listed, err)
+	}
+	if err := s.FileConflictOver("x"); err != nil {
+		t.Fatal(err)
+	}
+	if list := openConflicts(t, s); len(list) != 0 {
+		t.Fatalf("unseen after FileConflictOver = %+v, want empty", list)
+	}
+}

@@ -374,7 +374,16 @@ func (s *SpoolStore) reopenSave(r *metadata.SpoolRow) (_ *SpoolEntry, reason str
 		if mirror == nil || mirror.Inode == 0 || mirror.IsDir {
 			return nil, savedButNameless, errors.New("no mirror entry")
 		}
-		inode = mirror.Inode
+		if mirrorIsAnother(base, mirror) {
+			if recErr == nil && syntheticInode(rec.Inode) {
+				inode = rec.Inode
+			} else {
+				inode = metadata.NewSyntheticInode()
+			}
+			owner.RecordSyntheticHandle(inode, r.NFSPath)
+		} else {
+			inode = mirror.Inode
+		}
 	}
 	// Cut what no record covers. The date of the save is the copy's: keep it.
 	if fi.Size() != e.writtenEnd {

@@ -318,6 +318,10 @@ func (s *SpoolStore) waitingEntry(r *metadata.SpoolRow) (_ *SpoolEntry, reason s
 	if mirror == nil || mirror.Inode == 0 || mirror.IsDir {
 		return nil, savedButNameless, errors.New("no mirror entry")
 	}
+	base, _, err := s.meta.DrainBase(r.ID)
+	if err != nil {
+		return nil, savedButUnproved, err
+	}
 	witness, err := s.meta.ReplacementWitness(r)
 	if err != nil {
 		return nil, savedButUnproved, err
@@ -332,11 +336,47 @@ func (s *SpoolStore) waitingEntry(r *metadata.SpoolRow) (_ *SpoolEntry, reason s
 	e.replacement = witness
 	e.setEndLocked(r.Size)
 	e.cohortID.Store(r.ID)
-	e.SetInode(mirror.Inode)
+	inode := mirror.Inode
+	if mirrorIsAnother(base, mirror) {
+		inode = ownSyntheticInode(r.SpoolFile)
+		owner.RecordSyntheticHandle(inode, r.NFSPath)
+	}
+	e.SetInode(inode)
 	e.lastWrite.Store(r.UpdatedAt)
 	if witness == nil {
 		s.applyNotedDate(r.SpoolFile)
 	}
 	e.restoreDate()
 	return e, "", nil
+}
+
+// mirrorIsAnother reports that mirror, the row at a waiting save's name, is of
+// another file on the server (such as a teammate's file that took the name)
+// rather than of this save. Taking that row's inode on restart would bind the
+// save to the teammate's number: moving the save away would leave two rows with
+// one number, and an open program could later write into the teammate's file.
+func mirrorIsAnother(base metadata.SpoolBase, mirror *metadata.Entry) bool {
+	if mirror == nil || mirror.LocalOnly || syntheticInode(mirror.Inode) {
+		return false
+	}
+	switch base.Kind {
+	case metadata.SpoolBaseAbsent, metadata.SpoolBaseAtomicConflict:
+		return true
+	case metadata.SpoolBasePresent, metadata.SpoolBaseReplace, metadata.SpoolBaseMoved, metadata.SpoolBaseClaimed:
+		return base.Ino != 0 && mirror.Inode != base.Ino
+	}
+	return false
+}
+
+// ownSyntheticInode returns the save's own synthetic inode from its on-disk
+// record if present, or allocates a fresh synthetic inode.
+func ownSyntheticInode(spoolFile string) uint64 {
+	if f, err := os.Open(spoolFile); err == nil {
+		rec, _, _, recErr := readSpoolRecord(f)
+		_ = f.Close()
+		if recErr == nil && syntheticInode(rec.Inode) {
+			return rec.Inode
+		}
+	}
+	return metadata.NewSyntheticInode()
 }

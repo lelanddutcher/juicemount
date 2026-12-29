@@ -101,7 +101,11 @@ func (c *fileConflicts) findLocked(name string, h *JuiceMountHandler) *openConfl
 	}
 	for _, o := range c.open {
 		if o.There != 0 && o.There == h.fileOf(row.Inode) && path.Base(o.Path) == path.Base(name) && h.store.LookupByPath(o.Path) == nil {
-			c.moveLocked(o, name, path.Join(path.Dir(name), path.Base(o.Copy)))
+			copied := o.Copy
+			if copied != "" {
+				copied = path.Join(path.Dir(name), path.Base(o.Copy))
+			}
+			c.moveLocked(o, name, copied)
 			return o
 		}
 	}

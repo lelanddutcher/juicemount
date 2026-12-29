@@ -146,9 +146,11 @@ func (s *SpoolStore) UnseenFileConflicts() ([]FileConflict, error) {
 	return s.fileConflicts(`WHERE unseen<>0 ORDER BY id`)
 }
 
-// ListFileConflicts returns the newest conflicts first.
+// ListFileConflicts returns the newest conflicts first. Rows with an empty
+// copy name record only that nobody at this Mac has read the server's file at
+// path yet, so they are not shown as conflict copies in the menu.
 func (s *SpoolStore) ListFileConflicts(limit int) ([]FileConflict, error) {
-	return s.fileConflicts(`ORDER BY id DESC LIMIT ?`, limit)
+	return s.fileConflicts(`WHERE copy<>'' ORDER BY id DESC LIMIT ?`, limit)
 }
 
 // FileConflictOfRow returns the conflict whose copy the save rowID brings, or nil.

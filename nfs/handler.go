@@ -3000,10 +3000,25 @@ func (jfs *juiceFS) checkHandle(name string, inode uint64) error {
 
 // refuseOtherFile answers a write through a handle of another file than inode
 // (0: not known), which has name now. If the handle's file still exists, a
-// teammate renamed it, and the write follows it.
+// teammate renamed it, and the write follows it. When a local waiting save
+// (synthetic inode) shadows name, the handle's file may still be at name on
+// the server rather than moved away; returning errFileReplaced would loop
+// because SettleHandle finds it at name. Refuse with STALE instead.
 func (jfs *juiceFS) refuseOtherFile(name string, inode uint64) error {
-	if last, known := jfs.handler.store.FileOnVolume(jfs.file); known && jfs.handler.movedAway(&metadata.Entry{Path: name, Inode: last}, inode) {
-		return errFileReplaced // a teammate renamed the handle's file: SettleHandle finds it
+	if last, known := jfs.handler.store.FileOnVolume(jfs.file); known {
+		stillHere := false
+		if syntheticInode(inode) {
+			if pin.IsOffline() {
+				stillHere = true
+			} else if cur, ok := jfs.handler.inodeInRedis(name); ok && cur == last {
+				stillHere = true
+			} else if fi, err := jfs.handler.volumeLstat(name); err == nil && fi != nil && statInode(fi) == last {
+				stillHere = true
+			}
+		}
+		if !stillHere && jfs.handler.movedAway(&metadata.Entry{Path: name, Inode: last}, inode) {
+			return errFileReplaced // a teammate renamed the handle's file: SettleHandle finds it
+		}
 	}
 	jmlog.Warn("refusing a write through the handle of a file that was replaced",
 		"path", name, "handle_inode", fmt.Sprintf("%x", jfs.file), "inode", fmt.Sprintf("%x", inode))
@@ -6216,7 +6231,7 @@ func (jfs *juiceFS) rename(oldpath, newpath string, op *namespaceOperation) erro
 	// A save that goes beside a version that it did not see: that version keeps the name.
 	beside := save.waits && (late || save.base.Kind == metadata.SpoolBaseAtomicConflict) && uploaded == nil && migrated > 0
 	skipFUSERename = skipFUSERename || alone != nil || beside
-	if migrated > 0 && uploaded == nil && here {
+	if migrated > 0 && uploaded == nil && (here || (oldEntry != nil && jfs.handler.rowOfAnother(newpath, oldEntry, save))) {
 		// The save made the name. A file that the server has there is a teammate's: it
 		// keeps the name, also when a listing has put its row there meanwhile.
 		skipFUSERename = true
@@ -6484,6 +6499,10 @@ func (jfs *juiceFS) rename(oldpath, newpath string, op *namespaceOperation) erro
 		// pub/sub AND peers) rebuilds the destination entry from the event alone,
 		// and without the discriminator it collapses a renamed symlink back to a
 		// 0644 regular file — re-clobbering the type the clone above preserved.
+		if migrated > 0 && uploaded == nil && skipFUSERename && jfs.handler.rowOfAnother(newpath, oldEntry, save) {
+			op.settle = func() error { return jfs.handler.settleMovedSave(oldpath, newpath, oldEntry) }
+			return op.settle()
+		}
 		if alone != nil || beside {
 			return nil // it has not happened for anybody else yet
 		}
@@ -6492,10 +6511,6 @@ func (jfs *juiceFS) rename(oldpath, newpath string, op *namespaceOperation) erro
 				spool.noteRecentMove(oldpath, newpath)
 			}
 			return nil
-		}
-		if migrated > 0 && uploaded == nil && here && jfs.handler.rowOfAnother(newpath, oldEntry, save) {
-			op.settle = func() error { return jfs.handler.settleName(newpath) }
-			return op.settle()
 		}
 		jfs.handler.publishEvent(metadata.MetadataEvent{
 			Op: "rename", Path: newpath, OldPath: oldpath,
