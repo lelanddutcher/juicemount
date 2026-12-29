@@ -6650,7 +6650,7 @@ func (jfs *juiceFS) remove(filename string, rmdir bool, op *namespaceOperation) 
 			}
 			if row.Tried { // the volume can have it; the client comes back when it is made
 				spool.SignalReady()
-				return errFUSETimeout
+				return busyNamespace{msg: "nfs: waiting for folder creation on " + filename}
 			}
 			if err := spool.removePendingDir(row); err != nil {
 				return err

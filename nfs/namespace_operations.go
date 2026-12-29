@@ -106,7 +106,7 @@ func (c *namespaceCoordinator) readErrorLocked(name string, allActive bool) erro
 	}
 	switch {
 	case later:
-		return errFUSETimeout // not busy: the server can be away for long
+		return busyNamespace{msg: "nfs: waiting to settle " + name} // not busyName: the server can be away for long
 	case active:
 		return c.busy(name, shown)
 	}
@@ -316,7 +316,7 @@ func (c *namespaceCoordinator) listingError(dir string) error {
 		}
 	}
 	if later {
-		return errFUSETimeout
+		return busyNamespace{msg: "nfs: waiting to settle " + dir}
 	}
 	return nil
 }

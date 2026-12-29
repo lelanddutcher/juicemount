@@ -13,6 +13,7 @@ import (
 	"github.com/lelanddutcher/juicemount/internal/cache/pin"
 	"github.com/lelanddutcher/juicemount/internal/jmlog"
 	"github.com/lelanddutcher/juicemount/internal/metrics"
+	nfslib "github.com/lelanddutcher/juicemount/internal/nfs"
 	"github.com/lelanddutcher/juicemount/metadata"
 )
 
@@ -94,31 +95,80 @@ func (op *namespaceOperation) tryLaterLocked() bool {
 	return (op.settling || op.settles && op.noHelper || drainer) && op.graceLeftLocked() > 0
 }
 
+// busyNamespace is a retryable (NFS3ERR_JUKEBOX) refusal for a busy, settling,
+// or in-flight namespace name. It matches both errFUSETimeout (for JUKEBOX and
+// client retry handling) and nfslib.ErrNameBusy (so logs distinguish busy names
+// from a wedged FUSE mount).
+type busyNamespace struct {
+	msg   string
+	cause error
+}
+
+func (e busyNamespace) Error() string {
+	if e.cause != nil {
+		return e.msg + ": " + e.cause.Error()
+	}
+	return e.msg
+}
+
+func (e busyNamespace) Is(target error) bool {
+	return target == errFUSETimeout || target == nfslib.ErrNameBusy
+}
+
+func (e busyNamespace) Unwrap() error { return e.cause }
+
 // refusal is the answer to a caller whose begin was refused: try later while
 // the names are in work, an I/O error once a failed operation has held one of
 // them past the grace.
 func (c *namespaceCoordinator) refusal(names ...string) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	live := 0
+	activeName, settlingName := "", ""
 	for op, held := range c.active {
+		if !op.failed {
+			live++
+		}
 		// Without a link a write inside a file of the server is refused, also behind one
 		// whose outcome nobody knows until the link is back.
 		alone := op.failed && op.settles && pin.IsOffline()
-		if !alone && (!op.failed || op.tryLaterLocked()) {
-			continue
-		}
+		hard := alone || (op.failed && !op.tryLaterLocked())
 		for _, name := range names {
+			clean := cleanNamespaceName(name)
 			for _, other := range held {
-				if namespaceConflict(cleanNamespaceName(name), false, other, op.shallow) {
+				if !namespaceConflict(clean, false, other, op.shallow) {
+					continue
+				}
+				if hard {
 					if alone {
 						return pin.ErrOfflineNotAvailable
 					}
 					return syscall.EIO
 				}
+				if op.failed {
+					if settlingName == "" {
+						settlingName = clean
+					}
+				} else if activeName == "" {
+					activeName = clean
+				}
 			}
 		}
 	}
-	return errFUSETimeout
+	switch {
+	case activeName != "":
+		return busyNamespace{msg: "nfs: another request changes " + activeName}
+	case settlingName != "":
+		return busyNamespace{msg: "nfs: waiting to settle " + settlingName}
+	case c.stopping:
+		return busyNamespace{msg: "nfs: server is stopping"}
+	case live >= 24:
+		return busyNamespace{msg: "nfs: too many name changes in flight"}
+	case len(names) > 0:
+		return busyNamespace{msg: "nfs: another request changes " + cleanNamespaceName(names[0])}
+	default:
+		return busyNamespace{msg: "nfs: name is busy"}
+	}
 }
 
 // heldUploads answers a change of a name whose last upload step is still
@@ -157,7 +207,7 @@ func (u *heldUploads) refusal(err error) error {
 		first, u.since[id] = now, now
 	}
 	if now.Sub(first) < settleGrace {
-		return fmt.Errorf("%w: %w", errFUSETimeout, err)
+		return busyNamespace{msg: "nfs: waiting for upload completion", cause: err}
 	}
 	return fmt.Errorf("%w: %w", syscall.EIO, err)
 }
