@@ -776,7 +776,10 @@ func (s *SpoolStore) whoNobodyBatch(match []commitWaiter, files OpenFiles, mount
 	done := whoTimed("a walk over all programs, for a COMMIT")
 	look, err := files.Writers()
 	done()
-	took := time.Since(look.Began)
+	took := look.Took
+	if took <= 0 {
+		took = time.Since(look.Began)
+	}
 	w.looks.Add(1)
 	w.spent.Add(int64(took))
 	settled = true
@@ -1085,7 +1088,10 @@ func (s *SpoolStore) whoStep(now time.Time) (next time.Duration) {
 		done := whoTimed("a walk over all programs")
 		look, err := files.Writers()
 		done()
-		took := time.Since(look.Began)
+		took := look.Took
+		if took <= 0 {
+			took = time.Since(look.Began)
+		}
 		settled = true
 		w.walked(took, booked, err == nil, forced)
 		return look, took, err

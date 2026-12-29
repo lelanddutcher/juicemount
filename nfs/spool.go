@@ -80,6 +80,7 @@ type SpoolStore struct {
 	root      string
 	capacity  int64 // 0 means unlimited — the CONFIGURED cap; see effectiveCapacity
 	used      atomic.Int64
+	peakUsed  atomic.Int64
 	meta      *metadata.SpoolStore
 	index     *SpoolIndex
 	// renamed: saves whose rename a crash may have cut in two (spool_resume.go).
@@ -1693,7 +1694,7 @@ func (s *SpoolStore) RecoverOnBoot(ctx context.Context) (RecoveryReport, error) 
 			case metadata.ReplacementPublicationSettled:
 				// checkReplacementRecovery verified exact private custody before
 				// reset, and the cleanup compares the checksum again. Retain capacity; normal cache reads own serving.
-				s.used.Add(r.Size)
+				s.recordPeakUsed(s.used.Add(r.Size))
 				s.replacementCleanupCharges.Store(r.ID, replacementCleanupCharge{size: r.Size})
 			case metadata.ReplacementPublicationCleaned:
 				// Historical receipt: preserve any unexpected file at this name.
@@ -1787,7 +1788,7 @@ func (s *SpoolStore) RecoverOnBoot(ctx context.Context) (RecoveryReport, error) 
 					return report, fmt.Errorf("recover: resume writing row %d: %w", r.ID, err)
 				}
 			} else {
-				s.used.Add(sz)
+				s.recordPeakUsed(s.used.Add(sz))
 				report.WritingResumed++
 			}
 
@@ -2818,7 +2819,17 @@ func (s *SpoolStore) tryReserveKeeping(delta int64, large bool) bool {
 			return false
 		}
 		if s.used.CompareAndSwap(cur, cur+delta) {
+			s.recordPeakUsed(cur + delta)
 			return true
+		}
+	}
+}
+
+func (s *SpoolStore) recordPeakUsed(v int64) {
+	for {
+		p := s.peakUsed.Load()
+		if v <= p || s.peakUsed.CompareAndSwap(p, v) {
+			return
 		}
 	}
 }

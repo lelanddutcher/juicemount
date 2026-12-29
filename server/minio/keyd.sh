@@ -267,9 +267,9 @@ arm_timer() {
 	TIMER_PID=$!
 }
 on_stop() {
+	STOP=1
 	if [ "$HOLD" = 1 ]; then
-		if [ "$STOP" != 1 ]; then
-			STOP=1
+		if [ "$STOP_DEADLINE" = 0 ]; then
 			STOP_DEADLINE=$((SECONDS + HOLD_MAX))
 			log "stop requested while creating a key; stopping after its result is written (at most ${HOLD_MAX}s)"
 			[ -n "$MC_PID" ] && arm_timer
@@ -340,11 +340,17 @@ mcq() {
 		wait "$MC_PID"
 		rc=$?
 		[ "$rc" -le 128 ] && break
+		if [ "$HOLD" != 1 ] && { [ "$STOP" = 1 ] || [ "$rc" -eq 143 ] || [ "$rc" -eq 130 ]; } && kill -0 "$MC_PID" 2>/dev/null; then
+			on_stop
+		fi
 		kill -0 "$MC_PID" 2>/dev/null && continue # a signal interrupted wait
 		wait "$MC_PID"                           # mc ended meanwhile: its status
 		rc=$?
 		break
 	done
+	if [ "$HOLD" != 1 ] && [ "$STOP" = 1 ]; then
+		on_stop
+	fi
 	if [ -n "$TIMER_PID" ]; then
 		kill "$TIMER_PID" 2>/dev/null
 		wait "$TIMER_PID" 2>/dev/null
@@ -1194,11 +1200,17 @@ fi
 
 log "managing service accounts under $PARENT as $KA_AK in $DIR"
 while :; do
+	[ "$STOP" = 1 ] && exit 0
 	cycle
 	rc=$?
 	[ "$ONCE" = 1 ] && exit "$rc"
+	[ "$STOP" = 1 ] && exit 0
 	sleep "$INTERVAL" &
 	SLEEP_PID=$!
-	wait "$SLEEP_PID" 2>/dev/null || true
+	wait "$SLEEP_PID" 2>/dev/null
+	wrc=$?
+	if [ "$STOP" = 1 ] || [ "$wrc" -eq 143 ] || [ "$wrc" -eq 130 ]; then
+		on_stop
+	fi
 	SLEEP_PID=''
 done

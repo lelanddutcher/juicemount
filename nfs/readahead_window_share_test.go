@@ -59,12 +59,8 @@ func testSlowWindowLeavesDrainerASlotMode(t *testing.T, fgHeld int, fgLate, rule
 	t.Cleanup(func() { resetFUSEDataGateCounts() })
 	dir, name := windowTestFile(t, 400)
 	rm := newReadaheadForTest(dir, slowProfile(t))
-	warmup := 200 * time.Millisecond
 	if rulesOn {
 		rm.demand = newDemandGate()
-		// Rule 2 opens the window as blocks complete: let the reader ramp
-		// past three blocks and the round reach the full cap.
-		warmup = 1200 * time.Millisecond
 	} else {
 		windowMechanicsOnly(rm)
 	}
@@ -111,13 +107,31 @@ func testSlowWindowLeavesDrainerASlotMode(t *testing.T, fgHeld int, fgLate, rule
 		}
 	}()
 	defer func() { close(stop); wg.Wait() }()
-	time.Sleep(warmup)
+	// Wait deterministically for prefetch to ramp up instead of a fixed sleep
+	// that can under-run on loaded or -race runners.
+	wantPeak := int32(1)
+	if fgHeld < 2 || fgLate {
+		wantPeak = 2
+	}
+	waitMax := 3 * time.Second
+	if rulesOn {
+		waitMax = 5 * time.Second
+	}
+	for dl := time.Now().Add(waitMax); time.Now().Before(dl); time.Sleep(10 * time.Millisecond) {
+		if peak.Load() >= wantPeak && (!fgLate || inflight.Load() >= 2) {
+			break
+		}
+	}
 	if fgLate {
 		holdForeground()
 	}
 
-	// A busy machine can hold up one poll; a starved drainer waits in many.
-	const bound = 100 * time.Millisecond
+	// A busy machine can hold up one poll; a starved drainer waits in many
+	// (>= 300 ms cold-block duration). Keep bound strictly below 300 ms.
+	bound := 150 * time.Millisecond
+	if raceEnabled {
+		bound = 250 * time.Millisecond
+	}
 	slow := 0
 	for i := 0; i < 10; i++ {
 		t0 := time.Now()

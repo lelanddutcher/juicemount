@@ -12,6 +12,18 @@ import (
 	nfs "github.com/lelanddutcher/juicemount/internal/nfs"
 )
 
+func dialRPC(t *testing.T, addr string) *rpc.Client {
+	t.Helper()
+	c, err := rpc.DialTCP("tcp", addr, false)
+	for n := 0; err != nil && n < 50; n++ { // it picks a random port, maybe one in use
+		c, err = rpc.DialTCP("tcp", addr, false)
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	return c
+}
+
 // What a mount asks first, and a file: a Mac in CI is too slow a place to find out that the
 // server has no root folder.
 func TestTheServerCanBeMounted(t *testing.T) {
@@ -21,10 +33,7 @@ func TestTheServerCanBeMounted(t *testing.T) {
 	}
 	defer l.Close()
 	go func() { _ = nfs.Serve(l, newHandler("none", 0, "second")) }()
-	c, err := rpc.DialTCP("tcp", l.Addr().String(), false)
-	if err != nil {
-		t.Fatal(err)
-	}
+	c := dialRPC(t, l.Addr().String())
 	defer c.Close()
 	v, err := (&nfsc.Mount{Client: c}).Mount("/mount", rpc.AuthNull)
 	if err != nil {
@@ -75,10 +84,7 @@ func TestOnlyTheWritesOfAFileWait(t *testing.T) {
 	}
 	defer l.Close()
 	go func() { _ = nfs.Serve(l, newHandler("later", 0, "second")) }()
-	c, err := rpc.DialTCP("tcp", l.Addr().String(), false)
-	if err != nil {
-		t.Fatal(err)
-	}
+	c := dialRPC(t, l.Addr().String())
 	defer c.Close()
 	v, err := (&nfsc.Mount{Client: c}).Mount("/mount", rpc.AuthNull)
 	if err != nil {

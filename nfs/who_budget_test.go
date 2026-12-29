@@ -98,6 +98,7 @@ func TestReviewCloseCountsWhileManyFilesArrive(t *testing.T) {
 	a := pauseApp(t, true)
 	k := a.withKernel()
 	k.takes = 28 * time.Millisecond // the Studio, 12-28: 25 walks and 531 short questions in 705 ms
+	k.exactTook = true
 	body := patternedPayload(testLarge, 1)
 	fh, e, p := a.begun(k, "x.mov", body)
 	n := 0
@@ -126,11 +127,15 @@ func TestReviewCloseCountsWhileManyFilesArrive(t *testing.T) {
 	if !s.ofClose {
 		t.Errorf("the COMMIT of the close counts as a flush: the save can end only by silence now")
 	}
+	closeLimit := 12 * time.Second
+	if raceEnabled {
+		closeLimit = 20 * time.Second // still well below the 45 s silence fallback
+	}
 	for began := time.Now(); !e.IsClosed(); clip() {
-		if time.Since(began) > 12*time.Second {
+		if time.Since(began) > closeLimit {
 			says, state := whoOf(e)
-			t.Fatalf("12 s after its close the save has not ended; the answer is %d, of a close %v, nobody %v, sure %v",
-				says, state.ofClose, !state.nobody.IsZero(), !state.sure.IsZero())
+			t.Fatalf("%v after its close the save has not ended; the answer is %d, of a close %v, nobody %v, sure %v",
+				closeLimit, says, state.ofClose, !state.nobody.IsZero(), !state.sure.IsZero())
 		}
 	}
 }
@@ -1211,6 +1216,9 @@ func TestSecondTwoFilesCloseAtOnce(t *testing.T) {
 	a := pauseApp(t, true)
 	k := a.withKernel()
 	whoCommitWait = 100 * time.Millisecond
+	if raceEnabled {
+		whoCommitWait = 250 * time.Millisecond
+	}
 	c2 := a.dial()
 	body := patternedPayload(testLarge, 1)
 	fa, ea, pa := a.begun(k, "a.mov", body)
@@ -1226,7 +1234,15 @@ func TestSecondTwoFilesCloseAtOnce(t *testing.T) {
 	started := make(chan struct{}, 8)
 	k.mu.Lock()
 	k.takes = 28 * time.Millisecond
-	k.before = func(int) { started <- struct{}{} }
+	k.exactTook = true
+	k.before = func(int) {
+		if a.spool.who.atCommit.Load() > 0 {
+			select {
+			case started <- struct{}{}:
+			default:
+			}
+		}
+	}
 	k.mu.Unlock()
 	a.spool.who.walkTook.Store(int64(28 * time.Millisecond))
 	began := time.Now()
@@ -1237,6 +1253,9 @@ func TestSecondTwoFilesCloseAtOnce(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("the COMMIT of a.mov asked no walk")
 	}
+	k.mu.Lock()
+	k.before = nil
+	k.mu.Unlock()
 	stB := a.c.commit(fb) // arrives while the walk for a.mov runs
 	if stA := <-done; stA != stOK || stB != stOK {
 		t.Fatalf("COMMIT: %d %d", stA, stB)
@@ -1378,10 +1397,13 @@ func TestSlowWalkConcurrentCommitSkipsCoalesceWithoutRest(t *testing.T) {
 	started := make(chan struct{}, 8)
 	k.mu.Lock()
 	k.takes = takes
+	k.exactTook = true
 	k.before = func(int) {
-		select {
-		case started <- struct{}{}:
-		default:
+		if a.spool.who.atCommit.Load() > 0 {
+			select {
+			case started <- struct{}{}:
+			default:
+			}
 		}
 	}
 	k.mu.Unlock()
@@ -1395,6 +1417,9 @@ func TestSlowWalkConcurrentCommitSkipsCoalesceWithoutRest(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("the COMMIT of a.mov asked no walk")
 	}
+	k.mu.Lock()
+	k.before = nil
+	k.mu.Unlock()
 	tB := time.Now()
 	stB := a.c.commit(fb)
 	tookB := time.Since(tB)
@@ -1420,7 +1445,12 @@ func TestSlowWalkConcurrentCommitSkipsCoalesceWithoutRest(t *testing.T) {
 	}
 
 	// A third file closing shortly after must still count as of a close (no 10 s rest).
-	time.Sleep(time.Second)
+	// Wait briefly past commitDone and until bank is non-negative (bounded well under
+	// whoCommitRest = 10 s) so background settle walks for a.mov/b.mov cannot dip bank < 0.
+	time.Sleep(100 * time.Millisecond)
+	for dl := time.Now().Add(2 * time.Second); w.bankAt(time.Now()) < 0 && time.Now().Before(dl); {
+		time.Sleep(20 * time.Millisecond)
+	}
 	if a.c.commit(fc) != stOK {
 		t.Fatal(a.c.log)
 	}

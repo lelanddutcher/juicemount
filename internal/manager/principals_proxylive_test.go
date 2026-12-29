@@ -113,9 +113,9 @@ func mustApprove(s *PrincipalStore, name string) error {
 }
 
 // mustOpenWindow is the same for the auto-approve window.
-func mustOpenWindow(s *PrincipalStore) error {
+func mustOpenWindow(s *PrincipalStore, max ...int) error {
 	defer longAckWait()()
-	_, err := s.SetAutoApproveWindow(time.Hour)
+	_, err := s.SetAutoApproveWindow(time.Hour, max...)
 	return err
 }
 
@@ -980,7 +980,7 @@ func TestH8BAutoApproveWindowChangeHandsWaitingMacsToAdmin(t *testing.T) {
 			}
 			waitAutoIdleAtCleanup(t, s)
 			stop := startCurrentProxyImage(t, dir)
-			if _, err := s.SetAutoApproveWindow(time.Hour, 2); err != nil {
+			if err := mustOpenWindow(s, 2); err != nil {
 				t.Fatal(err)
 			}
 			stop()
@@ -1012,7 +1012,7 @@ func TestH8BAutoApproveWindowChangeHandsWaitingMacsToAdmin(t *testing.T) {
 			}
 			stopOld()
 			startCurrentProxyImage(t, dir)
-			if _, err := s.SetAutoApproveWindow(time.Hour, 2); err != nil {
+			if err := mustOpenWindow(s, 2); err != nil {
 				t.Fatal(err)
 			}
 			s.mu.Lock()
