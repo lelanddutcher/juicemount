@@ -64,7 +64,7 @@ func (jfs *juiceFS) writeTurn(ctx context.Context, filename string, part *gather
 	if spool := jfs.handler.spool.Load(); spool != nil {
 		open = func() bool {
 			save, saved := spool.LookupActive(name)
-			return saved && !save.IsClosed()
+			return saved && !save.IsClosed() && !save.orderedWrites
 		}
 		if open() {
 			return func() {}, false, nil
