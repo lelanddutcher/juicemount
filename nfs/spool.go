@@ -881,6 +881,7 @@ func (s *SpoolStore) newEntryLocked(nfsPath string, base metadata.SpoolBase, epo
 	entry.writing.Store(true)
 	entry.lastWrite.Store(time.Now())
 	entry.readDateLocked()
+	entry.noteChange(time.Now())
 	s.index.Insert(nfsPath, entry)
 	return entry, nil
 }
@@ -1045,6 +1046,7 @@ func (s *SpoolStore) OpenWriteSeeded(nfsPath string, seed []byte) (*SpoolEntry, 
 		entry.writing.Store(true)
 		entry.lastWrite.Store(time.Now())
 		entry.readDateLocked()
+		entry.noteChange(time.Now())
 		s.index.Insert(nfsPath, entry)
 		shard.Unlock()
 		return entry, nil
@@ -3130,8 +3132,12 @@ type SpoolEntry struct {
 	lastWrite moment
 
 	// date is the save's date, the one its local copy has (save_date.go). nil:
-	// not read yet. wanted is one that the local copy cannot take.
+	// not read yet. wanted is one that the local copy cannot take. ctime is the
+	// inode status change time (UnixNano; 0 = unset), moved on create, SETATTR,
+	// chmod, and truncate so an old preserved mtime never makes a fresh save look
+	// stale to macOS XNU.
 	date, wanted atomic.Pointer[time.Time]
+	ctime        atomic.Int64
 	still        atomic.Pointer[time.Time] // what clients hear instead (ShownDate)
 	dateNow      bool                      // the next WRITE moves it at once; guarded by mu, as is
 	dateOwed     bool                      // it had to move, and could not (tellDateLocked)
@@ -3877,6 +3883,7 @@ func (e *SpoolEntry) Truncate(size int64) (retErr error) {
 	// finalize between a client's ftruncate and its first WRITE.
 	e.lastWrite.Store(time.Now())
 	e.readDateLocked()
+	e.noteChange(time.Now())
 	e.still.Store(nil)
 	return nil
 }

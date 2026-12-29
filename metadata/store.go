@@ -1532,6 +1532,7 @@ func (s *Store) insertWriteLocked(e *Entry) error {
 		Size:           e.Size,
 		Mtime:          e.Mtime,
 		MtimeNsecKnown: e.MtimeNsecKnown,
+		Ctime:          e.Ctime,
 		Inode:          e.Inode,
 		Mode:           e.Mode,
 		LocalOnly:      e.LocalOnly,
@@ -2278,6 +2279,7 @@ func ftsExternalUpsert(tx *sql.Tx, e *Entry, deferFTS bool) error {
 		e.Path, e.Name, e.ParentPath,
 		boolToInt(e.IsDir), e.Size, e.Mtime.Unix(),
 		int64(e.Inode), uint32(e.Mode), boolToInt(e.LocalOnly), e.mtimeNsecSQL(),
+		e.ctimeNsSQL(), e.Path, int64(e.Inode), boolToInt(e.IsDir),
 		e.Path, int64(e.Inode), boolToInt(e.IsDir), e.Path,
 	)
 	if err != nil {
@@ -2655,6 +2657,7 @@ func (s *Store) bulkInsertBatchWithEpoch(batch []*Entry, incremental bool, expec
 			result, err = tx.Exec(incarnationUpsertSQL,
 				e.Path, e.Name, e.ParentPath, boolToInt(e.IsDir), e.Size, e.Mtime.Unix(),
 				int64(e.Inode), uint32(e.Mode), boolToInt(e.LocalOnly), e.mtimeNsecSQL(),
+				e.ctimeNsSQL(), e.Path, int64(e.Inode), boolToInt(e.IsDir),
 				e.Path, int64(e.Inode), boolToInt(e.IsDir), e.Path)
 			if err == nil {
 				err = exactlyOneRow(result)
@@ -2922,11 +2925,11 @@ func ftsExternalInsertAbsent(tx *sql.Tx, e *Entry, deferFTS bool) error {
 		return fmt.Errorf("insert-absent read %q: %w", e.Path, err)
 	}
 	res, err := tx.Exec(
-		`INSERT OR IGNORE INTO entries (path, name, parent_path, is_dir, size, mtime, inode, mode, local_only, mtime_nsec)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		`INSERT OR IGNORE INTO entries (path, name, parent_path, is_dir, size, mtime, inode, mode, local_only, mtime_nsec, ctime_ns)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		e.Path, e.Name, e.ParentPath,
 		boolToInt(e.IsDir), e.Size, e.Mtime.Unix(),
-		int64(e.Inode), uint32(e.Mode), boolToInt(e.LocalOnly), e.mtimeNsecSQL(),
+		int64(e.Inode), uint32(e.Mode), boolToInt(e.LocalOnly), e.mtimeNsecSQL(), e.ctimeNsSQL(),
 	)
 	if err != nil {
 		return fmt.Errorf("insert-absent %q: %w", e.Path, err)
@@ -2996,8 +2999,8 @@ func (s *Store) bulkInsertAbsentBatch(batch []*Entry, incremental bool) error {
 	// does one bulk RebuildFTS, which re-derives FTS from `entries` and is
 	// therefore consistent with IGNOREd rows too.
 	stmt, err := tx.Prepare(
-		`INSERT OR IGNORE INTO entries (path, name, parent_path, is_dir, size, mtime, inode, mode, local_only, mtime_nsec)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+		`INSERT OR IGNORE INTO entries (path, name, parent_path, is_dir, size, mtime, inode, mode, local_only, mtime_nsec, ctime_ns)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
 	if err != nil {
 		tx.Rollback()
 		return fmt.Errorf("prepare: %w", err)
@@ -3006,7 +3009,7 @@ func (s *Store) bulkInsertAbsentBatch(batch []*Entry, incremental bool) error {
 		if _, err := stmt.Exec(
 			e.Path, e.Name, e.ParentPath,
 			boolToInt(e.IsDir), e.Size, e.Mtime.Unix(),
-			int64(e.Inode), uint32(e.Mode), boolToInt(e.LocalOnly), e.mtimeNsecSQL(),
+			int64(e.Inode), uint32(e.Mode), boolToInt(e.LocalOnly), e.mtimeNsecSQL(), e.ctimeNsSQL(),
 		); err != nil {
 			stmt.Close()
 			tx.Rollback()
@@ -3038,9 +3041,10 @@ func (s *Store) bulkInsertAbsentBatch(batch []*Entry, incremental bool) error {
 // real-world write workflow.
 func (s *Store) UpdateSize(entryPath string, size int64, mtime time.Time) error {
 	s.writeMu.Lock()
+	ctime := time.Now()
 	_, err := s.db.Exec(
-		`UPDATE entries SET size = MAX(size, ?), mtime = ?, mtime_nsec = NULL WHERE path = ?`,
-		size, mtime.Unix(), entryPath,
+		`UPDATE entries SET size = MAX(size, ?), mtime = ?, mtime_nsec = NULL, ctime_ns = ? WHERE path = ?`,
+		size, mtime.Unix(), ctime.UnixNano(), entryPath,
 	)
 	if err != nil {
 		s.writeMu.Unlock()
@@ -3061,6 +3065,7 @@ func (s *Store) UpdateSize(entryPath string, size int64, mtime time.Time) error 
 		s.subtreeResizeLocked(e, oldSize)
 		e.Mtime = mtime
 		e.MtimeNsecKnown = false
+		e.Ctime = ctime
 		e.ResetGetAttrCache()
 		if !e.Version.IsZero() {
 			e.Version.Revision++
@@ -3091,9 +3096,10 @@ func (s *Store) SetSizeExactAfterMutation(entryPath string, size int64, mtime ti
 
 func (s *Store) setSizeExact(entryPath string, size int64, mtime time.Time, publishOnError bool) error {
 	s.writeMu.Lock()
+	ctime := time.Now()
 	_, err := s.db.Exec(
-		`UPDATE entries SET size = ?, mtime = ?, mtime_nsec = NULL WHERE path = ?`,
-		size, mtime.Unix(), entryPath,
+		`UPDATE entries SET size = ?, mtime = ?, mtime_nsec = NULL, ctime_ns = ? WHERE path = ?`,
+		size, mtime.Unix(), ctime.UnixNano(), entryPath,
 	)
 	if err != nil && !publishOnError {
 		s.writeMu.Unlock()
@@ -3107,6 +3113,7 @@ func (s *Store) setSizeExact(entryPath string, size int64, mtime time.Time, publ
 		s.subtreeResizeLocked(e, oldSize)
 		e.Mtime = mtime
 		e.MtimeNsecKnown = false
+		e.Ctime = ctime
 		e.ResetGetAttrCache()
 		if err != nil {
 			e.Version = MirrorToken{}
@@ -3172,9 +3179,10 @@ func (s *Store) updateMode(entryPath string, mode fs.FileMode) (changed bool, er
 	if same {
 		return false, nil // each CREATE brings the mode that its row has already
 	}
+	ctime := time.Now()
 	_, err = s.db.Exec(
-		`UPDATE entries SET mode = (mode & ~511) | ? WHERE path = ?`,
-		perm, entryPath,
+		`UPDATE entries SET mode = (mode & ~511) | ?, ctime_ns = ? WHERE path = ?`,
+		perm, ctime.UnixNano(), entryPath,
 	)
 	if err != nil {
 		return false, fmt.Errorf("update mode %q: %w", entryPath, err)
@@ -3185,6 +3193,7 @@ func (s *Store) updateMode(entryPath string, mode fs.FileMode) (changed bool, er
 	if e, ok := s.pathCache[entryPath]; ok {
 		// Preserve type bits (ModeDir/ModeSymlink), replace perm bits only.
 		e.Mode = (e.Mode &^ fs.ModePerm) | (mode & fs.ModePerm)
+		e.Ctime = ctime
 		e.ResetGetAttrCache()
 		if !e.Version.IsZero() {
 			e.Version.Revision++
@@ -3496,7 +3505,7 @@ func (s *Store) Search(query string, limit int, parentPath string) ([]SearchResu
 	if parentPath != "" {
 		// Scoped search: only entries under parentPath
 		rows, err = s.db.Query(
-			`SELECT e.path, e.name, e.parent_path, e.is_dir, e.size, e.mtime, e.inode, e.mode, e.local_only, e.incarnation, e.revision, e.mtime_nsec, rank
+			`SELECT e.path, e.name, e.parent_path, e.is_dir, e.size, e.mtime, e.inode, e.mode, e.local_only, e.incarnation, e.revision, e.mtime_nsec, e.ctime_ns, rank
 			 FROM entries_fts fts
 			 JOIN entries e ON e.rowid = fts.rowid
 			 WHERE entries_fts MATCH ?
@@ -3508,7 +3517,7 @@ func (s *Store) Search(query string, limit int, parentPath string) ([]SearchResu
 		)
 	} else {
 		rows, err = s.db.Query(
-			`SELECT e.path, e.name, e.parent_path, e.is_dir, e.size, e.mtime, e.inode, e.mode, e.local_only, e.incarnation, e.revision, e.mtime_nsec, rank
+			`SELECT e.path, e.name, e.parent_path, e.is_dir, e.size, e.mtime, e.inode, e.mode, e.local_only, e.incarnation, e.revision, e.mtime_nsec, e.ctime_ns, rank
 			 FROM entries_fts fts
 			 JOIN entries e ON e.rowid = fts.rowid
 			 WHERE entries_fts MATCH ?
@@ -3531,18 +3540,20 @@ func (s *Store) Search(query string, limit int, parentPath string) ([]SearchResu
 			isDir     int
 			mtimeUnix int64
 			mtimeNsec sql.NullInt64
+			ctimeNs   sql.NullInt64
 			inodeRaw  int64
 			mode      uint32
 			localOnly int
 			rank      float64
 		)
-		err := rows.Scan(&e.Path, &e.Name, &e.ParentPath, &isDir, &e.Size, &mtimeUnix, &inodeRaw, &mode, &localOnly, &e.Version.Incarnation, &e.Version.Revision, &mtimeNsec, &rank)
+		err := rows.Scan(&e.Path, &e.Name, &e.ParentPath, &isDir, &e.Size, &mtimeUnix, &inodeRaw, &mode, &localOnly, &e.Version.Incarnation, &e.Version.Revision, &mtimeNsec, &ctimeNs, &rank)
 		if err != nil {
 			return nil, err
 		}
 		e.Inode = uint64(inodeRaw)
 		e.IsDir = isDir != 0
 		e.restoreMtime(mtimeUnix, mtimeNsec)
+		e.restoreCtime(ctimeNs)
 		e.Mode = fs.FileMode(mode)
 		if e.IsDir {
 			e.Mode |= fs.ModeDir
@@ -4126,17 +4137,19 @@ func scanEntry(s scanner) (*Entry, error) {
 		isDir     int
 		mtimeUnix int64
 		mtimeNsec sql.NullInt64
+		ctimeNs   sql.NullInt64
 		inodeRaw  int64 // SQLite stores uint64 as int64; high-bit inodes become negative
 		mode      uint32
 		localOnly int
 	)
-	err := s.Scan(&e.Path, &e.Name, &e.ParentPath, &isDir, &e.Size, &mtimeUnix, &inodeRaw, &mode, &localOnly, &e.Version.Incarnation, &e.Version.Revision, &mtimeNsec)
+	err := s.Scan(&e.Path, &e.Name, &e.ParentPath, &isDir, &e.Size, &mtimeUnix, &inodeRaw, &mode, &localOnly, &e.Version.Incarnation, &e.Version.Revision, &mtimeNsec, &ctimeNs)
 	if err != nil {
 		return nil, err
 	}
 	e.Inode = uint64(inodeRaw) // reinterpret bits — negative int64 → high-bit uint64
 	e.IsDir = isDir != 0
 	e.restoreMtime(mtimeUnix, mtimeNsec)
+	e.restoreCtime(ctimeNs)
 	e.Mode = fs.FileMode(mode)
 	if e.IsDir {
 		e.Mode |= fs.ModeDir

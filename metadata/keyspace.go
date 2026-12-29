@@ -1471,6 +1471,7 @@ func buildReconcileChildEntries(children []dirChild, attrByInode map[uint64][]by
 			Size:           size,
 			Mtime:          mtime,
 			MtimeNsecKnown: attrOK,
+			Ctime:          ctime,
 			Inode:          c.inode,
 			Mode:           mode,
 			span:           &attrSpan{ctime: ctime, sig: unknownSig},

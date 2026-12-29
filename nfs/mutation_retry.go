@@ -263,6 +263,7 @@ func (jfs *juiceFS) renameOnce(oldpath, newpath string, op *namespaceOperation) 
 		if err := jfs.rename(oldpath, newpath, op); err != nil {
 			return err
 		}
+		jfs.handler.noteRenameForSidecarGuard(oldpath, newpath)
 		jfs.flushNames(waits || jfs.handler.spool.Load().waitsForServer(cleanNamespaceName(newpath)), newpath)
 		jfs.handler.clearExclusiveCreate(oldpath)
 		jfs.handler.clearExclusiveCreate(newpath)

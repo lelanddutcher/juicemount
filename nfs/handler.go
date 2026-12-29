@@ -84,6 +84,7 @@ type JuiceMountHandler struct {
 	goneInodes         inodeSet                             // files that left the volume (replaced_file.go)
 	endedInodes        inodeSet                             // files whose name this client took away (noteEnded)
 	ghostFolders       lookedForGhosts                      // folders read again for their "._" files (ghost_sidecar.go)
+	sidecarRename      sidecarRenameGuard                   // preserves "._" moved ahead of its principal (sidecar_rename_guard.go)
 	testRenameObserved func()                               // before a rename captures the rows it read
 	testUploadedLook   func()                               // before uploadedAt asks the volume
 	pinStore           atomic.Pointer[pin.Store]            // optional; gates reads when offline mode is on
@@ -3924,7 +3925,7 @@ func (jfs *juiceFS) readDir(dirname string) ([]os.FileInfo, error) {
 				// LookupShown: in the middle of a rename the former save keeps the name (spool_index.go).
 				if active, ok := spool.index.LookupShown(e.Path); ok {
 					saved := *e
-					saved.Size, saved.Mtime = active.WrittenEnd(), active.ShownDate()
+					saved.Size, saved.Mtime, saved.Ctime = active.WrittenEnd(), active.ShownDate(), active.ChangeTime()
 					saved.ResetGetAttrCache()
 					if inode := jfs.handler.ownInode(e.Path); inode != 0 {
 						saved.Inode = inode // its handle's, not the replaced file's
@@ -4997,6 +4998,7 @@ func (jfs *juiceFS) openFileExpected(op *namespaceOperation, filename string, fl
 					size:  e.Size,
 					mode:  e.Mode,
 					mtime: jfs.handler.shownDate(e),
+					ctime: e.NFSCtime(),
 					isDir: e.IsDir,
 					inode: jfs.number(e.Inode),
 				},
@@ -5367,7 +5369,7 @@ func (jfs *juiceFS) openUnmirroredRead(filename, fullPath string, pinned bool) (
 		lease.Release()
 		return nil, err
 	}
-	snap := &snapshotFileInfo{name: path.Base(filename), size: info.Size(), mode: info.Mode(), mtime: info.ModTime(), inode: jfs.number(lease.Ino())}
+	snap := &snapshotFileInfo{name: path.Base(filename), size: info.Size(), mode: info.Mode(), mtime: info.ModTime(), ctime: fileInfoCtime(info), inode: jfs.number(lease.Ino())}
 	return &cachedFile{name: filename, lease: lease, reads: h.reads, fusePath: fullPath, handler: h, inode: lease.Ino(),
 		entryInode: lease.Ino(), entryMtimeNs: info.ModTime().UnixNano(), entryMtimeExact: true,
 		fileSize: snap.size, pinned: pinned, cachedInfo: snap}, nil
@@ -5523,6 +5525,7 @@ func (jfs *juiceFS) create(filename string, how nfslib.CreateHow, op *namespaceO
 		}
 		if !live || existing == nil || existing.Inode != sentry.Inode() {
 			e := metadata.MakeEntry(filename, false, 0, now, sentry.Inode())
+			e.Ctime = now
 			e.LocalOnly = true
 			op.checkpoint("publish", filename)
 			if err := jfs.handler.store.Insert(e); err != nil {
@@ -6543,6 +6546,10 @@ func (jfs *juiceFS) remove(filename string, rmdir bool, op *namespaceOperation) 
 	if err := jfs.removeKind(filename, rmdir); err != nil {
 		return err
 	}
+	if !rmdir && jfs.handler.preserveMovedSidecarOnRemove(filename) {
+		jfs.handler.store.NoteDirectoryChanged(path.Dir(filename))
+		return nil
+	}
 	save, offline := jfs.handler.localSave(filename), pin.IsOffline()
 	skipBackendRemove := save.onlyHere(offline)
 	_, moved := jfs.handler.movedForASave(filename)
@@ -6664,6 +6671,7 @@ func (jfs *juiceFS) remove(filename string, rmdir bool, op *namespaceOperation) 
 			return err
 		}
 	}
+	jfs.handler.noteRemoveForSidecarGuard(filename)
 	jfs.handler.dropAttrs(e) // they were for this one, not for the next one with its name
 
 	// The backing name is gone: a folder later created here starts with no
@@ -7148,6 +7156,13 @@ func (jc *juiceChange) Chmod(name string, mode os.FileMode) error {
 			}
 		}
 		err = h.store.UpdateMode(rel, mode)
+		if err == nil {
+			if spool := h.spool.Load(); spool != nil {
+				if save, ok := spool.LookupActive(rel); ok {
+					save.noteChange(time.Now())
+				}
+			}
+		}
 		var held *metadata.PendingDrainCompletion // heldUploads has the answer
 		if errors.Is(err, metadata.ErrMirrorConflict) && !errors.As(err, &held) {
 			err = errFUSETimeout
@@ -7614,7 +7629,7 @@ func leaseStat(src metrics.FUSESource, l *readHandleLease, bound time.Duration) 
 		}
 		return nil, err
 	}
-	return &snapshotFileInfo{size: a.Size, mode: a.Mode, mtime: a.Mtime, isDir: a.Mode.IsDir(), inode: a.Ino}, nil
+	return &snapshotFileInfo{size: a.Size, mode: a.Mode, mtime: a.Mtime, ctime: a.Ctime, isDir: a.Mode.IsDir(), inode: a.Ino}, nil
 }
 
 // boundedFUSELeaseReadAt is boundedFUSEFileReadAt over a lease. It keeps its
@@ -7785,15 +7800,17 @@ type snapshotFileInfo struct {
 	size  int64
 	mode  os.FileMode
 	mtime time.Time
+	ctime time.Time
 	isDir bool
 	inode uint64
 }
 
-func (s *snapshotFileInfo) Name() string       { return s.name }
-func (s *snapshotFileInfo) Size() int64        { return s.size }
-func (s *snapshotFileInfo) Mode() os.FileMode  { return s.mode }
-func (s *snapshotFileInfo) ModTime() time.Time { return s.mtime }
-func (s *snapshotFileInfo) IsDir() bool        { return s.isDir }
+func (s *snapshotFileInfo) Name() string          { return s.name }
+func (s *snapshotFileInfo) Size() int64           { return s.size }
+func (s *snapshotFileInfo) Mode() os.FileMode     { return s.mode }
+func (s *snapshotFileInfo) ModTime() time.Time    { return s.mtime }
+func (s *snapshotFileInfo) ChangeTime() time.Time { return s.ctime }
+func (s *snapshotFileInfo) IsDir() bool           { return s.isDir }
 func (s *snapshotFileInfo) Sys() any {
 	return &syscall.Stat_t{
 		Ino:   s.inode,
@@ -9144,6 +9161,7 @@ func (r *rootDirInfo) ModTime() time.Time {
 	}
 	return rootMtime
 }
+func (r *rootDirInfo) ChangeTime() time.Time { return r.ModTime() }
 func (r *rootDirInfo) IsDir() bool { return true }
 func (r *rootDirInfo) Sys() any {
 	return &syscall.Stat_t{

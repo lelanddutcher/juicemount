@@ -560,6 +560,7 @@ func (h *JuiceMountHandler) adoptReplacement(row *metadata.Entry, name string, a
 	}
 	e := metadata.MakeEntry(name, false, attr.Size, attr.Mtime, attr.Ino)
 	e.MtimeNsecKnown = true
+	e.Ctime = attr.Ctime
 	h.store.YieldInode(e, 1)
 	h.store.NotifyContentInvalidated(name, false)
 	var err error
@@ -602,6 +603,7 @@ func entryOf(name string, fi os.FileInfo) *metadata.Entry {
 		inode = metadata.NewSyntheticInode()
 	}
 	e := metadata.MakeEntry(name, fi.IsDir(), fi.Size(), fi.ModTime(), inode)
+	e.Ctime = fileInfoCtime(fi)
 	e.Mode = fi.Mode() // an executable stays one
 	return e
 }

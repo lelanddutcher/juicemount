@@ -2098,6 +2098,7 @@ func (d *Drainer) drainRow(rt drainRoute, row *metadata.SpoolRow) {
 	// time.Now instead, a complete cached AppleDouble body would immediately fail
 	// validation and Finder's next offline range write would surface ACCES.
 	drainedMtime := time.Now()
+	var drainedCtime time.Time
 	var asked time.Time
 	mtimeApplied := false // the server has drainedMtime to the nanosecond
 	// An in-place drain keeps the file's inode: its echo is this client's own
@@ -2113,10 +2114,10 @@ func (d *Drainer) drainRow(rt drainRoute, row *metadata.SpoolRow) {
 	}
 	if !spoolMtime.IsZero() {
 		markOwn(spoolMtime)
-		if got, err := d.dateUploaded(rt, retainedDst, tgt.path, destIno, spoolMtime); err != nil {
+		if got, gotCtime, err := d.dateUploadedTimes(rt, retainedDst, tgt.path, destIno, spoolMtime); err != nil {
 			log.Printf("drain: preserve client mtime failed (non-fatal) path=%s: %v", row.NFSPath, err)
 		} else {
-			drainedMtime, asked = got, spoolMtime
+			drainedMtime, drainedCtime, asked = got, gotCtime, spoolMtime
 			mtimeApplied = true
 			if !got.Equal(spoolMtime) {
 				markOwn(got)
@@ -2129,6 +2130,7 @@ func (d *Drainer) drainRow(rt drainRoute, row *metadata.SpoolRow) {
 		// backend inode so the mirror still agrees with the next reconcile.
 		if fi, statErr := d.nsStat(rt, tgt.path, true); statErr == nil {
 			drainedMtime = time.Unix(fi.ModTime().Unix(), 0)
+			drainedCtime = fileInfoCtime(fi)
 			markOwn(fi.ModTime()) // known only after the fact
 		}
 	}
@@ -2177,7 +2179,7 @@ func (d *Drainer) drainRow(rt drainRoute, row *metadata.SpoolRow) {
 			return
 		}
 	}
-	pd := pendingDrain{row: row, dest: dest, n: n, mtime: drainedMtime, exact: mtimeApplied, asked: asked, fd: retainedDst, engFD: engFD, sidecarBody: sidecarBody, backingIdentity: destIdentity, main: ph.main}
+	pd := pendingDrain{row: row, dest: dest, n: n, mtime: drainedMtime, ctime: drainedCtime, exact: mtimeApplied, asked: asked, fd: retainedDst, engFD: engFD, sidecarBody: sidecarBody, backingIdentity: destIdentity, main: ph.main}
 	if d.batch != nil {
 		d.batch.enqueue(pd)
 		retainedDst = nil

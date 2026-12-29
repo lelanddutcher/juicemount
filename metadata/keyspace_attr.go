@@ -338,6 +338,7 @@ func (rc *RedisClient) reconcileFileAttrsOwned(inodes []uint64, generation uint6
 					Size:           size,
 					Mtime:          mtime,
 					MtimeNsecKnown: true,
+					Ctime:          ctime,
 					Inode:          e.Inode,
 					Mode:           mode,
 					// Another client's part committed after this mtime.
@@ -360,6 +361,7 @@ func (rc *RedisClient) reconcileFileAttrsOwned(inodes []uint64, generation uint6
 				span: &attrSpan{sig: sig, own: rc.store.ownBytes(e.Inode, size, mtime, ctime, sig), echoGen: rc.store.ownEchoGen(e.Inode), from: e.Version, fenced: true},
 			}
 			if ctimeOK {
+				up.Ctime = ctime
 				up.span.ctime = ctime
 			}
 			toUpsert = append(toUpsert, up)

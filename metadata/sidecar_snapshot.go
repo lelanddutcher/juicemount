@@ -1,6 +1,9 @@
 package metadata
 
-import "io/fs"
+import (
+	"io/fs"
+	"time"
+)
 
 // ResidentSnapshotFile is a single RAM publication of a durable mirror row.
 // It never falls back to SQLite; restored Finder snapshots are lazy-admitted
@@ -9,6 +12,7 @@ type ResidentSnapshotFile struct {
 	Identity CachedFileIdentity
 	Name     string
 	Mode     fs.FileMode
+	Ctime    time.Time
 }
 
 func (s *Store) LookupResidentSnapshotFile(name string) (ResidentSnapshotFile, bool) {
@@ -23,6 +27,6 @@ func (s *Store) LookupResidentSnapshotFile(name string) (ResidentSnapshotFile, b
 	}
 	return ResidentSnapshotFile{
 		Identity: CachedFileIdentity{Path: e.Path, Inode: e.Inode, Size: e.Size, MtimeNS: e.Mtime.UnixNano(), Version: e.Version, Publication: e.cacheIdentity},
-		Name:     e.Name, Mode: e.Mode,
+		Name:     e.Name, Mode: e.Mode, Ctime: e.NFSCtime(),
 	}, true
 }

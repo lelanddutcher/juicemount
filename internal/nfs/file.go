@@ -10,8 +10,8 @@ import (
 	"time"
 
 	"github.com/go-git/go-billy/v5"
+	"github.com/lelanddutcher/juicemount/internal/nfs/file"
 	"github.com/willscott/go-nfs-client/nfs/xdr"
-	"github.com/willscott/go-nfs/file"
 )
 
 // FileAttribute holds metadata about a filesystem object
@@ -86,6 +86,14 @@ func (f FileAttribute) AsCache() *FileCacheAttribute {
 	return &wcc
 }
 
+// ChangeTimeInfo may be implemented by an os.FileInfo whose inode status
+// change time (ctime) differs from its modification time (mtime). When
+// absent or zero, ToFileAttribute falls back to OS stat ctime if present,
+// and finally to Mtime.
+type ChangeTimeInfo interface {
+	ChangeTime() time.Time
+}
+
 // ToFileAttribute creates an NFS fattr3 struct from an OS.FileInfo.
 func ToFileAttribute(info os.FileInfo, filePath string) *FileAttribute {
 	attr, _ := toFileAttribute(info, filePath, false)
@@ -123,7 +131,8 @@ func toFileAttribute(info os.FileInfo, filePath string, wantProof bool) (*FileAt
 	// The number of hard links to the file.
 	f.Nlink = 1
 
-	if a := file.GetInfo(info); a != nil {
+	a := file.GetInfo(info)
+	if a != nil {
 		f.Nlink = a.Nlink
 		f.UID = a.UID
 		f.GID = a.GID
@@ -150,7 +159,18 @@ func toFileAttribute(info os.FileInfo, filePath string, wantProof bool) (*FileAt
 	f.Used = uint64(info.Size())
 	f.Atime = ToNFSTime(info.ModTime())
 	f.Mtime = f.Atime
-	f.Ctime = f.Atime
+	var ctime time.Time
+	if ct, ok := info.(ChangeTimeInfo); ok {
+		ctime = ct.ChangeTime()
+	}
+	if ctime.IsZero() && a != nil {
+		ctime = a.Ctime
+	}
+	if !ctime.IsZero() {
+		f.Ctime = ToNFSTime(ctime)
+	} else {
+		f.Ctime = f.Mtime
+	}
 	return &f, proven
 }
 

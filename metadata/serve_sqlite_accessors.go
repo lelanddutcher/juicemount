@@ -129,6 +129,7 @@ func scanRow(row *sql.Row) (*Entry, error) {
 		isDir     int
 		mtimeUnix int64
 		mtimeNsec sql.NullInt64
+		ctimeNs   sql.NullInt64
 		inodeRaw  int64
 		mode      uint32
 		localOnly int
@@ -136,13 +137,14 @@ func scanRow(row *sql.Row) (*Entry, error) {
 	if err := row.Scan(
 		&e.Path, &e.Name, &e.ParentPath,
 		&isDir, &e.Size, &mtimeUnix, &inodeRaw, &mode, &localOnly,
-		&e.Version.Incarnation, &e.Version.Revision, &mtimeNsec,
+		&e.Version.Incarnation, &e.Version.Revision, &mtimeNsec, &ctimeNs,
 	); err != nil {
 		return nil, err
 	}
 	e.Inode = uint64(inodeRaw)
 	e.IsDir = isDir != 0
 	e.restoreMtime(mtimeUnix, mtimeNsec)
+	e.restoreCtime(ctimeNs)
 	e.Mode = fs.FileMode(mode)
 	if e.IsDir {
 		e.Mode |= fs.ModeDir

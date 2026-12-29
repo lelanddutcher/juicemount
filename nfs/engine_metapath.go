@@ -367,8 +367,9 @@ type engineFileInfo struct {
 func (i engineFileInfo) Name() string       { return i.name }
 func (i engineFileInfo) Size() int64        { return i.a.Size }
 func (i engineFileInfo) Mode() fs.FileMode  { return i.a.Mode }
-func (i engineFileInfo) ModTime() time.Time { return i.a.Mtime }
-func (i engineFileInfo) IsDir() bool        { return i.a.Mode.IsDir() }
+func (i engineFileInfo) ModTime() time.Time    { return i.a.Mtime }
+func (i engineFileInfo) ChangeTime() time.Time { return i.a.Ctime }
+func (i engineFileInfo) IsDir() bool           { return i.a.Mode.IsDir() }
 func (i engineFileInfo) Sys() any           { return engineStatT(i.a) }
 
 // engineDirEntry is a listing entry; Info costs no call when the page carried

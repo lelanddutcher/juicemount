@@ -22,3 +22,31 @@ func (e *Entry) restoreMtime(seconds int64, fraction sql.NullInt64) {
 	}
 	e.Mtime = time.Unix(seconds, ns)
 }
+
+func (e *Entry) ctimeNsSQL() any {
+	return ctimeValSQL(e.Ctime)
+}
+
+func ctimeValSQL(t time.Time) any {
+	if t.IsZero() {
+		return nil
+	}
+	return t.UnixNano()
+}
+
+func (e *Entry) restoreCtime(ns sql.NullInt64) {
+	if !ns.Valid {
+		e.Ctime = time.Time{}
+		return
+	}
+	e.Ctime = time.Unix(0, ns.Int64)
+}
+
+// NFSCtime returns the status change time reported over NFS, falling back to
+// NFSMtime when no separate ctime was recorded.
+func (e *Entry) NFSCtime() time.Time {
+	if !e.Ctime.IsZero() {
+		return e.Ctime
+	}
+	return e.NFSMtime()
+}
