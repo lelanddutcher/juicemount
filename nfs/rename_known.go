@@ -45,7 +45,7 @@ func (h *JuiceMountHandler) renameKnown(from, to string, dest shownFile, guess r
 	if d == nil || (h.redisClient.Load() == nil && !dest.save.waits) || pin.IsOffline() {
 		return ends.rename(0) // a folder that stands for the volume (tests), or a refusal
 	}
-	if spool := h.spool.Load(); spool != nil && !dest.save.waits && spool.conflicts.unseen(to, h) != nil {
+	if spool := h.spool.Load(); spool != nil && !dest.save.waits && (spool.conflicts.unseen(to, h) != nil || h.unopened(dest.entry)) {
 		return errTheirs
 	}
 	var src uint64
@@ -279,6 +279,8 @@ func (h *JuiceMountHandler) renameBeside(source *metadata.Entry, from, to string
 	jmlog.Warn("rename: a teammate's version has the name of this save; the save is a conflict copy beside it",
 		"path", to, "conflict_copy", path.Base(copied))
 	h.noteBeside(to, copied, &there, statInode(fi), fi.ModTime().UnixNano(), fi.Size())
+	h.used.forget(from, false)
+	h.used.is(copied, usedFile{file: statInode(fi), size: fi.Size(), mtimeNs: fi.ModTime().UnixNano(), exact: true})
 	settle := func() error {
 		if err := h.endReplaced(to); err != nil {
 			return err

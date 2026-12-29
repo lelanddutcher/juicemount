@@ -303,11 +303,12 @@ func TestSavesByRenameWithFeedEventsAndFailures(t *testing.T) {
 
 // anotherMacSavesTheMainFile renames a new file over the main file of the "._"
 // file name, as a Mac on an older version does, and deletes the "._" file, as
-// its macOS then does. The list of this Mac hears of the new file, as from the feed:
-// without that, the next save here would rightly become a conflict. It reports false when name has no main file on the volume
-// that is free: a save of it on this Mac would then rightly become a conflict. unseen gets
-// the file's bytes when a rename of this Mac to the name has heard "try later" and comes
-// again: its program has not seen this file.
+// its macOS then does. The list of this Mac hears of the new file and marks it
+// as opened here when no rename waits, as when the app picks up the teammate's save:
+// without that, the next save here would rightly become a conflict. It reports false when
+// name has no main file on the volume that is free: a save of it on this Mac would then
+// rightly become a conflict. unseen gets the file's bytes when a rename of this Mac to
+// the name has heard "try later" and comes again: its program has not seen this file.
 func anotherMacSavesTheMainFile(t *testing.T, h *JuiceMountHandler, root, name string, unseen *unseenFiles) bool {
 	main, ok := mainFileOf(name)
 	if !ok {
@@ -345,6 +346,8 @@ func anotherMacSavesTheMainFile(t *testing.T, h *JuiceMountHandler, root, name s
 	}
 	if _, waits := h.firstTries.of((&juiceFS{handler: h}).mutationKey("rename", main+".tmp", main)); waits {
 		unseen.record(main, body)
+	} else {
+		h.used.is(main, usedFile{file: statInode(fi), size: fi.Size(), mtimeNs: fi.ModTime().UnixNano(), exact: true})
 	}
 	return os.Remove(filepath.Join(root, name)) == nil
 }

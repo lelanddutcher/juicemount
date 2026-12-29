@@ -308,6 +308,12 @@ type incompleteReader interface {
 	IncompleteAt(off int64) bool
 }
 
+// eofReadObserver receives zero-byte EOF reads that return before calling ReadAt
+// (e.g. wide-read size clamp on an empty file).
+type eofReadObserver interface {
+	NoteReadEOF(off int64)
+}
+
 // tryCachedStat returns a FileAttribute synthesized from a handle's cached
 // info, or nil if the handle didn't supply one. fullPath is used only for
 // the file-id fallback (when Sys() doesn't carry an inode).
