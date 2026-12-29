@@ -434,9 +434,15 @@ END;
 	if _, err := db.Exec(waitingMovesSchema); err != nil {
 		return fmt.Errorf("init spool schema (waiting moves): %w", err)
 	}
+	if _, err := db.Exec(`ALTER TABLE waiting_moves ADD COLUMN kept TEXT NOT NULL DEFAULT '[]'`); err != nil && !strings.Contains(err.Error(), "duplicate column") {
+		return fmt.Errorf("init spool schema (waiting moves migration): %w", err)
+	}
 	// An older app does not know this table either. The server's file then keeps both names.
 	if _, err := db.Exec(hiddenHoldsSchema); err != nil {
 		return fmt.Errorf("init spool schema (hidden names): %w", err)
+	}
+	if _, err := db.Exec(`ALTER TABLE hidden_holds ADD COLUMN theirs INTEGER NOT NULL DEFAULT 0`); err != nil && !strings.Contains(err.Error(), "duplicate column") {
+		return fmt.Errorf("init spool schema (hidden names migration): %w", err)
 	}
 	if _, err := db.Exec(pendingSymlinkSchema); err != nil {
 		return fmt.Errorf("init pending-symlink schema: %w", err)

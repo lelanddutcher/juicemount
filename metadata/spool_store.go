@@ -66,6 +66,7 @@ type SpoolRow struct {
 type SpoolStore struct {
 	db      *sql.DB
 	kept    keptRows
+	unsent  neverSent
 	writeMu sync.Mutex
 	owner   atomic.Pointer[Store]
 	// Test-only reply-loss seam after a real READY COMMIT, before admission.
@@ -195,6 +196,7 @@ func (s *SpoolStore) InsertWithBase(nfsPath, spoolFile string, base SpoolBase, a
 	if err != nil {
 		return 0, fmt.Errorf("spool insert lastid %q: %w", nfsPath, err)
 	}
+	s.unsent.add(id)
 	return id, nil
 }
 
@@ -303,12 +305,13 @@ func (s *SpoolStore) ReopenReady(id int64) (bool, error) {
 	if n, err := res.RowsAffected(); err != nil || n == 0 {
 		return false, err
 	}
-	if err := noteReplacingSave(tx, id); err != nil {
+	if err := s.noteReplacingSave(tx, id, id); err != nil {
 		return false, err
 	}
 	if err := tx.Commit(); err != nil {
 		return false, fmt.Errorf("spool reopen ready %d: %w", id, err)
 	}
+	s.unsent.add(id) // the text that the program writes now
 	return true, nil
 }
 
@@ -436,7 +439,36 @@ func (s *SpoolStore) DeleteActiveByPath(nfsPath string) ([]*SpoolRow, error) {
 	if err := rejectCompletionPath(s.db, nfsPath, false); err != nil {
 		return nil, err
 	}
-	rows, err := s.db.Query(
+	out, err := activeRows(s.db, nfsPath)
+	if err != nil || len(out) == 0 {
+		return nil, err
+	}
+	// Test-only sync point between the SELECT (decision-to-delete) and the
+	// DELETE, used by the QA-37 concurrent-interleaving regression test to force
+	// the exact bug window. nil in production (zero cost). Fires only when the
+	// SELECT actually collected rows — i.e. the cancel has decided to delete.
+	if hook := deleteActiveByPathSelectHook; hook != nil {
+		hook(nfsPath)
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+	if err := deleteActiveRows(tx, nfsPath); err != nil {
+		return out, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// activeRows returns the saves of nfsPath that are not uploaded.
+func activeRows(q interface {
+	Query(string, ...any) (*sql.Rows, error)
+}, nfsPath string) ([]*SpoolRow, error) {
+	rows, err := q.Query(
 		`SELECT id, nfs_path, spool_file, size, sha256, drain_state, drain_attempts, last_error, suspect_zero_tail, punched_end, created_at, updated_at, pause_since_ns, retry_after_ns, qualification_hold, retired_by
 		 FROM spool_entries WHERE nfs_path=? AND drain_state IN ('writing','ready','draining')`,
 		nfsPath,
@@ -458,38 +490,25 @@ func (s *SpoolStore) DeleteActiveByPath(nfsPath string) ([]*SpoolRow, error) {
 	if errRows != nil {
 		return nil, errRows
 	}
-	if len(out) == 0 {
-		return nil, nil
-	}
-	// Test-only sync point between the SELECT (decision-to-delete) and the
-	// DELETE, used by the QA-37 concurrent-interleaving regression test to force
-	// the exact bug window. nil in production (zero cost). Fires only when the
-	// SELECT actually collected rows — i.e. the cancel has decided to delete.
-	if hook := deleteActiveByPathSelectHook; hook != nil {
-		hook(nfsPath)
-	}
-	tx, err := s.db.Begin()
-	if err != nil {
-		return nil, err
-	}
-	defer tx.Rollback()
+	return out, nil
+}
+
+// deleteActiveRows deletes them.
+func deleteActiveRows(tx *sql.Tx, nfsPath string) error {
 	// A canceled accepted save cannot make an older failed image current.
 	if _, err := tx.Exec(`UPDATE spool_entries SET retired_by=(SELECT MAX(id) FROM spool_entries
 	 WHERE nfs_path=? AND drain_state IN ('writing','ready','draining'))
 	 WHERE nfs_path=? AND retired_by=0 AND id<(SELECT MAX(id) FROM spool_entries
 	 WHERE nfs_path=? AND drain_state IN ('writing','ready','draining'))`, nfsPath, nfsPath, nfsPath); err != nil {
-		return nil, fmt.Errorf("spool delete-active retire history %q: %w", nfsPath, err)
+		return fmt.Errorf("spool delete-active retire history %q: %w", nfsPath, err)
 	}
 	if _, err := tx.Exec(
 		`DELETE FROM spool_entries WHERE nfs_path=? AND drain_state IN ('writing','ready','draining')`,
 		nfsPath,
 	); err != nil {
-		return out, fmt.Errorf("spool delete-active-by-path delete %q: %w", nfsPath, err)
+		return fmt.Errorf("spool delete-active-by-path delete %q: %w", nfsPath, err)
 	}
-	if err := tx.Commit(); err != nil {
-		return nil, err
-	}
-	return out, nil
+	return nil
 }
 
 // SpoolPathMigration describes one row moved by MigrateActivePaths.
@@ -535,13 +554,27 @@ func (s *SpoolStore) MigrateActivePaths(oldPath, newPath string) ([]SpoolPathMig
 // Every migrated row also leaves any project wait: its project may have
 // changed with its path.
 func (s *SpoolStore) MigrateActivePathsWithBase(oldPath, newPath string, resolve func(newRowPath string, old SpoolBase, oldEpoch uint64) (SpoolBase, uint64)) ([]SpoolPathMigration, error) {
-	return s.migrateActive(oldPath, newPath, 0, resolve, nil)
+	return s.migrateActive(oldPath, newPath, 0, resolve, nil, nil)
+}
+
+// RenameOver is MigrateActivePathsWithBase for a rename that replaces newPath. The save
+// that waits there for its upload is deleted in the same transaction, as DeleteActiveByPath
+// does it, and returned. So after an error or a crash both saves are as they were: the
+// moved one can be the only one with the text of the other. When no row moves, that save
+// stays: the file that replaces it is on the server, which can still refuse.
+func (s *SpoolStore) RenameOver(oldPath, newPath string, resolve func(newRowPath string, old SpoolBase, oldEpoch uint64) (SpoolBase, uint64)) (moved []SpoolPathMigration, replaced []*SpoolRow, err error) {
+	moved, err = s.migrateActive(oldPath, newPath, 0, resolve, &replaced, nil)
+	if err != nil {
+		return nil, nil, err
+	}
+	return moved, replaced, nil
 }
 
 // migrateActive is MigrateActivePathsWithBase. With only (not 0) it moves that row
-// and no other one. also runs in the same transaction, for each moved row.
+// and no other one. With replaced (not nil) it deletes the saves at newPath first, when a
+// row moves, and puts them there. also runs in the same transaction, for each moved row.
 func (s *SpoolStore) migrateActive(oldPath, newPath string, only int64, resolve func(newRowPath string, old SpoolBase, oldEpoch uint64) (SpoolBase, uint64),
-	also func(*sql.Tx, SpoolPathMigration) error) ([]SpoolPathMigration, error) {
+	replaced *[]*SpoolRow, also func(*sql.Tx, SpoolPathMigration) error) ([]SpoolPathMigration, error) {
 	if oldPath == "" || oldPath == newPath {
 		return nil, nil
 	}
@@ -613,6 +646,16 @@ func (s *SpoolStore) migrateActive(oldPath, newPath string, only int64, resolve 
 			}
 		}
 		return nil, nil
+	}
+	if replaced != nil {
+		if *replaced, err = activeRows(tx, newPath); err != nil {
+			return nil, err
+		}
+		if len(*replaced) > 0 {
+			if err := deleteActiveRows(tx, newPath); err != nil {
+				return nil, err
+			}
+		}
 	}
 	// Birth paths and files are immutable custody. A rename of any member of
 	// this cohort would either detach the row from its birth tuple or requeue
@@ -779,6 +822,11 @@ func (s *SpoolStore) migrateActive(oldPath, newPath string, only int64, resolve 
 	}
 	if err := tx.Commit(); err != nil {
 		return nil, fmt.Errorf("spool migrate-paths commit: %w", err)
+	}
+	for _, m := range out {
+		if m.Requeued {
+			s.unsent.follow(m.OldID, m.NewID)
+		}
 	}
 	return out, nil
 }
@@ -2003,6 +2051,7 @@ func addSentRecord(earlier, sent []byte, sentLen int64) []byte {
 // file can also still hold what an earlier send with its number carried, so these
 // stay on record.
 func (s *SpoolStore) ClaimDrainBaseOver(id int64, ino uint64, mtimeNs, ctimeNs, length int64) error {
+	s.NoteSending(id)
 	return s.claimDrainBase(id, SpoolBase{Kind: SpoolBaseClaimed, Ino: ino, MtimeNs: mtimeNs, CtimeNs: ctimeNs, Len: length}, true, true)
 }
 

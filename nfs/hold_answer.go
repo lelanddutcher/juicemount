@@ -124,6 +124,10 @@ const (
 // gone: it ended, and there is no link, or no answer to that question. Then the change
 // waits for the server (waiting_moves.go).
 func askAgain(call func() error, look func() (became, error)) (gone bool, err error) {
+	return askAgainOn(nil, call, look)
+}
+
+func askAgainOn(op *namespaceOperation, call func() error, look func() (became, error)) (gone bool, err error) {
 	for try := 0; ; try++ {
 		began := time.Now()
 		if err = call(); err == nil {
@@ -135,8 +139,14 @@ func askAgain(call func() error, look func() (became, error)) (gone bool, err er
 		// Nobody but the app says whether the server is there.
 		doubted, waits := false, time.Now()
 		for !pin.IsOffline() && liveness.InDoubt() && time.Since(waits) < holdFor {
-			doubted = true
+			if !doubted {
+				op.beginDoubtWait()
+				doubted = true
+			}
 			time.Sleep(holdLook)
+		}
+		if doubted || pin.IsOffline() {
+			op.endDoubtWait()
 		}
 		if gone = pin.IsOffline(); gone || !doubted && !pin.WasOffline(began) {
 			return gone, err

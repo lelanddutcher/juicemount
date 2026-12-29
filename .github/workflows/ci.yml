@@ -145,7 +145,7 @@ jobs:
           # uses this Redis while the step runs.
           JM_WATCH_BATCH_CHAOS_REDIS_URL: redis://127.0.0.1:6379/4
         run: |
-          go test -count=1 -race -run 'TestJMWatchBatch|TestBirth|Rename|TestCommittedRecord|TestJMMkdirInode|TestJMReserveInodes|TestJMReleaseInodes|TestJMCreateFile|TestJMOpen|TestJMGetAttr|TestJMRefresh|TestJMReadCompactionGate|TestJMOneOwner|TestJMAskAhead|TestJMNoDirQuotas|TestJMScript|TestJMFirstReplace|TestJMTrashFolder|TestJMFormerName|TestJMCallEnds|TestJMCommitOf|TestJMUnlink|TestEtcdTLS' ./pkg/meta
+          go test -count=1 -race -run 'TestJMWatchBatch|TestBirth|Rename|TestCommittedRecord|TestJMMkdirInode|TestJMReserveInodes|TestJMReleaseInodes|TestJMCreateFile|TestJMOpen|TestJMGetAttr|TestJMRefresh|TestJMReadCompactionGate|TestJMOneOwner|TestJMAskAhead|TestJMNoDirQuotas|TestJMScript|TestJMFirstReplace|TestJMTrashFolder|TestJMFormerName|TestJMCallEnds|TestJMCommitOf|TestJMOwnRun|TestJMUnlink|TestEtcdTLS' ./pkg/meta
           go test -count=1 -race -run 'TestJMCreateFiles' ./pkg/vfs
           go test -count=1 -run 'TestRedisClient$' ./pkg/meta
       - name: Unit and integration-safe tests
@@ -364,7 +364,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        part: [1/2, 2/2]
+        part: [1/3, 2/3, 3/3]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0

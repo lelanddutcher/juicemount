@@ -253,6 +253,9 @@ func (d *Drainer) doesNotCome(m metadata.WaitingMove) (err error) {
 			return true
 		}
 		jmlog.Warn("a file that was replaced offline stays on the server: the one that was moved over it does not come", "path", o.Shown)
+		if err = d.spool.dropKept(&o); err != nil {
+			return false
+		}
 		if goesBack(&o) {
 			err = d.spool.putMoves([]metadata.WaitingMove{o})
 		} else {
@@ -263,7 +266,15 @@ func (d *Drainer) doesNotCome(m metadata.WaitingMove) (err error) {
 	if err != nil {
 		return err
 	}
-	return d.endMove(m, 0)
+	back, err := d.spool.keptComesBack(&m)
+	if err != nil {
+		return err
+	}
+	if err := d.endMove(m, 0); err != nil {
+		return err
+	}
+	d.spool.keptListed(m, back)
+	return nil
 }
 
 // wasReplacedBy reports that o goes away only because m was moved over it.
@@ -286,8 +297,11 @@ func (d *Drainer) keepName(ino uint64) error {
 	if now, ok := d.spool.moveOf(ino); !ok || now.To != m.To {
 		return errSentBusy
 	}
-	was := m.To
-	var err error
+	was := m
+	back, err := d.spool.keptComesBack(&m)
+	if err != nil {
+		return err
+	}
 	if goesBack(&m) {
 		err = d.spool.putMoves([]metadata.WaitingMove{m})
 	} else {
@@ -296,10 +310,11 @@ func (d *Drainer) keepName(ino uint64) error {
 	if err != nil {
 		return err
 	}
-	if was == "" {
-		was = m.Shown
+	d.spool.keptListed(was, back)
+	if was.To == "" {
+		was.To = m.Shown
 	}
-	d.showServer(m, was)
+	d.showServer(m, was.To)
 	return nil
 }
 
@@ -321,7 +336,11 @@ func moveNames(m metadata.WaitingMove) []string {
 	return names
 }
 
+// endMove ends the record of m, and what it kept (keptComesBack takes that out first).
 func (d *Drainer) endMove(m metadata.WaitingMove, ctimeNs int64) error {
+	if err := d.spool.dropKept(&m); err != nil {
+		return err
+	}
 	return d.spool.changeMoves(func() error { return d.spool.meta.WaitingMoveDone(m.File.Ino, ctimeNs) }, nil, m.File.Ino)
 }
 
@@ -641,6 +660,9 @@ func (d *Drainer) settleDelete(rt drainRoute, f foundMove, leave bool) (again bo
 	}
 	switch {
 	case save != nil && f.known:
+		if err := d.spool.dropKept(&f.WaitingMove); err != nil {
+			return false, err
+		}
 		now := metadata.SpoolBase{Kind: metadata.SpoolBaseReplace, Ino: f.File.Ino, MtimeNs: f.st.Mtim.Nano(), CtimeNs: f.st.Ctim.Nano(), Len: f.st.Size}
 		return false, d.spool.changeMoves(func() error {
 			replaced, err := d.spool.meta.WaitingMoveReplaced(f.at, now)
@@ -883,7 +905,7 @@ func (d *Drainer) settleRenamed(rt drainRoute, f foundMove, leave bool) (again b
 	} else if row := d.ns.store.LookupByPath(f.To); row != nil && !d.spool.waitsForUpload(f.To) {
 		_ = d.ns.keepRow(row) // a listing that was read before this must not take its place
 	}
-	if f.To == f.Home {
+	if f.To == f.Home || f.To == old {
 		jmlog.Info("offline change: the file has its former name on the server again", "path", f.To)
 		return false, nil
 	}

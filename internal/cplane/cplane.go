@@ -106,10 +106,15 @@ var capabilityVocab = map[string]bool{
 	// drive N filesystem reconciles. Feature-detect on this token; without it
 	// the consumer's only signal is a 404 from an older provider.
 	"derivatives-batch": true,
+	// POST /assertions keeps the keys of the sidecar that this app does not know.
+	// Builds up to 0.5.2 say "assertions" and remove them, so a consumer with its
+	// own data in that file must feature-detect on THIS word.
+	"assertions-keep-unknown": true,
 }
 
 // routeCapAlias maps a served route (no leading slash) to a capability token when
-// the token differs from the route path. OL-1: the write route is
+// the token differs from the route path, or a second token when the route is one
+// itself. OL-1: the write route is
 // "/derivatives/register" but the capability is `contribute` (a route whose
 // trimmed path isn't itself a vocabulary token).
 var routeCapAlias = map[string][]string{
@@ -121,6 +126,7 @@ var routeCapAlias = map[string][]string{
 	"derivatives/register": {"contribute", "contribute-derivatives"},
 	"derivatives/changes":  {"changes"},
 	"derivatives/batch":    {"derivatives-batch"},
+	"assertions":           {"assertions-keep-unknown"},
 }
 
 // DeriveCapabilities computes the capability list as the intersection of the
@@ -139,10 +145,9 @@ func DeriveCapabilities(servedRoutes []string) []string {
 		token := strings.TrimPrefix(strings.TrimSpace(r), "/")
 		if capabilityVocab[token] {
 			caps[token] = true
-		} else if aliases, ok := routeCapAlias[token]; ok {
-			for _, a := range aliases {
-				caps[a] = true
-			}
+		}
+		for _, a := range routeCapAlias[token] {
+			caps[a] = true
 		}
 	}
 	out := make([]string, 0, len(caps))

@@ -203,6 +203,20 @@ func (h *JuiceMountHandler) fsRenameNew(from, to string) error {
 	return h.renameEnds(from, to, renameGuess{}).rename(wire.RenameFlagNoReplace)
 }
 
+// rowOfAnother reports that row, which came to name with a save that only this Mac has,
+// is of a teammate's file: a listing had put it at the save's former name. That file stays
+// there on the server. The save needs a row of its own (settleName). Else two names have
+// one number as soon as the list shows that file again: memory then drops this name, the
+// database keeps it, and the upload of the save cannot end. Nobody else hears of the
+// rename either: the event would take that file's name away in their lists.
+func (h *JuiceMountHandler) rowOfAnother(name string, row *metadata.Entry, save localSave) bool {
+	if save.base.Kind != metadata.SpoolBaseAbsent || !row.Mode.IsRegular() || syntheticInode(row.Inode) {
+		return false
+	}
+	now, ok := h.spool.Load().LookupActive(name)
+	return ok && now.Inode() != 0 && !h.store.SameFile(now.Inode(), row.Inode)
+}
+
 // renameBeside gives the server's file from, which cannot have the name to, a
 // conflict name beside it. The operation op holds from and to.
 func (h *JuiceMountHandler) renameBeside(source *metadata.Entry, from, to string, op *namespaceOperation) error {
@@ -246,6 +260,9 @@ func (h *JuiceMountHandler) renameBeside(source *metadata.Entry, from, to string
 		"path", to, "conflict_copy", path.Base(copied))
 	h.noteBeside(to, copied, &there, statInode(fi), fi.ModTime().UnixNano(), fi.Size())
 	settle := func() error {
+		if err := h.endReplaced(to); err != nil {
+			return err
+		}
 		if h.store.LookupByPath(from) != nil {
 			if err := h.moveRow(from, copied); err != nil {
 				return err

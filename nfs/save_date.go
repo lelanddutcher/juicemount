@@ -174,6 +174,7 @@ func (e *SpoolEntry) setDate(t time.Time, writingOnly bool) (done bool, err erro
 		e.noteDate(t)
 		e.still.Store(nil)
 		e.noteDateLocked(t)
+		e.who.signed = time.Now()
 	}
 	return true, err
 }
@@ -305,6 +306,7 @@ func (h *JuiceMountHandler) setServerDate(op *namespaceOperation, rel string, mt
 		}
 		return h.dateLater(row, mtime, rowMtimeNs(row)) // the server gets it when the link is back
 	}
+	h.inPlaceDates.forget(row.Inode)
 	me, we := h.writeRoute()
 	if row.MtimeNsecKnown && row.NFSMtime().Equal(mtime) || h.fusePath == "" && we == nil {
 		return nil

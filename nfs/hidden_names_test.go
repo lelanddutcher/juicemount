@@ -1635,3 +1635,141 @@ func TestSettleAttrDropsWaitingChangeAfterTeammateEdit(t *testing.T) {
 		assertServerHasBytes(t, a, peer)
 	})
 }
+
+// When x has an unseen conflict, hiding the open x creates a SpoolBaseAtomicConflict
+// hold (persisted across restart), skips Store.NoteOwnChange so the teammate's file is
+// never stamped as this Mac's own change, and preserves both versions whether the
+// replacement tmp is already drained or still waiting.
+func TestHiddenHoldUnseenConflictPreservesBothVersionsAndSkipsNoteOwnChange(t *testing.T) {
+	noteUnseen := func(t *testing.T, a *offlineApp, name string) uint64 {
+		t.Helper()
+		row := a.store.LookupByPath(name)
+		if row == nil {
+			t.Fatalf("missing mirror row for %s", name)
+		}
+		ino := a.srv.Handler().numberOnServer(row)
+		if err := a.spool.Meta().NoteFileConflict(metadata.FileConflict{
+			Path:   name,
+			Copy:   name + " (conflict copy)",
+			There:  ino,
+			Unseen: true,
+		}); err != nil {
+			t.Fatalf("NoteFileConflict(%s): %v", name, err)
+		}
+		a.spool.conflicts.reload(a.spool.Meta())
+		return ino
+	}
+
+	for _, drained := range []bool{true, false} {
+		mode := "waiting_tmp"
+		if drained {
+			mode = "drained_tmp"
+		}
+		t.Run(mode, func(t *testing.T) {
+			eachEngine(t, func(t *testing.T, a *offlineApp) {
+				a.openOld("x")
+				ino := noteUnseen(t, a, "x")
+				if !drained {
+					a.uploads(false)
+				}
+				a.ok("save tmp", a.c.save("/x.tmp", stayNew))
+				if drained {
+					a.uploadsAll()
+				}
+
+				a.follows()
+				a.store.NoteHeard(time.Now())
+				if !a.store.Followed() {
+					t.Fatal("expected followed store")
+				}
+				heardBefore := a.store.HeardUntil(ino, time.Now().Add(time.Hour))
+				for !time.Now().After(heardBefore) {
+					time.Sleep(time.Millisecond)
+				}
+
+				a.hides("x")
+
+				h := a.srv.Handler()
+				k := h.heldName("x")
+				if k == nil || k.base.Kind != metadata.SpoolBaseAtomicConflict {
+					t.Fatalf("held x = %+v, want SpoolBaseAtomicConflict", k)
+				}
+				if got := a.store.HeardUntil(ino, time.Now().Add(time.Hour)); got.After(heardBefore) {
+					t.Fatalf("atomic-conflict hidden link stamped NoteOwnChange for inode %d: HeardUntil=%v, want <= %v",
+						ino, got, heardBefore)
+				}
+
+				a.ok("rename tmp over x", a.c.rename("/x.tmp", "/x"))
+				a.uploadsAll()
+				a.closesOld()
+				a.uploadsAll()
+
+				names, read := a.server()
+				if len(names) != 2 || !bytes.Equal(read("x"), stayOld) {
+					t.Fatalf("server state: names=%v x=%d wantOld=%d", names, len(read("x")), len(stayOld))
+				}
+				assertServerHasBytes(t, a, stayNew)
+			})
+		})
+	}
+
+	t.Run("restart_keeps_atomic_conflict_hold", func(t *testing.T) {
+		eachEngine(t, func(t *testing.T, a *offlineApp) {
+			a.openOld("x")
+			noteUnseen(t, a, "x")
+			a.ok("save tmp", a.c.save("/x.tmp", stayNew))
+			a.uploadsAll()
+			a.hides("x")
+			a.dies()
+
+			h := a.srv.Handler()
+			k := h.heldName("x")
+			if k == nil || k.base.Kind != metadata.SpoolBaseAtomicConflict {
+				t.Fatalf("recovered held x = %+v, want SpoolBaseAtomicConflict", k)
+			}
+			a.ok("rename tmp over x after restart", a.c.rename("/x.tmp", "/x"))
+			a.uploadsAll()
+			a.closesOld()
+			a.uploadsAll()
+
+			names, read := a.server()
+			if len(names) != 2 || !bytes.Equal(read("x"), stayOld) {
+				t.Fatalf("server state after restart: names=%v x=%d wantOld=%d", names, len(read("x")), len(stayOld))
+			}
+			assertServerHasBytes(t, a, stayNew)
+		})
+	})
+
+	t.Run("normal_hold_still_notes_own_change", func(t *testing.T) {
+		eachEngine(t, func(t *testing.T, a *offlineApp) {
+			a.openOld("x")
+			row := a.store.LookupByPath("x")
+			if row == nil {
+				t.Fatal("missing mirror row for x")
+			}
+			ino := a.srv.Handler().numberOnServer(row)
+			a.follows()
+			a.store.NoteHeard(time.Now())
+			if !a.store.Followed() {
+				t.Fatal("expected followed store")
+			}
+			heardBefore := a.store.HeardUntil(ino, time.Now().Add(time.Hour))
+			for !time.Now().After(heardBefore) {
+				time.Sleep(time.Millisecond)
+			}
+
+			a.hides("x")
+
+			k := a.srv.Handler().heldName("x")
+			if k == nil || k.base.Kind != metadata.SpoolBaseReplace {
+				t.Fatalf("control held x = %+v, want SpoolBaseReplace", k)
+			}
+			if got := a.store.HeardUntil(ino, time.Now().Add(time.Hour)); !got.After(heardBefore) {
+				t.Fatalf("normal hidden link did not stamp NoteOwnChange for inode %d: HeardUntil=%v, want > %v",
+					ino, got, heardBefore)
+			}
+			a.closesOld()
+			a.uploadsAll()
+		})
+	})
+}

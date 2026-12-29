@@ -199,6 +199,30 @@ type namespaceOperation struct {
 	// already returned JUKEBOX, while the names are still owned. It lets the
 	// operation remember the outcome for the client's resend.
 	completed func()
+	// inDoubtWait is true while work(op) waits inside askAgainOn for
+	// liveness.InDoubt() to settle; extended signals runNamespaceOperationUntil
+	// to grant a fresh nameChangeTimeout() once doubt ends.
+	inDoubtWait atomic.Bool
+	extended    chan struct{}
+}
+
+func (op *namespaceOperation) beginDoubtWait() {
+	if op != nil {
+		op.inDoubtWait.Store(true)
+	}
+}
+
+func (op *namespaceOperation) endDoubtWait() {
+	if op == nil {
+		return
+	}
+	op.inDoubtWait.Store(false)
+	if op.extended != nil {
+		select {
+		case op.extended <- struct{}{}:
+		default:
+		}
+	}
 }
 
 func (op *namespaceOperation) blockReads() { op.blockReadsOf(false) }
@@ -358,7 +382,7 @@ func (c *namespaceCoordinator) beginScoped(names []string, shallow bool) *namesp
 	if c.quit == nil {
 		c.quit = make(chan struct{})
 	}
-	op := &namespaceOperation{owner: c, shallow: shallow}
+	op := &namespaceOperation{owner: c, shallow: shallow, extended: make(chan struct{}, 1)}
 	c.active[op] = clean
 	for name, epoch := range c.reads {
 		for _, held := range clean {
@@ -561,18 +585,38 @@ func runNamespaceOperationUntil[T any](h *JuiceMountHandler, names []string, dea
 	}()
 	timer := time.NewTimer(time.Until(deadline))
 	defer timer.Stop()
-	select {
-	case result := <-results:
-		<-done
-		if hold.lostAnswer(result.err) {
-			return result.value, errFUSETimeout
+	for {
+		select {
+		case result := <-results:
+			<-done
+			if hold.lostAnswer(result.err) {
+				return result.value, errFUSETimeout
+			}
+			return result.value, h.heldUploads.refusal(result.err)
+		case <-op.extended:
+			if !timer.Stop() {
+				select {
+				case <-timer.C:
+				default:
+				}
+			}
+			timer.Reset(nameChangeTimeout())
+		case <-timer.C:
+			select {
+			case <-op.extended:
+				timer.Reset(nameChangeTimeout())
+				continue
+			default:
+			}
+			if op.inDoubtWait.Load() && hold.pause() {
+				timer.Reset(holdLook)
+				continue
+			}
+			close(abandoned)
+			op.tellLateOffline(names)
+			metrics.Default().IncAdmissionRefusal(metrics.AdmissionNamespaceWorkerDeadline)
+			return zero, errFUSETimeout
 		}
-		return result.value, h.heldUploads.refusal(result.err)
-	case <-timer.C:
-		close(abandoned)
-		op.tellLateOffline(names)
-		metrics.Default().IncAdmissionRefusal(metrics.AdmissionNamespaceWorkerDeadline)
-		return zero, errFUSETimeout
 	}
 }
 

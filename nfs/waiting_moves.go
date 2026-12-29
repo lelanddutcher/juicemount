@@ -286,7 +286,7 @@ func (s *SpoolStore) changeMoves(inDatabase func() error, put []metadata.Waiting
 func (h *JuiceMountHandler) checkMoves(spool *SpoolStore) {
 	spool.moves.n.Store(-1)
 	var drop []uint64
-	var put []metadata.WaitingMove
+	var put, back []metadata.WaitingMove
 	spool.eachMove(func(m metadata.WaitingMove) bool {
 		if row, err := spool.Meta().LookupByPath(m.To); m.To != "" && err == nil && row != nil {
 			if base, _, err := spool.Meta().DrainBase(row.ID); err == nil && base.Kind == metadata.SpoolBaseReplace && base.Ino == m.File.Ino {
@@ -300,6 +300,18 @@ func (h *JuiceMountHandler) checkMoves(spool *SpoolStore) {
 		stale := m.To != "" && h.store.LookupByPath(m.To) == nil
 		if listed == m.To || listed == "" && !stale {
 			return true
+		}
+		if len(m.Kept) > 0 && listed != "" && m.To != "" && !spool.waitsForUpload(m.To) {
+			// The save at the new name has ended already, so the rename goes on.
+			err := h.renameInList(listed, m.To)
+			if err == nil {
+				return true
+			}
+			jmlog.Warn("a rename from before the crash cannot go on in the list", "old", listed, "new", m.To, "error", err.Error())
+		}
+		if listed == "" || slices.Contains(serverNames(m), listed) { // it does not get its new name
+			back = append(back, m)
+			m.Kept = nil
 		}
 		switch {
 		case listed != "" && !slices.Contains(serverNames(m), listed):
@@ -316,8 +328,21 @@ func (h *JuiceMountHandler) checkMoves(spool *SpoolStore) {
 	if len(drop)+len(put) > 0 {
 		if err := spool.putMoves(put, drop...); err != nil {
 			jmlog.Warn("cannot correct the record of a changed name", "error", err.Error())
+			return
 		}
 	}
+	for _, m := range back {
+		spool.keptListed(m, m.Kept)
+	}
+}
+
+// renameInList ends in the list of this Mac a rename that the crash has cut in two.
+func (h *JuiceMountHandler) renameInList(from, to string) error {
+	source, dest, err := h.store.CaptureRename(from, to)
+	if err == nil {
+		_, err = h.store.RenameExpected(source, dest)
+	}
+	return err
 }
 
 // serverChange is what a RENAME or REMOVE without a link leaves for the server.
@@ -381,6 +406,7 @@ func (h *JuiceMountHandler) moveAlone(oldpath, newpath string, source, dest *met
 			}
 		case old.File.Ino != file.File.Ino:
 			old.To = ""
+			passKept(&old, &file)
 			c.put = append(c.put, old)
 		}
 	} else if file.File.Ino == 0 {
@@ -394,13 +420,21 @@ func (h *JuiceMountHandler) moveAlone(oldpath, newpath string, source, dest *met
 		own.Keep = save.base.Kind != metadata.SpoolBaseReplace || save.base.Keep // written inside the old file, or in place
 		c.own = &own
 	}
-	if len(file.Places) == 1 && file.Places[0] == newpath {
-		c.drop = append(c.drop, file.File.Ino) // it is back where it was
+	if len(file.Places) == 1 && file.Places[0] == newpath && len(file.Kept) == 0 && (save.waits || !h.localSave(newpath).waits) {
+		c.drop = append(c.drop, file.File.Ino) // it is back where it was, and over no save
 	} else {
 		file.To = newpath
 		c.put = append(c.put, file)
 	}
 	return c, nil
+}
+
+// passKept: file takes the place of old. The saves that old was moved over come back when
+// file does not come (kept_saves.go). A file without a number is a save: it ends them.
+func passKept(old, file *metadata.WaitingMove) {
+	if file.File.Ino != 0 {
+		file.Kept, old.Kept = append(file.Kept[:len(file.Kept):len(file.Kept)], old.Kept...), nil
+	}
 }
 
 // record writes the change down. The names are owned by the caller. until: the
@@ -463,6 +497,7 @@ func (h *JuiceMountHandler) afterFailedRename(oldpath, newpath string, source, d
 		}
 		if old.File.Ino != file.File.Ino {
 			old.To = ""
+			passKept(&old, &file) // as the offline way does
 			put = append(put, old)
 		}
 	}
@@ -575,7 +610,10 @@ func (s *SpoolStore) moveFolder(from, to string) error {
 	if len(put) == 0 {
 		return nil
 	}
-	return s.putMoves(put)
+	if err := s.putMoves(put); err != nil {
+		return err
+	}
+	return s.meta.RenameKept(from, to)
 }
 
 // movesFirst says "try later" for a change of a name that the server is still brought
