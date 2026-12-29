@@ -225,6 +225,81 @@ func TestBoundCacheOpenSnapshotReplacementNeverFallsThrough(t *testing.T) {
 	}
 }
 
+// An in-place date update (ShowOwnMtime) of the same mirror row between
+// LookupByPath and LookupCachedFileIdentity is not a file replacement and must
+// not return EAGAIN/JUKEBOX to a concurrent READ.
+func TestBoundCacheOpenSnapshotInPlaceDateAdvanceDoesNotRefuse(t *testing.T) {
+	x := newBoundCacheFixture(t)
+	x.jfs.handler.testCacheBeforeIdentity = func(name string) {
+		e := x.store.LookupByPath(name)
+		if e == nil {
+			t.Fatalf("missing row for %s", name)
+		}
+		if err := x.store.ShowOwnMtime(e, e.Mtime.Add(time.Second)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cf := openBoundCacheFile(t, x)
+	x.jfs.handler.testCacheBeforeIdentity = nil
+	got := make([]byte, len(x.want))
+	// With the mirror mtime advanced past the stale SSD-cache Redis attr, the
+	// read falls through coherently to the live backing file rather than
+	// refusing with EAGAIN/JUKEBOX.
+	if n, err := cf.ReadAt(got, 0); err != nil || n != len(got) || !bytes.Equal(got, bytes.Repeat([]byte{'F'}, len(got))) {
+		t.Fatalf("in-place date advance read = n=%d err=%v", n, err)
+	}
+}
+
+// An in-place shrink of the same mirror row between LookupByPath and
+// LookupCachedFileIdentity must still refuse with EAGAIN rather than serving
+// cached bytes from the larger pre-shrink file.
+func TestBoundCacheOpenSnapshotInPlaceShrinkRefuses(t *testing.T) {
+	x := newBoundCacheFixture(t)
+	x.jfs.handler.testCacheBeforeIdentity = func(name string) {
+		e := x.store.LookupByPath(name)
+		if e == nil {
+			t.Fatalf("missing row for %s", name)
+		}
+		c := *e
+		c.Size = e.Size - 4096
+		c.Mtime = e.Mtime.Add(time.Second)
+		if err := x.store.Insert(&c); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cf := openBoundCacheFile(t, x)
+	x.jfs.handler.testCacheBeforeIdentity = nil
+	assertBoundCacheRefusal(t, cf, syscall.EAGAIN)
+}
+
+// If the mirror row advances in place (entering the re-read branch) and is then
+// replaced before the second LookupCachedFileIdentity, the open must still
+// refuse with EAGAIN rather than binding to the replacement file's bytes.
+func TestBoundCacheOpenSnapshotReplacedInSecondWindowRefuses(t *testing.T) {
+	x := newBoundCacheFixture(t)
+	x.jfs.handler.testCacheBeforeIdentity = func(name string) {
+		e := x.store.LookupByPath(name)
+		if e == nil {
+			t.Fatalf("missing row for %s", name)
+		}
+		if err := x.store.ShowOwnMtime(e, e.Mtime.Add(time.Second)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	fired := false
+	x.jfs.handler.testCacheBeforeSecondIdentity = func(name string) {
+		fired = true
+		replaceBoundCacheEntry(t, x, name)
+	}
+	cf := openBoundCacheFile(t, x)
+	x.jfs.handler.testCacheBeforeIdentity = nil
+	x.jfs.handler.testCacheBeforeSecondIdentity = nil
+	if !fired {
+		t.Fatal("second-window hook did not run")
+	}
+	assertBoundCacheRefusal(t, cf, syscall.EAGAIN)
+}
+
 func TestBoundCacheRefusalCoversBackendReadRoutes(t *testing.T) {
 	for _, route := range []string{"known-row-no-reader", "unknown-row", "retained-uncached"} {
 		t.Run(route, func(t *testing.T) {
