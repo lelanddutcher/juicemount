@@ -399,6 +399,10 @@ func (d *Drainer) showsOther(name string, e *metadata.Entry, now metadata.FileNo
 	if !syntheticInode(file) {
 		return file, file != now.Inode, false
 	}
+	if e.LocalOnly {
+		sent, err := d.spool.Meta().UploadedInode(name, e.Size)
+		return file, err != nil || sent == 0 || sent != now.Inode, false
+	}
 	if e.MtimeNsecKnown {
 		return file, false, false
 	}
@@ -406,12 +410,16 @@ func (d *Drainer) showsOther(name string, e *metadata.Entry, now metadata.FileNo
 	return file, err != nil || sent != 0 && sent != now.Inode, false
 }
 
-// sameDate reports whether the mirror's row has the date mtimeNs. A row without
-// nanoseconds is this Mac's own note of a change (an upload, a write), and can be
-// some moments off until Redis's word arrives.
+// sameDate reports whether the mirror's row has the date mtimeNs. A confirmed
+// server row that carries nanoseconds compares exact nanoseconds; a confirmed
+// whole-second row matches only that whole second. Only an unconfirmed local
+// note (LocalOnly) allows the +-2 s window until Redis's word arrives.
 func sameDate(e *metadata.Entry, mtimeNs int64) bool {
-	if e.MtimeNsecKnown {
+	if e.MtimeNsecKnown || (!e.LocalOnly && e.Mtime.Nanosecond() != 0) {
 		return e.Mtime.UnixNano() == mtimeNs
+	}
+	if !e.LocalOnly {
+		return time.Unix(0, mtimeNs).Unix() == e.Mtime.Unix()
 	}
 	return time.Unix(0, mtimeNs).Sub(e.Mtime).Abs() <= 2*time.Second
 }

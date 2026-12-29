@@ -338,12 +338,23 @@ func (h *JuiceMountHandler) fsRemoveOver(rel string, over *metadata.FileNow) err
 		if over == nil {
 			return mountRemove(full)
 		}
+		fallback := func() error {
+			var st unix.Stat_t
+			if unix.Lstat(full, &st) == nil && st.Mode&unix.S_IFMT == unix.S_IFDIR {
+				return errNameTaken
+			}
+			return mountRemove(full)
+		}
 		parent, ok := h.folderNumber(path.Dir(rel))
 		if !ok {
 			uncheckedDelete(rel, "the server's number of the folder is not known")
-			return mountRemove(full)
+			return fallback()
 		}
-		return h.unlinkOver(parent, path.Base(rel), *over, func() error { return mountRemove(full) })
+		ctx, cancel := foregroundCtx()
+		defer cancel()
+		return whenFree(ctx, func() error {
+			return h.unlinkOver(parent, path.Base(rel), *over, fallback)
+		})
 	}
 	ctx, cancel := foregroundCtx()
 	defer cancel()
@@ -356,11 +367,12 @@ func (h *JuiceMountHandler) fsRemoveOver(rel string, over *metadata.FileNow) err
 		switch {
 		case err != nil:
 			return notSent(err)
-		case a.Mode.IsDir():
-			return foregroundErr(we.Rmdir(ctx, parent, base))
 		case over == nil:
+			if a.Mode.IsDir() {
+				return foregroundErr(we.Rmdir(ctx, parent, base))
+			}
 			return foregroundErr(we.Unlink(ctx, parent, base))
-		case a.Ino != over.Inode || a.Size != over.Size || a.Mtime.UnixNano() != over.MtimeNs:
+		case !a.Mode.IsRegular() || a.Ino != over.Inode || a.Size != over.Size || a.Mtime.UnixNano() != over.MtimeNs || (over.CtimeNs != 0 && a.Ctime.UnixNano() != over.CtimeNs):
 			return errNameTaken // the look says it already
 		}
 		return h.unlinkOver(parent.Ino, base, *over, func() error { return foregroundErr(we.Unlink(ctx, parent, base)) })

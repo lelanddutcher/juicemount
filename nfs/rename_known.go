@@ -1,6 +1,8 @@
 package nfs
 
 import (
+	"bytes"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"os"
@@ -127,22 +129,19 @@ func (s shownFile) lookedAt(d *Drainer, name string) (over metadata.FileNow, err
 		return over, errFUSETimeout
 	}
 	if s.save.waits {
-		if b := s.save.base; !fileOfBaseKnown(b) || b.Kind == metadata.SpoolBaseReplace {
+		if b := s.save.base; !fileOfBaseKnown(b) || b.Kind == metadata.SpoolBaseReplace || b.Kind == metadata.SpoolBaseAbsent {
 			if d.saveIsAbout(rt, s.save, d.backendPath(name), &now, false) {
 				return fileNow(&now), nil
 			}
 		}
 		return over, errTheirs
 	}
-	if s.entry == nil {
+	if s.entry == nil || now.Mode&unix.S_IFMT != unix.S_IFREG {
 		return over, errTheirs
 	}
-	if rt.active() || d.ns.redisClient.Load() == nil {
-		// Without a mount, or without Redis, this look is the only one that there
-		// is: what the list shows must be the same file.
-		if _, other, _ := d.showsOther(name, s.entry, fileNow(&now)); other {
-			return over, errTheirs
-		}
+	if _, other, own := d.showsOther(name, s.entry, fileNow(&now)); other {
+		return over, errTheirs
+	} else if own || rt.active() || d.ns.redisClient.Load() == nil {
 		return fileNow(&now), nil
 	}
 	base, _, err := d.baseNow(name, s.entry)
@@ -168,6 +167,23 @@ const comparedInACall = 32 << 20
 func (d *Drainer) saveIsAbout(rt drainRoute, save localSave, dest string, now *unix.Stat_t, renamed bool) bool {
 	b, there := save.base, fileNow(now)
 	switch b.Kind {
+	case metadata.SpoolBaseAbsent:
+		// A save for a new name whose upload already tried once may have landed
+		// without updating its base: recognize only this Mac's own uploaded file.
+		if d.placedNow(there) {
+			return true
+		}
+		if rel, err := d.engineRel(dest); err == nil {
+			if sent, err := d.spool.Meta().UploadedInode(rel, there.Size); err == nil && sent != 0 && sent == there.Inode {
+				return true
+			}
+		}
+		if there.Regular && save.size > 0 && there.Size == save.size && len(save.sum) == sha256.Size && there.Size <= comparedInACall {
+			if sum, _, err := d.nsHashFile(rt, dest); err == nil && bytes.Equal(sum, save.sum) {
+				return true
+			}
+		}
+		return false
 	case metadata.SpoolBaseClaimed: // its upload began
 		return there.Inode == b.Ino || b.Carried(there.Size, nil)
 	case metadata.SpoolBaseWeak:

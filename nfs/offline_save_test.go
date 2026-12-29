@@ -94,8 +94,24 @@ func (c *cutClient) dead(change bool) bool {
 	return true
 }
 
-// Control makes the folders that the app asks for.
+// Control makes the folders that the app asks for, and gates atomic conditional
+// unlinks (1112 what=3) behind the same link faults as Unlink.
 func (c *cutClient) Control(ctx context.Context, cmd uint32, p []byte) ([]byte, error) {
+	if cmd == jfsMsgUnlinkExpect && len(p) > 41 && p[0] == unlinkExpectNow {
+		if c.a.busy.Add(-1) >= 0 {
+			return nil, enginehost.ErrNoPlace
+		}
+		if c.a.cut.Load() && c.a.didIt.Load() {
+			c.a.behindTheLink(func() error {
+				_, err := c.pubDoorClient.Control(ctx, cmd, p)
+				return err
+			})
+		}
+		if c.dead(true) {
+			return nil, syscall.EIO
+		}
+		c.a.removes(string(p[41:]))
+	}
 	return (&pinDoorClient{pubDoorClient: c.pubDoorClient}).Control(ctx, cmd, p)
 }
 
@@ -309,6 +325,13 @@ func init() {
 		}
 	}
 	drainRenameNoReplace, drainRenameReplace = dead(drainRenameNoReplace), dead(drainRenameReplace)
+	tu := tellUnlink
+	tellUnlink = func(h *JuiceMountHandler, what byte, parent uint64, name string, fields ...uint64) error {
+		if a := offlineAppNow.Load(); a != nil && a.cl == nil && a.cut.Load() && what == unlinkExpectNow {
+			return errControlUnsupported // folder stand-in has no .control; let mountRemove simulate the link cut
+		}
+		return tu(h, what, parent, name, fields...)
+	}
 	mountRemove = func(name string) error {
 		if a := offlineAppNow.Load(); a != nil && a.cut.Load() && a.didIt.Load() {
 			a.behindTheLink(func() error { return rem(name) })

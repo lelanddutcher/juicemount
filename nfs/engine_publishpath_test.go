@@ -402,6 +402,44 @@ func (c *pubDoorClient) ReadDir(_ context.Context, ino uint64, plus bool, _ uint
 
 func (c *pubDoorClient) Control(ctx context.Context, cmd uint32, p []byte) ([]byte, error) {
 	if cmd == jfsMsgUnlinkExpect {
+		if len(p) == 0 {
+			return []byte{byte(syscall.EINVAL)}, nil
+		}
+		if p[0] == unlinkExpectNow {
+			const fixed = 1 + 8 + 4*8
+			if len(p) <= fixed {
+				return []byte{unlinkNowReplyMarker, byte(syscall.EINVAL)}, nil
+			}
+			parent := binary.BigEndian.Uint64(p[1:9])
+			wantIno := binary.BigEndian.Uint64(p[9:17])
+			wantMtime := int64(binary.BigEndian.Uint64(p[17:25]))
+			wantCtime := int64(binary.BigEndian.Uint64(p[25:33]))
+			wantSize := binary.BigEndian.Uint64(p[33:41])
+			name := string(p[fixed:])
+			c.mu.Lock()
+			defer c.mu.Unlock()
+			c.note("unlink")
+			if err := c.runGate(ctx); err != nil {
+				return nil, err
+			}
+			if c.writeErr != nil {
+				return nil, c.writeErr
+			}
+			ch, ok := c.children[parent]
+			if !ok {
+				return []byte{unlinkNowReplyMarker, byte(syscall.ENOENT)}, nil
+			}
+			ino, there := ch[name]
+			if !there {
+				return []byte{unlinkNowReplyMarker, byte(syscall.ENOENT)}, nil
+			}
+			at, ok := c.attrs[ino]
+			if !ok || at.Type != 1 || at.Inode != wantIno || at.Mtime != wantMtime || (wantCtime != 0 && at.Ctime != wantCtime) || at.Size != wantSize {
+				return []byte{unlinkNowReplyMarker, byte(syscall.EBUSY)}, nil
+			}
+			delete(ch, name)
+			return []byte{unlinkNowReplyMarker, 0}, nil
+		}
 		fixed := 9
 		if p[0] == unlinkExpectSet {
 			fixed += 32

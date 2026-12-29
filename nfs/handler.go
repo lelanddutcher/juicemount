@@ -42,6 +42,9 @@ type JuiceMountHandler struct {
 	resends        *nfslib.ResendLog
 	export         exportIdentity // immutable for this handler/server lifetime
 	edits          fileEdits      // edit_file.go
+	keptUnshownMu  sync.Mutex
+	keptUnshown    map[string]uint64
+	keptUnshownN   atomic.Int64
 	store          *metadata.Store
 	fusePath       string                 // path to hidden JuiceFS FUSE mount
 	mountPoint     atomic.Pointer[string] // user-facing NFS mount; published with pinStore
@@ -3372,6 +3375,7 @@ func (jfs *juiceFS) cacheProbeHit(e *metadata.Entry) bool {
 }
 
 func (jfs *juiceFS) entryToFileInfo(e *metadata.Entry) os.FileInfo {
+	jfs.handler.markShown(e.Path)
 	if e != nil && e.IsDir {
 		mtime := jfs.handler.store.DirectoryVisibilityMtime(e.Path, e.Mtime)
 		return e.FileInfoWithModTime(mtime)
@@ -6339,7 +6343,12 @@ func (jfs *juiceFS) remove(filename string, rmdir bool, op *namespaceOperation) 
 	if !skipBackendRemove {
 		var gone bool
 		done := jfs.handler.ownChange(filename)
-		gone, removeErr = askAgain(func() error { return jfs.handler.removeKnown(filename, e, save) }, func() (is became, _ error) {
+		gone, removeErr = askAgain(func() error {
+			if rmdir {
+				return jfs.handler.fsRemove(filename)
+			}
+			return jfs.handler.removeKnown(filename, e, save)
+		}, func() (is became, _ error) {
 			is, taken = jfs.handler.deleteBecame(filename, e, jfs.handler.numberOf(filename, e, save))
 			return is, nil
 		})
@@ -6372,19 +6381,21 @@ func (jfs *juiceFS) remove(filename string, rmdir bool, op *namespaceOperation) 
 		op.settle = func() error { return jfs.handler.store.Delete(filename) } // the volume has no part in it
 	}
 
-	// Evict the live namespace immediately AFTER the dentry is gone. The
-	// deleted shadow keeps a retained NFS handle safe without relisting the old
-	// generation; the durable delete can then serialize behind a bulk insert
-	// without exposing the name to a back-to-back CREATE.
-	jfs.handler.store.DeleteFromCacheForUnlink(filename)
-	if err := jfs.handler.store.Delete(filename); err != nil {
-		return err
+	if !kept {
+		// Evict the live namespace immediately AFTER the dentry is gone. The
+		// deleted shadow keeps a retained NFS handle safe without relisting the old
+		// generation; the durable delete can then serialize behind a bulk insert
+		// without exposing the name to a back-to-back CREATE.
+		jfs.handler.store.DeleteFromCacheForUnlink(filename)
+		if err := jfs.handler.store.Delete(filename); err != nil {
+			return err
+		}
 	}
 	jfs.handler.dropAttrs(e) // they were for this one, not for the next one with its name
 
 	// The backing name is gone: a folder later created here starts with no
 	// listing record. A file has none.
-	if e == nil || e.IsDir {
+	if !kept && (e == nil || e.IsDir) {
 		jfs.handler.clearDirListingTree(filename)
 	}
 

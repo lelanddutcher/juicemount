@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path"
 	"path/filepath"
@@ -40,7 +41,7 @@ func (a *offlineApp) volumeCompares() (compared func() int) {
 	n := 0
 	was := tellUnlink
 	tellUnlink = func(h *JuiceMountHandler, what byte, parent uint64, name string, fields ...uint64) error {
-		if what == unlinkExpectSet {
+		if what == unlinkExpectNow || what == unlinkExpectSet {
 			n++
 		}
 		return was(h, what, parent, name, fields...)
@@ -50,14 +51,53 @@ func (a *offlineApp) volumeCompares() (compared func() int) {
 }
 
 // startComparingUnlinks makes the folder root, which stands for the mounted volume,
-// compare at a delete as juicefs with patch 0058 does. The top folder has the number 1,
-// as on the volume; every other one its own.
+// compare at a delete as juicefs with patch 0058 (what=3, JMUnlinkIf) does. The top
+// folder has the number 1, as on the volume; every other one its own.
 func startComparingUnlinks(t *testing.T, root string) (compared func() int) {
 	t.Helper()
 	var mu sync.Mutex
 	n, expects := 0, map[string]metadata.FileNow{}
+	cleanRoot := filepath.Clean(root)
+	dirByIno := func(parent uint64) (string, bool) {
+		if parent == directRootInode {
+			return cleanRoot, true
+		}
+		var found string
+		_ = filepath.WalkDir(cleanRoot, func(p string, d fs.DirEntry, err error) error {
+			if err != nil || !d.IsDir() || p == cleanRoot {
+				return nil
+			}
+			var st unix.Stat_t
+			if unix.Lstat(p, &st) == nil && uint64(st.Ino) == parent { //nolint:unconvert // int types differ on Darwin
+				found = p
+				return filepath.SkipAll
+			}
+			return nil
+		})
+		return found, found != ""
+	}
 	was, remove := tellUnlink, mountRemove
 	tellUnlink = func(_ *JuiceMountHandler, what byte, parent uint64, name string, fields ...uint64) error {
+		if what == unlinkExpectNow {
+			mu.Lock()
+			n++
+			mu.Unlock()
+			dir, ok := dirByIno(parent)
+			if !ok {
+				return syscall.ENOENT
+			}
+			full := filepath.Join(dir, name)
+			var st unix.Stat_t
+			if err := unix.Lstat(full, &st); err != nil {
+				return err
+			}
+			want := metadata.FileNow{Inode: fields[0], MtimeNs: int64(fields[1]), CtimeNs: int64(fields[2]), Size: int64(fields[3])} //nolint:gosec // a test's numbers
+			now := fileNow(&st)
+			if !now.Regular || now.Inode != want.Inode || now.Size != want.Size || now.MtimeNs != want.MtimeNs || want.CtimeNs != 0 && now.CtimeNs != want.CtimeNs {
+				return syscall.EBUSY
+			}
+			return remove(full)
+		}
 		mu.Lock()
 		defer mu.Unlock()
 		key := fmt.Sprintf("%d/%s", parent, name)
@@ -69,7 +109,7 @@ func startComparingUnlinks(t *testing.T, root string) (compared func() int) {
 	}
 	mountRemove = func(full string) error {
 		dir := directRootInode
-		if d := filepath.Dir(full); d != filepath.Clean(root) {
+		if d := filepath.Dir(full); d != cleanRoot {
 			var st unix.Stat_t
 			if unix.Lstat(d, &st) == nil {
 				dir = uint64(st.Ino) //nolint:unconvert // int types differ on Darwin
@@ -82,7 +122,7 @@ func startComparingUnlinks(t *testing.T, root string) (compared func() int) {
 		mu.Unlock()
 		var st unix.Stat_t
 		if known && unix.Lstat(full, &st) == nil {
-			if now := fileNow(&st); now.Inode != want.Inode || now.Size != want.Size || now.MtimeNs != want.MtimeNs || want.CtimeNs != 0 && now.CtimeNs != want.CtimeNs {
+			if now := fileNow(&st); !now.Regular || now.Inode != want.Inode || now.Size != want.Size || now.MtimeNs != want.MtimeNs || want.CtimeNs != 0 && now.CtimeNs != want.CtimeNs {
 				return &os.PathError{Op: "remove", Path: full, Err: syscall.EBUSY}
 			}
 		}
@@ -332,8 +372,9 @@ func TestADeleteWithAnOlderJuicefs(t *testing.T) {
 	})
 }
 
-// juicefs does not confirm the message: it is stuck or gone, and the unlink says so. The
-// delete goes by the name, as before, and is counted.
+// juicefs does not confirm the conditional unlink message: with atomic what=3, a
+// lost reply never downgrades to an unchecked delete by name; the file stays and the
+// client receives a retryable status.
 func TestADeleteWhoseMessageIsNotConfirmed(t *testing.T) {
 	eachEngine(t, func(t *testing.T, a *offlineApp) {
 		a.onServer("/x.json", teamOld)
@@ -342,13 +383,16 @@ func TestADeleteWhoseMessageIsNotConfirmed(t *testing.T) {
 		tellUnlink = func(*JuiceMountHandler, byte, uint64, string, ...uint64) error { return errControlLost }
 		t.Cleanup(func() { tellUnlink = was })
 		before := deletesUnchecked.Load()
-		if st := a.c.remove("/x.json"); st != stOK {
-			t.Fatalf("remove: status %d", st)
+		a.c.end = time.Now().Add(150 * time.Millisecond)
+		st := a.c.remove("/x.json")
+		a.c.end = time.Time{}
+		if st != stJukebox {
+			t.Fatalf("remove: status %d, want JUKEBOX (%d)", st, stJukebox)
 		}
-		if deletesUnchecked.Load() == before {
-			t.Error("the delete by the name is not counted")
+		if deletesUnchecked.Load() != before {
+			t.Error("a lost control reply must not fall back to an unchecked delete")
 		}
-		a.ends(map[string][]byte{})
+		a.ends(map[string][]byte{"x.json": teamOld})
 	})
 }
 

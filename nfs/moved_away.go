@@ -122,7 +122,7 @@ func (h *JuiceMountHandler) removeKnown(name string, row *metadata.Entry, save l
 	now, err := d.lookNow(rt, d.backendPath(name))
 	switch {
 	case errors.Is(err, os.ErrNotExist):
-		return h.fsRemove(name)
+		return err
 	case err != nil:
 		return errNotSent
 	}
