@@ -682,3 +682,164 @@ func TestWholeFileInPlaceWritePreservesFIFOOrderOfOverlappingWrites(t *testing.T
 		})
 	})
 }
+
+// F1 regression: this Mac shows x as empty; a teammate fills x (in place or by rename);
+// a program here writes into the empty file it sees. Both versions must be kept (no
+// overwrite of the teammate's bytes on resend, and no ESTALE on rename-over).
+func TestEmptyShownTeammateFilledKeepsBothVersions(t *testing.T) {
+	theirs := patternedPayload(10<<10, 7)
+	ours := []byte("abc-our-bytes")
+	for _, how := range []string{"in-place-resend", "rename-over"} {
+		t.Run(how, func(t *testing.T) {
+			askingEngines(t, func(t *testing.T, a *offlineApp, _ func()) {
+				a.onServer("/x", nil)
+				a.known("x")
+				_, fh := a.c.lookup("/x")
+				time.Sleep(20 * time.Millisecond)
+				if how == "rename-over" {
+					a.teammate("x", theirs)
+				} else {
+					teammateEditInPlace(t, a, "x", theirs)
+				}
+				st := a.c.writeOnceAt(fh, 0, ours)
+				if st == 10008 && how == "in-place-resend" {
+					row := *a.store.LookupByPath("x")
+					row.Size = int64(len(theirs))
+					row.Mtime = time.Now()
+					if err := a.store.Insert(&row); err != nil {
+						t.Fatal(err)
+					}
+					st = a.c.writeOnceAt(fh, 0, ours)
+				}
+				if st != stOK {
+					t.Fatalf("WRITE status = %d, want OK", st)
+				}
+				if cst := a.c.commit(fh); cst != stOK {
+					t.Fatalf("COMMIT status = %d, want OK", cst)
+				}
+				for end := time.Now().Add(15 * time.Second); time.Now().Before(end); {
+					a.send()
+					if a.waiting() == 0 {
+						break
+					}
+					time.Sleep(20 * time.Millisecond)
+				}
+				names, read := a.server()
+				if got := read("x"); !bytes.Equal(got, theirs) {
+					t.Fatalf("teammate's file at x was overwritten (len=%d, names=%v)", len(got), names)
+				}
+				foundOurs := false
+				for _, n := range names {
+					if n != "x" && bytes.Equal(read(n), ours) {
+						foundOurs = true
+						break
+					}
+				}
+				if !foundOurs {
+					t.Fatalf("our conflict copy missing from server (names=%v)", names)
+				}
+			})
+		})
+	}
+}
+
+// T4 guard: when the mirror is stale (4 KiB) and a teammate grew the file on the server
+// (80 KiB) without Redis, a whole-looking 8 KiB WRITE at offset 0 must not truncate the
+// teammate's 80 KiB file down to 8 KiB.
+func TestWholeOverStaleMirrorLargerServerNeverTruncates(t *testing.T) {
+	small := patternedPayload(4<<10, 5)
+	longer := patternedPayload(80<<10, 6)
+	head := patternedPayload(8<<10, 9)
+	eachEngine(t, func(t *testing.T, a *offlineApp) {
+		a.onServer("/x.txt", small)
+		time.Sleep(20 * time.Millisecond)
+		teammateEditInPlace(t, a, "x.txt", longer)
+		_, fh := a.c.lookup("/x.txt")
+		_ = a.c.writeOnceAt(fh, 0, head)
+		_ = a.c.commit(fh)
+		for end := time.Now().Add(15 * time.Second); time.Now().Before(end); {
+			a.send()
+			if a.waiting() == 0 {
+				break
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+		_, read := a.server()
+		got := read("x.txt")
+		if len(got) != len(longer) {
+			t.Fatalf("server x.txt truncated to %d bytes, want %d", len(got), len(longer))
+		}
+		if !bytes.Equal(got, longer) {
+			t.Fatalf("teammate's bytes in x.txt were overwritten")
+		}
+	})
+}
+
+// T8 guard: when a teammate's rename-over reaches the mirror between handle lookup and
+// startOverWithBytes's checkHandleName re-check, the whole-file write must be rejected
+// instead of replacing the teammate's file.
+func TestWholeOverFeedBetweenOpenAndWriteKeepsTeammate(t *testing.T) {
+	old := patternedPayload(8<<10, 1)
+	theirs := patternedPayload(8<<10, 7)
+	ours := patternedPayload(8<<10, 2)
+	askingEngines(t, func(t *testing.T, a *offlineApp, _ func()) {
+		a.onServer("/x", old)
+		a.known("x")
+		_, fh := a.c.lookup("/x")
+		time.Sleep(20 * time.Millisecond)
+		a.teammate("x", theirs)
+		var once sync.Once
+		testWholeOverBeforeCheck = func(name string) {
+			if name != "x" {
+				return
+			}
+			once.Do(func() {
+				_, ino := a.serverFile("x")
+				if err := a.store.Insert(metadata.MakeEntry("x", false, int64(len(theirs)), time.Now(), ino)); err != nil {
+					t.Error(err)
+				}
+			})
+		}
+		t.Cleanup(func() { testWholeOverBeforeCheck = nil })
+		st := a.c.writeOnceAt(fh, 0, ours)
+		testWholeOverBeforeCheck = nil
+		_ = a.c.commit(fh)
+		for end := time.Now().Add(15 * time.Second); time.Now().Before(end); {
+			a.send()
+			if a.waiting() == 0 {
+				break
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+		_, read := a.server()
+		if !bytes.Equal(read("x"), theirs) {
+			t.Fatalf("teammate's file at x was replaced (WRITE status=%d)", st)
+		}
+	})
+}
+
+// Whole-file write through an old handle after another client renamed over x (with Redis)
+// must preserve the other client's file instead of overwriting it.
+func TestWholeOverReplacedHandleAskingEnginesKeepsTeammate(t *testing.T) {
+	old := patternedPayload(8<<10, 1)
+	theirs := patternedPayload(8<<10, 7)
+	ours := patternedPayload(8<<10, 2)
+	askingEngines(t, func(t *testing.T, a *offlineApp, _ func()) {
+		a.onServer("/x", old)
+		_, fh := a.c.lookup("/x")
+		a.teammate("x", theirs)
+		_ = a.c.writeOnceAt(fh, 0, ours)
+		_ = a.c.commit(fh)
+		for end := time.Now().Add(15 * time.Second); time.Now().Before(end); {
+			a.send()
+			if a.waiting() == 0 {
+				break
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+		_, read := a.server()
+		if !bytes.Equal(read("x"), theirs) {
+			t.Fatalf("teammate's file at x was replaced")
+		}
+	})
+}

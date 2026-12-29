@@ -197,13 +197,12 @@ func (jfs *juiceFS) startOver(op *namespaceOperation, filename string, cut bool)
 			return nil, err
 		}
 	} else {
-		var serverSize int64
 		var ok bool
 		var err error
-		if base, serverSize, epoch, ok, err = h.baseOver(filename, row); err != nil || (!ok && !offline) {
+		if base, _, epoch, ok, err = h.baseOver(filename, row); err != nil || (!ok && !offline) {
 			return nil, err
 		}
-		if !cut && (base.Len != 0 || serverSize != 0) {
+		if !cut && base.Len != 0 {
 			return nil, nil // the row is behind: the file has bytes, and they stay
 		}
 	}
@@ -708,6 +707,9 @@ func (f *wholeOverFile) fallback(p []byte, off int64, newest func() bool) (int, 
 	return n, before, err
 }
 
+// testWholeOverBeforeCheck is a test-only seam before checkHandleName in startOverWithBytes.
+var testWholeOverBeforeCheck func(name string)
+
 // startOverWithBytes atomically creates a local copy over filename and writes all of p
 // into it while holding op. It returns ok=false when the write must fall back to the
 // direct in-place path (or an already-active spool entry).
@@ -729,6 +731,9 @@ func (jfs *juiceFS) startOverWithBytes(op *namespaceOperation, filename string, 
 	}
 	if err := jfs.checkResend(filename, 0); err != nil {
 		return false, before, err
+	}
+	if testWholeOverBeforeCheck != nil {
+		testWholeOverBeforeCheck(filename)
 	}
 	if err := jfs.checkHandleName(filename); err != nil {
 		return false, before, err
