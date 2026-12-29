@@ -1637,6 +1637,9 @@ func (h *JuiceMountHandler) SetSpool(spool *SpoolStore, drainer *Drainer) {
 	h.drainer.Store(drainer)
 	h.spool.Store(spool)
 	h.store.SetMovedHere(spool.onlyMoved)
+	if drainer != nil {
+		h.store.SetStandInKnown(drainer.writtenFrom)
+	}
 	if spool != nil {
 		for _, name := range spool.editLeft {
 			if err := h.store.Delete(name); err != nil {

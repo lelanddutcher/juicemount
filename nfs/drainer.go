@@ -13,6 +13,7 @@ import (
 	"path"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -171,6 +172,7 @@ type Drainer struct {
 	onPendingDirNameTaken     func(string) (string, error) // spooled_mkdir.go
 	mediaGateWaiters          atomic.Int32                 // media-lane drains waiting for a gate slot
 	mediaGateHeld             atomic.Int32                 // media-lane drains holding a gate slot
+	places                    folderPlaces                 // where renamed folders are (folder_follow.go)
 	besideNext                sync.Map                     // row id -> the claimed row of the conflict copy that its save became
 	smallReserveHeld          atomic.Int32                 // small-lane drains holding a reserved slot
 	onDrainEffects            func(metadata.DrainCommitItem, metadata.DrainCommitResult, *os.File, []byte) error
@@ -432,6 +434,7 @@ func NewDrainer(spool *SpoolStore, cfg DrainerConfig) (*Drainer, error) {
 		done:         make(chan struct{}),
 		shutdownDone: make(chan struct{}),
 		boundPhases:  newBoundFDPhaseRegistry(),
+		sweep:        stageSweep{started: time.Now()},
 	}
 	if d.batchInsert {
 		d.batch = newDrainBatcher(d, drainBatchMaxOps, drainBatchMaxDelay)
@@ -496,8 +499,11 @@ func (d *Drainer) Start() {
 	// the waits so those changes drain the pre-lease way.
 	d.releaseHoldsWithoutLeases()
 	// H-8: the dispatcher sweeps the stages that an earlier process left
-	// (stage_sweep.go). Only stages made before this instant can be swept.
-	d.sweep.started = time.Now()
+	// (stage_sweep.go). Keep the constructor's cutoff so any stage created
+	// between NewDrainer and Start is never treated as a pre-startup orphan.
+	if d.sweep.started.IsZero() {
+		d.sweep.started = time.Now()
+	}
 	d.noteLeft()
 	d.inFlight.Add(1)
 	go func() {
@@ -1038,6 +1044,7 @@ func (d *Drainer) materializePendingSymlinks() bool {
 		links[i] = p.LinkPath
 	}
 	d.foldersReady(rt, links...)
+	followStep("listed-links", links[0], "")
 	for _, p := range pend {
 		// Review fix: re-check the gate PER LINK — an unmount mid-loop would
 		// otherwise land the remaining links on the plain dir. Cached (2s
@@ -1048,17 +1055,100 @@ func (d *Drainer) materializePendingSymlinks() bool {
 				reason, len(pend)-materialized)
 			return true
 		}
-		// Its folder is still pending: the folder drain creates it first,
-		// with its reserved inode, then sets symlinkWake.
-		if d.spool.pendingAncestor(p.LinkPath) || len(d.unreadyAbove(p.LinkPath)) > 0 {
-			remaining = true
-			continue
+		mat, rem, abort := d.materializeOneSymlink(rt, identity, p)
+		if abort {
+			return true
 		}
-		done := d.ownChanges.begin(p.LinkPath)
-		serr := d.nsSymlink(rt, p.Target, p.LinkPath)
+		if mat {
+			materialized++
+		}
+		if rem {
+			remaining = true
+		}
+	}
+	if materialized > 0 {
+		log.Printf("drainer: reconnect materialized %d deferred symlink(s)", materialized)
+		d.wakeNonBlocking() // the date of a folder can wait for its links
+	}
+	return remaining
+}
+
+func (d *Drainer) materializeOneSymlink(rt drainRoute, identity func() (bool, string), scanned metadata.PendingSymlink) (materialized, remaining, abort bool) {
+	// Re-read the row by ID so a directory worker that moved or deleted this link
+	// after our initial scan never causes a stale duplicate at the old path.
+	p, err := d.spool.Meta().GetPendingSymlinkByID(scanned.ID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, false, false
+	}
+	if err != nil {
+		log.Printf("drainer: reload pending symlink %d (%q): %v", scanned.ID, scanned.LinkPath, err)
+		return false, true, false
+	}
+	// Its folder is still pending: the folder drain creates it first,
+	// with its reserved inode, then sets symlinkWake.
+	if d.spool.pendingAncestor(p.LinkPath) || len(d.unreadyAbove(p.LinkPath)) > 0 {
+		return false, true, false
+	}
+	if follows, err := d.linkFollows(rt, p); follows || err != nil {
+		if err != nil {
+			jmlog.Info("drain: a link waits for its renamed folder", "path", p.LinkPath, "error", err.Error())
+		}
+		return false, true, false // it is made at its new path in the next round
+	}
+	var op *namespaceOperation
+	if d.onDrainAdmission != nil {
+		if op = d.onDrainAdmission(p.LinkPath); op == nil {
+			return false, true, false
+		}
+		defer op.finish(nil)
+	}
+	// Recheck ID, path, target, and folder identity under the name lease before
+	// touching the backend or deleting the row.
+	cur, err := d.spool.Meta().GetPendingSymlinkByID(p.ID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, false, false
+	}
+	if err != nil {
+		log.Printf("drainer: verify pending symlink %d (%q): %v", p.ID, p.LinkPath, err)
+		return false, true, false
+	}
+	if cur.LinkPath != p.LinkPath || cur.Target != p.Target || cur.Folder != p.Folder || !slices.Equal(cur.Ancestors, p.Ancestors) {
+		return false, true, false
+	}
+	if d.spool.pendingAncestor(p.LinkPath) {
+		return false, true, false
+	}
+	if _, moved, ferr := d.folderOf(rt, p.LinkPath, p.Folder, p.Ancestors); ferr != nil || moved != nil {
+		return false, true, false
+	}
+	done := d.ownChanges.begin(p.LinkPath)
+	followStep("before-link-create", p.LinkPath, "")
+	dir := path.Dir(p.LinkPath)
+	bindParent := p.Folder != 0 && dir != "." && dir != "" && !d.spool.pendingAncestor(p.LinkPath)
+	var actualTarget string
+	var readErr error
+	var serr error
+	if bindParent {
+		var mismatch bool
+		mismatch, actualTarget, serr = d.nsSymlinkInFolder(rt, p.Target, p.LinkPath, p.Folder)
+		if mismatch {
+			if _, moved, ferr := d.folderOf(rt, p.LinkPath, p.Folder, p.Ancestors); ferr != nil || moved != nil {
+				done(ferr)
+				return false, true, false
+			}
+			// Parent was deleted with no rename; fall back to recreating parent.
+			bindParent = false
+		}
+	}
+	if !bindParent {
+		serr = d.nsSymlink(rt, p.Target, p.LinkPath)
 		if serr != nil && os.IsNotExist(serr) {
-			// Parent dir not present yet — create it and retry once.
-			if dir := path.Dir(p.LinkPath); dir != "." && dir != "" {
+			// Parent dir not present yet — re-verify it did not move before recreating.
+			if _, moved, ferr := d.folderOf(rt, p.LinkPath, p.Folder, p.Ancestors); ferr != nil || moved != nil {
+				done(ferr)
+				return false, true, false
+			}
+			if dir != "." && dir != "" {
 				if mErr := d.nsMkdirAll(rt, dir, 0o755); mErr == nil {
 					serr = d.nsSymlink(rt, p.Target, p.LinkPath)
 				}
@@ -1067,46 +1157,41 @@ func (d *Drainer) materializePendingSymlinks() bool {
 		if os.IsExist(serr) {
 			serr = nil
 		}
-		done(serr)
-		if serr != nil {
-			// Transient (e.g. backend flapped back offline mid-materialize):
-			// leave the row for the next reconnect, log, keep going.
-			log.Printf("drainer: materialize symlink %q -> %q: %v", p.LinkPath, p.Target, serr)
-			remaining = true
-			continue
-		}
-		// Review fix: close the write-then-delete gap — if the mount vanished
-		// between the Symlink and here, the link landed on the plain dir and
-		// the row must NOT be deleted. Bail; the retry is idempotent.
-		if ok, reason := identity(); !ok {
-			log.Printf("drainer: symlink materialization aborted post-create — FUSE identity gate failed (%s); row %q retries next reconnect",
-				reason, p.LinkPath)
-			return true
-		}
-		actualTarget, readErr := d.nsReadlink(rt, p.LinkPath)
-		if readErr != nil || actualTarget != p.Target {
-			log.Printf("drainer: pending symlink %q does not match on-FUSE target (got %q, want %q, read error %v); retaining row",
-				p.LinkPath, actualTarget, p.Target, readErr)
-			remaining = true
-			continue
-		}
-		// On-FUSE now (created, or already existed). Clear LocalOnly so the
-		// reconcile prune treats it as a normal backend entry, then drop the
-		// persisted intent.
-		if d.onSymlinkMaterialized != nil {
-			d.onSymlinkMaterialized(p.LinkPath)
-		}
-		if dErr := d.spool.Meta().DeletePendingSymlink(p.LinkPath); dErr != nil {
-			log.Printf("drainer: delete pending symlink %q: %v", p.LinkPath, dErr)
-			remaining = true
-		}
-		materialized++
 	}
-	if materialized > 0 {
-		log.Printf("drainer: reconnect materialized %d deferred symlink(s)", materialized)
-		d.wakeNonBlocking() // the date of a folder can wait for its links
+	done(serr)
+	if serr != nil {
+		// Transient (e.g. backend flapped back offline mid-materialize):
+		// leave the row for the next reconnect, log, keep going.
+		log.Printf("drainer: materialize symlink %q -> %q: %v", p.LinkPath, p.Target, serr)
+		return false, true, false
 	}
-	return remaining
+	// Review fix: close the write-then-delete gap — if the mount vanished
+	// between the Symlink and here, the link landed on the plain dir and
+	// the row must NOT be deleted. Bail; the retry is idempotent.
+	if ok, reason := identity(); !ok {
+		log.Printf("drainer: symlink materialization aborted post-create — FUSE identity gate failed (%s); row %q retries next reconnect",
+			reason, p.LinkPath)
+		return false, true, true
+	}
+	if !bindParent {
+		actualTarget, readErr = d.nsReadlink(rt, p.LinkPath)
+	}
+	if readErr != nil || actualTarget != p.Target {
+		log.Printf("drainer: pending symlink %q does not match on-FUSE target (got %q, want %q, read error %v); retaining row",
+			p.LinkPath, actualTarget, p.Target, readErr)
+		return false, true, false
+	}
+	// On-FUSE now (created, or already existed). Clear LocalOnly so the
+	// reconcile prune treats it as a normal backend entry, then drop the
+	// persisted intent only if the row still matches ID, path, and target.
+	if d.onSymlinkMaterialized != nil {
+		d.onSymlinkMaterialized(p.LinkPath)
+	}
+	if _, dErr := d.spool.Meta().DeletePendingSymlinkByID(p.ID, p.LinkPath, p.Target); dErr != nil {
+		log.Printf("drainer: delete pending symlink %q: %v", p.LinkPath, dErr)
+		return false, true, false
+	}
+	return true, false, false
 }
 
 // dispatchRow claims a single ready row and hands it to a worker.

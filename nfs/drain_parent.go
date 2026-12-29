@@ -16,12 +16,13 @@ import (
 // The upload then made the folder again, for everyone and for good.
 //
 // So a missing folder is made only while the upload owns the name, which keeps
-// the rename and the RMDIR out, and only when the save is still there.
+// the rename and the RMDIR out, and only when the save is still there. A folder that
+// another client renamed is not missing: the save goes after it (folder_follow.go).
 
 // makeParentOfRow is false when it has already disposed of the row.
 func (d *Drainer) makeParentOfRow(rt drainRoute, row *metadata.SpoolRow) bool {
-	if d.hasParent(rt, row.NFSPath) {
-		return true
+	if gone, there := d.uploadFollows(rt, row, nil); gone || there {
+		return there
 	}
 	op, ok := d.beginInstallLease(row)
 	if !ok {
@@ -44,8 +45,21 @@ func (d *Drainer) makeParentOfRow(rt drainRoute, row *metadata.SpoolRow) bool {
 // makeParentOfSave is makeParentOfRow for a save that is still being written.
 func (d *Drainer) makeParentOfSave(rt drainRoute, e *SpoolEntry) (bool, error) {
 	name := e.NFSPath()
-	if d.hasParent(rt, name) {
-		return true, nil
+	id := e.ID()
+	folder, ancestors, err := d.spool.Meta().SaveFolderRef(id)
+	if err != nil {
+		return false, err
+	}
+	there, moved, err := d.folderOf(rt, name, folder, ancestors)
+	if there || err != nil {
+		return there, err
+	}
+	if moved != nil {
+		_, err := d.followFolder(rt, savedAt{id: id, name: name, still: func() (bool, error) {
+			at, ok := d.spool.LookupActive(name)
+			return ok && at == e && e.ID() == id, nil
+		}}, nil, moved)
+		return false, err // the next piece goes there
 	}
 	if d.onDrainAdmission != nil {
 		op := d.onDrainAdmission(name)
