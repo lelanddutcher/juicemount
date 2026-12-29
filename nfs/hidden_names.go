@@ -239,7 +239,16 @@ func (h *JuiceMountHandler) asKnown(rel string, row *metadata.Entry) bool {
 		return false
 	}
 	base := h.knownBase(row, h.localSave(rel))
-	return base.Kind == metadata.SpoolBaseReplace && expectOf(base).matches(&st)
+	if base.Kind != metadata.SpoolBaseReplace {
+		return false
+	}
+	if base.CtimeNs < 0 && h.store.Followed() {
+		// The row's ObservedAt also moves with this Mac's own in-place writes, which do
+		// not compare the server file first. Bound the look by HeardUntil (never 0, which
+		// would mean unchecked) so an unheard peer edit cannot hide behind a later attr stamp.
+		base.CtimeNs = -max(h.store.HeardUntil(base.Ino, time.Now()).UnixNano(), 1)
+	}
+	return expectOf(base).matches(&st)
 }
 
 // noteVerifiedOwnAttr records that this Mac just moved the change time of the server's

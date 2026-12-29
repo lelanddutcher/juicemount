@@ -414,3 +414,80 @@ func TestTeammateEditWhileDownWithFollowedFeedKeptBeforeFirstScan(t *testing.T) 
 		t.Errorf("our save (%d bytes) missing from server; names=%q", len(stayNew), names)
 	}
 }
+
+func runPeerWriteInPlaceAttrOfflineSave(t *testing.T, keepDate, doChmod, doTouch bool) {
+	t.Helper()
+	patch := []byte("in place")
+	for _, mode := range []string{"feed-not-whole", "feed-late"} {
+		t.Run(mode, func(t *testing.T) {
+			eachEngine(t, func(t *testing.T, a *offlineApp) {
+				a.follows()
+				if mode == "feed-late" {
+					a.store.NoteHeard(time.Now().Add(-11 * time.Second))
+				}
+				a.onServer("/x", stayOld)
+				a.known("x")
+				peer := patternedPayload(len(stayOld), 73)
+				peerEditInPlace(t, a, "x", peer, keepDate)
+
+				st, fh := a.c.lookup("/x")
+				if st != stOK || a.c.writeOnceAt(fh, 3, patch) != stOK || a.c.commit(fh) != stOK {
+					t.Fatal(a.c.log)
+				}
+				var merged []byte
+				untilTrue(t, "in-place write on server", func() bool {
+					a.send()
+					_, read := a.server()
+					merged = read("x")
+					return a.waiting() == 0 && bytes.Contains(merged, patch)
+				})
+				merged = bytes.Clone(merged)
+
+				time.Sleep(20 * time.Millisecond)
+				if doChmod {
+					a.chmod("x", 0o600)
+				}
+				if doTouch {
+					h, at := a.srv.Handler(), time.Now().Add(-time.Hour).Truncate(time.Second)
+					if err := h.Change(&juiceFS{handler: h}).Chtimes("x", at, at); err != nil {
+						t.Fatal(err)
+					}
+				}
+				time.Sleep(30 * time.Millisecond)
+
+				a.offline()
+				a.saveByRename("x", stayNew)
+				a.online()
+				untilTrue(t, "uploads finish", func() bool { a.send(); return a.waiting() == 0 })
+
+				names, read := a.server()
+				for _, n := range names {
+					if bytes.Equal(read(n), peer) || bytes.Equal(read(n), merged) {
+						return
+					}
+				}
+				t.Errorf("LOST: teammate's bytes are nowhere on the server: x=%d names=%q", len(read("x")), names)
+			})
+		})
+	}
+}
+
+func TestPeerEditThenWriteInPlaceThenOfflineSaveControl(t *testing.T) {
+	runPeerWriteInPlaceAttrOfflineSave(t, false, false, false)
+}
+
+func TestPeerEditThenWriteInPlaceThenChmodThenOfflineSave(t *testing.T) {
+	runPeerWriteInPlaceAttrOfflineSave(t, false, true, false)
+}
+
+func TestPeerEditThenWriteInPlaceThenDateThenOfflineSave(t *testing.T) {
+	runPeerWriteInPlaceAttrOfflineSave(t, false, false, true)
+}
+
+func TestPeerSameDateEditThenWriteInPlaceThenChmodThenOfflineSave(t *testing.T) {
+	runPeerWriteInPlaceAttrOfflineSave(t, true, true, false)
+}
+
+func TestPeerSameDateEditThenWriteInPlaceThenOfflineSaveControl(t *testing.T) {
+	runPeerWriteInPlaceAttrOfflineSave(t, true, false, false)
+}
