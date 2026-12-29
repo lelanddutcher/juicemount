@@ -579,3 +579,38 @@ func TestNewFolderWhoseFirstTryEndedOffline(t *testing.T) {
 		}
 	}
 }
+
+// Doubt lasts past a single worker timeout (950 ms), then the server comes back and
+// the rename takes 300 ms. The retry after doubt clears must get a fresh worker
+// budget instead of failing with JUKEBOX on the expired initial deadline.
+func TestSlowRenameAfterDoubtGetsFreshBudget(t *testing.T) {
+	a := startOfflineApp(t)
+	a.looksWork.Store(true)
+	t.Cleanup(liveness.NoDoubt)
+	a.onServer("/x", moveOld)
+	a.known("x")
+	slow := func(from, to string) error {
+		if a.cut.Load() {
+			time.Sleep(200 * time.Millisecond)
+			return &os.LinkError{Op: "rename", Old: from, New: to, Err: syscall.EIO}
+		}
+		time.Sleep(300 * time.Millisecond)
+		return os.Rename(from, to)
+	}
+	a.onRename.Store(&slow)
+	t.Cleanup(func() { a.onRename.Store(nil) })
+	pin.SetOffline(false)
+	a.link(false)
+	liveness.Unanswered(liveness.Now())
+	known := make(chan struct{})
+	time.AfterFunc(950*time.Millisecond, func() { defer close(known); a.link(true); liveness.NoDoubt() })
+	a.c.log = nil
+	ok := stepMove("x", "y").run(a)
+	if !ok || a.c.triedAgain() {
+		t.Errorf("rename after doubt with a slow server: %s", strings.Join(a.c.log, "\n"))
+	}
+	<-known
+	a.onRename.Store(nil)
+	a.online()
+	a.ends(map[string][]byte{"y": moveOld})
+}

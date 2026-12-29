@@ -95,7 +95,8 @@ type JuiceMountHandler struct {
 	testBeforeInPlaceMutation  func(path, operation string) error
 	testAfterInPlaceMutation   func(path, operation string)
 	testReadAfterAdmission     func(path string)
-	testCacheBeforeIdentity    func(path string)
+	testCacheBeforeIdentity       func(path string)
+	testCacheBeforeSecondIdentity func(path string)
 	testWriteFDStat            func(f *os.File) (os.FileInfo, error)
 	testReadAfterServingCheck  func(path string)
 	// testAfterInPlaceReadBound runs between the pre-read in-place hole check
@@ -4897,6 +4898,9 @@ func (jfs *juiceFS) openFileExpected(op *namespaceOperation, filename string, fl
 					live.Version.StoreID == e.Version.StoreID && live.Version.Revision > e.Version.Revision &&
 					live.Size >= e.Size {
 					e = live
+					if hook := jfs.handler.testCacheBeforeSecondIdentity; hook != nil {
+						hook(filename)
+					}
 					identity, identityKnown = jfs.handler.store.LookupCachedFileIdentity(filename)
 					if identityKnown && identity.Version == e.Version && identity.Inode == e.Inode && identity.Size == e.Size && identity.MtimeNS == e.Mtime.UnixNano() {
 						conflict = false
