@@ -442,12 +442,13 @@ func (e *SpoolEntry) whoAwaitsFirstLookLocked() bool {
 		w.looked.IsZero() && e.whoCountsLocked()
 }
 
-// whoNeedLook clears e.who.looked when a COMMIT needed a walk and did not get one, so the
-// goroutine schedules a walk for a reopened file instead of letting it finalize half-written.
+// whoNeedLook clears e.who.looked and advances e.who.since when a COMMIT needed a walk and
+// did not get one, so any walk that began earlier cannot stamp it looked and the goroutine
+// schedules a fresh walk for a reopened file instead of letting it finalize half-written.
 func (e *SpoolEntry) whoNeedLook() {
 	e.mu.Lock()
 	if len(e.who.holders) == 0 {
-		e.who.looked = time.Time{}
+		e.who.looked, e.who.since = time.Time{}, time.Now()
 	}
 	e.mu.Unlock()
 }
@@ -634,6 +635,9 @@ func (e *SpoolEntry) askAtCommit() *commitAsk {
 					waiters: []commitWaiter{{e: e, mount: mount, q: q}},
 				}
 			}
+		} else if cost := w.walkCost(); max(cost-now.Sub(w.commitBegan), 0)+cost >= whoCommitWait*9/10 {
+			// A follow-up walk cannot answer within whoCommitWait: return as a flush now
+			// without timing out or triggering commitRest for subsequent closes.
 		} else if w.commitNext != nil {
 			for _, wt := range w.commitNext.waiters {
 				if wt.e == e {

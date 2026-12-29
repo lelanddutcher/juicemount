@@ -1205,11 +1205,12 @@ func TestWhoReopenedFileWhenCommitWalkRefused(t *testing.T) {
 	}
 }
 
-// Two exports close at once; the second COMMIT arrives during the first's 80 ms walk and
-// coalesces onto a follow-up walk instead of waiting 45 s.
+// Two exports close at once with the app's 100 ms COMMIT wait; the second COMMIT arrives
+// during the first's 28 ms walk and coalesces onto a follow-up walk instead of waiting 45 s.
 func TestSecondTwoFilesCloseAtOnce(t *testing.T) {
 	a := pauseApp(t, true)
 	k := a.withKernel()
+	whoCommitWait = 100 * time.Millisecond
 	c2 := a.dial()
 	body := patternedPayload(testLarge, 1)
 	fa, ea, pa := a.begun(k, "a.mov", body)
@@ -1224,9 +1225,10 @@ func TestSecondTwoFilesCloseAtOnce(t *testing.T) {
 	time.Sleep(300 * time.Millisecond)
 	started := make(chan struct{}, 8)
 	k.mu.Lock()
-	k.takes = 80 * time.Millisecond
+	k.takes = 28 * time.Millisecond
 	k.before = func(int) { started <- struct{}{} }
 	k.mu.Unlock()
+	a.spool.who.walkTook.Store(int64(28 * time.Millisecond))
 	began := time.Now()
 	done := make(chan uint32, 1)
 	go func() { done <- c2.commit(fa) }()
@@ -1251,21 +1253,26 @@ func TestSecondTwoFilesCloseAtOnce(t *testing.T) {
 		}
 		time.Sleep(50 * time.Millisecond)
 	}
-	t.Logf("ofClose: a.mov=%v b.mov=%v; ended: a.mov=%v b.mov=%v",
-		sa.ofClose, sb.ofClose, endA.Round(100*time.Millisecond), endB.Round(100*time.Millisecond))
+	t.Logf("ofClose: a.mov=%v b.mov=%v; commitLate=%d; ended: a.mov=%v b.mov=%v",
+		sa.ofClose, sb.ofClose, a.spool.who.commitLate.Load(), endA.Round(100*time.Millisecond), endB.Round(100*time.Millisecond))
 	if !sb.ofClose {
 		t.Errorf("the COMMIT of the close of b.mov counts as a flush")
+	}
+	if a.spool.who.commitLate.Load() != 0 {
+		t.Errorf("%d COMMITs waited in vain", a.spool.who.commitLate.Load())
 	}
 	if endB == 0 || endB > 10*time.Second {
 		t.Errorf("b.mov did not end within 10 s of its close: %v", endB.Round(100*time.Millisecond))
 	}
 }
 
-// Eight stems of one bounce close simultaneously. Concurrent COMMITs coalesce onto one
-// shared follow-up walk so all eight closes are recognized promptly with ~2 walks total.
+// Eight stems of one bounce close simultaneously with the app's 100 ms COMMIT wait.
+// Concurrent COMMITs coalesce onto one shared follow-up walk so all eight closes are
+// recognized promptly with ~2 walks total and zero late COMMITs.
 func TestSecondEightStemsCloseAtOnce(t *testing.T) {
 	a := pauseApp(t, true)
 	k := a.withKernel()
+	whoCommitWait = 100 * time.Millisecond
 	body := patternedPayload(testLarge, 1)
 	const n = 8
 	var fhs [][]byte
@@ -1291,6 +1298,7 @@ func TestSecondEightStemsCloseAtOnce(t *testing.T) {
 	k.mu.Lock()
 	k.takes = 28 * time.Millisecond
 	k.mu.Unlock()
+	a.spool.who.walkTook.Store(int64(28 * time.Millisecond))
 	before, _ := k.counts()
 	began := time.Now()
 	var wg sync.WaitGroup
@@ -1311,11 +1319,14 @@ func TestSecondEightStemsCloseAtOnce(t *testing.T) {
 		}
 	}
 	after, _ := k.counts()
-	t.Logf("%d of %d COMMITs count as of a close; %d walks in %v; bankAt=%v",
+	t.Logf("%d of %d COMMITs count as of a close; %d walks in %v; commitLate=%d; bankAt=%v",
 		ofClose, n, after-before, time.Since(began).Round(time.Millisecond),
-		a.spool.who.bankAt(time.Now()).Round(time.Millisecond))
+		a.spool.who.commitLate.Load(), a.spool.who.bankAt(time.Now()).Round(time.Millisecond))
 	if ofClose < n {
 		t.Errorf("only %d of %d stems counted as of a close", ofClose, n)
+	}
+	if a.spool.who.commitLate.Load() != 0 {
+		t.Errorf("%d COMMITs waited %v in vain", a.spool.who.commitLate.Load(), whoCommitWait)
 	}
 	ended := make([]time.Duration, n)
 	for left := n; left > 0 && time.Since(began) < 15*time.Second; time.Sleep(50 * time.Millisecond) {
@@ -1336,6 +1347,217 @@ func TestSecondEightStemsCloseAtOnce(t *testing.T) {
 	if late != 0 {
 		t.Errorf("%d of %d stems did not end within 10 s of their close", late, n)
 	}
+}
+
+// When a walk takes 60 ms (> half of the 100 ms COMMIT wait), a second concurrent COMMIT
+// cannot get a follow-up walk answer in time: it returns immediately as a flush without
+// timing out or triggering the 10 s commitRest, so a third file closing later still counts
+// as of a close.
+func TestSlowWalkConcurrentCommitSkipsCoalesceWithoutRest(t *testing.T) {
+	a := pauseApp(t, true)
+	k := a.withKernel()
+	whoCommitWait = 100 * time.Millisecond
+	c2 := a.dial()
+	body := patternedPayload(testLarge, 1)
+	fa, ea, pa := a.begun(k, "a.mov", body)
+	fb, eb, pb := a.begun(k, "b.mov", body)
+	fc, ec, pc := a.begun(k, "c.mov", body)
+	pa.closes()
+	pb.closes()
+	pc.closes()
+	untilTrue(t, "short questions find the closes and a walk follows", func() bool {
+		for _, e := range []*SpoolEntry{ea, eb, ec} {
+			if _, s := whoOf(e); s.left.IsZero() || s.looked.Before(s.left) {
+				return false
+			}
+		}
+		return true
+	})
+	time.Sleep(2 * time.Second)
+	const takes = 60 * time.Millisecond
+	started := make(chan struct{}, 8)
+	k.mu.Lock()
+	k.takes = takes
+	k.before = func(int) {
+		select {
+		case started <- struct{}{}:
+		default:
+		}
+	}
+	k.mu.Unlock()
+	w := &a.spool.who
+	w.walkTook.Store(int64(takes))
+
+	done := make(chan uint32, 1)
+	go func() { done <- c2.commit(fa) }()
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("the COMMIT of a.mov asked no walk")
+	}
+	tB := time.Now()
+	stB := a.c.commit(fb)
+	tookB := time.Since(tB)
+	if stA := <-done; stA != stOK || stB != stOK {
+		t.Fatalf("COMMIT: %d %d", stA, stB)
+	}
+	_, sa := whoOf(ea)
+	_, sb := whoOf(eb)
+	rest := max(time.Duration(w.commitRest.Load()-whoClock(time.Now())), 0)
+	t.Logf("a.mov ofClose=%v; b.mov took=%v ofClose=%v; commitLate=%d rest=%v",
+		sa.ofClose, tookB.Round(time.Millisecond), sb.ofClose, w.commitLate.Load(), rest.Round(100*time.Millisecond))
+	if !sa.ofClose {
+		t.Errorf("a.mov should count as of a close")
+	}
+	if tookB >= whoCommitWait/2 {
+		t.Errorf("b.mov waited %v instead of returning immediately as a flush", tookB.Round(time.Millisecond))
+	}
+	if w.commitLate.Load() != 0 {
+		t.Errorf("%d COMMITs waited %v in vain (rest=%v)", w.commitLate.Load(), whoCommitWait, rest.Round(100*time.Millisecond))
+	}
+	if rest > 0 {
+		t.Errorf("commitRest was triggered for %v after skipping an infeasible follow-up walk", rest.Round(100*time.Millisecond))
+	}
+
+	// A third file closing shortly after must still count as of a close (no 10 s rest).
+	time.Sleep(time.Second)
+	if a.c.commit(fc) != stOK {
+		t.Fatal(a.c.log)
+	}
+	_, sc := whoOf(ec)
+	if !sc.ofClose {
+		t.Errorf("c.mov counted as a flush after b.mov skipped coalesce (bank=%v)", w.bankAt(time.Now()).Round(time.Millisecond))
+	}
+}
+
+// A program reopens its file, writes, and flushes while a goroutine walk for another file
+// is already running and COMMIT walks are in rest. The refused COMMIT's whoNeedLook must
+// advance e.who.since so the in-flight walk (which began before reopen) cannot mark the
+// save as looked and allow it to finalize half-written.
+func TestWhoReopenDuringInFlightWalkRest(t *testing.T) {
+	a := pauseApp(t, true)
+	k := a.withKernel()
+	whoCommitWait = 100 * time.Millisecond
+	body := patternedPayload(testLarge, 1)
+	const part = 2 << 20
+	whole := body[:4*part]
+	stop := a.teammateSees("project.bin", whole)
+	fh := a.created("project.bin")
+	p := k.opens(a.fileOf(fh))
+	a.committed(fh, 0, whole[:part])
+	e := a.save("project.bin")
+	untilTrue(t, "a look sees project.bin", func() bool { says, _ := whoOf(e); return says == whoOpen })
+
+	p.closes() // closes without a change: no COMMIT
+	untilTrue(t, "short question found project.bin closed and walk followed", func() bool {
+		_, s := whoOf(e)
+		return !s.left.IsZero() && !s.looked.Before(s.left)
+	})
+
+	started := make(chan time.Time, 8)
+	k.mu.Lock()
+	k.takes = 80 * time.Millisecond
+	k.before = func(int) {
+		select {
+		case started <- time.Now():
+		default:
+		}
+	}
+	k.mu.Unlock()
+	w := &a.spool.who
+	w.commitRest.Store(whoClock(time.Now().Add(whoCommitRest)))
+
+	// Trigger a goroutine walk for another file; reopen and flush project.bin while that walk runs.
+	fo := a.created("other.bin")
+	a.put(fo, 0, body[:whoFirstBytes])
+	select {
+	case <-started:
+	case <-time.After(whoFirstWait + 3*time.Second):
+		t.Fatal("the goroutine began no walk for other.bin")
+	}
+
+	p2 := k.opens(a.fileOf(fh))
+	a.committed(fh, part, whole[part:2*part])
+
+	began := time.Now()
+	for time.Since(began) < whoFirstCap+2*time.Second && !e.IsClosed() {
+		time.Sleep(50 * time.Millisecond)
+	}
+	says, state := whoOf(e)
+	open, _ := k.Holds(p2.h)
+	t.Logf("%v after flush: open=%v holders=%d says=%d closed=%v",
+		time.Since(began).Round(100*time.Millisecond), open, len(state.holders), says, e.IsClosed())
+	if len(state.holders) == 0 {
+		t.Errorf("no walk after the refused COMMIT saw the reopened program")
+	}
+	if e.IsClosed() {
+		t.Errorf("project.bin ended with %d of %d bytes while its program has it open", 2*part, len(whole))
+	}
+	time.Sleep(1500 * time.Millisecond)
+	if seen := stop(); len(seen) != 0 {
+		t.Errorf("a teammate saw project.bin with %v bytes", seen)
+	}
+}
+
+// Verify whoNeedLook triggers on commitRest and atCommit cap refusals (updating since),
+// and whoAwaitsFirstLookLocked stays false for hidden-user or sub-1 MiB saves.
+func TestWhoNeedLookRefusalsAndFirstLookGuards(t *testing.T) {
+	now := time.Now()
+	s := &SpoolStore{}
+	ask := func() OpenFiles { return &fakeKernel{} }
+	s.who.ask.Store(&ask)
+
+	makeEntry := func(name string, size int64, hidden bool) *SpoolEntry {
+		e := &SpoolEntry{store: s, nfsPath: name}
+		e.setEndLocked(size)
+		e.who = whoState{
+			file:   100,
+			hidden: hidden,
+			seen:   now.Add(-2 * time.Second),
+			looked: now.Add(-time.Second),
+			since:  now.Add(-2 * time.Second),
+		}
+		return e
+	}
+
+	// 1. Refusal during commitRest clears looked and advances since.
+	eRest := makeEntry("rest.bin", 2<<20, false)
+	s.who.commitRest.Store(whoClock(now.Add(whoCommitRest)))
+	if q := eRest.askAtCommit(); q != nil {
+		t.Fatal("expected nil askAtCommit during commitRest")
+	}
+	if _, st := whoOf(eRest); !st.looked.IsZero() || !st.since.After(now.Add(-time.Second)) {
+		t.Errorf("commitRest refusal did not clear looked and advance since: looked=%v since=%v", st.looked, st.since)
+	}
+	s.who.commitRest.Store(0)
+
+	// 2. Refusal at whoCommitAsks cap clears looked and advances since.
+	eCap := makeEntry("cap.bin", 2<<20, false)
+	s.who.atCommit.Store(whoCommitAsks)
+	if q := eCap.askAtCommit(); q != nil {
+		t.Fatal("expected nil askAtCommit at whoCommitAsks cap")
+	}
+	if _, st := whoOf(eCap); !st.looked.IsZero() || !st.since.After(now.Add(-time.Second)) {
+		t.Errorf("atCommit cap refusal did not clear looked and advance since: looked=%v since=%v", st.looked, st.since)
+	}
+	s.who.atCommit.Store(0)
+
+	// 3. Hidden-user and sub-1 MiB saves never defer small-file finalize awaiting first look.
+	eHidden := makeEntry("hidden.bin", 4<<20, true)
+	eHidden.who.looked = time.Time{}
+	eHidden.mu.Lock()
+	if eHidden.whoAwaitsFirstLookLocked() {
+		t.Error("hidden-user save must not await first look")
+	}
+	eHidden.mu.Unlock()
+
+	eSmall := makeEntry("tiny.bin", whoFirstBytes-1, false)
+	eSmall.who.looked = time.Time{}
+	eSmall.mu.Lock()
+	if eSmall.whoAwaitsFirstLookLocked() {
+		t.Error("sub-1 MiB save must not await first look")
+	}
+	eSmall.mu.Unlock()
 }
 
 // A copy of 1 MiB files runs beside an open export; CPU must stay <= 1.5 % and bank >= 0,
