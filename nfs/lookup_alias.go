@@ -120,6 +120,9 @@ func (jfs *juiceFS) boundLookupAliasSnapshot(name string, afterSnapshot func()) 
 			return nil, errFUSETimeout
 		}
 		activeInfo.inode = jfs.number(inode)
+		if !entry.IsDir && entry.Mode&os.ModeSymlink == 0 {
+			activeInfo.withMode(entry.Mode)
+		}
 		info = activeInfo
 	} else if size := jfs.handler.markedSize(name, entry); size > entry.Size {
 		clone := *entry
