@@ -82,6 +82,9 @@ const (
 	// JMRenameExpect says what the file that a rename replaces must still be
 	// (JuiceMount patch 0048, pkg/vfs/jm_rename_expect.go).
 	JMRenameExpect = 1109
+	// JMOwnChanges says which changes of a file only this process made
+	// (JuiceMount patch 0056, pkg/vfs/jm_own_changes.go).
+	JMOwnChanges = 1110
 	// JMUnlinkExpect says which file an unlink may remove (JuiceMount patch
 	// 0058, pkg/vfs/jm_unlink_expect.go).
 	JMUnlinkExpect = 1112

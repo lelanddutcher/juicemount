@@ -288,7 +288,7 @@ func (e *DirectEngine) Control(ctx context.Context, _ ControlClass, msg []byte, 
 		cmd, payload := binary.BigEndian.Uint32(msg[0:4]), msg[8:]
 		send, limit, needWrite := hybridClient.Control, wire.MaxRequestBody-wire.ControlHeaderLen, false
 		switch {
-		case isDoorControlCmd(cmd):
+		case isDoorControlCmd(cmd), cmd == jfsMsgOwnChanges:
 		case cmd >= jfsMsgReserveInodes && cmd <= jfsMsgReleaseInodes, cmd == jfsMsgRenameExpect, cmd == jfsMsgUnlinkExpect:
 			needWrite = true
 		case cmd == jfsMsgCreateFiles:
