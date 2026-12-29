@@ -486,3 +486,12 @@ In the pinned `github.com/juicedata/go-fuse/v2` fork, `Server.Shutdown` does not
 - **The switch.** With `JM_PIN_GIVE_WAY=0` the fetch waits for ranged reads only, and does not judge the link itself. A START still sets the width for the fills that run.
 - **Gates.** `pkg/chunk/jm_give_way_test.go` (`TestJMGiveWay...`), `pkg/vfs/jm_pin_test.go`: `TestJMPinStartGivesRunningFillsTheNewWidth`.
 - **Version.** The build suffix moved to `-jm43`.
+
+## Patch 0060
+
+`patches/0060-rescue-trashed-file.patch` adds the `JMRescueTrash` control message (1113) so a non-root client can move a trashed regular file back into its original folder without replacing any existing name.
+- **Why.** When a replacing upload renames a stage over an existing file, JuiceFS moves the displaced inode into `.trash/<hour>/<parent>-<inode>-<name>`. A teammate holding an open descriptor to that inode can still flush writes into it afterwards (`doWrite` succeeds on trashed inodes), leaving the teammate's data stranded in the trash. Upstream `baseMeta.Rename` refuses renames out of `.trash` unless `ctx.Uid() == 0`, and hourly trash directories are mode `0555` owned by root.
+- **Message.** `JMRescueTrash` (1113) on `.control`, `.jmcontrol` and the engine socket (`pkg/vfs/jm_rescue_trash.go`, `pkg/meta/redis_jm_rescue_trash.go`). Request: version `1`, hourly `trashDir` (`> TrashInode`), `expectedIno` (`> RootInode`, `< TrashInode`), `destParent` (`>= RootInode`, `< TrashInode`), `trashName` (must start with `<destParent>-<expectedIno>-` and be longer than that prefix), and `destName` (validated with `ValidateJMMutateName`). Reply: `[0xA7, errno]`; an older juicefs answers 1-byte `EINVAL`.
+- **Guards.** Marked as a write control command (`EROFS` on read-only mounts/engines). Checks the caller's own write+search permission on `destParent` (`m.Access(ctx, destParent, MODE_MASK_W|MODE_MASK_X, nil)`), verifies `(trashDir, trashName)` still resolves to `expectedIno` as `TypeFile`, and runs `m.Rename` with `RenameNoReplace` (never overwrites an existing name, updates dir stats and quotas, passes `respproxy` enforce mode) and invalidates directory handles and kernel entries for `(destParent, destName)`.
+- **Gates.** `pkg/meta/redis_jm_rescue_trash_test.go` (`TestJMRescueTrash*`, CI with `-race`), `pkg/vfs/jm_rescue_trash_test.go` (`TestJMControlRescueTrash`, CI with `-race`).
+- **Version.** The build suffix moved to `-jm44`.

@@ -91,6 +91,7 @@ PATCH_FILES = {
         "pkg/meta/interface.go", "pkg/meta/redis.go", "pkg/vfs/internal.go"],
     "patches/0058-compare-in-the-unlink.patch": ["pkg/meta/interface.go", "pkg/meta/redis.go", "pkg/vfs/internal.go"],
     "patches/0059-a-pin-fetch-gives-way.patch": ["pkg/chunk/cached_store.go"],
+    "patches/0060-rescue-trashed-file.patch": ["pkg/meta/interface.go", "pkg/vfs/internal.go"],
 }
 VERSION_PACKAGE = "github.com/juicedata/juicefs/pkg/version"
 

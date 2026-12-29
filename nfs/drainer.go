@@ -124,6 +124,7 @@ type Drainer struct {
 	writers           fileWriters
 	refusedEnds       refusedEnds // uploaded_file.go
 	installed         map[int64]installedIdentity
+	lateWriters       lateWriterWatch // post-rename late-writer rescue (late_writer_rescue.go)
 
 	// H-8B project leases (drain_refusal.go). nil = no lease client. Atomic:
 	// the spool's base probe reads it from NFS RPC goroutines.
@@ -331,6 +332,9 @@ type DrainerMetrics struct {
 	// because their AppleDouble body carried no metadata. See
 	// appleDoubleIsDefaultEmpty in sidecar.go.
 	SidecarsSkipped atomic.Int64
+	// LateWritersRescued counts replaced inodes that a teammate wrote into
+	// after an upload moved them to trash and that were rescued as conflict copies.
+	LateWritersRescued atomic.Int64
 }
 
 // NewDrainer constructs but does not start the drainer. Call Start to
@@ -537,11 +541,12 @@ func (d *Drainer) Stop(deadline time.Duration) bool {
 		if d.boundPhases != nil {
 			d.boundPhases.stopAccepting()
 		}
+		d.lateWriters.stopAccepting()
 		close(d.stop)
 		if d.started {
 			go d.awaitShutdown()
 		} else {
-			if d.replacementWorkers.isEmpty() && (d.boundPhases == nil || d.boundPhases.isEmpty()) {
+			if d.replacementWorkers.isEmpty() && (d.boundPhases == nil || d.boundPhases.isEmpty()) && d.lateWriters.isEmpty() {
 				close(d.shutdownDone)
 			} else {
 				go func() {
@@ -549,6 +554,7 @@ func (d *Drainer) Stop(deadline time.Duration) bool {
 					if d.boundPhases != nil {
 						d.boundPhases.waitAll()
 					}
+					d.lateWriters.waitAll()
 					close(d.shutdownDone)
 				}()
 			}
@@ -610,6 +616,7 @@ func (d *Drainer) awaitShutdown() {
 	if d.boundPhases != nil {
 		d.boundPhases.waitAll()
 	}
+	d.lateWriters.waitAll()
 	close(d.shutdownDone)
 }
 
