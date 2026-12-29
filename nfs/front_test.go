@@ -1161,8 +1161,26 @@ func TestLargeSaveGoesOnWithRoom(t *testing.T) {
 		// Less than a block at the end can stay until the save ends.
 		untilTrue(t, "the rest goes up", func() bool { return moved() > testHalf-frontAlign })
 		const again = 5 << 20
+		// Cross the rewrite threshold (again > moved/8), let any move admitted
+		// before that threshold finish, then rewrite the range again if part of
+		// it moved before the threshold so at least `again` bytes (>= frontAlign)
+		// sit unmoved while steady is false.
 		a.put(fh, 0, body[:again])
-		time.Sleep(3 * frontPoll) // the save ends soon after that: here it needs 1.5 s of silence
+		untilTrue(t, "earlier move ends", func() bool {
+			_, busy := a.spool.fronts.busy.Load(e.spoolFile)
+			return !busy
+		})
+		if moved() > testHalf-again {
+			a.put(fh, 0, body[:again])
+		}
+		for range 3 {
+			e.lastWrite.Store(time.Now()) // keep the 1.5 s test sweeper from finalizing on a slow runner
+			a.spool.wakeFronts()
+			time.Sleep(frontPoll)
+		}
+		if e.IsClosed() {
+			t.Fatal("the save closed while the program was still rewriting it")
+		}
 		if n := moved(); n > testHalf-again {
 			t.Errorf("%d bytes are on the server, and the program writes them again", n)
 		} else if n < testHalf-again-2*frontAlign {
