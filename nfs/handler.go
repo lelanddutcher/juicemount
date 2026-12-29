@@ -99,15 +99,15 @@ type JuiceMountHandler struct {
 	// Acceptance-only zero-byte remote-content budget. Immutable after
 	// construction; the production read hot path pays one predictable branch,
 	// never an os.Getenv call.
-	testRefuseFUSEContentReads bool
-	testBeforeInPlaceMutation  func(path, operation string) error
-	testAfterInPlaceMutation   func(path, operation string)
-	testOwnRun                 func(inode uint64) ownRun
-	testReadAfterAdmission     func(path string)
+	testRefuseFUSEContentReads    bool
+	testBeforeInPlaceMutation     func(path, operation string) error
+	testAfterInPlaceMutation      func(path, operation string)
+	testOwnRun                    func(inode uint64) ownRun
+	testReadAfterAdmission        func(path string)
 	testCacheBeforeIdentity       func(path string)
 	testCacheBeforeSecondIdentity func(path string)
-	testWriteFDStat            func(f *os.File) (os.FileInfo, error)
-	testReadAfterServingCheck  func(path string)
+	testWriteFDStat               func(f *os.File) (os.FileInfo, error)
+	testReadAfterServingCheck     func(path string)
 	// testAfterInPlaceReadBound runs between the pre-read in-place hole check
 	// and the content read (B-9 mid-read hole race).
 	testAfterInPlaceReadBound func(path string)
@@ -5066,6 +5066,9 @@ func (jfs *juiceFS) openFileExpected(op *namespaceOperation, filename string, fl
 		}
 		lease, err := openReadLease(jfs.handler.reads, readRefOf(jfs.handler.contentInode(e), filename), fusePath)
 		if errors.Is(err, syscall.ESTALE) {
+			if jfs.handler.namespace.ownsForBackground(filename) {
+				return nil, syscall.EAGAIN
+			}
 			var row *metadata.Entry
 			if row, lease, err = jfs.handler.reopenReplaced(e.Inode, filename, err); err == nil {
 				if row.Path != filename {
@@ -5102,6 +5105,15 @@ func (jfs *juiceFS) openFileExpected(op *namespaceOperation, filename string, fl
 					jmlog.Debug("open ENOENT on pinned file — NOT purging (FUSE likely busy)",
 						"path", filename)
 					return nil, err
+				}
+				if jfs.handler.namespace.ownsForBackground(filename) {
+					// SAVE-89: a local rename or namespace mutation currently
+					// owns this path (e.g. already moved on the server while the
+					// mirror has not published the new name yet). Answer EAGAIN
+					// (mapped to JUKEBOX on READ) and never phantom-purge the row.
+					jmlog.Debug("open ENOENT while a local change owns the name — trying later",
+						"path", filename)
+					return nil, syscall.EAGAIN
 				}
 				if jfs.handler.hasActiveWriter(filename) {
 					jmlog.Debug("open ENOENT but active writer present — NOT purging",

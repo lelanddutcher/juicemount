@@ -336,6 +336,12 @@ func (s *Store) FileOnVolume(inode uint64) (uint64, bool) {
 	return s.fileInodes.onVolume(inode)
 }
 
+// VolumeInodeOf is FileOnVolume for a number that is not apart. The row with
+// the volume's inode can be a save's then, and an apart handle never means that.
+func (s *Store) VolumeInodeOf(inode uint64) uint64 {
+	return s.volumeInodeOf(inode)
+}
+
 // volumeInodeOf is FileOnVolume for a number that is not apart. The row with the
 // volume's inode can be a save's then, and the number never means that.
 func (s *Store) volumeInodeOf(inode uint64) uint64 {
