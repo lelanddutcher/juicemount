@@ -66,6 +66,7 @@ type SpoolRow struct {
 type SpoolStore struct {
 	db      *sql.DB
 	kept    keptRows
+	unsent  neverSent
 	writeMu sync.Mutex
 	owner   atomic.Pointer[Store]
 	// Test-only reply-loss seam after a real READY COMMIT, before admission.
@@ -195,6 +196,7 @@ func (s *SpoolStore) InsertWithBase(nfsPath, spoolFile string, base SpoolBase, a
 	if err != nil {
 		return 0, fmt.Errorf("spool insert lastid %q: %w", nfsPath, err)
 	}
+	s.unsent.add(id)
 	return id, nil
 }
 
@@ -303,12 +305,13 @@ func (s *SpoolStore) ReopenReady(id int64) (bool, error) {
 	if n, err := res.RowsAffected(); err != nil || n == 0 {
 		return false, err
 	}
-	if err := noteReplacingSave(tx, id); err != nil {
+	if err := s.noteReplacingSave(tx, id, id); err != nil {
 		return false, err
 	}
 	if err := tx.Commit(); err != nil {
 		return false, fmt.Errorf("spool reopen ready %d: %w", id, err)
 	}
+	s.unsent.add(id) // the text that the program writes now
 	return true, nil
 }
 
@@ -819,6 +822,11 @@ func (s *SpoolStore) migrateActive(oldPath, newPath string, only int64, resolve 
 	}
 	if err := tx.Commit(); err != nil {
 		return nil, fmt.Errorf("spool migrate-paths commit: %w", err)
+	}
+	for _, m := range out {
+		if m.Requeued {
+			s.unsent.follow(m.OldID, m.NewID)
+		}
 	}
 	return out, nil
 }
@@ -2043,6 +2051,7 @@ func addSentRecord(earlier, sent []byte, sentLen int64) []byte {
 // file can also still hold what an earlier send with its number carried, so these
 // stay on record.
 func (s *SpoolStore) ClaimDrainBaseOver(id int64, ino uint64, mtimeNs, ctimeNs, length int64) error {
+	s.NoteSending(id)
 	return s.claimDrainBase(id, SpoolBase{Kind: SpoolBaseClaimed, Ino: ino, MtimeNs: mtimeNs, CtimeNs: ctimeNs, Len: length}, true, true)
 }
 

@@ -1158,6 +1158,7 @@ func (d *Drainer) installNewName(rt drainRoute, row *metadata.SpoolRow, stage *d
 		}
 		return false
 	}
+	d.spool.Meta().NoteSending(row.ID)
 	installed := false
 	if stage.parts != nil {
 		if err := d.spool.placeFront(stage.parts, true); err != nil {

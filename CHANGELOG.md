@@ -776,6 +776,17 @@
   could be missing in Finder, with "server copy incomplete" in the menu, until the folder was
   read again. All versions were on the server. Now the save has a row of its own, except
   when the app was started again in between.
+- For a moment a file could look empty while a save took its name: a program that opened it
+  then read nothing. This happened when two programs saved the same file by turns, and on a
+  slow link the moment was longer. A program that reads its notes, changes them and saves
+  them could lose them this way. Now it reads the old or the new version.
+- A program writes inside a file in the very moment in which another program saves over it.
+  The write ended in "input/output error". Now it hears that its file was replaced, as it
+  does a moment later.
+- A conflict copy although nobody else had saved: an upload reached the server but its answer
+  was lost, and more than 64 saves of the same file followed before the next upload. The
+  server kept the older text under the name, and the newest was in the copy. Now only a text
+  that an upload was about to send counts, and the record of it stays while the file is saved.
 
 ### Server
 
