@@ -450,6 +450,9 @@ func TestAChangeBetweenTwoTriesIsNoTeammates(t *testing.T) {
 			{"moved away and back", func() { did("moves", a.c.rename("/x", "/y") && a.c.rename("/y", "/x")) }},
 		}
 		for _, s := range append(inPlace, whole...) {
+			// Open the current version (e.g. after the previous iteration's teammate arrival)
+			// so this Mac's own atomic rename replacement is not held aside as an unopened file.
+			a.c.read("/x")
 			asks()
 			s.do()
 			arrived()
