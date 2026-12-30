@@ -2,6 +2,7 @@ package metadata
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -58,14 +59,20 @@ func (s *Store) saveHoldsQ(q versionQuerier, inode uint64, name string) bool {
 		if e.Path == name {
 			s.savedMu.Unlock()
 			s.mu.RUnlock()
-			return false
+			if !s.cacheEvicted.Load() && !serveFromSQLite() {
+				return false
+			}
+			goto sqliteFallback
 		}
 		at := s.pathCache[e.Path] // e itself, or the file that took its name
 		if at == nil || at.IsDir {
 			delete(s.savedOver, inode)
 			s.savedMu.Unlock()
 			s.mu.RUnlock()
-			return false
+			if !s.cacheEvicted.Load() && !serveFromSQLite() {
+				return false
+			}
+			goto sqliteFallback
 		}
 		if s.savedOver[inode] == at.Path {
 			s.savedMu.Unlock()
@@ -75,7 +82,10 @@ func (s *Store) saveHoldsQ(q versionQuerier, inode uint64, name string) bool {
 		if at.Inode != inode {
 			s.savedMu.Unlock()
 			s.mu.RUnlock()
-			return false // the name has another file now, and it is not our save
+			if !s.cacheEvicted.Load() && !serveFromSQLite() {
+				return false
+			}
+			goto sqliteFallback // the name has another file now, and it is not our save
 		}
 		if moved := s.movedHere.Load(); moved != nil && (*moved)(at.Path, inode) {
 			s.savedMu.Unlock()
@@ -91,32 +101,85 @@ func (s *Store) saveHoldsQ(q versionQuerier, inode uint64, name string) bool {
 		owned := s.ForegroundOwned(at.Path) // only until the operation ends
 		s.savedMu.Unlock()
 		s.mu.RUnlock()
-		return owned
+		if owned || (!s.cacheEvicted.Load() && !serveFromSQLite()) {
+			return owned
+		}
+		goto sqliteFallback
 	}
 	s.savedMu.Unlock()
 	s.mu.RUnlock()
-	// Fallback when the save's row was evicted from RAM or serving from SQLite.
+sqliteFallback:
+	// Fallback when a save's row was evicted from RAM or serving from SQLite.
+	// Multiple rows can share an inode (hardlinks or former/renamed names), so
+	// inspect every matching non-directory row other than name.
 	if q == nil || (!s.cacheEvicted.Load() && !serveFromSQLite()) {
 		return false
 	}
-	var rowPath string
-	var isDirInt, localInt int
-	if err := q.QueryRow(`SELECT path, is_dir, local_only FROM entries WHERE inode=? LIMIT 1`, int64(inode)).Scan(&rowPath, &isDirInt, &localInt); err != nil {
+	rq, ok := q.(interface {
+		Query(string, ...any) (*sql.Rows, error)
+	})
+	if !ok {
 		return false
 	}
-	if rowPath == "" || rowPath == name || isDirInt != 0 {
+	var (
+		rows *sql.Rows
+		err  error
+	)
+	if now != inode {
+		rows, err = rq.Query(`SELECT path, inode, local_only FROM entries WHERE (inode=? OR inode=?) AND path != ? AND is_dir = 0`, int64(inode), int64(now), name)
+	} else {
+		rows, err = rq.Query(`SELECT path, inode, local_only FROM entries WHERE inode=? AND path != ? AND is_dir = 0`, int64(inode), name)
+	}
+	if err != nil {
 		return false
 	}
-	if moved := s.movedHere.Load(); moved != nil && (*moved)(rowPath, inode) {
-		return true
+	type cand struct {
+		path      string
+		inode     uint64
+		localOnly bool
 	}
-	if now != inode || localInt != 0 || s.saveKept(rowPath) {
-		s.savedMu.Lock()
-		s.savedOver[inode] = rowPath
-		s.savedMu.Unlock()
-		return true
+	var cands []cand
+	for rows.Next() {
+		var rowPath string
+		var rowInode int64
+		var localInt int
+		if err := rows.Scan(&rowPath, &rowInode, &localInt); err != nil {
+			continue
+		}
+		if rowPath != "" && rowPath != name {
+			cands = append(cands, cand{path: rowPath, inode: uint64(rowInode), localOnly: localInt != 0})
+		}
 	}
-	return s.ForegroundOwned(rowPath)
+	rows.Close()
+	if now != inode {
+		for _, c := range cands {
+			if c.inode == now {
+				s.savedMu.Lock()
+				s.savedOver[inode] = c.path
+				s.savedMu.Unlock()
+				return true
+			}
+		}
+	}
+	moved := s.movedHere.Load()
+	for _, c := range cands {
+		if c.inode != inode {
+			continue
+		}
+		if moved != nil && (*moved)(c.path, inode) {
+			return true
+		}
+		if now != inode || c.localOnly || s.saveKept(c.path) {
+			s.savedMu.Lock()
+			s.savedOver[inode] = c.path
+			s.savedMu.Unlock()
+			return true
+		}
+		if s.ForegroundOwned(c.path) {
+			return true
+		}
+	}
+	return false
 }
 
 // yieldInode gives e a temporary inode when a save of this client holds the
@@ -379,6 +442,10 @@ func waitingLink(e *Entry) bool { return e.LocalOnly && e.Mode&fs.ModeSymlink !=
 // it returns their former rows, old among them if it needs a stand-in.
 // The caller holds lifecycleMu and replacementObservationMu.
 func (rc *RedisClient) standIn(old, new string, inode uint64) (former []*Entry) {
+	return rc.standInWithSubdirs(old, new, inode, true)
+}
+
+func (rc *RedisClient) standInWithSubdirs(old, new string, inode uint64, insertSubdirs bool) (former []*Entry) {
 	rows, err := scanEntries(rc.store.db.Query(`SELECT `+serveColumns+` FROM entries
  WHERE path>? AND path<? AND local_only=1`, old+"/", old+"0"))
 	if err != nil {
@@ -480,7 +547,7 @@ func (rc *RedisClient) standIn(old, new string, inode uint64) (former []*Entry) 
 		folders[d] = at.Inode
 		standInInodes[d] = e.Inode
 		rc.store.standsForFolderWithInode(d, e.Inode, at.Inode)
-		if d != old { // second: a name that loses its inode is dropped
+		if insertSubdirs && d != old { // second: a name that loses its inode is dropped
 			n := MakeEntry(new+d[len(old):], true, at.Size, at.Mtime, at.Inode)
 			n.Mode = at.Mode
 			if err := rc.store.Insert(n); err != nil {
@@ -499,6 +566,10 @@ func (rc *RedisClient) standIn(old, new string, inode uint64) (former []*Entry) 
 // own row did not get there: the next folder read finds them at old again. The
 // caller holds lifecycleMu and replacementObservationMu.
 func (rc *RedisClient) undoStandIn(old, new string, former []*Entry) {
+	rc.undoStandInWithSubdirs(old, new, former, true)
+}
+
+func (rc *RedisClient) undoStandInWithSubdirs(old, new string, former []*Entry, removeSubdirs bool) {
 	if len(former) == 0 {
 		return
 	}
@@ -508,7 +579,7 @@ func (rc *RedisClient) undoStandIn(old, new string, former []*Entry) {
 			continue
 		}
 		retiredIno := at.Inode
-		if was.Path != old {
+		if removeSubdirs && was.Path != old {
 			p := new + was.Path[len(old):]
 			rc.store.DeleteFromCache(p)
 			_ = rc.store.Delete(p)

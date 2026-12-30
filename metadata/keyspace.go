@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"io/fs"
+	"maps"
 	"math/rand/v2"
 	"os"
 	"path"
@@ -1898,14 +1899,14 @@ func (rc *RedisClient) reconcileDirOnce(dirInode, generation uint64, strict, alo
 		return err
 	}
 	// Rows of which only the rights differ. One that was just written has a new
-	// version, and the right mode already.
+	// version, and the right mode already. Applied after scopedPruneOwned so it
+	// does not bump dirMutGen ahead of our own dirFence check.
 	var rights []seenRights
 	for _, c := range children {
 		if e := byInode[c.inode]; e != nil && e.Path == c.childPath {
 			rights = sawRights(rights, e, attrByInode[c.inode])
 		}
 	}
-	rc.takeRights(rights)
 	deferred, folderAgain := rc.readAgain(dirInode, toUpsert, owned)
 	rc.readSlicesOf(toUpsert)
 
@@ -1958,6 +1959,7 @@ func (rc *RedisClient) reconcileDirOnce(dirInode, generation uint64, strict, alo
 		rc.scheduleAttrRetryWithBackend(dirInode, token.backend)
 		return err
 	}
+	rc.takeRights(rights)
 	if deferred || ownedSpared {
 		// A foreground mutation (a save, a rename) owns a child. That is a
 		// wait, not a failure: the rest of the folder is published and
@@ -2125,7 +2127,7 @@ func (rc *RedisClient) scopedPruneOwned(parentPath string, freshNames map[string
 			}
 			lostSidecars[ch.Path] = true
 		} else if from != nil {
-			if before, had := from[ch.Path]; had && before != ch.Version {
+			if before, had := from[ch.Path]; !had || before != ch.Version {
 				continue
 			}
 		}

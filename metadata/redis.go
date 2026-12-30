@@ -4210,6 +4210,20 @@ func (rc *RedisClient) standInForScanMovedDirs(token *scanBaselineToken, toUpser
 	if len(candidates) == 0 {
 		return nil
 	}
+	// Process nested renames deepest-first so inner directories become stand-ins
+	// before their outer ancestors run, and avoid speculative child-dir inserts
+	// since ScanUpsertBatchOwned is about to publish every live Redis dir at its
+	// authoritative path.
+	sort.Slice(candidates, func(i, j int) bool {
+		di, dj := strings.Count(candidates[i].old, "/"), strings.Count(candidates[j].old, "/")
+		if di != dj {
+			return di > dj
+		}
+		if len(candidates[i].old) != len(candidates[j].old) {
+			return len(candidates[i].old) > len(candidates[j].old)
+		}
+		return candidates[i].old < candidates[j].old
+	})
 	rc.lifecycleMu.Lock()
 	defer rc.lifecycleMu.Unlock()
 	rc.store.replacementObservationMu.Lock()
@@ -4225,7 +4239,7 @@ func (rc *RedisClient) standInForScanMovedDirs(token *scanBaselineToken, toUpser
 		if rc.store.ForegroundOwned(m.old) || rc.store.ForegroundOwned(m.new) {
 			continue
 		}
-		m.former = rc.standIn(m.old, m.new, m.inode)
+		m.former = rc.standInWithSubdirs(m.old, m.new, m.inode, false)
 		if len(m.former) > 0 {
 			made = append(made, m)
 		}
@@ -4251,7 +4265,7 @@ func (rc *RedisClient) finishScanStandIns(moved []movedAway) {
 	defer rc.store.replacementObservationMu.Unlock()
 	for _, m := range moved {
 		if at := rc.store.LookupByPath(m.new); at == nil || at.Inode != m.inode {
-			rc.undoStandIn(m.old, m.new, m.former)
+			rc.undoStandInWithSubdirs(m.old, m.new, m.former, false)
 		}
 	}
 }

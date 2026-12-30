@@ -588,6 +588,403 @@ func TestFeed2_O3_NestedRenamedFolderSurvivesFullScanAndPrune(t *testing.T) {
 	}
 }
 
+// saveHoldsQ SQLite fallback must inspect ALL non-directory rows sharing an
+// inode (not LIMIT 1), so a sibling hardlink or non-pending row never hides a
+// RAM-evicted unsent save.
+func TestFeed2_O3_SaveHoldsQSQLiteIteratesAllRows(t *testing.T) {
+	l := newFeedLab(t)
+	l.start()
+	st := l.rc.store
+	var pending atomic.Bool
+	l.rc.SetSpoolGuard(func(p string) bool { return pending.Load() && p == "media/edited.mov" })
+
+	link := MakeEntry("a_other/link.mov", false, 50, time.Unix(1700000000, 0), 16)
+	save := MakeEntry("media/edited.mov", false, 5555, time.Unix(1700000101, 0), 16)
+	save.LocalOnly = true
+	if err := st.Insert(link); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Insert(save); err != nil {
+		t.Fatal(err)
+	}
+	pending.Store(true)
+
+	// Case 1: Both rows evicted from RAM; SQLite holds a_other/link.mov before media/edited.mov.
+	st.DeleteFromCache("a_other/link.mov")
+	st.DeleteFromCache("media/edited.mov")
+	st.cacheEvicted.Store(true)
+	if !st.saveHolds(16, "renamed/edited.mov") {
+		t.Fatal("saveHolds returned false when non-pending sibling shared inode with evicted unsent save")
+	}
+
+	// Case 2: Non-pending sibling is in RAM (inodeCache[16]), while unsent save is only in SQLite.
+	st.savedMu.Lock()
+	delete(st.savedOver, 16)
+	st.savedMu.Unlock()
+	st.InsertToCache(link)
+	if !st.saveHolds(16, "renamed/edited.mov") {
+		t.Fatal("saveHolds returned false when non-pending sibling occupied RAM inodeCache while unsent save was evicted")
+	}
+
+	// Case 3: Neither row is pending or local_only -> must return false.
+	pending.Store(false)
+	st.savedMu.Lock()
+	delete(st.savedOver, 16)
+	st.savedMu.Unlock()
+	if err := st.ClearLocalOnly("media/edited.mov"); err != nil {
+		t.Fatal(err)
+	}
+	st.DeleteFromCache("a_other/link.mov")
+	st.DeleteFromCache("media/edited.mov")
+	if st.saveHolds(16, "renamed/edited.mov") {
+		t.Fatal("saveHolds returned true when no row holding inode 16 was pending or local_only")
+	}
+}
+
+// Nested double renames (A -> C and A/B -> C/D) arriving together in a full
+// SCAN must never fabricate a phantom "C/B" directory row in SQLite, regardless
+// of SCAN order, and deleting A/B on the server while renaming A -> C must also
+// never fabricate "C/B".
+func TestFeed2_O3_NestedDoubleRenameFullScanNoPhantomDir(t *testing.T) {
+	t.Run("double_rename_A_to_C_and_AB_to_CD", func(t *testing.T) {
+		l := newFeedLab(t)
+		l.tree.put(1, "A", feedChild{inode: 60, dir: true})
+		l.tree.put(60, "B", feedChild{inode: 62, dir: true})
+		l.tree.put(62, "x.mov", feedChild{inode: 66, size: 50})
+		var pending atomic.Bool
+		l.rc.SetUploadProbe(func(p string) bool { return pending.Load() && p == "A/B/x.mov" })
+		l.start()
+		l.sees("A/B/x.mov", 50)
+
+		st := l.rc.store
+		pending.Store(true)
+		if err := st.SetSizeExact("A/B/x.mov", 5555, time.Unix(1700000101, 0)); err != nil {
+			t.Fatal(err)
+		}
+
+		// Teammate renames A -> C and A/B -> C/D during a feed gap.
+		l.tree.del(1, "A")
+		l.tree.del(60, "B")
+		l.tree.put(1, "C", feedChild{inode: 60, dir: true})
+		l.tree.put(60, "D", feedChild{inode: 62, dir: true})
+
+		if err := l.rc.syncMetadata(); err != nil {
+			t.Fatalf("syncMetadata: %v", err)
+		}
+
+		var phantom int
+		if err := st.db.QueryRow(`SELECT count(*) FROM entries WHERE path = 'C/B'`).Scan(&phantom); err != nil {
+			t.Fatal(err)
+		}
+		if phantom != 0 {
+			t.Fatalf("phantom directory C/B found in SQLite: count=%d, want 0", phantom)
+		}
+		if e := st.LookupByPath("C"); e == nil || !e.IsDir || e.Inode != 60 {
+			t.Fatalf("C = %+v, want dir inode=60", e)
+		}
+		if e := st.LookupByPath("C/D"); e == nil || !e.IsDir || e.Inode != 62 {
+			t.Fatalf("C/D = %+v, want dir inode=62", e)
+		}
+		if got := st.FolderNumberQuiet("A"); got != 60 {
+			t.Fatalf("FolderNumberQuiet(A) = %d, want 60", got)
+		}
+		if got := st.FolderNumberQuiet("A/B"); got != 62 {
+			t.Fatalf("FolderNumberQuiet(A/B) = %d, want 62", got)
+		}
+		if e := st.LookupByPath("A/B/x.mov"); e == nil || e.Size != 5555 || e.Inode != 66 {
+			t.Fatalf("A/B/x.mov = %+v, want size=5555 inode=66", e)
+		}
+		if e := st.LookupByPath("C/D/x.mov"); e == nil || e.Size != 50 || !syntheticInode(e.Inode) {
+			t.Fatalf("C/D/x.mov = %+v, want former version size=50 with synthetic inode", e)
+		}
+	})
+
+	t.Run("outer_rename_with_deleted_inner_dir", func(t *testing.T) {
+		l := newFeedLab(t)
+		l.tree.put(1, "A", feedChild{inode: 60, dir: true})
+		l.tree.put(60, "B", feedChild{inode: 62, dir: true})
+		l.tree.put(62, "x.mov", feedChild{inode: 66, size: 50})
+		var pending atomic.Bool
+		l.rc.SetUploadProbe(func(p string) bool { return pending.Load() && p == "A/B/x.mov" })
+		l.start()
+		l.sees("A/B/x.mov", 50)
+
+		st := l.rc.store
+		pending.Store(true)
+		if err := st.SetSizeExact("A/B/x.mov", 5555, time.Unix(1700000101, 0)); err != nil {
+			t.Fatal(err)
+		}
+
+		// Teammate renames A -> C and deletes B on the server.
+		l.tree.del(1, "A")
+		l.tree.del(60, "B")
+		l.tree.del(62, "x.mov")
+		l.tree.put(1, "C", feedChild{inode: 60, dir: true})
+
+		if err := l.rc.syncMetadata(); err != nil {
+			t.Fatalf("syncMetadata: %v", err)
+		}
+
+		var phantom int
+		if err := st.db.QueryRow(`SELECT count(*) FROM entries WHERE path = 'C/B'`).Scan(&phantom); err != nil {
+			t.Fatal(err)
+		}
+		if phantom != 0 {
+			t.Fatalf("phantom directory C/B found in SQLite after inner dir deletion: count=%d, want 0", phantom)
+		}
+		if e := st.LookupByPath("A/B/x.mov"); e == nil || e.Size != 5555 || e.Inode != 66 {
+			t.Fatalf("A/B/x.mov = %+v, want preserved pending save", e)
+		}
+	})
+}
+
+// On try 4 (strict=false), scopedPruneOwned must NOT prune a freshly inserted
+// LocalOnly=false child that did not exist in `from` before HGetAll.
+func TestFeed2_O1_ScopedPruneSparesFreshChildOnFourthTry(t *testing.T) {
+	l := newFeedLab(t)
+	l.tree.put(10, "sib.mov", feedChild{inode: 32, size: 10})
+	l.start()
+	l.sees("media/sib.mov", 10)
+	st := l.rc.store
+
+	var reads atomic.Int32
+	l.rc.testReadDirRaw = func(d uint64) (map[string]string, error) {
+		out, err := l.tree.readDir(d)
+		if d != 10 {
+			return out, err
+		}
+		n := reads.Add(1)
+		if n <= folderReadTries {
+			// Exhaust tries 1..3 via sibling mutations in media.
+			_ = st.SetSizeExact("media/sib.mov", int64(10+n), time.Unix(1700000100+int64(n), 0))
+		} else if n == folderReadTries+1 {
+			// On try 4 (strict=false), insert a fresh LocalOnly=false child after HGetAll.
+			l.tree.put(10, "fresh.mov", feedChild{inode: 99, size: 123})
+			if err := st.Insert(MakeEntry("media/fresh.mov", false, 123, time.Unix(1700000200, 0), 99)); err != nil {
+				t.Errorf("insert fresh.mov: %v", err)
+			}
+		}
+		return out, err
+	}
+
+	if err := l.rc.reconcileDir(10); err != nil {
+		t.Fatalf("reconcileDir(10): %v", err)
+	}
+	if reads.Load() != folderReadTries+1 {
+		t.Fatalf("reads=%d, want %d", reads.Load(), folderReadTries+1)
+	}
+	if e := st.LookupByPath("media/fresh.mov"); e == nil || e.Inode != 99 || e.Size != 123 {
+		t.Fatalf("fresh child was wrongly pruned on 4th try: got %+v, want inode=99 size=123", e)
+	}
+}
+
+// Applying a peer chmod via takeRights inside reconcileDirOnce must not
+// self-invalidate dirFence and force a second folder read.
+func TestFeed2_O1_TakeRightsDoesNotSelfInvalidateDirFence(t *testing.T) {
+	l := newFeedLab(t)
+	l.tree.put(10, "clip.mov", feedChild{inode: 35, size: 50})
+	l.start()
+	l.sees("media/clip.mov", 50)
+	st := l.rc.store
+
+	var dirReads atomic.Int32
+	l.rc.testReadDirRaw = func(d uint64) (map[string]string, error) {
+		if d == 10 {
+			dirReads.Add(1)
+		}
+		return l.tree.readDir(d)
+	}
+	l.rc.testReadAttrs = func(keys []string) ([]interface{}, error) {
+		out := make([]interface{}, len(keys))
+		for i, k := range keys {
+			if k == "i35" {
+				out[i] = attrWithRights(jfsTypeFile, 0o444, 50)
+				continue
+			}
+			vals, err := l.tree.readAttrs([]string{k})
+			if err != nil {
+				return nil, err
+			}
+			out[i] = vals[0]
+		}
+		return out, nil
+	}
+
+	if err := l.rc.reconcileDir(10); err != nil {
+		t.Fatalf("reconcileDir(10): %v", err)
+	}
+	if got := dirReads.Load(); got != 1 {
+		t.Fatalf("peer chmod caused %d folder reads, want 1", got)
+	}
+	if e := st.LookupByPath("media/clip.mov"); e == nil || e.Mode.Perm() != 0o444 {
+		t.Fatalf("media/clip.mov mode = %v, want 0444", e)
+	}
+}
+
+// A large burst of saves ending mid-read (>5,000 files) must coalesce to a
+// folder-level refresh instead of queuing >attrBurstCeiling individual file
+// deferrals that would promote to a full-volume SCAN, while small batches still
+// use single-file attr refreshes.
+func TestFeed2_O2_EndedSaveBurstCoalescesToFolderRefresh(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		dirInode uint64
+	}{
+		{"folder_read", 10},
+		{"full_scan", 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store, err := Open(t.TempDir() + "/meta.db")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer store.Close()
+			rc := &RedisClient{store: store, stopCh: make(chan struct{})}
+			defer close(rc.stopCh)
+			defer rc.unsentRows.stop()
+
+			if err := store.Insert(MakeEntry("media", true, 0, time.Unix(1700000000, 0), 10)); err != nil {
+				t.Fatal(err)
+			}
+			const count = attrBurstCeiling + 50
+			entries := make([]*Entry, 0, count)
+			unsentBefore := make(map[string]struct{}, count)
+			for i := 0; i < count; i++ {
+				p := fmt.Sprintf("media/f%05d.exr", i)
+				e := MakeEntry(p, false, 100, time.Unix(1700000000, 0), uint64(1000+i))
+				entries = append(entries, e)
+				unsentBefore[p] = struct{}{}
+				store.InsertToCache(e)
+			}
+			rc.SetUploadProbe(func(string) bool { return false }) // all ended mid-read
+
+			var fileRequeues atomic.Int64
+			var mu sync.Mutex
+			var dirRequeues []uint64
+			dirFn := requeueFunc(func(ino uint64) {
+				mu.Lock()
+				dirRequeues = append(dirRequeues, ino)
+				mu.Unlock()
+			})
+			attrFn := requeueFunc(func(uint64) { fileRequeues.Add(1) })
+			rc.keyspaceRequeue.Store(&dirFn)
+			rc.attrRequeue.Store(&attrFn)
+
+			// 1. Small batch (5 files) uses single-file attr refreshes, 0 folder re-reads.
+			smallUnsent := make(map[string]struct{}, 5)
+			for i := 0; i < 5; i++ {
+				smallUnsent[entries[i].Path] = struct{}{}
+			}
+			smallBatch := slices.Clone(entries[:5])
+			if kept := rc.leaveUnsentSavesObserved(smallBatch, smallUnsent, tc.dirInode); len(kept) != 0 {
+				t.Fatalf("small batch kept %d entries, want 0", len(kept))
+			}
+			rc.ownedDeferrals.fire(rc)
+			if got := fileRequeues.Load(); got != 5 {
+				t.Fatalf("small batch fileRequeues=%d, want 5", got)
+			}
+			mu.Lock()
+			if len(dirRequeues) != 0 {
+				t.Fatalf("small batch unexpectedly queued dirRequeues=%v, want none", dirRequeues)
+			}
+			mu.Unlock()
+
+			// 2. Large burst (>5,000 files) coalesces to 1 folder refresh, 0 file deferrals.
+			fileRequeues.Store(0)
+			largeBatch := slices.Clone(entries)
+			if kept := rc.leaveUnsentSavesObserved(largeBatch, unsentBefore, tc.dirInode); len(kept) != 0 {
+				t.Fatalf("large burst kept %d entries, want 0", len(kept))
+			}
+			if got := rc.ownedDeferrals.fileCount(); got != 0 {
+				t.Fatalf("large burst left %d individual files queued, want 0 (must coalesce to folder)", got)
+			}
+			rc.ownedDeferrals.fire(rc)
+			if got := fileRequeues.Load(); got != 0 {
+				t.Fatalf("large burst fired %d fileRequeues, want 0", got)
+			}
+			mu.Lock()
+			gotDirs := slices.Clone(dirRequeues)
+			mu.Unlock()
+			if !slices.Equal(gotDirs, []uint64{10}) {
+				t.Fatalf("large burst dirRequeues=%v, want [10]", gotDirs)
+			}
+		})
+	}
+}
+
+// When unsentOwnerByInode filters out an entry at another path (e.g.
+// dirB/other.mov because dirA/save.mov holds its real inode), finishing the
+// save must schedule a re-read of BOTH dirA and dirB.
+func TestFeed2_O3_UnsentOwnerByInodeRereadsDroppedFolder(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		dirInode uint64
+	}{
+		{"folder_read", 20},
+		{"full_scan", 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store, err := Open(t.TempDir() + "/meta.db")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer store.Close()
+			rc := &RedisClient{store: store, stopCh: make(chan struct{})}
+			rc.unsentRows.every = 15 * time.Millisecond
+			defer close(rc.stopCh)
+			defer rc.unsentRows.stop()
+
+			if err := store.Insert(MakeEntry("dirA", true, 0, time.Unix(1700000000, 0), 10)); err != nil {
+				t.Fatal(err)
+			}
+			if err := store.Insert(MakeEntry("dirB", true, 0, time.Unix(1700000000, 0), 20)); err != nil {
+				t.Fatal(err)
+			}
+			if err := store.Insert(MakeEntry("dirA/save.mov", false, 5555, time.Unix(1700000100, 0), 16)); err != nil {
+				t.Fatal(err)
+			}
+
+			var pending atomic.Bool
+			pending.Store(true)
+			rc.SetUploadProbe(func(p string) bool { return pending.Load() && p == "dirA/save.mov" })
+
+			var mu sync.Mutex
+			requeued := make(map[uint64]bool)
+			dirFn := requeueFunc(func(ino uint64) {
+				mu.Lock()
+				requeued[ino] = true
+				mu.Unlock()
+			})
+			rc.keyspaceRequeue.Store(&dirFn)
+
+			dropped := []*Entry{MakeEntry("dirB/other.mov", false, 50, time.Unix(1700000000, 0), 16)}
+			if kept := rc.leaveUnsentSavesObserved(dropped, nil, tc.dirInode); len(kept) != 0 {
+				t.Fatalf("expected dirB/other.mov to be filtered out, kept %d", len(kept))
+			}
+
+			// Upload ends: lookAtUnsentRows must queue both dirA (10) and dirB (20).
+			pending.Store(false)
+			deadline := time.Now().Add(3 * time.Second)
+			for time.Now().Before(deadline) {
+				rc.ownedDeferrals.fire(rc)
+				mu.Lock()
+				ok := requeued[10] && requeued[20]
+				mu.Unlock()
+				if ok {
+					break
+				}
+				time.Sleep(15 * time.Millisecond)
+			}
+			mu.Lock()
+			got10, got20 := requeued[10], requeued[20]
+			mu.Unlock()
+			if !got10 || !got20 {
+				t.Fatalf("after save ended: requeued dirA(10)=%v dirB(20)=%v, want both true", got10, got20)
+			}
+		})
+	}
+}
+
 // ---- Busy-volume re-read measurement ----
 
 // Measures total Redis readDir calls for reconciling "media" repeatedly while
