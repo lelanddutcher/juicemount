@@ -265,6 +265,18 @@ func (f *nfsMountFlights) isRetired() bool {
 	return f.retired
 }
 
+// restore re-opens mount flights after an attempted Stop whose NFS unmount was
+// refused while the volume stayed mounted. Caller holds globalLifecycleMu and
+// has already retired active flights to zero.
+func (f *nfsMountFlights) restore() {
+	if f == nil {
+		return
+	}
+	f.mu.Lock()
+	f.retired = false
+	f.mu.Unlock()
+}
+
 func retireNFSMountFlights(deadline time.Duration) bool {
 	globalMu.Lock()
 	flights := globalMountFlights
@@ -3795,7 +3807,9 @@ func NFSServerStopMount() C.int {
 	}
 	globalLifecycleMu.Lock()
 	defer globalLifecycleMu.Unlock()
-	if _, err := stopServingDesired(); err != nil {
+	recordShutdownOutcome(shutdownOutcome{Reason: shutdownReasonIncomplete})
+	savedDesired, err := stopServingDesiredWithSnapshot()
+	if err != nil {
 		jmlog.Error("StopMount desired state unavailable", "error", err)
 		return 0
 	}
@@ -3811,6 +3825,10 @@ func NFSServerStopMount() C.int {
 		}
 		return rem
 	}
+	globalMu.Lock()
+	flights := globalMountFlights
+	globalMu.Unlock()
+	flightsWasRetired := flights != nil && flights.isRetired()
 	if !retireNFSMountFlights(left()) {
 		jmlog.Error("StopMount incomplete: NFS mount attempt still in flight")
 		return 0
@@ -3820,7 +3838,9 @@ func NFSServerStopMount() C.int {
 	mon := globalMonitor
 	server := globalServer
 	globalMu.Unlock()
+	var restartWasDisabled bool
 	if server != nil {
+		restartWasDisabled = server.RestartDisabled()
 		server.DisableRestart()
 	}
 
@@ -3831,13 +3851,16 @@ func NFSServerStopMount() C.int {
 	// NFS mount (the QA-27 60s-EIO Finder-hang class). The monitor itself
 	// is stopped later in stopServerSerialized; only the remount callback must
 	// be neutered before the unmount window opens.
+	var prevRemount, prevAbsentRemount func() error
 	if mon != nil {
-		mon.EnableNFSRemount(nil)
-		mon.EnableNFSAbsentRemount(nil) // #93 path too — same rationale
+		prevRemount = mon.SwapNFSRemount(nil)
+		prevAbsentRemount = mon.SwapNFSAbsentRemount(nil) // #93 path too — same rationale
 	}
 	// The write-readiness verifier owns short-lived dd helpers that mutate the
 	// same hard mount. Retire it before unmount so it cannot hold the volume busy
 	// or race a replacement probe into the teardown window.
+	prevWriteArmed := globalNFSWriteVerifyArmed.Load()
+	prevWriteReadiness := nfsWriteReadinessSnapshot()
 	if !disarmNFSWriteVerifier("server stopping", minDuration(nfsWriteVerifierDisarmTimeout, left())) {
 		jmlog.Error("shutdown incomplete: NFS write verifier still owns mount")
 		return 0
@@ -3846,10 +3869,30 @@ func NFSServerStopMount() C.int {
 	// Step 1: unmount NFS while server is still alive so the kernel
 	// gets clean flush/getattr responses during the unmount handshake.
 	if mountPath != "" {
-		if !unmountAndClearNFS(mountPath, func(p string) bool { return stopOwnedNFSMountWithin(p, left()) }) {
+		if unmountErr := unmountAndClearNFSErr(mountPath, func(p string) error { return stopOwnedNFSMountWithinErr(p, left()) }); unmountErr != nil {
+			outcome := nfsUnmountRefusedOutcome(unmountErr)
+			mounts := remainingOwnedMounts()
+			outcome.RemainingMounts = mounts
+			outcome.Detail = formatIncompleteDetail(outcome.Detail, mounts)
+			recordShutdownOutcome(outcome)
+			restored := restoreAfterRefusedUnmount(mountPath, refusedStopSafetyState{
+				desired:            savedDesired,
+				flights:            flights,
+				flightsWasRetired:  flightsWasRetired,
+				server:             server,
+				restartWasDisabled: restartWasDisabled,
+				mon:                mon,
+				prevRemount:        prevRemount,
+				prevAbsentRemount:  prevAbsentRemount,
+				prevWriteArmed:     prevWriteArmed,
+				prevWriteReadiness: prevWriteReadiness,
+			})
 			jmlog.Error("nfs unmount FAILED during StopMount",
 				"mount_point", mountPath,
-				"error", lastNFSStopErrorText(),
+				"reason", outcome.Reason,
+				"detail", outcome.Detail,
+				"blockers", strings.Join(outcome.Blockers, ", "),
+				"safety_net_restored", restored,
 				"hint", "server and mount retained for retry")
 			return 0
 		}
@@ -3866,6 +3909,7 @@ func NFSServerStopMount() C.int {
 	// Step 3: deliberately DO NOT touch globalFUSE — leaving
 	// FUSE/JuiceFS alive is the whole point of this entry point.
 	// The next Start will reuse the existing FUSE mount.
+	recordShutdownOutcome(shutdownOutcome{Complete: true, Reason: shutdownReasonComplete})
 	return 1
 }
 
@@ -3944,6 +3988,81 @@ func unmountAndClearNFS(mountPath string, unmount func(string) bool) bool {
 	return true
 }
 
+func unmountAndClearNFSErr(mountPath string, unmount func(string) error) error {
+	if err := unmount(mountPath); err != nil {
+		return err
+	}
+	globalMu.Lock()
+	if globalMountPath == mountPath {
+		globalMountPath = ""
+	}
+	globalMu.Unlock()
+	return nil
+}
+
+type refusedStopSafetyState struct {
+	desired            stoppedServingIntent
+	flights            *nfsMountFlights
+	flightsWasRetired  bool
+	server             *jmnfs.Server
+	restartWasDisabled bool
+	mon                *health.HealthMonitor
+	prevRemount        func() error
+	prevAbsentRemount  func() error
+	prevWriteArmed     bool
+	prevWriteReadiness nfsWriteReadiness
+}
+
+// restoreAfterRefusedUnmount restores durable "running" desired state and the
+// in-memory safety switches (server restart, mount flights, legacy and absent
+// NFS auto-remount, and write verifier) ONLY when an attempted Stop failed at
+// NFS unmount AND the owned volume is confirmed still mounted and serving.
+// If the mount disappeared, observation fails, the server is not running, or
+// restoring desired state fails, this fails closed and leaves "stopped".
+func restoreAfterRefusedUnmount(mountPath string, state refusedStopSafetyState) bool {
+	if mountPath == "" || state.server == nil || !state.server.IsRunning() {
+		return false
+	}
+	if !ownedNFSMountStillPresent(mountPath) {
+		return false
+	}
+	if servingProcessMode.Load() {
+		if !state.desired.wasRunning {
+			return false
+		}
+		if err := restoreServingDesired(state.desired); err != nil {
+			jmlog.Error("failed to restore serving desired state after refused unmount",
+				"mount_point", mountPath, "error", err)
+			return false
+		}
+	}
+	if !state.restartWasDisabled {
+		_ = state.server.EnableRestart()
+	}
+	if state.flights != nil && !state.flightsWasRetired {
+		state.flights.restore()
+	}
+	if state.mon != nil {
+		state.mon.EnableNFSRemount(state.prevRemount)
+		state.mon.EnableNFSAbsentRemount(state.prevAbsentRemount)
+	}
+	if state.prevWriteArmed {
+		if helpersReady := globalNFSWriteProbeProcesses.enable(true); helpersReady {
+			globalNFSWriteVerifyArmed.Store(true)
+			gen := globalNFSWriteGeneration.Load()
+			if state.prevWriteReadiness.Ready {
+				publishNFSWriteReadiness(gen, true, state.prevWriteReadiness.Reason)
+			} else {
+				publishNFSWriteReadiness(gen, false, state.prevWriteReadiness.Reason)
+				if state.mon != nil {
+					go confirmNFSMountReady(state.mon, mountPath, gen)
+				}
+			}
+		}
+	}
+	return true
+}
+
 // Test seam for lifecycle outcomes; when nil (production), shutdown calls
 // (*health.FUSEManager).StopWithin with the remaining shutdown budget.
 var stopManagedFUSE func(*health.FUSEManager) health.FUSEStopResult
@@ -3985,6 +4104,8 @@ const (
 	shutdownReasonFUSERetained             = "fuse_or_link_retained"
 	shutdownReasonFUSEAdmissionPending     = "fuse_admission_pending"
 	shutdownReasonNetworkVolumesNotGranted = "network_volumes_permission_denied"
+	shutdownReasonVolumeBusy               = "volume_busy"
+	shutdownReasonUnmountRefused           = "unmount_refused"
 )
 
 type shutdownOutcome struct {
@@ -3992,6 +4113,7 @@ type shutdownOutcome struct {
 	Reason          string   `json:"reason"`
 	Detail          string   `json:"detail,omitempty"`
 	RemainingMounts []string `json:"remaining_mounts,omitempty"`
+	Blockers        []string `json:"blockers,omitempty"`
 }
 
 var lastShutdown struct {
@@ -3999,9 +4121,19 @@ var lastShutdown struct {
 	outcome shutdownOutcome
 }
 
+func cloneShutdownOutcome(o shutdownOutcome) shutdownOutcome {
+	if len(o.RemainingMounts) > 0 {
+		o.RemainingMounts = append([]string(nil), o.RemainingMounts...)
+	}
+	if len(o.Blockers) > 0 {
+		o.Blockers = append([]string(nil), o.Blockers...)
+	}
+	return o
+}
+
 func recordShutdownOutcome(o shutdownOutcome) {
 	lastShutdown.Lock()
-	lastShutdown.outcome = o
+	lastShutdown.outcome = cloneShutdownOutcome(o)
 	lastShutdown.Unlock()
 }
 
@@ -4010,7 +4142,7 @@ func recordShutdownOutcome(o shutdownOutcome) {
 func lastShutdownOutcome() shutdownOutcome {
 	lastShutdown.Lock()
 	defer lastShutdown.Unlock()
-	return lastShutdown.outcome
+	return cloneShutdownOutcome(lastShutdown.outcome)
 }
 
 // isShutdownOffline reports whether the serving engine currently knows the
@@ -4139,11 +4271,16 @@ func shutdownServer(allowPending bool) C.int {
 		return rem
 	}
 
-	if _, err := stopServingDesired(); err != nil {
+	savedDesired, err := stopServingDesiredWithSnapshot()
+	if err != nil {
 		jmlog.Error("shutdown desired state unavailable", "error", err)
 		recordIncompleteShutdown(shutdownReasonIncomplete, "desired state unavailable: "+err.Error())
 		return 0
 	}
+	globalMu.Lock()
+	flights := globalMountFlights
+	globalMu.Unlock()
+	flightsWasRetired := flights != nil && flights.isRetired()
 	if !retireNFSMountFlights(left()) {
 		jmlog.Error("shutdown incomplete: NFS mount attempt still in flight")
 		recordIncompleteShutdown(shutdownReasonNFSMountRetained, "NFS mount attempt still in flight")
@@ -4176,19 +4313,24 @@ func shutdownServer(allowPending bool) C.int {
 			owner = recovered
 		}
 	}
+	var restartWasDisabled bool
 	if server != nil {
+		restartWasDisabled = server.RestartDisabled()
 		server.DisableRestart()
 	}
 
 	// Disarm NFS auto-remount BEFORE the unmount window (review P1-B —
 	// see NFSServerStopMount for the full rationale): a monitor tick
 	// landing mid-unmount must not remount the volume we're shutting down.
+	var prevRemount, prevAbsentRemount func() error
 	if mon != nil {
-		mon.EnableNFSRemount(nil)
-		mon.EnableNFSAbsentRemount(nil) // #93 path too — same rationale
+		prevRemount = mon.SwapNFSRemount(nil)
+		prevAbsentRemount = mon.SwapNFSAbsentRemount(nil) // #93 path too — same rationale
 	}
 	// See NFSServerStopMount: verifier helpers must be gone before the first
 	// unmount syscall, while the NFS server is still alive to finish their RPCs.
+	prevWriteArmed := globalNFSWriteVerifyArmed.Load()
+	prevWriteReadiness := nfsWriteReadinessSnapshot()
 	if !disarmNFSWriteVerifier("server shutting down", minDuration(nfsWriteVerifierDisarmTimeout, left())) {
 		jmlog.Error("shutdown incomplete: NFS write verifier still owns mount")
 		recordIncompleteShutdown(shutdownReasonNFSMountRetained, "NFS write verifier still owns mount")
@@ -4198,16 +4340,31 @@ func shutdownServer(allowPending bool) C.int {
 	// Prove NFS absence while its server is still available. Present or
 	// unknown occupancy keeps the serving stack alive for recovery.
 	if mountPath != "" {
-		if !unmountAndClearNFS(mountPath, func(p string) bool { return stopOwnedNFSMountWithin(p, left()) }) {
-			detail := lastNFSStopErrorText()
-			if detail == "" {
-				detail = "NFS unmount failed"
-			}
+		if unmountErr := unmountAndClearNFSErr(mountPath, func(p string) error { return stopOwnedNFSMountWithinErr(p, left()) }); unmountErr != nil {
+			outcome := nfsUnmountRefusedOutcome(unmountErr)
+			mounts := remainingOwnedMounts()
+			outcome.RemainingMounts = mounts
+			outcome.Detail = formatIncompleteDetail(outcome.Detail, mounts)
+			recordShutdownOutcome(outcome)
+			restored := restoreAfterRefusedUnmount(mountPath, refusedStopSafetyState{
+				desired:            savedDesired,
+				flights:            flights,
+				flightsWasRetired:  flightsWasRetired,
+				server:             server,
+				restartWasDisabled: restartWasDisabled,
+				mon:                mon,
+				prevRemount:        prevRemount,
+				prevAbsentRemount:  prevAbsentRemount,
+				prevWriteArmed:     prevWriteArmed,
+				prevWriteReadiness: prevWriteReadiness,
+			})
 			jmlog.Error("nfs unmount FAILED during shutdown",
 				"mount_point", mountPath,
-				"error", detail,
+				"reason", outcome.Reason,
+				"detail", outcome.Detail,
+				"blockers", strings.Join(outcome.Blockers, ", "),
+				"safety_net_restored", restored,
 				"hint", "server and mount retained for retry")
-			recordIncompleteShutdown(shutdownReasonNFSMountRetained, detail)
 			return 0
 		}
 	}
@@ -4995,6 +5152,10 @@ func (p *nfsWriteProbeProcessTracker) stopAndWait(deadline time.Time) (bool, int
 // releasing custody. Unknown or foreign mounts retain the serving stack.
 func unmountNFS(mountPoint string) bool {
 	return stopOwnedNFSMount(mountPoint)
+}
+
+func unmountNFSErr(mountPoint string) error {
+	return stopOwnedNFSMountErr(mountPoint)
 }
 
 // The runner seam is retained so the foreign/replaced-mount regression tests

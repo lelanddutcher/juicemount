@@ -12,6 +12,8 @@ enum ShutdownReason: Equatable {
     case fuseOrLinkRetained
     case fuseAdmissionPending
     case networkVolumesPermissionDenied
+    case volumeBusy
+    case unmountRefused
     /// The engine sent a reason this build does not know, or none at all.
     case unknown(String)
 
@@ -24,6 +26,8 @@ enum ShutdownReason: Equatable {
         case "fuse_or_link_retained": self = .fuseOrLinkRetained
         case "fuse_admission_pending": self = .fuseAdmissionPending
         case "network_volumes_permission_denied": self = .networkVolumesPermissionDenied
+        case "volume_busy": self = .volumeBusy
+        case "unmount_refused": self = .unmountRefused
         default: self = .unknown(raw)
         }
     }
@@ -39,15 +43,19 @@ struct ShutdownOutcome: Equatable {
     /// Owned mounts (NFS volume and/or inner macFUSE mount) still mounted when
     /// shutdown could not complete. Empty on a complete shutdown.
     let remainingMounts: [String]
+    /// Distinct program names holding open files on the volume, when reported
+    /// by the unmount path.
+    let blockers: [String]
 
-    init(complete: Bool, reason: ShutdownReason, detail: String, remainingMounts: [String] = []) {
+    init(complete: Bool, reason: ShutdownReason, detail: String, remainingMounts: [String] = [], blockers: [String] = []) {
         self.complete = complete
         self.reason = reason
         self.detail = detail
         self.remainingMounts = remainingMounts
+        self.blockers = blockers
     }
 
-    static let completed = ShutdownOutcome(complete: true, reason: .complete, detail: "", remainingMounts: [])
+    static let completed = ShutdownOutcome(complete: true, reason: .complete, detail: "", remainingMounts: [], blockers: [])
 
     /// Combine the authoritative C result with the fetched explanation.
     /// - cResult != 0: complete, whatever the JSON says.
@@ -61,12 +69,14 @@ struct ShutdownOutcome: Equatable {
             let reason: String
             let detail: String?
             let remainingMounts: [String]?
+            let blockers: [String]?
 
             enum CodingKeys: String, CodingKey {
                 case complete
                 case reason
                 case detail
                 case remainingMounts = "remaining_mounts"
+                case blockers
             }
         }
         guard let raw = fetchedJSON, !raw.hasPrefix("error:"),
@@ -76,10 +86,11 @@ struct ShutdownOutcome: Equatable {
         }
         let reason = ShutdownReason(raw: wire.reason)
         let mounts = wire.remainingMounts ?? []
+        let blockers = (wire.blockers ?? []).filter { !$0.isEmpty }
         if reason == .complete {
-            return ShutdownOutcome(complete: false, reason: .incomplete, detail: wire.detail ?? "", remainingMounts: mounts)
+            return ShutdownOutcome(complete: false, reason: .incomplete, detail: wire.detail ?? "", remainingMounts: mounts, blockers: blockers)
         }
-        return ShutdownOutcome(complete: false, reason: reason, detail: wire.detail ?? "", remainingMounts: mounts)
+        return ShutdownOutcome(complete: false, reason: reason, detail: wire.detail ?? "", remainingMounts: mounts, blockers: blockers)
     }
 }
 
@@ -126,6 +137,27 @@ struct ShutdownMessage: Equatable {
                 title: "JuiceMount could not finish disconnecting",
                 body: "The cache filesystem or the JuiceMount Link connection is still in use. JuiceMount kept them open for a safe retry.\(mounts)",
                 offersPrivacySettings: false)
+        case .volumeBusy:
+            let body: String
+            if !outcome.blockers.isEmpty {
+                let list = outcome.blockers.joined(separator: ", ")
+                let verb = outcome.blockers.count == 1 ? "has" : "have"
+                body = "macOS refused to disconnect because \(list) \(verb) open files on the volume. Close those files and retry. The volume stays connected."
+            } else {
+                body = "macOS refused to disconnect because another program has open files on the volume. Close open files and retry. The volume stays connected."
+            }
+            return ShutdownMessage(
+                title: "Stop was refused — volume is in use",
+                body: body,
+                offersPrivacySettings: false)
+        case .unmountRefused:
+            let body = outcome.detail.isEmpty
+                ? "macOS refused to disconnect the volume. The volume stays connected for a safe retry."
+                : "macOS refused to disconnect the volume (\(outcome.detail)). The volume stays connected for a safe retry."
+            return ShutdownMessage(
+                title: "Stop was refused — volume is still mounted",
+                body: body,
+                offersPrivacySettings: false)
         case .complete, .incomplete, .unknown:
             return ShutdownMessage(
                 title: "JuiceMount could not finish disconnecting",
@@ -148,6 +180,18 @@ struct ShutdownMessage: Equatable {
             return "Shutdown is incomplete: the volume is still mounted.\(mounts) Close open files and retry Stop."
         case .fuseOrLinkRetained:
             return "Shutdown is incomplete: the cache filesystem or Link is still in use. Retry Stop before starting again.\(mounts)"
+        case .volumeBusy:
+            if !outcome.blockers.isEmpty {
+                let list = outcome.blockers.joined(separator: ", ")
+                let verb = outcome.blockers.count == 1 ? "has" : "have"
+                return "Stop refused: \(list) \(verb) open files on the volume. Close them and retry."
+            }
+            return "Stop refused: a program has open files on the volume. Close them and retry."
+        case .unmountRefused:
+            if !outcome.detail.isEmpty {
+                return "Stop refused: \(outcome.detail)"
+            }
+            return "Stop refused: macOS kept the volume mounted. Retry Stop."
         case .complete, .incomplete, .unknown:
             return "Shutdown is incomplete. Retry Stop before starting again.\(mounts)"
         }

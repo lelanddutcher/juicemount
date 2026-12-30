@@ -21,6 +21,8 @@ func TestServingDispatchReturnsRecordedShutdownOutcome(t *testing.T) {
 		{Reason: shutdownReasonFUSEAdmissionPending, Detail: "admission_pending: fixture"},
 		{Reason: shutdownReasonUploadsPending, Detail: "unfinished upload", RemainingMounts: []string{"/Volumes/jm", "/fuse/mount"}},
 		{Reason: shutdownReasonNFSMountRetained, Detail: "nfs busy", RemainingMounts: []string{"/Volumes/jm"}},
+		{Reason: shutdownReasonVolumeBusy, Detail: "open files in Premiere Pro", Blockers: []string{"Premiere Pro"}},
+		{Reason: shutdownReasonUnmountRefused, Detail: "unmount refused"},
 		{Complete: true, Reason: shutdownReasonComplete},
 	} {
 		recordShutdownOutcome(want)

@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/lelanddutcher/juicemount/internal/jmlog"
@@ -148,11 +149,64 @@ func lastNFSStopErrorText() string {
 	return ""
 }
 
+// ownedNFSMountStillPresent proves that this process still retains the live
+// controller for path AND that a fresh mount-table observation still contains
+// that exact mount entry (same boot, path, source, type, FSID, no duplicates
+// or descendants). Unlike currentOwnedNFSMount, it does not require the
+// descriptor session child to still be alive — a helper-backed busy refusal
+// with an intact kernel mount still counts as present and serving.
+// Any uncertainty or absent mount returns false (fail-closed).
+func ownedNFSMountStillPresent(path string) bool {
+	if path == "" {
+		return false
+	}
+	globalMu.Lock()
+	c := globalNFSController
+	globalMu.Unlock()
+	if c == nil || c.Path() != path {
+		return false
+	}
+	r := c.Record()
+	if r == nil || r.Mount == nil || r.Spec.MountPath != path || r.Mount.FSID == [2]int32{} {
+		return false
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	snapshot, err := observeOwnedNFS(ctx)
+	if err != nil || snapshot.Version != 1 || snapshot.BootID != r.BootID || snapshot.Entries == nil {
+		return false
+	}
+	found := false
+	for _, e := range snapshot.Entries {
+		if strings.HasPrefix(e.Path, path+"/") {
+			return false
+		}
+		if e.Path == path || e.Source == r.Spec.Source || e.FSID == r.Mount.FSID {
+			if found || e != *r.Mount || e.Path != path || e.Source != r.Spec.Source || e.Type != "nfs" {
+				return false
+			}
+			found = true
+		}
+	}
+	globalMu.Lock()
+	same := globalNFSController == c
+	globalMu.Unlock()
+	return found && same
+}
+
 func stopOwnedNFSMount(path string) bool {
-	return stopOwnedNFSMountWithin(path, 30*time.Second)
+	return stopOwnedNFSMountWithinErr(path, 30*time.Second) == nil
 }
 
 func stopOwnedNFSMountWithin(path string, timeout time.Duration) bool {
+	return stopOwnedNFSMountWithinErr(path, timeout) == nil
+}
+
+func stopOwnedNFSMountErr(path string) error {
+	return stopOwnedNFSMountWithinErr(path, 30*time.Second)
+}
+
+func stopOwnedNFSMountWithinErr(path string, timeout time.Duration) error {
 	recordNFSStopError("")
 	if timeout <= 0 {
 		timeout = 2 * time.Second
@@ -176,16 +230,18 @@ func stopOwnedNFSMountWithin(path string, timeout time.Duration) bool {
 			}
 		}
 		if !unmountNFSWith(path, inspectConfiguredNFSMount, runProcessBounded) {
+			err := errors.New("NFS detach incomplete: kernel mount ownership is unproved")
 			if lastNFSStopErrorText() == "" {
-				recordNFSStopError("kernel NFS mount ownership unproved or still mounted")
+				recordNFSStopError(err.Error())
 			}
-			return false
+			return err
 		}
-		return true
+		return nil
 	}
 	if path == "" || c.Path() != path {
-		recordNFSStopError("NFS mount path differs from owned controller")
-		return false
+		err := errors.New("NFS mount path does not match active controller")
+		recordNFSStopError(err.Error())
+		return err
 	}
 	stopCtx, stopCancel := context.WithTimeout(context.Background(), timeout)
 	err := c.Stop(stopCtx, timeout)
@@ -193,7 +249,7 @@ func stopOwnedNFSMountWithin(path string, timeout time.Duration) bool {
 	if err != nil {
 		recordNFSStopError(err.Error())
 		jmlog.Warn("NFS mount unmount failed", "mount_point", path, "error", err.Error())
-		return false
+		return err
 	}
 	obsTimeout := minDuration(2*time.Second, timeout)
 	ctx, cancel := context.WithTimeout(context.Background(), obsTimeout)
@@ -201,38 +257,84 @@ func stopOwnedNFSMountWithin(path string, timeout time.Duration) bool {
 	snapshot, err := observeOwnedNFS(ctx)
 	if err != nil || snapshot.Version != 1 || snapshot.BootID == "" || snapshot.Entries == nil {
 		if err != nil {
-			recordNFSStopError("post-unmount observation failed: " + err.Error())
-		} else {
-			recordNFSStopError("post-unmount observation incomplete")
+			err = fmt.Errorf("NFS mount observation unavailable after detach: %w", err)
+			recordNFSStopError(err.Error())
+			return err
 		}
-		return false
+		err = errors.New("NFS mount observation unavailable after detach")
+		recordNFSStopError(err.Error())
+		return err
 	}
 	r := c.Record()
 	if r != nil && snapshot.BootID != r.BootID {
-		recordNFSStopError("boot identity changed during unmount")
-		return false
+		err = errors.New("NFS boot changed after detach")
+		recordNFSStopError(err.Error())
+		return err
 	}
 	for _, e := range snapshot.Entries {
 		if e.Path == path || strings.HasPrefix(e.Path, path+"/") {
-			recordNFSStopError("NFS mount still present after unmount: " + e.Path)
-			return false
+			err = fmt.Errorf("NFS mount still present after detach: %s", e.Path)
+			recordNFSStopError(err.Error())
+			return err
 		}
 		if r != nil && (e.Source == r.Spec.Source || r.Mount != nil && e.FSID == r.Mount.FSID) {
-			recordNFSStopError("NFS mount source or fsid still present after unmount: " + e.Path)
-			return false
+			err = fmt.Errorf("NFS mount still present after detach: %s", e.Path)
+			recordNFSStopError(err.Error())
+			return err
 		}
 	}
 	globalMu.Lock()
 	if globalNFSController != c {
 		globalMu.Unlock()
-		recordNFSStopError("NFS controller changed during unmount")
-		return false
+		err = errors.New("NFS controller changed during detach")
+		recordNFSStopError(err.Error())
+		return err
 	}
 	globalNFSController = nil
 	clean := c.LeftCleanly()
 	globalMu.Unlock()
 	tellVolumeLeft(clean)
-	return true
+	return nil
+}
+
+// nfsUnmountRefusedOutcome turns a failed NFS unmount error into a typed
+// shutdownOutcome, preserving busy/EBUSY classification and any holder/blocker
+// process names reported by the unmount path so the menu can display them.
+func nfsUnmountRefusedOutcome(err error) shutdownOutcome {
+	if err == nil {
+		return shutdownOutcome{Reason: shutdownReasonUnmountRefused, Detail: "macOS refused to unmount the volume"}
+	}
+	var refused *nfscustody.UnmountRefusedError
+	if errors.As(err, &refused) {
+		blockers := refused.HolderNames()
+		if refused.Busy || len(blockers) > 0 {
+			detail := err.Error()
+			if len(blockers) > 0 {
+				detail = fmt.Sprintf("open files in %s (%s)", strings.Join(blockers, ", "), err.Error())
+			}
+			return shutdownOutcome{
+				Reason:   shutdownReasonVolumeBusy,
+				Detail:   detail,
+				Blockers: blockers,
+			}
+		}
+		return shutdownOutcome{
+			Reason: shutdownReasonUnmountRefused,
+			Detail: err.Error(),
+		}
+	}
+	msgLower := strings.ToLower(err.Error())
+	if errors.Is(err, syscall.EBUSY) || errors.Is(err, client.ErrPending) ||
+		strings.Contains(msgLower, "busy") || strings.Contains(msgLower, "retained for retry") {
+		return shutdownOutcome{
+			Reason: shutdownReasonVolumeBusy,
+			Detail: err.Error(),
+		}
+	}
+	return shutdownOutcome{
+		Reason: shutdownReasonUnmountRefused,
+		Detail: err.Error(),
+	}
 }
 
 // tellVolumeLeft tells the file service that its volume is gone, and how. The saves that

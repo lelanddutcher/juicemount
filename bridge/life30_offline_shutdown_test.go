@@ -577,10 +577,10 @@ func TestLIFE30ShutdownNeverSilentlyReportsCompleteWithRemainingMounts(t *testin
 			t.Fatalf("decode outcome JSON %q: %v", resp.Text, err)
 		}
 		wantMounts := []string{env.nfsPath, env.fuseDir}
-		if out.Complete || out.Reason != shutdownReasonNFSMountRetained ||
+		if out.Complete || out.Reason != shutdownReasonVolumeBusy ||
 			!reflect.DeepEqual(out.RemainingMounts, wantMounts) {
 			t.Fatalf("outcome = %+v, want reason=%q mounts=%v",
-				out, shutdownReasonNFSMountRetained, wantMounts)
+				out, shutdownReasonVolumeBusy, wantMounts)
 		}
 		if !strings.Contains(out.Detail, "resource busy") ||
 			!strings.Contains(out.Detail, env.nfsPath) ||
