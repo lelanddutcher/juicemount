@@ -196,7 +196,8 @@ type Drainer struct {
 	// Spooled MKDIR (spooled_mkdir.go). dirInodes is nil when it is off.
 	// onDirMaterialized is set once before Start. symlinkWake asks the
 	// dispatcher to retry pending symlinks (one made in a pending folder).
-	dirInodes *dirInodePool
+	dirInodes         *dirInodePool
+	dirInodesReleased chan struct{} // closed once unused reserved dir inodes release finishes
 	// direct publishes small new files whole (drain_direct.go); nil when off.
 	direct            *directPublisher
 	onDirMaterialized func(dirPath string, inode uint64)
@@ -531,6 +532,7 @@ func (d *Drainer) Start() {
 //
 // Repeated calls wait on the same shutdown and report its actual state.
 func (d *Drainer) Stop(deadline time.Duration) bool {
+	end := time.Now().Add(deadline)
 	d.lifecycleMu.Lock()
 	firstStop := !d.stopping
 	if !d.stopping {
@@ -560,23 +562,34 @@ func (d *Drainer) Stop(deadline time.Duration) bool {
 			}
 		}
 	}
-	d.lifecycleMu.Unlock()
 	if firstStop && d.dirInodes != nil {
 		// Give unused reserved folder inodes back, so restarts of this app
-		// do not fill juicefs's cap. The exchange blocks in FUSE calls that a
-		// wedged mount never answers, so it runs aside and Stop waits for it
-		// at most 2 s; it is skipped when the mount check already fails.
+		// do not fill juicefs's cap. Skip when offline (no server to answer)
+		// and run asynchronously so Stop(0) never blocks.
 		d.dirInodes.close()
-		rt := d.nsRoute()
-		if ok, _ := rt.canDrain(); ok {
-			released := make(chan struct{})
-			go func() {
-				defer close(released)
-				_, _, _ = d.dirInodes.releaseAll(2 * time.Second)
-			}()
+		if !pin.IsOffline() {
+			rt := d.nsRoute()
+			if ok, _ := rt.canDrain(); ok {
+				released := make(chan struct{})
+				d.dirInodesReleased = released
+				go func() {
+					defer close(released)
+					_, _, _ = d.dirInodes.releaseAll(2 * time.Second)
+				}()
+			}
+		}
+	}
+	released := d.dirInodesReleased
+	d.lifecycleMu.Unlock()
+
+	if released != nil && deadline > 0 {
+		wait := min(2*time.Second, max(time.Until(end), 0))
+		if wait > 0 {
+			timer := time.NewTimer(wait)
 			select {
 			case <-released:
-			case <-time.After(2 * time.Second):
+				timer.Stop()
+			case <-timer.C:
 				jmlog.Info("stop: juicefs did not answer; unused reserved folder inodes stay held until it restarts")
 			}
 		}
@@ -587,10 +600,11 @@ func (d *Drainer) Stop(deadline time.Duration) bool {
 		return true
 	default:
 	}
-	if deadline <= 0 {
+	rem := time.Until(end)
+	if deadline <= 0 || rem <= 0 {
 		return false
 	}
-	timer := time.NewTimer(deadline)
+	timer := time.NewTimer(rem)
 	defer timer.Stop()
 	select {
 	case <-d.shutdownDone:
