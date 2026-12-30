@@ -21,17 +21,17 @@ type feedServer struct {
 	t  *testing.T
 	ln net.Listener
 
-	mu     sync.Mutex
-	conns  map[net.Conn]struct{}
-	feeds  map[net.Conn]*bufio.Writer // PSUBSCRIBE
-	chans  map[net.Conn]*bufio.Writer // SUBSCRIBE
-	subs   int                        // PSUBSCRIBEs answered
-	chSubs int                        // SUBSCRIBEs answered
-	pings  int                        // PINGs on a feed
-	pinged []time.Time                // when each of them came
-	slow   time.Duration              // before the answer to one
-	mute        bool          // feeds: accept everything, answer nothing
-	down        bool          // everything: accept, answer nothing
+	mu          sync.Mutex
+	conns       map[net.Conn]struct{}
+	feeds       map[net.Conn]*bufio.Writer // PSUBSCRIBE
+	chans       map[net.Conn]*bufio.Writer // SUBSCRIBE
+	subs        int                        // PSUBSCRIBEs answered
+	chSubs      int                        // SUBSCRIBEs answered
+	pings       int                        // PINGs on a feed
+	pinged      []time.Time                // when each of them came
+	slow        time.Duration              // before the answer to one
+	mute        bool                       // feeds: accept everything, answer nothing
+	down        bool                       // everything: accept, answer nothing
 	flags       string
 	config      int
 	clockOffset time.Duration // added to time.Now() for Redis TIME replies

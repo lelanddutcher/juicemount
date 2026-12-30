@@ -191,6 +191,10 @@ func (o *ownNameTimes) of(file uint64) int64 {
 func (o *ownNameTimes) set(file uint64, until time.Time) {
 	o.mu.Lock()
 	defer o.mu.Unlock()
+	if until.IsZero() {
+		delete(o.until, file)
+		return
+	}
 	if o.until == nil {
 		o.until = make(map[uint64]int64)
 	}
@@ -207,30 +211,57 @@ func (o *ownNameTimes) set(file uint64, until time.Time) {
 	o.until[file] = until.UnixNano()
 }
 
+func (h *JuiceMountHandler) ownTime(local time.Time) (time.Time, bool) {
+	if h == nil || h.store == nil {
+		return local, true
+	}
+	return h.store.ServerTimeAt(local)
+}
+
 // ownNameChange runs change, which changes a name of the server's file. The caller has
 // looked: the file is as this Mac knew it.
 func (h *JuiceMountHandler) ownNameChange(file uint64, change func() error) error {
 	was := ownNames.of(file)
-	ownNames.set(file, time.Now().Add(ownRenameTakes)) // an answer can be lost
+	preStamped := false
+	if until, ok := h.ownTime(time.Now().Add(ownRenameTakes)); ok {
+		ownNames.set(file, until) // an answer can be lost
+		preStamped = true
+	}
+	revert := func() {
+		if !preStamped {
+			return
+		}
+		if was == 0 {
+			ownNames.set(file, time.Time{}) // nothing has changed (or anchor expired)
+		} else {
+			ownNames.set(file, time.Unix(0, was))
+		}
+	}
 	err := change()
 	switch {
 	case err == nil || errors.Is(err, os.ErrNotExist):
-		h.ownNameChanged(file)
+		if !h.ownNameChanged(file) {
+			revert()
+		}
 	case nameTaken(err) || errors.Is(err, errExpectNotSaid):
-		ownNames.set(file, time.Unix(0, was)) // nothing has changed
+		revert()
 	}
 	return err
 }
 
-func (h *JuiceMountHandler) ownNameChanged(file uint64) {
-	now := time.Now()
-	ownNames.set(file, now)
+func (h *JuiceMountHandler) ownNameChanged(file uint64) bool {
 	h.store.NoteOwnChange(file)
+	now, ok := h.ownTime(time.Now())
+	if !ok {
+		return false
+	}
+	ownNames.set(file, now)
 	if spool := h.spool.Load(); spool != nil {
 		if err := spool.Meta().OwnNameChange(file, now.UnixNano()); err != nil {
 			jmlog.Warn("cannot write down when this Mac changed a name; after a restart a save over that file can become a conflict copy", "error", err.Error())
 		}
 	}
+	return true
 }
 
 // asKnown reports that the server's file at rel is as this Mac knows it, just before this
@@ -268,7 +299,9 @@ func (h *JuiceMountHandler) noteVerifiedOwnAttr(ino uint64) {
 	if ino == 0 || syntheticInode(ino) {
 		return
 	}
-	ownNames.set(ino, time.Now())
+	if now, ok := h.ownTime(time.Now()); ok {
+		ownNames.set(ino, now)
+	}
 	h.store.NoteVerifiedOwnChange(ino)
 }
 
@@ -919,7 +952,7 @@ var (
 	// errHeldFolderElsewhere: a teammate renamed the folder of a held file, and this Mac
 	// does not know the new name yet.
 	errHeldFolderElsewhere = errors.New("the folder of the file has another name on the server")
-	errHeldChanges     = errors.New("the file at the name keeps changing")
+	errHeldChanges         = errors.New("the file at the name keeps changing")
 )
 
 // lookFailed is the error of a look at the server. Nothing has changed there, so it must not

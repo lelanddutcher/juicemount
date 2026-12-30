@@ -320,14 +320,18 @@ func (a *offlineApp) keepsTheDateAt(name string, body []byte, ctime time.Time, s
 
 // shiftFuseCtime shifts Ctim returned by kernelLstat for files under a.nas by offset so
 // the fuse drainer sees a server/teammate clock offset from this Mac's wall clock.
-func shiftFuseCtime(t *testing.T, nasDir string, offset time.Duration) {
+// Stops a before restoring kernelLstat so background drainer goroutines never race cleanup.
+func shiftFuseCtime(t *testing.T, a *offlineApp, offset time.Duration) {
 	t.Helper()
 	if offset == 0 {
 		return
 	}
 	prev := kernelLstat
-	t.Cleanup(func() { kernelLstat = prev })
-	prefix := filepath.Clean(nasDir) + string(filepath.Separator)
+	t.Cleanup(func() {
+		a.stop()
+		kernelLstat = prev
+	})
+	prefix := filepath.Clean(a.nas) + string(filepath.Separator)
 	kernelLstat = func(p string, st *unix.Stat_t) error {
 		if err := prev(p, st); err != nil {
 			return err
@@ -337,6 +341,18 @@ func shiftFuseCtime(t *testing.T, nasDir string, offset time.Duration) {
 		}
 		return nil
 	}
+}
+
+func clearOwnNamesForTest(t *testing.T) {
+	t.Helper()
+	ownNames.mu.Lock()
+	ownNames.until = nil
+	ownNames.mu.Unlock()
+	t.Cleanup(func() {
+		ownNames.mu.Lock()
+		ownNames.until = nil
+		ownNames.mu.Unlock()
+	})
 }
 
 // SAVE-71: offline save over an unread file when Mac A's clock is 10 minutes ahead of or
@@ -380,11 +396,12 @@ func TestOfflineSaveUnderTenMinuteClockSkew(t *testing.T) {
 				direct bool
 			}{{"direct", true}, {"fuse", false}} {
 				t.Run(fmt.Sprintf("%s/%s/%s", tc.name, how, eng.name), func(t *testing.T) {
+					clearOwnNamesForTest(t)
 					fixConflictClock(t)
 					a := startStoppableApp(t, eng.direct)
 					a.follows()
 					if !eng.direct {
-						shiftFuseCtime(t, a.nas, tc.serverOffset)
+						shiftFuseCtime(t, a, tc.serverOffset)
 					}
 					a.onServer("/x", teamOld)
 					a.known("x")
@@ -449,6 +466,7 @@ func TestOfflineSaveRestartUnderClockSkew(t *testing.T) {
 		{"macA_10m_behind_stop_no_edit", +10 * time.Minute, false, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			clearOwnNamesForTest(t)
 			fixConflictClock(t)
 			a := startStoppableApp(t, true)
 			a.follows()
@@ -539,6 +557,12 @@ func TestOfflineSaveRightAfterReadingTeammatesFile(t *testing.T) {
 					}
 					if row := a.store.LookupByPath("x"); row == nil || row.Size != int64(len(teammateV2)) {
 						t.Fatalf("mirror row not refreshed to teammateV2: %+v", row)
+					}
+					// Read teammateV2 through NFS so this Mac's opened/used version matches the
+					// refreshed file (PR #314 SAVE-38 keeps both versions when saving over an
+					// unread teammate replacement of a file this Mac previously saved/opened).
+					if _, gotBody, err := a.c.read("/x"); err != nil || !bytes.Equal(gotBody, teammateV2) {
+						t.Fatalf("read refreshed /x: err=%v len=%d want=%d", err, len(gotBody), len(teammateV2))
 					}
 					time.Sleep(25 * time.Millisecond)
 

@@ -551,14 +551,22 @@ func (d *Drainer) renameFound(rt drainRoute, f *foundMove, to string) (same bool
 	if !slices.Contains(m.Places, to) {
 		m.Places = append(slices.Clone(m.Places), to)
 	}
-	m.EndedNs = time.Now().Add(ownRenameTakes).UnixNano()
+	if until, ok := d.ns.ownTime(time.Now().Add(ownRenameTakes)); ok {
+		m.EndedNs = max(until.UnixNano(), 1)
+	} else {
+		m.EndedNs = 1
+	}
 	if err := d.spool.putMoves([]metadata.WaitingMove{*m}); err != nil {
 		return false, err
 	}
 	d.noteOwn(from)
 	err := settleRename(d, rt, from, to, wire.RenameFlagNoReplace)
 	if !errors.Is(err, context.DeadlineExceeded) || errors.Is(err, enginehost.ErrCallEnded) {
-		m.EndedNs = time.Now().UnixNano()
+		if now, ok := d.ns.ownTime(time.Now()); ok {
+			m.EndedNs = max(now.UnixNano(), 1)
+		} else {
+			m.EndedNs = 1
+		}
 	}
 	if err != nil {
 		return false, errors.Join(err, d.spool.putMoves([]metadata.WaitingMove{*m}))
@@ -572,7 +580,7 @@ func (d *Drainer) renameFound(rt drainRoute, f *foundMove, to string) (same bool
 	if now.Ino != f.st.Ino || now.Mode&unix.S_IFMT != unix.S_IFREG {
 		return false, nil
 	}
-	f.known = f.known && now.Size == f.st.Size && now.Mtim.Nano() == f.st.Mtim.Nano() && now.Ctim.Nano() <= m.EndedNs
+	f.known = f.known && now.Size == f.st.Size && now.Mtim.Nano() == f.st.Mtim.Nano() && m.EndedNs > 1 && now.Ctim.Nano() <= m.EndedNs
 	f.at, f.st = to, now
 	if !ours {
 		return true, nil
@@ -692,8 +700,14 @@ func (d *Drainer) settleDelete(rt drainRoute, f foundMove, leave bool) (again bo
 		if k != nil && !expectOf(k.base).matches(&f.st) {
 			k = nil
 		}
+		var wasOwn int64
+		var preStamped bool
 		if k != nil {
-			ownNames.set(k.file, time.Now().Add(ownRenameTakes))
+			wasOwn = ownNames.of(k.file)
+			if until, ok := d.ns.ownTime(time.Now().Add(ownRenameTakes)); ok {
+				ownNames.set(k.file, until)
+				preStamped = true
+			}
 		}
 		if same, err := d.stepAside(rt, &f, true); err != nil || !same || !f.known {
 			return err == nil, err
@@ -705,7 +719,13 @@ func (d *Drainer) settleDelete(rt drainRoute, f foundMove, leave bool) (again bo
 			return false, err
 		}
 		if k != nil {
-			d.ns.ownNameChanged(k.file)
+			if !d.ns.ownNameChanged(k.file) && preStamped {
+				if wasOwn == 0 {
+					ownNames.set(k.file, time.Time{})
+				} else {
+					ownNames.set(k.file, time.Unix(0, wasOwn))
+				}
+			}
 			d.ns.dropHidden(k)
 		}
 		if err := d.endMove(f.WaitingMove, 0); err != nil {

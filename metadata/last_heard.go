@@ -718,6 +718,33 @@ func (h *lastHeard) noteOwnAtLocked(inode uint64, whenNs int64) {
 	h.own[inode], h.ownNew = whenNs, true
 }
 
+// ServerTimeAt converts a local timestamp into the store's heard clock domain.
+// When Redis server time is active (SAVE-71), it requires a live, fresh,
+// undrifted Redis TIME anchor (strict=true) and returns (zero, false) if
+// unavailable so callers fail safe instead of stamping skewed Mac local time.
+// When the store has not entered the server-time domain, it returns (local, true)
+// unless the store is following a live server feed before its first Redis TIME
+// sync or whole feed.
+func (s *Store) ServerTimeAt(local time.Time) (time.Time, bool) {
+	if s == nil {
+		return local, true
+	}
+	h := &s.heard
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.serverDomain || h.clock.synced || h.earlierServer {
+		return h.toServerLocked(local, h.nowLocked(), true)
+	}
+	if h.followed && !h.whole {
+		// Fresh or upgraded followed store before the first Redis TIME sync (and
+		// before any local-clock test NoteHeard): fail safe so skewed Mac local
+		// wall time is never stamped into ownNames, hidden_holds, WaitingMove, or
+		// late-rename tracking before the server clock is anchored.
+		return time.Time{}, false
+	}
+	return local, true
+}
+
 // Followed reports whether this store is following a live server feed.
 func (s *Store) Followed() bool {
 	h := &s.heard
