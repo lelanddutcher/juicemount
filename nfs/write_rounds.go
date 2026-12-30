@@ -270,6 +270,7 @@ func (f *writeFile) writeRounds(op *namespaceOperation, m metadata.OnlineMutatio
 	var last EngineMetaAttr // what the look of the last good round saw
 	var prevKept time.Time
 	sent, rounds := first.bytes, 1
+	yielded := false
 	for {
 	drainUploaded:
 		for {
@@ -287,9 +288,12 @@ func (f *writeFile) writeRounds(op *namespaceOperation, m metadata.OnlineMutatio
 			gate.settle(lead.name, loaded.with, false, refused(why))
 			loaded = nil
 		}
-		for in.waits.Load() > 0 && lanes > max(len(waiting), 1) {
-			<-in.lanes
-			lanes--
+		if in.waits.Load() > 0 {
+			yielded = true
+			for in.waits.Load() > 0 && lanes > max(len(waiting), 1) {
+				<-in.lanes
+				lanes--
+			}
 		}
 		room := len(waiting) < roundsAtOnce && ctx.Err() == nil
 		wantUploads := targetUploads(pace.most(), lanes)
@@ -308,7 +312,7 @@ func (f *writeFile) writeRounds(op *namespaceOperation, m metadata.OnlineMutatio
 			start(r)
 			continue
 		}
-		if loaded == nil && room && failed == math.MaxInt && sent < roundsMostBytes && time.Since(from) < limit && in.waits.Load() == 0 {
+		if !yielded && loaded == nil && room && failed == math.MaxInt && sent < roundsMostBytes && time.Since(from) < limit && in.waits.Load() == 0 {
 			// The next WRITEs of the line. Acquire another lane if one is free so
 			// multiple rounds can upload and commit concurrently without taking
 			// lanes needed by other files.
