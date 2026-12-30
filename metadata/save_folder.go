@@ -1170,6 +1170,7 @@ func (s *SpoolStore) MovePendingSymlinkWithMirror(id int64, from, to, target str
 				delete(owner.pathCache, from)
 			}
 			delete(owner.dirVisibilityMtime, from)
+			owner.notePathDeletedLocked(from)
 			owner.recomputeSubtreeAggregatesLocked()
 			owner.mu.Unlock()
 			owner.wakeFTSCompactor()

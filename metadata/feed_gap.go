@@ -1133,7 +1133,11 @@ func describeFeedEnd(err error) string {
 // without the mark an own save would look like another client's and get a new
 // date.
 func (rc *RedisClient) scannedRows(entries []*Entry) []*Entry {
-	entries = rc.leaveUnsentSaves(entries)
+	return rc.scannedRowsObserved(entries, nil)
+}
+
+func (rc *RedisClient) scannedRowsObserved(entries []*Entry, unsentBefore map[string]struct{}) []*Entry {
+	entries = rc.leaveUnsentSavesObserved(entries, unsentBefore, 0)
 	for _, e := range entries {
 		if !e.IsDir {
 			e.span = &attrSpan{sig: unknownSig}
@@ -1155,18 +1159,71 @@ func (rc *RedisClient) scannedRows(entries []*Entry) []*Entry {
 // server keeps a teammate's version when the upload is given up, or when it
 // goes to a file of another name.
 func (rc *RedisClient) leaveUnsentSaves(entries []*Entry) []*Entry {
-	if rc.loadUploadProbe() == nil {
+	return rc.leaveUnsentSavesObserved(entries, nil, 0)
+}
+
+// leaveUnsentSavesObserved also filters out entries whose save finished while
+// this listing was being read from Redis (unsentBefore) so stale pre-upload
+// server attrs never overwrite a freshly-completed save, and guards against
+// real-inode collisions with an unsent save at another path.
+func (rc *RedisClient) leaveUnsentSavesObserved(entries []*Entry, unsentBefore map[string]struct{}, dirInode uint64) []*Entry {
+	if rc.loadUploadProbe() == nil && len(unsentBefore) == 0 {
 		return entries
 	}
 	kept := entries[:0]
 	for _, e := range entries {
-		if !e.IsDir && rc.unsentRow(e.Path) {
-			rc.readAfterSave(e.Path)
-			continue
+		if !e.IsDir {
+			if rc.unsentRow(e.Path) {
+				rc.readAfterSave(e.Path)
+				continue
+			}
+			if _, wasUnsent := unsentBefore[e.Path]; wasUnsent && rc.store.LookupByPath(e.Path) != nil {
+				rc.refreshAfterEndedSave(e, dirInode)
+				continue
+			}
+			if owner := rc.unsentOwnerByInode(e.Inode, e.Path); owner != "" {
+				rc.readAfterSave(owner)
+				continue
+			}
 		}
 		kept = append(kept, e)
 	}
 	return kept
+}
+
+// unsentOwnerByInode reports the path of an unsent save that holds real inode
+// at a different path than entryPath, or "". Synthetic inodes (created by
+// saveHolds for the server's former version under a renamed folder) return "".
+func (rc *RedisClient) unsentOwnerByInode(inode uint64, entryPath string) string {
+	if inode <= 1 || syntheticInode(inode) || rc.store == nil {
+		return ""
+	}
+	owner := rc.store.ownerOf(inode)
+	if owner == nil || owner.IsDir || owner.Path == entryPath {
+		return ""
+	}
+	if rc.unsentRow(owner.Path) {
+		return owner.Path
+	}
+	return ""
+}
+
+// refreshAfterEndedSave schedules a targeted post-save refresh for a file whose
+// upload ended while this listing was being read from Redis. Uses a single-file
+// attr refresh when attr push is active and the mirror holds the same real
+// inode (avoiding extra folder re-reads on busy/large directories), falling
+// back to a folder read when attr push is unavailable or the inode changed.
+func (rc *RedisClient) refreshAfterEndedSave(e *Entry, dirInode uint64) {
+	at := rc.store.LookupByPath(e.Path)
+	if rc.attrRequeue.Load() != nil && at != nil && !at.IsDir && at.Inode == e.Inode && !at.LocalOnly && !syntheticInode(e.Inode) {
+		rc.deferOwnedFile(e.Inode)
+		return
+	}
+	if dirInode != 0 {
+		rc.deferOwnedDir(dirInode)
+		return
+	}
+	rc.deferOwnedPath(e.Path)
 }
 
 // unsentRow reports a row that shows a save of this Mac which waits for its

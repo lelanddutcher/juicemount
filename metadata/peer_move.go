@@ -268,6 +268,7 @@ func (s *Store) moveSubtreeChunk(m *subtreeMove, pending func(string) bool) (end
 		}
 		if pending != nil && pending(e.Path) {
 			m.saves[e.Path] = struct{}{}
+			s.noteSavedOver(e)
 		}
 		// A save stays even if its upload has ended since the last pass: the
 		// volume has it under the old name.
@@ -355,6 +356,7 @@ func (s *Store) moveSubtreeChunk(m *subtreeMove, pending func(string) bool) (end
 		if s.dropCachedLocked(e.Path) != nil && s.pathCache[at.Path] == nil {
 			s.publishEntryLocked(at)
 		}
+		s.notePathDeletedLocked(e.Path)
 	}
 	for _, e := range moved {
 		to := dest(e.Path)
@@ -362,10 +364,12 @@ func (s *Store) moveSubtreeChunk(m *subtreeMove, pending func(string) bool) (end
 			s.dirVisibilityMtime[to] = seen
 		}
 		ram := s.dropCachedLocked(e.Path)
+		s.notePathDeletedLocked(e.Path)
 		if e.IsDir {
 			m.dirs = append(m.dirs, to)
 		}
 		if ram == nil {
+			s.noteDirMutatedLocked(parentKeyOf(to))
 			continue // evicted: the row stays in SQLite only
 		}
 		n := e
@@ -656,7 +660,8 @@ func (rc *RedisClient) startFolderMoveLocked(m *subtreeMove, front bool) {
 // stepFolderMoveLocked runs one chunk and reports the end of the move.
 func (rc *RedisClient) stepFolderMoveLocked(m *subtreeMove) bool {
 	defer rc.folderMoves.steps.Add(1)
-	end, err := rc.store.moveSubtreeChunk(m, rc.loadSpoolGuard())
+	pending := rc.keptOrUploadingFunc()
+	end, err := rc.store.moveSubtreeChunk(m, pending)
 	// Folder reads in flight resolved a path this chunk may have moved.
 	rc.publicationGeneration++
 	if err == nil && !end {
@@ -670,7 +675,7 @@ func (rc *RedisClient) stepFolderMoveLocked(m *subtreeMove) bool {
 		return false
 	}
 	if err == nil {
-		err = rc.store.keepFoldersOf(m, rc.loadSpoolGuard())
+		err = rc.store.keepFoldersOf(m, pending)
 	}
 	if err != nil {
 		jmlog.Warn("folder rename by another client: not fully applied; a full SCAN repairs it",

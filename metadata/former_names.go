@@ -295,11 +295,12 @@ func (s *Store) findMoved(entries []*Entry) ([]movedAway, error) {
 
 // dropMovedRows deletes the rows e's inode left at its former names, inside
 // the transaction that publishes e. A row that changed since, or that a local
-// operation or a protected publication holds, stays.
-func (s *Store) dropMovedRows(tx *sql.Tx, e *Entry, held replacementObservation) error {
+// operation or a protected publication holds, stays. Returns the paths deleted.
+func (s *Store) dropMovedRows(tx *sql.Tx, e *Entry, held replacementObservation) ([]string, error) {
 	if e.span == nil {
-		return nil
+		return nil, nil
 	}
+	var dropped []string
 	for _, p := range e.span.former {
 		if held.protectsPath(p) || s.ForegroundOwned(p) {
 			continue
@@ -308,14 +309,15 @@ func (s *Store) dropMovedRows(tx *sql.Tx, e *Entry, held replacementObservation)
 		switch err := tx.QueryRow(`SELECT 1 FROM entries WHERE path=? AND inode=?`, p, int64(e.Inode)).Scan(&one); err {
 		case nil:
 			if err := deleteMirrorRow(tx, p, s.ftsDefer); err != nil {
-				return err
+				return dropped, err
 			}
+			dropped = append(dropped, p)
 		case sql.ErrNoRows:
 		default:
-			return err
+			return dropped, err
 		}
 	}
-	return nil
+	return dropped, nil
 }
 
 // traceFormerNames marks what the entries' inodes leave behind at their former
@@ -372,15 +374,16 @@ func decodeInodeNlink(attr []byte) uint64 {
 // is renaming is not touched: that rename has the version of its row in hand and
 // moves its rows. It looks for an announced move first (nfs observeRename), and
 // this looks for a rename after it announced one. token is the read's; it does not
-// expire by what is done here.
-func (rc *RedisClient) announceMovedFolders(folders []movedAway, token *scanBaselineToken) {
+// expire by what is done here. Returns how many stand-in inserts touched storeParent.
+func (rc *RedisClient) announceMovedFolders(folders []movedAway, token *scanBaselineToken, storeParent string) int {
 	rc.lifecycleMu.Lock()
 	defer rc.lifecycleMu.Unlock()
 	rc.store.replacementObservationMu.Lock()
 	defer rc.store.replacementObservationMu.Unlock()
 	if !rc.scanTokenValidLocked(*token) {
-		return // the read fails, and is made again
+		return 0 // the read fails, and is made again
 	}
+	inParent := 0
 	for i, m := range folders {
 		folders[i].move = rc.announceFolderMoveLocked(m.old, m.new, 0)
 		if folders[i].own = rc.store.ForegroundOwned(m.old) || rc.store.ForegroundOwned(m.new); folders[i].own {
@@ -390,8 +393,14 @@ func (rc *RedisClient) announceMovedFolders(folders []movedAway, token *scanBase
 			continue
 		}
 		folders[i].former = rc.standIn(m.old, m.new, m.inode)
+		for _, was := range folders[i].former {
+			if parentKeyOf(was.Path) == storeParent {
+				inParent++
+			}
+		}
 	}
 	token.publication = rc.publicationGeneration
+	return inParent
 }
 
 // followMovedFolders moves the rows below the folders. Only a folder whose own

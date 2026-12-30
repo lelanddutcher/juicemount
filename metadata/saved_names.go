@@ -35,43 +35,88 @@ import (
 // saveHolds reports that inode belongs to a save of this client at another
 // path than name.
 func (s *Store) saveHolds(inode uint64, name string) bool {
+	return s.saveHoldsQ(s.db, inode, name)
+}
+
+func (s *Store) saveHoldsQ(q versionQuerier, inode uint64, name string) bool {
 	if inode <= 1 || syntheticInode(inode) {
 		return false
 	}
 	s.mu.RLock()
-	defer s.mu.RUnlock()
 	s.savedMu.Lock()
-	defer s.savedMu.Unlock()
 	// Our save over the file is uploaded, as the file now. The volume has the
 	// former one all the same: a teammate had renamed it before the upload.
 	now, _ := s.fileInodes.onVolume(inode)
 	if row := s.inodeCache[now]; now != inode && row != nil && row.Inode == now && s.pathCache[row.Path] == row && row.Path != name {
 		s.savedOver[inode] = row.Path
+		s.savedMu.Unlock()
+		s.mu.RUnlock()
 		return true
 	}
 	e := s.inodeCache[inode]
-	if e == nil || e.Path == name {
+	if e != nil {
+		if e.Path == name {
+			s.savedMu.Unlock()
+			s.mu.RUnlock()
+			return false
+		}
+		at := s.pathCache[e.Path] // e itself, or the file that took its name
+		if at == nil || at.IsDir {
+			delete(s.savedOver, inode)
+			s.savedMu.Unlock()
+			s.mu.RUnlock()
+			return false
+		}
+		if s.savedOver[inode] == at.Path {
+			s.savedMu.Unlock()
+			s.mu.RUnlock()
+			return true
+		}
+		if at.Inode != inode {
+			s.savedMu.Unlock()
+			s.mu.RUnlock()
+			return false // the name has another file now, and it is not our save
+		}
+		if moved := s.movedHere.Load(); moved != nil && (*moved)(at.Path, inode) {
+			s.savedMu.Unlock()
+			s.mu.RUnlock()
+			return true // the file itself, not a save over it
+		}
+		if now != inode || at.LocalOnly || s.saveKept(at.Path) {
+			s.savedOver[inode] = at.Path
+			s.savedMu.Unlock()
+			s.mu.RUnlock()
+			return true
+		}
+		owned := s.ForegroundOwned(at.Path) // only until the operation ends
+		s.savedMu.Unlock()
+		s.mu.RUnlock()
+		return owned
+	}
+	s.savedMu.Unlock()
+	s.mu.RUnlock()
+	// Fallback when the save's row was evicted from RAM or serving from SQLite.
+	if q == nil || (!s.cacheEvicted.Load() && !serveFromSQLite()) {
 		return false
 	}
-	at := s.pathCache[e.Path] // e itself, or the file that took its name
-	if at == nil || at.IsDir {
-		delete(s.savedOver, inode)
+	var rowPath string
+	var isDirInt, localInt int
+	if err := q.QueryRow(`SELECT path, is_dir, local_only FROM entries WHERE inode=? LIMIT 1`, int64(inode)).Scan(&rowPath, &isDirInt, &localInt); err != nil {
 		return false
 	}
-	if s.savedOver[inode] == at.Path {
+	if rowPath == "" || rowPath == name || isDirInt != 0 {
+		return false
+	}
+	if moved := s.movedHere.Load(); moved != nil && (*moved)(rowPath, inode) {
 		return true
 	}
-	if at.Inode != inode {
-		return false // the name has another file now, and it is not our save
-	}
-	if moved := s.movedHere.Load(); moved != nil && (*moved)(at.Path, inode) {
-		return true // the file itself, not a save over it
-	}
-	if now != inode || at.LocalOnly || s.savePending(at.Path) {
-		s.savedOver[inode] = at.Path
+	if now != inode || localInt != 0 || s.saveKept(rowPath) {
+		s.savedMu.Lock()
+		s.savedOver[inode] = rowPath
+		s.savedMu.Unlock()
 		return true
 	}
-	return s.ForegroundOwned(at.Path) // only until the operation ends
+	return s.ForegroundOwned(rowPath)
 }
 
 // yieldInode gives e a temporary inode when a save of this client holds the
@@ -79,10 +124,14 @@ func (s *Store) saveHolds(inode uint64, name string) bool {
 // save that waits stays marked as such: a folder read that began before the save
 // brings the former version.
 func (s *Store) yieldInode(e *Entry) {
-	if at := s.lookupByPathRAM(e.Path); at != nil && at.LocalOnly && !e.IsDir && s.savePending(e.Path) {
+	s.yieldInodeTx(s.db, e)
+}
+
+func (s *Store) yieldInodeTx(q versionQuerier, e *Entry) {
+	if at := s.lookupByPathRAM(e.Path); at != nil && at.LocalOnly && !e.IsDir && s.saveKept(e.Path) {
 		e.LocalOnly = true
 	}
-	if !e.IsDir && (s.saveHolds(e.Inode, e.Path) || (s.hasTemporaryInode(e.Path) && s.linkHolds(e.Inode, e.Path))) {
+	if !e.IsDir && (s.saveHoldsQ(q, e.Inode, e.Path) || (s.hasTemporaryInode(e.Path) && s.linkHolds(e.Inode, e.Path))) {
 		e.Inode = s.temporaryInodeOf(e)
 	}
 }
@@ -187,16 +236,27 @@ func (s *Store) savePending(name string) bool {
 	return p != nil && (*p)(name)
 }
 
+func (s *Store) uploadActive(name string) bool {
+	p := s.uploadPending.Load()
+	return p != nil && (*p)(name)
+}
+
+// saveKept reports that name is held by a local save under either the spool
+// guard (KeepsName) or upload probe (HasPending).
+func (s *Store) saveKept(name string) bool {
+	return s.savePending(name) || s.uploadActive(name)
+}
+
 // saveAtOrBelow reports a save that waits at p, or below it if it is a folder.
 func (rc *RedisClient) saveAtOrBelow(p string, isDir bool) bool {
-	if rc.store.savePending(p) {
+	if rc.store.saveKept(p) {
 		return true
 	}
-	if !isDir || rc.store.spoolPending.Load() == nil {
+	if !isDir || (rc.store.spoolPending.Load() == nil && rc.store.uploadPending.Load() == nil) {
 		return false
 	}
 	left, err := rc.collectSubtreeEntries(p)
-	return err == nil && slices.ContainsFunc(left, func(e *Entry) bool { return rc.store.savePending(e.Path) })
+	return err == nil && slices.ContainsFunc(left, func(e *Entry) bool { return rc.store.saveKept(e.Path) })
 }
 
 // leftoverMove is a folder rename that left rows at the old path: uploads that
@@ -324,10 +384,58 @@ func (rc *RedisClient) standIn(old, new string, inode uint64) (former []*Entry) 
 	if err != nil {
 		return nil // keepFoldersOf does it once the rows have moved
 	}
+	seen := make(map[string]struct{}, len(rows))
+	for _, e := range rows {
+		seen[e.Path] = struct{}{}
+	}
+	addPath := func(p string) {
+		if p == "" || p == old || !pathWithin(p, old) {
+			return
+		}
+		if _, dup := seen[p]; dup {
+			return
+		}
+		if e := rc.store.LookupByPath(p); e != nil {
+			seen[e.Path] = struct{}{}
+			rows = append(rows, e)
+		}
+	}
+	// Also find local_only=0 unsent saves (edits over existing files) under old:
+	// without a stand-in, old would be dropped while the rename is in progress
+	// and SavedOver would not be recorded until the renamed folder is read.
+	if rc.store.spoolStore != nil {
+		if qrows, qerr := rc.store.db.Query(`SELECT nfs_path FROM spool_entries
+ WHERE nfs_path>? AND nfs_path<? AND drain_state IN ('writing','ready','draining','failed')`, old+"/", old+"0"); qerr == nil {
+			for qrows.Next() {
+				var p string
+				if qrows.Scan(&p) == nil {
+					addPath(p)
+				}
+			}
+			qrows.Close()
+		}
+	}
+	if listFn := rc.loadUploadList(); listFn != nil {
+		for _, p := range listFn() {
+			addPath(p)
+		}
+	}
+	if rc.store.spoolStore == nil && rc.loadUploadList() == nil &&
+		(rc.store.spoolPending.Load() != nil || rc.store.uploadPending.Load() != nil) {
+		if extra, qerr := scanEntries(rc.store.db.Query(`SELECT `+serveColumns+` FROM entries
+ WHERE path>? AND path<? AND local_only=0 AND is_dir=0 LIMIT ?`, old+"/", old+"0", moveSyncRows+1)); qerr == nil {
+			for _, e := range extra {
+				if _, dup := seen[e.Path]; !dup && rc.store.saveKept(e.Path) {
+					seen[e.Path] = struct{}{}
+					rows = append(rows, e)
+				}
+			}
+		}
+	}
 	want := make(map[string]struct{})
 	var saves []string
 	for _, e := range rows {
-		save := rc.store.savePending(e.Path)
+		save := rc.store.saveKept(e.Path)
 		if save {
 			saves = append(saves, e.Path)
 			// The version it replaces goes with the folder. The upload can end
@@ -723,7 +831,7 @@ func (rc *RedisClient) settleStandIn(m leftoverMove, dir string) bool {
 }
 
 func (rc *RedisClient) localWork(p string) bool {
-	return rc.store.ForegroundOwned(p) || rc.store.savePending(p)
+	return rc.store.ForegroundOwned(p) || rc.store.saveKept(p)
 }
 
 // staysBelow reports that e is a save, an operation or a new folder of this
