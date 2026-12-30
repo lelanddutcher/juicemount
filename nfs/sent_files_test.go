@@ -910,3 +910,149 @@ func TestLookThatRunsOutOfTimeIsNoChange(t *testing.T) {
 		}
 	}
 }
+
+// SAVE-15: a large waiting save whose upload already finished (ClaimUploaded) is
+// renamed while offline (to a free name or over an existing server file, with or
+// without an offline crash/restart). Once back online, only the new name stays on
+// the server on both FUSE and direct engines, with no duplicate old name left behind.
+func TestOfflineRenameOfUploadedLargeSaveCleansOldName(t *testing.T) {
+	largeBody := patternedPayload(largeFile, 5)
+	for _, over := range []bool{false, true} {
+		for _, restart := range []bool{false, true} {
+			name := fmt.Sprintf("over=%v/restart=%v", over, restart)
+			t.Run(name, func(t *testing.T) {
+				eachEngine(t, func(t *testing.T, a *offlineApp) {
+					pause := infraUnavailableBackoff
+					t.Cleanup(func() { infraUnavailableBackoff = pause })
+					infraUnavailableBackoff = 20 * time.Millisecond
+
+					want := map[string][]byte{"final.mov": largeBody}
+					if over {
+						a.onServer("/final.mov", sentOld)
+						a.known("final.mov")
+					}
+					a.offline()
+					a.quick("save clip.mov", func() bool { return a.c.save("/clip.mov", largeBody) })
+					a.begunUpload("clip.mov", nil)
+
+					row, err := a.spool.Meta().LookupByPath("clip.mov")
+					if err != nil || row == nil {
+						t.Fatalf("waiting row missing: %v %v", row, err)
+					}
+					base, _, err := a.spool.Meta().DrainBase(row.ID)
+					if err != nil || base.Kind != metadata.SpoolBaseClaimed {
+						t.Fatalf("precondition: expected Claimed base after upload, got %+v (%v)", base, err)
+					}
+
+					a.move("clip.mov", "final.mov")
+					if restart {
+						a.restart()
+					}
+					a.online()
+					a.ends(want)
+					a.noneKept()
+				})
+			})
+		}
+	}
+}
+
+// SAVE-15 TOCTOU: when settleSentFile is about to unlink the old server name of an
+// offline-renamed upload, a teammate replaces that name in the window between lookNow
+// and unlink. Atomic conditional unlink (patch 0058) must reject with EBUSY and
+// preserve the teammate's file on both FUSE and direct engines.
+func TestSentFileUnlinkPreservesTeammateReplacementInTOCTOU(t *testing.T) {
+	eachEngine(t, func(t *testing.T, a *offlineApp) {
+		pause := infraUnavailableBackoff
+		t.Cleanup(func() { infraUnavailableBackoff = pause })
+		infraUnavailableBackoff = 20 * time.Millisecond
+
+		a.onServer("/x", sentOld)
+		a.known("x")
+		a.offline()
+		a.quick("save x.tmp", func() bool { return a.c.save("/x.tmp", sentFirst) })
+		a.begunUpload("x.tmp", nil)
+		// Offline rename over an existing file leaves x.tmp to be unlinked when back online.
+		a.move("x.tmp", "x")
+
+		var replaced atomic.Bool
+		onRem := func(name string) {
+			if filepath.Base(name) == "x.tmp" && replaced.CompareAndSwap(false, true) {
+				a.teammate("x.tmp", sentTheir)
+			}
+		}
+		a.onRemove.Store(&onRem)
+		defer a.onRemove.Store(nil)
+
+		a.online()
+		a.ends(map[string][]byte{"x": sentFirst, "x.tmp": sentTheir})
+		a.noneKept()
+		if !replaced.Load() {
+			t.Fatal("TOCTOU hook did not fire before unlink of x.tmp")
+		}
+	})
+}
+
+// SAVE-15 TOCTOU: when moveSentFile is about to rename the old server name to the
+// new name after acquiring both reservations, a teammate replaces the old name with
+// a new file (new inode). moveSentFile must re-verify under reservation and leave
+// the teammate's file untouched on both FUSE and direct engines.
+func TestSentFileMovePreservesTeammateReplacementAfterReserve(t *testing.T) {
+	eachEngine(t, func(t *testing.T, a *offlineApp) {
+		pause := infraUnavailableBackoff
+		t.Cleanup(func() { infraUnavailableBackoff = pause })
+		infraUnavailableBackoff = 20 * time.Millisecond
+
+		a.offline()
+		a.quick("save x.tmp", func() bool { return a.c.save("/x.tmp", sentFirst) })
+		a.begunUpload("x.tmp", nil)
+		a.move("x.tmp", "y")
+
+		var replaced atomic.Bool
+		a.admission(func(admit func(string) *namespaceOperation, name string) *namespaceOperation {
+			op := admit(name)
+			if name == "y" && op != nil && replaced.CompareAndSwap(false, true) {
+				a.teammate("x.tmp", sentTheir)
+			}
+			return op
+		})
+
+		a.online()
+		a.ends(map[string][]byte{"x.tmp": sentTheir, "y": sentFirst})
+		a.noneKept()
+		if !replaced.Load() {
+			t.Fatal("TOCTOU hook did not fire before moveSentFile rename")
+		}
+	})
+}
+
+// SAVE-15 review fix: repeated transient enginehost.ErrNoPlace replies from a
+// saturated direct-engine helper (> sentTries) must retry cleanly inside
+// unlinkSentFile without burning sentTries and permanently leaking the old name.
+func TestSentFileUnlinkDirectRetriesOnErrNoPlace(t *testing.T) {
+	a := startSentApp(t, startOfflineDirectApp)
+	a.onServer("/x", sentOld)
+	a.known("x")
+	a.offline()
+	a.quick("save x.tmp", func() bool { return a.c.save("/x.tmp", sentFirst) })
+	a.begunUpload("x.tmp", nil)
+	// Offline rename over an existing file leaves x.tmp to be unlinked when back online.
+	a.move("x.tmp", "x")
+
+	var busyCount atomic.Int32
+	origTell := tellUnlink
+	tellUnlink = func(h *JuiceMountHandler, what byte, parent uint64, name string, fields ...uint64) error {
+		if what == unlinkExpectNow && name == "x.tmp" && busyCount.Add(1) <= sentTries+3 {
+			return enginehost.ErrNoPlace
+		}
+		return origTell(h, what, parent, name, fields...)
+	}
+	t.Cleanup(func() { tellUnlink = origTell })
+
+	a.online()
+	a.ends(map[string][]byte{"x": sentFirst})
+	a.noneKept()
+	if got := busyCount.Load(); got <= sentTries+3 {
+		t.Fatalf("expected >%d unlinkExpectNow attempts (retried past sentTries), got %d", sentTries+3, got)
+	}
+}

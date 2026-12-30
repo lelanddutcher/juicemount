@@ -2388,10 +2388,18 @@ func (d *Drainer) quarantine(row *metadata.SpoolRow, reason string) {
 // Returns the number of rows processed (claimed + handed to workers).
 func (d *Drainer) DrainOnceForTest(ctx context.Context) int {
 	d.showServerNames()
-	d.finishHeldWork(d.nsRoute())
+	rt := d.nsRoute()
+	d.finishHeldWork(rt)
+	var sentWait map[string]bool
+	if !pin.IsOffline() {
+		sentWait = d.settleSentFiles(rt)
+	}
 	rows, _ := d.listDispatchable(d.workers * 2)
 	count := 0
 	for _, row := range rows {
+		if sentWait[row.NFSPath] {
+			continue
+		}
 		if !d.dispatchRow(row) {
 			break
 		}

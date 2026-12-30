@@ -8,11 +8,13 @@ import (
 	"path/filepath"
 	"slices"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/juicedata/juicefs/pkg/jmengine/wire"
 	"golang.org/x/sys/unix"
 
+	"github.com/lelanddutcher/juicemount/internal/enginehost"
 	"github.com/lelanddutcher/juicemount/internal/jmlog"
 	"github.com/lelanddutcher/juicemount/metadata"
 )
@@ -267,11 +269,52 @@ func (d *Drainer) settleSentFile(rt drainRoute, f *metadata.SentFile, row *metad
 		jmlog.Warn("drain: a file of an earlier upload stays under its former name, because its save is not on the server", "path", f.Name, "save", aside)
 		return d.spool.forgetSent(f)
 	}
-	if err := d.nsUnlink(rt, f.Name); err != nil && !errors.Is(err, os.ErrNotExist) {
+	if err := d.unlinkSentFile(rt, f.Name, &st); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
 	jmlog.Info("drain: removed the file of an earlier upload under the former name of its save", "path", f.Name)
 	return d.spool.forgetSent(f)
+}
+
+// unlinkSentFile removes name only if it still holds the exact file st that was
+// proven to be this Mac's upload (patch 0058 atomic conditional unlink). When the
+// volume does not support conditional unlink (older juicefs or plain folder tests),
+// it falls back to nsUnlink. A teammate's change in between returns errSentBusy so
+// settleSentFile re-evaluates and preserves their file.
+func (d *Drainer) unlinkSentFile(rt drainRoute, name string, st *unix.Stat_t) error {
+	if d.ns != nil && (rt.active() || d.ns.fusePath != "") {
+		var err error
+		if rt.active() {
+			rel, relErr := d.engineRel(name)
+			if relErr != nil {
+				return syscall.EINVAL
+			}
+			ctx, cancel := writeCtx()
+			defer cancel()
+			err = whenFree(ctx, func() error {
+				p, b, werr := d.ns.writeParent(ctx, rt.me, rel)
+				if werr != nil {
+					return werr
+				}
+				return d.ns.unlinkOnly(p.Ino, b, fileNow(st))
+			})
+		} else {
+			folder, kerr := d.kernelFolder(name)
+			if kerr != nil {
+				return kerr
+			}
+			err = d.ns.unlinkOnly(folder, filepath.Base(name), fileNow(st))
+		}
+		switch {
+		case err == nil, errors.Is(err, os.ErrNotExist):
+			return nil
+		case nameTaken(err), errors.Is(err, enginehost.ErrNoPlace):
+			return errSentBusy
+		case !errors.Is(err, errControlUnsupported):
+			return err
+		}
+	}
+	return d.nsUnlink(rt, name)
 }
 
 // moveSentFile renames f to the name of row, whose upload goes on with it. taken:
@@ -302,6 +345,20 @@ func (d *Drainer) moveSentFile(rt drainRoute, f *metadata.SentFile, row *metadat
 			return false, err
 		}
 	}
+	// Re-verify the source under both reservations before renaming: a teammate
+	// could have replaced f.Name with another file since settleSentFile's initial
+	// lookNow. Moving a different inode would hijack the teammate's file.
+	now, err := d.lookNow(rt, f.Name)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return false, errSentBusy
+		}
+		return false, err
+	}
+	if now.Mode&unix.S_IFMT != unix.S_IFREG || uint64(now.Ino) != f.Claim.Ino { //nolint:unconvert // int types differ on Darwin
+		return false, errSentBusy
+	}
+	*st = now
 	if store := d.spool.Meta().Owner(); store != nil {
 		store.NoteOwnWrite(f.Name)
 	}
