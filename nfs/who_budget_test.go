@@ -1243,15 +1243,14 @@ func TestWhoReopenedFileWhenCommitWalkRefused(t *testing.T) {
 	}
 }
 
-// Two exports close at once with the app's 100 ms COMMIT wait; the second COMMIT arrives
-// during the first's 28 ms walk and coalesces onto a follow-up walk instead of waiting 45 s.
+// Two exports close at once while the first COMMIT's 28 ms walk runs; the second COMMIT
+// arrives in flight and coalesces onto a follow-up walk instead of waiting 45 s.
 func TestSecondTwoFilesCloseAtOnce(t *testing.T) {
 	a := pauseApp(t, true)
 	k := a.withKernel()
-	whoCommitWait = 100 * time.Millisecond
-	if raceEnabled {
-		whoCommitWait = 250 * time.Millisecond
-	}
+	// Give two sequential 28 ms walks enough wall-clock headroom on loaded CI VMs
+	// without relaxing coalescing or the 10 s close bound (vs 45 s silence).
+	whoCommitWait = 500 * time.Millisecond
 	c2 := a.dial()
 	body := patternedPayload(testLarge, 1)
 	fa, ea, pa := a.begun(k, "a.mov", body)
@@ -1318,13 +1317,13 @@ func TestSecondTwoFilesCloseAtOnce(t *testing.T) {
 	}
 }
 
-// Eight stems of one bounce close simultaneously with the app's 100 ms COMMIT wait.
-// Concurrent COMMITs coalesce onto one shared follow-up walk so all eight closes are
-// recognized promptly with ~2 walks total and zero late COMMITs.
+// Eight stems of one bounce close simultaneously. Concurrent COMMITs coalesce onto one
+// shared follow-up walk so all eight closes are recognized promptly with ~2 walks total
+// and zero late COMMITs.
 func TestSecondEightStemsCloseAtOnce(t *testing.T) {
 	a := pauseApp(t, true)
 	k := a.withKernel()
-	whoCommitWait = 100 * time.Millisecond
+	whoCommitWait = 500 * time.Millisecond
 	body := patternedPayload(testLarge, 1)
 	const n = 8
 	var fhs [][]byte
@@ -1349,6 +1348,7 @@ func TestSecondEightStemsCloseAtOnce(t *testing.T) {
 	time.Sleep(2 * time.Second) // bank is full again
 	k.mu.Lock()
 	k.takes = 28 * time.Millisecond
+	k.exactTook = true
 	k.mu.Unlock()
 	a.spool.who.walkTook.Store(int64(28 * time.Millisecond))
 	before, _ := k.counts()

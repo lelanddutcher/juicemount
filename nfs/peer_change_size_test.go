@@ -161,24 +161,30 @@ func (m *volumeRedis) serve(c net.Conn) {
 			}
 			reply = bulks(out...)
 		case "HSCAN": // the whole folder in one answer
+			m.mu.Lock()
+			wrong := m.wrong
+			m.mu.Unlock()
 			var out []string
-			if m.wrong == "error" {
+			if wrong == "error" {
 				reply = "-ERR out of order\r\n"
 				break
 			}
 			for _, f := range m.files() {
-				if m.wrong == "" && "d"+f.parent == args[1] {
+				if wrong == "" && "d"+f.parent == args[1] {
 					out = append(out, f.name, string(binary.BigEndian.AppendUint64([]byte{f.kind()}, f.ino)))
 				}
 			}
 			reply = "*2\r\n" + bulk("0") + bulks(out...)
 		case "HGET":
+			m.mu.Lock()
+			wrong := m.wrong
+			m.mu.Unlock()
 			reply = "$-1\r\n"
-			if m.wrong == "error" {
+			if wrong == "error" {
 				reply = "-ERR out of order\r\n"
 			}
 			for _, f := range m.files() {
-				if m.wrong == "" && "d"+f.parent == args[1] && f.name == args[2] {
+				if wrong == "" && "d"+f.parent == args[1] && f.name == args[2] {
 					reply = bulk(string(binary.BigEndian.AppendUint64([]byte{f.kind()}, f.ino)))
 				}
 			}
@@ -201,9 +207,12 @@ func (m *volumeRedis) serve(c net.Conn) {
 				}
 			}
 		case "GET":
+			m.mu.Lock()
+			broken := m.broken
+			m.mu.Unlock()
 			reply = "$-1\r\n"
 			for _, f := range m.files() {
-				if "i"+strconv.FormatUint(f.ino, 10) == args[1] && f.name != m.broken {
+				if "i"+strconv.FormatUint(f.ino, 10) == args[1] && f.name != broken {
 					reply = bulk(f.attr())
 				}
 			}

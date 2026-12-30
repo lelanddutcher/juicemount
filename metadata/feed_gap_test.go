@@ -673,16 +673,24 @@ func TestScanOnABusyVolumeStillClosesTheGap(t *testing.T) {
 // differs or when the session changed under it.
 func TestSettleByFoldersRefuses(t *testing.T) {
 	l := newFeedLab(t)
+	// This test exercises settleByFolders directly rather than 400 ms feed silence
+	// detection; prevent slow disk/CI pauses from spuriously cutting the session.
+	testFeedSilence, testFeedPing = 5*time.Second, 500*time.Millisecond
 	l.start()
-	token := l.rc.scanToken()
-	l.rc.setEngagement(keyspaceDegraded)
-	var many []*Entry
+	dirs := make([]*Entry, 0, lateFolderMax+1)
+	many := make([]*Entry, 0, lateFolderMax+1)
 	for i := 0; i <= lateFolderMax; i++ {
 		dir := fmt.Sprintf("m%d", i)
-		if err := l.rc.store.Insert(MakeEntry(dir, true, 0, time.Unix(1700000000, 0), uint64(5000+i))); err != nil {
-			t.Fatal(err)
-		}
+		dirs = append(dirs, MakeEntry(dir, true, 0, time.Unix(1700000000, 0), uint64(5000+i)))
 		many = append(many, MakeEntry(dir+"/f", false, 1, time.Unix(1700000000, 0), uint64(9000+i)))
+	}
+	if err := l.rc.store.BulkInsert(dirs, 500); err != nil {
+		t.Fatal(err)
+	}
+	l.rc.setEngagement(keyspaceDegraded)
+	token := l.rc.scanToken()
+	if !l.rc.scanOvertaken(token) {
+		t.Fatalf("precondition: feed session inactive or token stale before settleByFolders")
 	}
 	if err := l.rc.settleByFolders(token, many, map[string]struct{}{}); !errors.Is(err, errScanOutdated) {
 		t.Errorf("too many folders: %v", err)
