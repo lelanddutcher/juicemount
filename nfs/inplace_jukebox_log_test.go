@@ -35,31 +35,37 @@ func TestPreallocateHoleIsDistinguishedFromOutOfOrderWriteHole(t *testing.T) {
 		}
 	})
 
-	t.Run("grow DOES claim preallocation", func(t *testing.T) {
+	t.Run("grow does NOT arm a held hole (SAVE-47)", func(t *testing.T) {
 		var tr inPlaceTracker
-		tr.noteTruncate("b.mov", 0, 40<<20) // F_PREALLOCATE / ftruncate-to-grow
+		tr.noteTruncate("b.mov", 0, 40<<20) // SETATTR{size} / ftruncate-to-grow
 		h := tr.m["b.mov"]
 		if h == nil {
-			t.Fatal("no hole recorded for a grow")
+			t.Fatal("prefix record not retained after grow")
 		}
-		if !h.fromTruncate {
-			t.Error("fromTruncate=false for a hole opened by a GROW — the export " +
-				"preallocation case is exactly what this field exists to name")
+		if tr.holes.Load() != 0 {
+			t.Fatalf("holes = %d after explicit grow, want 0", tr.holes.Load())
+		}
+		if h.contiguousEnd != 40<<20 || h.writtenEnd != 40<<20 {
+			t.Fatalf("after grow: cend=%d wend=%d, want both %d", h.contiguousEnd, h.writtenEnd, 40<<20)
 		}
 	})
 
-	t.Run("a grow after an out-of-order write still marks preallocation", func(t *testing.T) {
+	t.Run("a grow after an out-of-order write ends the wait (SAVE-47)", func(t *testing.T) {
 		var tr inPlaceTracker
-		tr.noteWrite("c.mov", 0, 4096, 8192) // hole exists, not from truncate
-		tr.noteTruncate("c.mov", 0, 40<<20)  // then the app preallocates
+		tr.noteWrite("c.mov", 0, 4096, 8192) // hole exists from out-of-order write
+		if tr.holes.Load() != 1 {
+			t.Fatalf("precondition: holes = %d, want 1", tr.holes.Load())
+		}
+		tr.noteTruncate("c.mov", 0, 40<<20) // program itself explicitly extends the file
 		h := tr.m["c.mov"]
 		if h == nil {
-			t.Fatal("hole vanished")
+			t.Fatal("prefix record vanished")
 		}
-		if !h.fromTruncate {
-			t.Error("a grow that widened an EXISTING hole left fromTruncate=false; " +
-				"once a preallocation is involved it is the fact that changes the " +
-				"diagnosis, regardless of what opened the record first")
+		if tr.holes.Load() != 0 {
+			t.Fatalf("holes = %d after explicit grow, want 0", tr.holes.Load())
+		}
+		if h.contiguousEnd != 40<<20 || h.writtenEnd != 40<<20 {
+			t.Fatalf("after grow: cend=%d wend=%d, want both %d", h.contiguousEnd, h.writtenEnd, 40<<20)
 		}
 	})
 }
@@ -69,7 +75,7 @@ func TestPreallocateHoleIsDistinguishedFromOutOfOrderWriteHole(t *testing.T) {
 // JM_LOOKUP_TRACE flood lesson.
 func TestHoldLogIsThrottledPerPath(t *testing.T) {
 	var tr inPlaceTracker
-	tr.noteTruncate("d.mov", 0, 40<<20)
+	tr.noteWrite("d.mov", 0, 40<<20, 40<<20+4096)
 
 	tr.logHold("d.mov", 1024)
 	first := tr.m["d.mov"].lastLog
