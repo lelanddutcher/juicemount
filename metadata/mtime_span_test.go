@@ -995,7 +995,7 @@ func TestOwnWriteMarkedAfterThePushJudgedKeepsItsMtime(t *testing.T) {
 	mown := time.Unix(1700000299, 700000000) // JuiceFS's stamp of the Mac's WRITE
 	l.set(mown, mown.Add(time.Second), 9000, 3)
 	e := l.store.LookupByInode(42)
-	own := l.store.ownBytes(42, 9000, mown, unknownSig) // the push's judgment: no mark yet
+	own := l.store.ownBytes(42, 9000, mown, time.Time{}, unknownSig) // the push's judgment: no mark yet
 	if own {
 		t.Fatal("setup: marked before the judgment")
 	}

@@ -26,7 +26,7 @@ func TestProxyDesiredCodec(t *testing.T) {
 	}
 }
 
-// TestApplyAssertionLifecycle: the sidecar writer is LWW + merge-not-clobber, and
+// TestApplyAssertionLifecycle: the sidecar edit is LWW + merge-not-clobber, and
 // a retract is recorded (value:null kept).
 func TestApplyAssertionLifecycle(t *testing.T) {
 	dir := t.TempDir()
@@ -34,7 +34,7 @@ func TestApplyAssertionLifecycle(t *testing.T) {
 	const ak, name = "xxh3:2e9cf3ae98300fda", "clip.mov"
 
 	// 1) fresh accept → sidecar created.
-	r, err := ApplyAssertion(sc, ak, name, SidecarAssertion{
+	r, err := applyToFile(sc, ak, name, SidecarAssertion{
 		Namespace: "log_profile", Key: "value", Value: "clog3",
 		AssertedBy: "ol:a", AssertedAt: "2026-06-27T18:40:00Z",
 	})
@@ -47,7 +47,7 @@ func TestApplyAssertionLifecycle(t *testing.T) {
 	}
 
 	// 2) reject-stale → file unchanged, winner reported.
-	r, _ = ApplyAssertion(sc, ak, name, SidecarAssertion{
+	r, _ = applyToFile(sc, ak, name, SidecarAssertion{
 		Namespace: "log_profile", Key: "value", Value: "slog3",
 		AssertedBy: "ol:b", AssertedAt: "2026-06-27T10:00:00Z",
 	})
@@ -60,7 +60,7 @@ func TestApplyAssertionLifecycle(t *testing.T) {
 	}
 
 	// 3) merge a person namespace → both kept.
-	_, _ = ApplyAssertion(sc, ak, name, SidecarAssertion{
+	_, _ = applyToFile(sc, ak, name, SidecarAssertion{
 		Namespace: "person", Key: "c_3f", Value: "Bob",
 		AssertedBy: "ol:a", AssertedAt: "2026-06-27T18:41:12Z",
 	})
@@ -70,7 +70,7 @@ func TestApplyAssertionLifecycle(t *testing.T) {
 	}
 
 	// 4) retract the log_profile (newer null) → kept as null, person intact.
-	_, _ = ApplyAssertion(sc, ak, name, SidecarAssertion{
+	_, _ = applyToFile(sc, ak, name, SidecarAssertion{
 		Namespace: "log_profile", Key: "value", Value: nil,
 		AssertedBy: "ol:a", AssertedAt: "2026-06-27T19:05:00Z",
 	})

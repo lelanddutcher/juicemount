@@ -15,6 +15,7 @@ import (
 
 	"github.com/go-git/go-billy/v5"
 	"github.com/lelanddutcher/juicemount/internal/cache/pin"
+	nfslib "github.com/lelanddutcher/juicemount/internal/nfs"
 	"github.com/lelanddutcher/juicemount/metadata"
 )
 
@@ -204,7 +205,9 @@ func (q *p96Qualification) await(call *p96OpenCall, wantError error) {
 		if wantError == nil && err != nil {
 			q.t.Fatalf("same-identity continuation refused: %v", err)
 		}
-		if wantError != nil && !errors.Is(err, wantError) {
+		var got, want *nfslib.NFSStatusError
+		same := errors.As(wantError, &want) && errors.As(err, &got) && got.NFSStatus == want.NFSStatus
+		if wantError != nil && !same && !errors.Is(err, wantError) {
 			q.t.Fatalf("old-handle identity refusal=%v, want %v", err, wantError)
 		}
 	case <-time.After(3 * time.Second):
@@ -237,7 +240,7 @@ func TestP96QueuedOriginalIdentity(t *testing.T) {
 		if err != nil || token.Incarnation == old.incarnation {
 			t.Fatalf("mirror replacement=(%+v,%v)", token, err)
 		}
-		q.await(call, metadata.ErrMirrorConflict)
+		q.await(call, &nfslib.NFSStatusError{NFSStatus: nfslib.NFSStatusStale}) // its file is gone
 		if got := p96SpoolBody(t, next); got != "new" {
 			t.Fatalf("successor bytes %q", got)
 		}

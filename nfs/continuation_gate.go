@@ -1,6 +1,7 @@
 package nfs
 
 import (
+	"slices"
 	"sync"
 	"time"
 
@@ -297,6 +298,21 @@ func (g *continuationGate) leaveLocked(lane *continuationLane, w *continuationWa
 			return
 		}
 	}
+}
+
+// writeWaits reports whether a WRITE waits in the line at path that no holder writes now.
+func (g *continuationGate) writeWaits(path string) bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	lane := g.lanes[path]
+	return lane != nil && slices.ContainsFunc(lane.queue, func(w *continuationWaiter) bool { return !w.look && !w.claimed })
+}
+
+// busy reports whether somebody has the turn at path.
+func (g *continuationGate) busy(path string) bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.lanes[path] != nil
 }
 
 func (g *continuationGate) beginStop() {

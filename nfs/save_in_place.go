@@ -187,7 +187,7 @@ func (jfs *juiceFS) startOver(op *namespaceOperation, filename string, cut bool)
 		// sent lets the upload of the new save replace that file too (sent_files.go).
 		spool.sent.mu.Lock() // until the new row is there
 		defer spool.sent.mu.Unlock()
-		if before.base.Kind == metadata.SpoolBaseReplace { // else nothing of it was sent under this name
+		if before.base.Kind == metadata.SpoolBaseReplace && !before.unsent { // else nothing of it was sent under this name
 			if err := spool.noteSent(filename, before, false); err != nil {
 				return nil, err // nothing has changed yet
 			}
@@ -754,7 +754,7 @@ func (jfs *juiceFS) startOverWithBytes(op *namespaceOperation, filename string, 
 		inode = h.nextSyntheticInode()
 	}
 	save.SetInode(inode)
-	n, _, werr := save.writeAt(p, 0, jfs.place, newest)
+	n, _, werr := save.writeAt(p, 0, jfs.place, writeSender{file: jfs.file, uid: jfs.senderUID, named: jfs.senderNamed}, newest)
 	if werr != nil || n != len(p) {
 		if _, cancelErr := spool.cancelForDelete(filename); cancelErr != nil {
 			op.mutated = true

@@ -467,7 +467,7 @@ func startTwoAppsOn(t *testing.T, direct bool) (*offlineApp, *offlineApp) {
 		a := &offlineApp{timeoutApp: &timeoutApp{t: t, dir: memoryDir(t)}, hang: 1500 * time.Millisecond}
 		a.nas = sharedNas
 		if sharedCL != nil {
-			a.cl = &cutClient{sharedCL, a}
+			a.cl = &cutClient{pubDoorClient: sharedCL, a: a}
 		} else if err := os.Symlink(sharedNas, filepath.Join(a.dir, "nas")); err != nil {
 			t.Fatal(err)
 		}
