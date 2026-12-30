@@ -3201,6 +3201,14 @@ func publishNFSWriteReadiness(generation uint64, ready bool, reason string) {
 	})
 }
 
+func restoreNFSWriteReadiness(generation uint64, prev nfsWriteReadiness) {
+	if globalNFSWriteGeneration.Load() != generation {
+		return
+	}
+	copy := prev
+	globalNFSWriteReadiness.Store(&copy)
+}
+
 func nfsWriteReadinessSnapshot() nfsWriteReadiness {
 	if state := globalNFSWriteReadiness.Load(); state != nil {
 		return *state
@@ -4023,21 +4031,29 @@ func restoreAfterRefusedUnmount(mountPath string, state refusedStopSafetyState) 
 	if mountPath == "" || state.server == nil || !state.server.IsRunning() {
 		return false
 	}
-	if !ownedNFSMountStillPresent(mountPath) {
+	liveNFS, ok := provenOwnedNFSMount(mountPath)
+	if !ok {
 		return false
 	}
-	if servingProcessMode.Load() {
-		if !state.desired.wasRunning {
+	if servingProcessMode.Load() && !state.desired.wasRunning {
+		return false
+	}
+	if !state.restartWasDisabled {
+		if !state.server.EnableRestart() {
+			jmlog.Warn("refused unmount restore aborted: NFS listener is no longer running",
+				"mount_point", mountPath)
 			return false
 		}
-		if err := restoreServingDesired(state.desired); err != nil {
+	}
+	if servingProcessMode.Load() {
+		if err := restoreServingDesired(state.desired, liveNFS); err != nil {
+			if !state.restartWasDisabled {
+				state.server.DisableRestart()
+			}
 			jmlog.Error("failed to restore serving desired state after refused unmount",
 				"mount_point", mountPath, "error", err)
 			return false
 		}
-	}
-	if !state.restartWasDisabled {
-		_ = state.server.EnableRestart()
 	}
 	if state.flights != nil && !state.flightsWasRetired {
 		state.flights.restore()
@@ -4046,19 +4062,25 @@ func restoreAfterRefusedUnmount(mountPath string, state refusedStopSafetyState) 
 		state.mon.EnableNFSRemount(state.prevRemount)
 		state.mon.EnableNFSAbsentRemount(state.prevAbsentRemount)
 	}
+	gen := globalNFSWriteGeneration.Load()
 	if state.prevWriteArmed {
 		if helpersReady := globalNFSWriteProbeProcesses.enable(true); helpersReady {
 			globalNFSWriteVerifyArmed.Store(true)
-			gen := globalNFSWriteGeneration.Load()
 			if state.prevWriteReadiness.Ready {
-				publishNFSWriteReadiness(gen, true, state.prevWriteReadiness.Reason)
+				restoreNFSWriteReadiness(gen, state.prevWriteReadiness)
 			} else {
-				publishNFSWriteReadiness(gen, false, state.prevWriteReadiness.Reason)
+				restoreNFSWriteReadiness(gen, state.prevWriteReadiness)
 				if state.mon != nil {
 					go confirmNFSMountReady(state.mon, mountPath, gen)
 				}
 			}
 		}
+	} else {
+		// disarmNFSWriteVerifier unconditionally overwrote write readiness
+		// with "server shutting down" / "server stopping". Restore the prior
+		// snapshot verbatim so /health is not poisoned when the verifier was
+		// not armed before Stop.
+		restoreNFSWriteReadiness(gen, state.prevWriteReadiness)
 	}
 	return true
 }

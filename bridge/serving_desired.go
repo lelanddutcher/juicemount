@@ -362,7 +362,14 @@ func stopServingDesired() (uint64, error) {
 // mounted and serving. It writes a strictly higher revision so no record is
 // rolled back, refuses if anything superseded the stop revision, and never
 // fabricates "running" intent when the pre-stop record was not running.
-func restoreServingDesired(saved stoppedServingIntent) error {
+//
+// When liveNFS is supplied (the proven Observed mount record from the live
+// controller), it promotes NFSPhase to "bound" and binds a clone of liveNFS —
+// closing the race where Stop began while an async mount was in-flight at
+// NFSPhase "pending" and markServingNFSBound saw the stop revision. Without a
+// proven live record, restoring "running" with NFSPhase "pending" is refused so
+// post-crash recovery can never be stranded in held-nfs-admission-uncertain.
+func restoreServingDesired(saved stoppedServingIntent, liveNFS *mountbroker.Record) error {
 	if !servingProcessMode.Load() || !saved.wasRunning {
 		return nil
 	}
@@ -384,8 +391,19 @@ func restoreServingDesired(saved stoppedServingIntent) error {
 	restored := cloneServingDesiredRecord(saved.previous)
 	restored.Revision = current.Revision + 1
 	restored.Desired = "running"
-	if restored.NFSPhase == "" {
-		restored.NFSPhase = "none"
+	if liveNFS != nil {
+		if liveNFS.State != mountbroker.Observed || liveNFS.OperationID == "" || liveNFS.BootID == "" || liveNFS.Mount == nil {
+			return errors.New("live NFS record lacks observed mount authority")
+		}
+		restored.NFSPhase = "bound"
+		restored.NFSRecord = cloneMountBrokerRecord(liveNFS)
+	} else {
+		if restored.NFSPhase == "" {
+			restored.NFSPhase = "none"
+		}
+		if restored.NFSPhase == "pending" {
+			return errors.New("cannot restore running desired state with pending NFS admission")
+		}
 	}
 	if err := writeServingDesired(restored); err != nil {
 		return err

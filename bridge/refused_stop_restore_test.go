@@ -373,6 +373,9 @@ func TestRefusedStopRestoresDesiredStateAndSafetyNet(t *testing.T) {
 			if !strings.Contains(outcome.Detail, "Premiere Pro") || !strings.Contains(outcome.Detail, "Finder") {
 				t.Fatalf("outcome.Detail = %q, want blocker names", outcome.Detail)
 			}
+			if count := strings.Count(outcome.Detail, "open files in Premiere Pro, Finder"); count != 1 {
+				t.Fatalf("outcome.Detail duplicated holder list (%d times): %q", count, outcome.Detail)
+			}
 			resp := dispatchServingRequest(servicecontrol.Request{
 				Version: servicecontrol.ProtocolVersion,
 				Build:   version.Commit,
@@ -695,4 +698,282 @@ func TestRefusedStopFailsClosedWhenMountDisappearsOrStateInvalid(t *testing.T) {
 			t.Fatalf("lastShutdownOutcome = %+v, want fuse_or_link_retained", outcome)
 		}
 	})
+
+	t.Run("listener-stopped-before-restore", func(t *testing.T) {
+		fx := newRefusedStopFixture(t, syscall.EBUSY)
+		fx.controller.stop = func() error {
+			// Listener exits during the failed unmount attempt.
+			_ = fx.server.Stop()
+			return syscall.EBUSY
+		}
+
+		if got := shutdownServer(false); got != 0 {
+			t.Fatalf("shutdown returned %d, want 0", got)
+		}
+		desired, err := readServingDesired()
+		if err != nil || desired.Desired != "stopped" {
+			t.Fatalf("desired state = %+v (err=%v), want stopped when listener stopped", desired, err)
+		}
+		if !fx.server.RestartDisabled() || !fx.flights.isRetired() {
+			t.Fatal("switches re-enabled after listener stopped")
+		}
+	})
+}
+
+type retirableFakeNFSCustody struct {
+	*fakeNFSCustody
+	retired bool
+}
+
+func (c *retirableFakeNFSCustody) Retired() bool { return c.retired }
+
+// Regression for review Finding 1: if Stop begins while an async mount flight
+// is in-flight at NFSPhase="pending", markServingNFSBound fails with "desired
+// revision superseded" when the mount completes. When unmount is then refused,
+// restoreAfterRefusedUnmount must promote NFSPhase to "bound" using the live
+// controller's proven Observed record so post-crash recovery resumes cleanly
+// instead of holding permanently in held-nfs-admission-uncertain.
+func TestRefusedStopDuringInFlightMountPromotesPendingToBoundAndRecovers(t *testing.T) {
+	modes := []struct {
+		name string
+		call func() int
+	}{
+		{name: "shutdown", call: func() int { return int(shutdownServer(false)) }},
+		{name: "stop-mount", call: func() int { return int(NFSServerStopMount()) }},
+	}
+
+	for _, tc := range modes {
+		t.Run(tc.name, func(t *testing.T) {
+			fx := newRefusedStopFixture(t, syscall.EBUSY)
+
+			// Put desired state back into the in-flight mount window:
+			// Desired="running", NFSPhase="pending", NFSRecord=nil, and hold an
+			// active mount flight while Stop begins.
+			if err := markServingNFSPending(fx.initialRevision); err != nil {
+				t.Fatalf("markServingNFSPending: %v", err)
+			}
+			globalMu.Lock()
+			globalNFSController = nil
+			globalMountPath = ""
+			globalMu.Unlock()
+
+			if !fx.flights.begin() {
+				t.Fatal("failed to start in-flight mount")
+			}
+			var bindErr atomic.Value
+			mountDone := make(chan struct{})
+			go func() {
+				defer close(mountDone)
+				defer fx.flights.end()
+				// Wait until Stop has written "stopped" and retired flights.
+				deadline := time.Now().Add(3 * time.Second)
+				for time.Now().Before(deadline) {
+					if fx.flights.isRetired() {
+						break
+					}
+					time.Sleep(5 * time.Millisecond)
+				}
+				// The mount completes and publishes the live controller, then
+				// markServingNFSBound loses the race against Stop's "stopped".
+				globalMu.Lock()
+				globalNFSController = fx.controller
+				globalMountPath = fx.mountPath
+				globalMu.Unlock()
+				if err := markServingNFSBound(fx.initialRevision, fx.nfsRecord); err != nil {
+					bindErr.Store(err)
+				}
+			}()
+
+			if got := tc.call(); got != 0 {
+				t.Fatalf("%s returned %d on busy unmount, want 0", tc.name, got)
+			}
+			<-mountDone
+			if err, _ := bindErr.Load().(error); err == nil {
+				t.Fatal("expected markServingNFSBound to fail against Stop's stopped revision")
+			}
+
+			restored, err := readServingDesired()
+			if err != nil {
+				t.Fatalf("readServingDesired: %v", err)
+			}
+			if restored.Desired != "running" {
+				t.Fatalf("desired = %q, want running", restored.Desired)
+			}
+			if restored.NFSPhase != "bound" {
+				t.Fatalf("NFSPhase = %q, want bound (must not restore stale pending)", restored.NFSPhase)
+			}
+			if !reflect.DeepEqual(restored.NFSRecord, fx.nfsRecord) {
+				t.Fatalf("NFSRecord = %+v, want %+v", restored.NFSRecord, fx.nfsRecord)
+			}
+			if gotRev := boundServingNFSRevision(); gotRev != restored.Revision {
+				t.Fatalf("boundServingNFSRevision = %d, want %d", gotRev, restored.Revision)
+			}
+
+			// Simulate a service crash and verify recovery resumes cleanly
+			// instead of holding with held-nfs-admission-uncertain.
+			servingDesiredMu.Lock()
+			servingDesiredActiveRevision = 0
+			servingDesiredMu.Unlock()
+
+			oldObserve := observePriorServingNFS
+			oldInspect := inspectRecoveryOwner
+			oldStart := startRecoveryEngine
+			t.Cleanup(func() {
+				observePriorServingNFS = oldObserve
+				inspectRecoveryOwner = oldInspect
+				startRecoveryEngine = oldStart
+			})
+			observePriorServingNFS = func(context.Context, servingDesiredRecord) (bool, error) { return true, nil }
+			inspectRecoveryOwner = func(ServerConfig) (volumeOwnerIntent, error) { return fx.owner, nil }
+			starts := 0
+			startRecoveryEngine = func(got servingDesiredRecord) error {
+				starts++
+				return confirmServingDesired(got.Revision)
+			}
+			resumeConfirmedServingOnce(context.Background())
+			if status := recoveryStatus(); status != "resumed" || starts != 1 {
+				t.Fatalf("post-crash recovery status=%q starts=%d, want resumed/1", status, starts)
+			}
+		})
+	}
+
+	t.Run("restoreServingDesired-refuses-pending-without-live-record", func(t *testing.T) {
+		fx := newRefusedStopFixture(t, syscall.EBUSY)
+		if err := markServingNFSPending(fx.initialRevision); err != nil {
+			t.Fatal(err)
+		}
+		saved, err := stopServingDesiredWithSnapshot()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := restoreServingDesired(saved, nil); err == nil {
+			t.Fatal("restoreServingDesired restored running with NFSPhase=pending and nil live record")
+		}
+		got, err := readServingDesired()
+		if err != nil || got.Desired != "stopped" {
+			t.Fatalf("desired after refused pending restore = %+v (err=%v), want stopped", got, err)
+		}
+	})
+}
+
+// Regression for review Finding 2: provenOwnedNFSMount must reject empty BootID
+// snapshots/records, non-Observed (e.g. Retired) records, empty OperationID,
+// and controllers that report Retired()==true.
+func TestProvenOwnedNFSMountRejectsEmptyBootIDAndRetiredRecords(t *testing.T) {
+	t.Run("empty-bootid-both-sides", func(t *testing.T) {
+		fx := newRefusedStopFixture(t, syscall.EBUSY)
+		fx.nfsRecord.BootID = ""
+		observeOwnedNFS = func(context.Context) (mounttable.Snapshot, error) {
+			return mounttable.Snapshot{
+				Version: 1,
+				BootID:  "",
+				Entries: []mounttable.MountEntry{fx.mountRow},
+			}, nil
+		}
+		if rec, ok := provenOwnedNFSMount(fx.mountPath); ok || rec != nil {
+			t.Fatalf("provenOwnedNFSMount accepted empty BootID: rec=%+v ok=%v", rec, ok)
+		}
+		if got := shutdownServer(false); got != 0 {
+			t.Fatalf("shutdown returned %d, want 0", got)
+		}
+		if desired, err := readServingDesired(); err != nil || desired.Desired != "stopped" {
+			t.Fatalf("desired = %+v (err=%v), want stopped for empty BootID", desired, err)
+		}
+	})
+
+	t.Run("retired-record-state", func(t *testing.T) {
+		fx := newRefusedStopFixture(t, syscall.EBUSY)
+		fx.nfsRecord.State = mountbroker.Retired
+		if rec, ok := provenOwnedNFSMount(fx.mountPath); ok || rec != nil {
+			t.Fatalf("provenOwnedNFSMount accepted Retired record: rec=%+v ok=%v", rec, ok)
+		}
+		if got := shutdownServer(false); got != 0 {
+			t.Fatalf("shutdown returned %d, want 0", got)
+		}
+		if desired, err := readServingDesired(); err != nil || desired.Desired != "stopped" {
+			t.Fatalf("desired = %+v (err=%v), want stopped for Retired record", desired, err)
+		}
+	})
+
+	t.Run("empty-operation-id", func(t *testing.T) {
+		fx := newRefusedStopFixture(t, syscall.EBUSY)
+		fx.nfsRecord.OperationID = ""
+		if rec, ok := provenOwnedNFSMount(fx.mountPath); ok || rec != nil {
+			t.Fatalf("provenOwnedNFSMount accepted empty OperationID: rec=%+v ok=%v", rec, ok)
+		}
+	})
+
+	t.Run("retired-controller", func(t *testing.T) {
+		fx := newRefusedStopFixture(t, syscall.EBUSY)
+		globalMu.Lock()
+		globalNFSController = &retirableFakeNFSCustody{fakeNFSCustody: fx.controller, retired: true}
+		globalMu.Unlock()
+		if rec, ok := provenOwnedNFSMount(fx.mountPath); ok || rec != nil {
+			t.Fatalf("provenOwnedNFSMount accepted retired controller: rec=%+v ok=%v", rec, ok)
+		}
+		if got := shutdownServer(false); got != 0 {
+			t.Fatalf("shutdown returned %d, want 0", got)
+		}
+		if desired, err := readServingDesired(); err != nil || desired.Desired != "stopped" {
+			t.Fatalf("desired = %+v (err=%v), want stopped for retired controller", desired, err)
+		}
+	})
+}
+
+// Regression for review Finding 3: disarmNFSWriteVerifier unconditionally
+// overwrites globalNFSWriteReadiness with "server shutting down" / "server
+// stopping". Even when globalNFSWriteVerifyArmed was false before Stop,
+// restoreAfterRefusedUnmount must restore the prior readiness snapshot so
+// /health is not left poisoned.
+func TestRefusedStopRestoresWriteReadinessWhenVerifierDisarmed(t *testing.T) {
+	cases := []struct {
+		name      string
+		call      func() int
+		priorSnap nfsWriteReadiness
+	}{
+		{
+			name: "shutdown-prior-ready-verified",
+			call: func() int { return int(shutdownServer(false)) },
+			priorSnap: nfsWriteReadiness{
+				Ready:     true,
+				Required:  true,
+				Reason:    "verified",
+				CheckedAt: "2026-12-30T05:00:00Z",
+			},
+		},
+		{
+			name: "stop-mount-prior-not-required",
+			call: func() int { return int(NFSServerStopMount()) },
+			priorSnap: nfsWriteReadiness{
+				Ready:     true,
+				Required:  false,
+				Reason:    "not required (no user-visible NFS mount configured)",
+				CheckedAt: "",
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			fx := newRefusedStopFixture(t, syscall.EBUSY)
+			globalNFSWriteVerifyArmed.Store(false)
+			prior := tc.priorSnap
+			globalNFSWriteReadiness.Store(&prior)
+
+			if got := tc.call(); got != 0 {
+				t.Fatalf("%s returned %d, want 0", tc.name, got)
+			}
+			if globalNFSWriteVerifyArmed.Load() {
+				t.Fatal("globalNFSWriteVerifyArmed became true when it was false before Stop")
+			}
+			gotSnap := nfsWriteReadinessSnapshot()
+			if gotSnap != tc.priorSnap {
+				t.Fatalf("write readiness after refused stop (prevWriteArmed=false) = %+v, want %+v", gotSnap, tc.priorSnap)
+			}
+			if desired, err := readServingDesired(); err != nil || desired.Desired != "running" {
+				t.Fatalf("desired = %+v (err=%v), want running", desired, err)
+			}
+			_ = fx
+		})
+	}
 }

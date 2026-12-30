@@ -149,41 +149,47 @@ func lastNFSStopErrorText() string {
 	return ""
 }
 
-// ownedNFSMountStillPresent proves that this process still retains the live
-// controller for path AND that a fresh mount-table observation still contains
-// that exact mount entry (same boot, path, source, type, FSID, no duplicates
-// or descendants). Unlike currentOwnedNFSMount, it does not require the
-// descriptor session child to still be alive — a helper-backed busy refusal
+// provenOwnedNFSMount proves that this process still retains an unretired
+// controller for path with an Observed journal record (non-empty OperationID
+// and BootID) AND that a fresh mount-table observation still contains that
+// exact mount entry (same non-empty boot, path, source, type, FSID, no
+// duplicates or descendants). Unlike currentOwnedNFSMount, it does not require
+// the descriptor session child to still be alive — a helper-backed busy refusal
 // with an intact kernel mount still counts as present and serving.
-// Any uncertainty or absent mount returns false (fail-closed).
-func ownedNFSMountStillPresent(path string) bool {
+// Any uncertainty, empty BootID, retired record/controller, or absent mount
+// returns (nil, false) (fail-closed).
+func provenOwnedNFSMount(path string) (*mountbroker.Record, bool) {
 	if path == "" {
-		return false
+		return nil, false
 	}
 	globalMu.Lock()
 	c := globalNFSController
 	globalMu.Unlock()
 	if c == nil || c.Path() != path {
-		return false
+		return nil, false
+	}
+	if rc, ok := c.(interface{ Retired() bool }); ok && rc.Retired() {
+		return nil, false
 	}
 	r := c.Record()
-	if r == nil || r.Mount == nil || r.Spec.MountPath != path || r.Mount.FSID == [2]int32{} {
-		return false
+	if r == nil || r.State != mountbroker.Observed || r.OperationID == "" || r.BootID == "" ||
+		r.Mount == nil || r.Spec.MountPath != path || r.Mount.FSID == [2]int32{} {
+		return nil, false
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 	snapshot, err := observeOwnedNFS(ctx)
-	if err != nil || snapshot.Version != 1 || snapshot.BootID != r.BootID || snapshot.Entries == nil {
-		return false
+	if err != nil || snapshot.Version != 1 || snapshot.BootID == "" || snapshot.BootID != r.BootID || snapshot.Entries == nil {
+		return nil, false
 	}
 	found := false
 	for _, e := range snapshot.Entries {
 		if strings.HasPrefix(e.Path, path+"/") {
-			return false
+			return nil, false
 		}
 		if e.Path == path || e.Source == r.Spec.Source || e.FSID == r.Mount.FSID {
 			if found || e != *r.Mount || e.Path != path || e.Source != r.Spec.Source || e.Type != "nfs" {
-				return false
+				return nil, false
 			}
 			found = true
 		}
@@ -191,7 +197,25 @@ func ownedNFSMountStillPresent(path string) bool {
 	globalMu.Lock()
 	same := globalNFSController == c
 	globalMu.Unlock()
-	return found && same
+	if !found || !same {
+		return nil, false
+	}
+	if rc, ok := c.(interface{ Retired() bool }); ok && rc.Retired() {
+		return nil, false
+	}
+	return cloneMountBrokerRecord(r), true
+}
+
+func cloneMountBrokerRecord(r *mountbroker.Record) *mountbroker.Record {
+	if r == nil {
+		return nil
+	}
+	rec := *r
+	if rec.Mount != nil {
+		m := *rec.Mount
+		rec.Mount = &m
+	}
+	return &rec
 }
 
 func stopOwnedNFSMount(path string) bool {
@@ -308,13 +332,9 @@ func nfsUnmountRefusedOutcome(err error) shutdownOutcome {
 	if errors.As(err, &refused) {
 		blockers := refused.HolderNames()
 		if refused.Busy || len(blockers) > 0 {
-			detail := err.Error()
-			if len(blockers) > 0 {
-				detail = fmt.Sprintf("open files in %s (%s)", strings.Join(blockers, ", "), err.Error())
-			}
 			return shutdownOutcome{
 				Reason:   shutdownReasonVolumeBusy,
-				Detail:   detail,
+				Detail:   err.Error(),
 				Blockers: blockers,
 			}
 		}
