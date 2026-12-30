@@ -3,6 +3,7 @@ package respproxy
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"crypto/rand"
 	"errors"
 	"fmt"
@@ -195,7 +196,7 @@ func New(cfg Config) (*Proxy, error) {
 	if cfg.StageBirth && (cfg.Mode != ModeEnforce || !cfg.Singleton) {
 		return nil, errors.New("respproxy: stage_birth requires enforce mode and singleton ownership")
 	}
-	if cfg.ModePoll == 0 {
+	if cfg.ModePoll <= 0 {
 		cfg.ModePoll = 2 * time.Second
 	}
 	if cfg.Logf == nil {
@@ -204,13 +205,13 @@ func New(cfg Config) (*Proxy, error) {
 	if cfg.Policy == nil {
 		cfg.Policy = AllowProjectWrites{}
 	}
-	if cfg.SingletonTTL == 0 {
+	if cfg.SingletonTTL <= 0 {
 		cfg.SingletonTTL = singletonTTL
 	}
-	if cfg.SingletonRenew == 0 {
+	if cfg.SingletonRenew <= 0 {
 		cfg.SingletonRenew = singletonRenew
 	}
-	if cfg.PreAuthTimeout == 0 {
+	if cfg.PreAuthTimeout <= 0 {
 		cfg.PreAuthTimeout = preAuthTimeout
 	}
 	if cfg.MaxConns == 0 {
@@ -231,25 +232,25 @@ func New(cfg Config) (*Proxy, error) {
 	if cfg.MaxPendingReplies == 0 {
 		cfg.MaxPendingReplies = 1_000_000
 	}
-	if cfg.MaxTxnBytes == 0 {
+	if cfg.MaxTxnBytes <= 0 {
 		cfg.MaxTxnBytes = defaultMaxTxnBytes
 	}
-	if cfg.MaxTxnPerPrincipal == 0 {
+	if cfg.MaxTxnPerPrincipal <= 0 {
 		cfg.MaxTxnPerPrincipal = cfg.MaxTxnBytes
 	}
-	if cfg.MaxTxnTotal == 0 {
+	if cfg.MaxTxnTotal <= 0 {
 		cfg.MaxTxnTotal = defaultMaxTxnTotal
 	}
-	if cfg.MaxTxnReads == 0 {
+	if cfg.MaxTxnReads <= 0 {
 		cfg.MaxTxnReads = defaultMaxTxnReads
 	}
-	if cfg.MaxTxnHeavyReads == 0 {
+	if cfg.MaxTxnHeavyReads <= 0 {
 		cfg.MaxTxnHeavyReads = defaultMaxTxnHeavyReads
 	}
 	if cfg.MaxHeavyReadsPerPrincipal == 0 {
 		cfg.MaxHeavyReadsPerPrincipal = defaultMaxHeavyReadsPerPrincipal
 	}
-	if cfg.HeavyReadWaitTimeout == 0 {
+	if cfg.HeavyReadWaitTimeout <= 0 {
 		cfg.HeavyReadWaitTimeout = defaultHeavyReadWaitTimeout
 	}
 	if cfg.exit == nil {
@@ -276,7 +277,7 @@ func New(cfg Config) (*Proxy, error) {
 		heavyReads:         map[string]*heavyGate{},
 		txnHeldByPrincipal: map[string]int64{},
 	}
-	p.side = &SidePool{dialWithTimeout: p.dialUpstreamTimeout, max: sideIdle, onTransportErr: p.markCrashFenceDirty}
+	p.side = &SidePool{dialWithCtx: p.dialUpstreamContext, max: sideIdle, onTransportErr: p.markCrashFenceDirty}
 	p.Guard = NewGuard(&redisSessions{p: p, cache: map[uint64]string{}}, sideChunks{p})
 	p.Guard.maxTxnReads = cfg.MaxTxnReads
 	p.Guard.maxTxnHeavyReads = cfg.MaxTxnHeavyReads
@@ -331,7 +332,11 @@ func (p *Proxy) Start() error {
 		rand.Read(nonce[:])
 		p.incarnation = fmt.Sprintf("%s:%d:%x:%d", host, os.Getpid(), nonce, time.Now().UnixMilli())
 		start := time.Now()
-		acqTimeout := max(sideTimeout, p.cfg.SingletonTTL/2)
+		proofWindow := p.cfg.SingletonTTL - p.cfg.SingletonTTL/5
+		acqTimeout := min(proofWindow, max(sideTimeout, p.cfg.SingletonTTL/2))
+		if acqTimeout <= 0 {
+			acqTimeout = sideTimeout
+		}
 		v, err := p.side.DoTimeout(p.cfg.VolumeDB, acqTimeout, strArgs("SET", SingletonKey, p.incarnation, "NX", "PX", strconv.FormatInt(p.cfg.SingletonTTL.Milliseconds(), 10))...)
 		if err != nil {
 			return fmt.Errorf("respproxy: singleton: %w", err)
@@ -467,10 +472,14 @@ func (p *Proxy) renewLoop() {
 			p.singletonLost.Store(true)
 			break
 		}
-		// Size the renewal deadline to the remaining proof window (at least
-		// sideTimeout) so a ~10 s slow Redis turn is not aborted at 5 s while
-		// still leaving room for a fresh-dial retry if a pooled socket died.
-		attemptTimeout := max(sideTimeout, remaining*2/3)
+		// Bound attemptTimeout to the remaining proof window so a stalled
+		// socket cannot delay Close() past proofWindow expiry, while using
+		// remaining*2/3 (with floor minRenewRetry) when enough time remains so
+		// a dead pooled socket can retry on a fresh dial before expiry.
+		attemptTimeout := remaining * 2 / 3
+		if attemptTimeout < minRenewRetry {
+			attemptTimeout = min(remaining, minRenewRetry)
+		}
 		start := time.Now()
 		v, err := p.side.DoTimeoutCancel(p.cfg.VolumeDB, attemptTimeout, p.stop, strArgs("EVAL", renewLua, "1", SingletonKey, p.incarnation, ttl)...)
 		select {
@@ -618,15 +627,19 @@ func (p *Proxy) track(c net.Conn, add bool) {
 
 // dialUpstream opens an authenticated upstream connection with sideTimeout.
 func (p *Proxy) dialUpstream() (net.Conn, *bufio.Reader, error) {
-	return p.dialUpstreamTimeout(sideTimeout)
+	ctx, cancel := context.WithTimeout(context.Background(), sideTimeout)
+	defer cancel()
+	return p.dialUpstreamContext(ctx)
 }
 
-func (p *Proxy) dialUpstreamTimeout(timeout time.Duration) (net.Conn, *bufio.Reader, error) {
-	if timeout <= 0 {
-		timeout = sideTimeout
+func (p *Proxy) dialUpstreamContext(ctx context.Context) (net.Conn, *bufio.Reader, error) {
+	if _, ok := ctx.Deadline(); !ok {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, sideTimeout)
+		defer cancel()
 	}
-	deadline := time.Now().Add(timeout)
-	up, err := net.DialTimeout("tcp", p.cfg.Upstream, timeout)
+	var d net.Dialer
+	up, err := d.DialContext(ctx, "tcp", p.cfg.Upstream)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -639,18 +652,20 @@ func (p *Proxy) dialUpstreamTimeout(timeout time.Duration) (net.Conn, *bufio.Rea
 		if p.cfg.UpstreamUser != "" {
 			args = strArgs("AUTH", p.cfg.UpstreamUser, p.cfg.UpstreamPassword)
 		}
-		up.SetDeadline(deadline)
-		w := bufio.NewWriter(up)
-		WriteCommand(w, args)
-		if err := w.Flush(); err != nil {
-			up.Close()
-			return nil, nil, err
-		}
-		v, err := ReadValue(ur)
-		if err == nil {
-			err = v.Err()
-		}
-		if err != nil {
+		deadline, _ := ctx.Deadline()
+		if err := runWithCancel(ctx, up, func() error {
+			up.SetDeadline(deadline)
+			w := bufio.NewWriter(up)
+			WriteCommand(w, args)
+			if err := w.Flush(); err != nil {
+				return err
+			}
+			v, err := ReadValue(ur)
+			if err == nil {
+				err = v.Err()
+			}
+			return err
+		}); err != nil {
 			up.Close()
 			return nil, nil, fmt.Errorf("upstream AUTH: %w", err)
 		}
@@ -694,6 +709,7 @@ type txnState struct {
 	cmds             []Cmd
 	poison           string // why the proxy cannot honour this transaction
 	poisonReason     Reason // refusal reason when poisoned (defaults to ReasonUnknownKey)
+	discarded        bool   // DISCARD already sent upstream on poison; Redis is out of MULTI
 	bytes            int64  // estimated held memory (heldCost)
 	charged          int64  // bytes charged against per-principal and global budgets
 	chargedPrincipal string // principal charged for charged
@@ -1568,10 +1584,25 @@ func (c *conn) inTxn(args [][]byte, info Command) error {
 		return c.exec()
 	case "DISCARD":
 		c.dropHeld()
+		discarded := c.txn.discarded
 		c.txn = nil
 		c.watched, c.watchedBytes = nil, 0
+		if discarded {
+			c.reply([]byte("+OK\r\n"))
+			return nil
+		}
 		return c.forward(args, slot{})
-	case "MULTI", "WATCH": // Redis answers the error itself
+	case "MULTI":
+		if c.txn.discarded {
+			c.reply(errReply("ERR MULTI calls can not be nested"))
+			return nil
+		}
+		return c.forward(args, slot{})
+	case "WATCH":
+		if c.txn.discarded {
+			c.reply(errReply("ERR WATCH inside MULTI is not allowed"))
+			return nil
+		}
 		return c.forward(args, slot{})
 	}
 	switch {
@@ -1580,7 +1611,9 @@ func (c *conn) inTxn(args [][]byte, info Command) error {
 		// These change connection state the proxy tracks, or are served
 		// by the proxy; Redis would apply them at EXEC time, out of order
 		// with the proxy's view. The transaction is refused at EXEC.
-		c.refuseTxn(name+" inside MULTI", ReasonUnknownKey)
+		if err := c.refuseTxn(name+" inside MULTI", ReasonUnknownKey); err != nil {
+			return err
+		}
 		c.reply(errReply("ERR proxy: " + name + " is not allowed inside MULTI"))
 		return nil
 	}
@@ -1590,12 +1623,16 @@ func (c *conn) inTxn(args [][]byte, info Command) error {
 	}
 	if c.principal.Kind != KindAdmin {
 		if why := txnReadDisallowed(name, info.Script); why != "" {
-			c.refuseTxn(why, ReasonAdminOnly)
+			if err := c.refuseTxn(why, ReasonAdminOnly); err != nil {
+				return err
+			}
 			c.reply(errReply("ERR proxy: " + why))
 			return nil
 		}
 		if info.Costly != "" {
-			c.refuseTxn(info.Costly, ReasonAdminOnly)
+			if err := c.refuseTxn(info.Costly, ReasonAdminOnly); err != nil {
+				return err
+			}
 			c.reply(errReply("ERR proxy: " + info.Costly))
 			return nil
 		}
@@ -1605,21 +1642,27 @@ func (c *conn) inTxn(args [][]byte, info Command) error {
 				c.txn.heavyReads++
 				if c.txn.heavyReads > c.p.cfg.MaxTxnHeavyReads {
 					why := "too many heavy reads inside MULTI"
-					c.refuseTxn(why, ReasonAdminOnly)
+					if err := c.refuseTxn(why, ReasonAdminOnly); err != nil {
+						return err
+					}
 					c.reply(errReply("ERR proxy: " + why))
 					return nil
 				}
 			}
 			if c.txn.reads > c.p.cfg.MaxTxnReads {
 				why := "too many reads inside MULTI"
-				c.refuseTxn(why, ReasonAdminOnly)
+				if err := c.refuseTxn(why, ReasonAdminOnly); err != nil {
+					return err
+				}
 				c.reply(errReply("ERR proxy: " + why))
 				return nil
 			}
 		}
 	}
 	if why := c.hold(Cmd{Args: args, Info: info}); why != "" {
-		c.refuseTxn(why, ReasonUnknownKey)
+		if err := c.refuseTxn(why, ReasonUnknownKey); err != nil {
+			return err
+		}
 		c.reply(errReply("ERR proxy: " + why))
 		return nil
 	}
@@ -1882,6 +1925,24 @@ func (c *conn) exec() error {
 		u.TrashAlloc = a.n // one txn only: the next trash directory needs a new INCR
 	}
 
+	// Pace EXECs that contain heavy reads (Form A3 inside MULTI) BEFORE
+	// decide() so lease locks are never held while waiting for a slot.
+	var heavyGate *heavyGate
+	releaseHeavy := func() {
+		if heavyGate != nil {
+			c.releaseHeavy(heavyGate)
+			heavyGate = nil
+		}
+	}
+	if t.poison == "" && c.principal.Kind != KindAdmin && t.heavyReads > 0 {
+		var err error
+		heavyGate, err = c.acquireHeavyRead()
+		if err != nil {
+			c.p.releaseTxnBudget(t.chargedPrincipal, t.charged)
+			return err
+		}
+	}
+
 	var d *Denial
 	var v Verdict
 	var effects []guardEffect
@@ -1908,14 +1969,17 @@ func (c *conn) exec() error {
 		}
 	}
 	if d != nil {
+		releaseHeavy()
 		if v.Done != nil {
 			v.Done(Outcome{ConnID: c.id})
 		}
 		c.auditRefused(u, d)
 		c.p.releaseTxnBudget(t.chargedPrincipal, t.charged)
-		c.p.Stats.discards.Add(1)
-		if err := c.forward(strArgs("DISCARD"), slot{drop: true}); err != nil {
-			return err
+		if !t.discarded {
+			c.p.Stats.discards.Add(1)
+			if err := c.forward(strArgs("DISCARD"), slot{drop: true}); err != nil {
+				return err
+			}
 		}
 		c.reply(d.Reply())
 		return nil
@@ -1934,6 +1998,7 @@ func (c *conn) exec() error {
 	for _, e := range effects {
 		for _, id := range e.sliceUsed {
 			if err := c.forward(strArgs("SETBIT", UsedBitKey(id), strconv.FormatUint(UsedBitOffset(id), 10), "1"), slot{drop: true}); err != nil {
+				releaseHeavy()
 				releaseHeld()
 				return err
 			}
@@ -1942,6 +2007,7 @@ func (c *conn) exec() error {
 	}
 	if u.replacementReceipt != nil {
 		if err := c.forward(u.replacementReceipt, slot{drop: true}); err != nil {
+			releaseHeavy()
 			releaseHeld()
 			if done != nil {
 				done(Outcome{Forwarded: true, Lost: true, ConnID: c.id})
@@ -1950,7 +2016,8 @@ func (c *conn) exec() error {
 		}
 		extra++
 	}
-	es := slot{exec: true, strip: extra, done: c.p.commitOnSuccess(effects, done), held: held, heldPrincipal: heldPrincipal}
+	es := slot{exec: true, strip: extra, done: c.p.commitOnSuccess(effects, done), held: held, heldPrincipal: heldPrincipal, heavyGate: heavyGate}
+	heavyGate = nil
 	if u.replacementReceipt != nil {
 		es.execCount = len(u.Cmds) + extra
 	}
@@ -2493,10 +2560,10 @@ func (s sideChunks) ChunkElems(db int, key string) ([][]byte, error) {
 // connections for side reads and proxy bookkeeping. It never shares a
 // connection with a client.
 type SidePool struct {
-	dial            func() (net.Conn, *bufio.Reader, error)
-	dialWithTimeout func(time.Duration) (net.Conn, *bufio.Reader, error)
-	max             int
-	onTransportErr  func()
+	dial           func() (net.Conn, *bufio.Reader, error)
+	dialWithCtx    func(context.Context) (net.Conn, *bufio.Reader, error)
+	max            int
+	onTransportErr func()
 
 	mu     sync.Mutex
 	idle   []*sideConn
@@ -2510,11 +2577,46 @@ type sideConn struct {
 	db int
 }
 
-func (sp *SidePool) get() (*sideConn, bool, error) {
-	return sp.getDeadline(time.Now().Add(sideTimeout))
+// runWithCancel executes fn on c and closes c immediately if ctx is cancelled
+// while fn is blocked in I/O. The watcher goroutine joins before returning.
+func runWithCancel(ctx context.Context, c net.Conn, fn func() error) error {
+	if ctx.Done() == nil {
+		return fn()
+	}
+	if err := ctx.Err(); err != nil {
+		c.Close()
+		return err
+	}
+	done := make(chan struct{})
+	exited := make(chan struct{})
+	go func() {
+		defer close(exited)
+		select {
+		case <-done:
+		case <-ctx.Done():
+			c.Close()
+		}
+	}()
+	err := fn()
+	close(done)
+	<-exited
+	if err == nil && ctx.Err() != nil {
+		c.Close()
+		return ctx.Err()
+	}
+	return err
 }
 
-func (sp *SidePool) getDeadline(deadline time.Time) (*sideConn, bool, error) {
+func (sp *SidePool) get() (*sideConn, bool, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), sideTimeout)
+	defer cancel()
+	return sp.getCtx(ctx)
+}
+
+func (sp *SidePool) getCtx(ctx context.Context) (*sideConn, bool, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, false, err
+	}
 	sp.mu.Lock()
 	if sp.closed {
 		sp.mu.Unlock()
@@ -2527,11 +2629,14 @@ func (sp *SidePool) getDeadline(deadline time.Time) (*sideConn, bool, error) {
 		return sc, true, nil
 	}
 	sp.mu.Unlock()
-	sc, err := sp.dialFreshDeadline(deadline)
+	sc, err := sp.dialFreshCtx(ctx)
 	return sc, false, err
 }
 
-func (sp *SidePool) dialFreshDeadline(deadline time.Time) (*sideConn, error) {
+func (sp *SidePool) dialFreshCtx(ctx context.Context) (*sideConn, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	sp.mu.Lock()
 	closed := sp.closed
 	sp.mu.Unlock()
@@ -2546,17 +2651,19 @@ func (sp *SidePool) dialFreshDeadline(deadline time.Time) (*sideConn, error) {
 	if sp.dial != nil {
 		c, r, err = sp.dial()
 	} else {
-		timeout := time.Until(deadline)
-		if timeout <= 0 {
-			timeout = time.Millisecond
-		}
-		c, r, err = sp.dialWithTimeout(timeout)
+		c, r, err = sp.dialWithCtx(ctx)
 	}
 	if err != nil {
 		return nil, err
 	}
+	deadline, ok := ctx.Deadline()
+	if !ok {
+		deadline = time.Now().Add(sideTimeout)
+	}
 	sc := &sideConn{c: c, r: r, w: bufio.NewWriter(c)}
-	if err := sc.roundTripDeadline(strArgs("CLIENT", "SETNAME", "p:-proxy-side"), nil, deadline); err != nil {
+	if err := runWithCancel(ctx, c, func() error {
+		return sc.roundTripDeadline(strArgs("CLIENT", "SETNAME", "p:-proxy-side"), nil, deadline)
+	}); err != nil {
 		c.Close()
 		return nil, err
 	}
@@ -2639,45 +2746,59 @@ func (sp *SidePool) DoTimeout(db int, timeout time.Duration, args ...[]byte) (Va
 }
 
 // DoTimeoutCancel is DoTimeout with an optional cancellation channel: if cancel
-// closes while an RPC is in flight, the active socket is closed immediately so
-// shutdown does not wait for a slow-Redis renewal deadline.
+// closes while dialing, authenticating, setting the client name, or running an
+// RPC, the active operation is cancelled immediately so shutdown does not wait
+// for a slow-Redis renewal deadline.
 func (sp *SidePool) DoTimeoutCancel(db int, timeout time.Duration, cancel <-chan struct{}, args ...[]byte) (Value, error) {
 	if timeout <= 0 {
 		timeout = sideTimeout
 	}
 	deadline := time.Now().Add(timeout)
-	run := func(sc *sideConn) (Value, bool, error) {
-		if cancel == nil {
-			return sp.doOnDeadline(sc, db, args, deadline)
+	ctx, ctxCancel := context.WithDeadline(context.Background(), deadline)
+	defer ctxCancel()
+	if cancel != nil {
+		select {
+		case <-cancel:
+			ctxCancel()
+			return Value{}, ctx.Err()
+		default:
 		}
-		done := make(chan struct{})
-		exited := make(chan struct{})
+		stopWatch := make(chan struct{})
+		watchDone := make(chan struct{})
 		go func() {
-			defer close(exited)
+			defer close(watchDone)
 			select {
-			case <-done:
+			case <-stopWatch:
 			case <-cancel:
-				sc.c.Close()
+				ctxCancel()
 			}
 		}()
-		v, transportErr, err := sp.doOnDeadline(sc, db, args, deadline)
-		close(done)
-		<-exited
+		defer func() {
+			close(stopWatch)
+			<-watchDone
+		}()
+	}
+	run := func(sc *sideConn) (Value, bool, error) {
+		var (
+			v            Value
+			transportErr bool
+		)
+		err := runWithCancel(ctx, sc.c, func() error {
+			var err error
+			v, transportErr, err = sp.doOnDeadline(sc, db, args, deadline)
+			return err
+		})
 		return v, transportErr, err
 	}
-	sc, fromIdle, err := sp.getDeadline(deadline)
+	sc, fromIdle, err := sp.getCtx(ctx)
 	if err != nil {
 		return Value{}, err
 	}
 	v, transportErr, err := run(sc)
 	if err == nil {
-		if cancel != nil {
-			select {
-			case <-cancel:
-				sc.c.Close()
-				return v, nil
-			default:
-			}
+		if ctx.Err() != nil {
+			sc.c.Close()
+			return v, nil
 		}
 		sp.put(sc)
 		return v, nil
@@ -2686,18 +2807,11 @@ func (sp *SidePool) DoTimeoutCancel(db int, timeout time.Duration, cancel <-chan
 	if transportErr && sp.onTransportErr != nil {
 		sp.onTransportErr()
 	}
-	if cancel != nil {
-		select {
-		case <-cancel:
-			return Value{}, err
-		default:
-		}
-	}
-	if !transportErr || !fromIdle || time.Until(deadline) <= 0 {
+	if ctx.Err() != nil || !transportErr || !fromIdle || time.Until(deadline) <= 0 {
 		return Value{}, err
 	}
 	sp.drainIdle()
-	sc, err = sp.dialFreshDeadline(deadline)
+	sc, err = sp.dialFreshCtx(ctx)
 	if err != nil {
 		return Value{}, err
 	}
@@ -2708,6 +2822,10 @@ func (sp *SidePool) DoTimeoutCancel(db int, timeout time.Duration, cancel <-chan
 			sp.onTransportErr()
 		}
 		return Value{}, err
+	}
+	if ctx.Err() != nil {
+		sc.c.Close()
+		return v, nil
 	}
 	sp.put(sc)
 	return v, nil

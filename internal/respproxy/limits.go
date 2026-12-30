@@ -55,8 +55,10 @@ const (
 )
 
 const (
-	shaScanBatch      = "92d41a73b32a68ac03c1f7ce2910ed9a4ea2813c"
-	shaBoundedPrepare = "116ebec64bd055ba335345057adcf93bdfe298b9"
+	shaScanBatch        = "92d41a73b32a68ac03c1f7ce2910ed9a4ea2813c"
+	shaBoundMapping     = "79760dcca4c279536b7667347e86d589d2903917"
+	shaBoundMappingAttr = "70871faf1a8e776fa9dd0d48552178f9aa5c5384"
+	shaBoundedPrepare   = "116ebec64bd055ba335345057adcf93bdfe298b9"
 )
 
 var errHeavyReadTimeout = errors.New("respproxy: timed out waiting for heavy-read slot")
@@ -88,7 +90,11 @@ func isHeavyRead(name, script string) bool {
 	if heavyReads[name] {
 		return true
 	}
-	return script == shaScanBatch || script == shaBoundedPrepare
+	switch script {
+	case shaScanBatch, shaBoundMapping, shaBoundMappingAttr, shaBoundedPrepare:
+		return true
+	}
+	return false
 }
 
 // txnReadDisallowed reports why a read is refused inside MULTI for a
@@ -392,10 +398,21 @@ func (c *conn) dropHeld() {
 	}
 }
 
-func (c *conn) refuseTxn(why string, reason Reason) {
+// refuseTxn poisons the open transaction, releases its held proxy memory and
+// budget, and immediately sends DISCARD upstream on the first poison so Redis
+// frees its buffered client->mstate in lockstep with dropHeld().
+func (c *conn) refuseTxn(why string, reason Reason) error {
 	if c.txn.poison == "" {
 		c.txn.poison = why
 		c.txn.poisonReason = reason
 	}
 	c.dropHeld()
+	if !c.txn.discarded {
+		c.txn.discarded = true
+		c.p.Stats.discards.Add(1)
+		if err := c.forward(strArgs("DISCARD"), slot{drop: true}); err != nil {
+			return err
+		}
+	}
+	return nil
 }

@@ -991,3 +991,664 @@ func TestDM8FormDPanicChildHelper(t *testing.T) {
 	time.Sleep(10 * time.Second)
 	t.Fatal("process did not exit on shared-state panic with blocked Logf")
 }
+
+// ---------------------------------------------------------------------------
+// Adversarial review regression tests (HIGH-1, HIGH-2, MEDIUM-1, MEDIUM-2, MEDIUM-3)
+
+// startSlowExecMockRedis tracks peak concurrent EXEC executions containing
+// queued commands (HIGH-1 regression).
+func startSlowExecMockRedis(t *testing.T, slowDelay time.Duration) (addr string, peakExec *atomic.Int32) {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var cur, peak atomic.Int32
+	var wg sync.WaitGroup
+	var mu sync.Mutex
+	conns := map[net.Conn]struct{}{}
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			mu.Lock()
+			conns[c] = struct{}{}
+			mu.Unlock()
+			wg.Add(1)
+			go func(c net.Conn) {
+				defer wg.Done()
+				defer c.Close()
+				r := bufio.NewReader(c)
+				w := bufio.NewWriter(c)
+				inMulti := false
+				queued := 0
+				for {
+					args, err := ReadCommand(r)
+					if err != nil {
+						return
+					}
+					if len(args) == 0 {
+						continue
+					}
+					cmd := strings.ToUpper(string(args[0]))
+					var reply string
+					switch {
+					case cmd == "MULTI":
+						inMulti = true
+						queued = 0
+						reply = "+OK\r\n"
+					case cmd == "DISCARD":
+						inMulti = false
+						queued = 0
+						reply = "+OK\r\n"
+					case cmd == "EXEC":
+						n := cur.Add(1)
+						for {
+							p := peak.Load()
+							if n <= p || peak.CompareAndSwap(p, n) {
+								break
+							}
+						}
+						time.Sleep(slowDelay)
+						cur.Add(-1)
+						var b strings.Builder
+						fmt.Fprintf(&b, "*%d\r\n", queued)
+						for i := 0; i < queued; i++ {
+							b.WriteString("*2\r\n$2\r\nf1\r\n$1\r\n1\r\n")
+						}
+						inMulti = false
+						queued = 0
+						reply = b.String()
+					case inMulti:
+						queued++
+						reply = "+QUEUED\r\n"
+					case cmd == "PING":
+						reply = "+PONG\r\n"
+					case cmd == "CLIENT":
+						if len(args) >= 2 && strings.EqualFold(string(args[1]), "ID") {
+							reply = ":1\r\n"
+						} else {
+							reply = "+OK\r\n"
+						}
+					case cmd == "SELECT", cmd == "SET":
+						reply = "+OK\r\n"
+					case cmd == "HGET":
+						reply = "$-1\r\n"
+					case cmd == "INFO":
+						reply = "$32\r\nrun_id:mockrunid12345678901234\r\n\r\n"
+					case cmd == "EVAL":
+						reply = ":1\r\n"
+					default:
+						reply = "+OK\r\n"
+					}
+					if _, err := w.WriteString(reply); err != nil {
+						return
+					}
+					if r.Buffered() == 0 {
+						if err := w.Flush(); err != nil {
+							return
+						}
+					}
+				}
+			}(c)
+		}
+	}()
+	t.Cleanup(func() {
+		ln.Close()
+		mu.Lock()
+		for c := range conns {
+			c.Close()
+		}
+		mu.Unlock()
+		wg.Wait()
+	})
+	return ln.Addr().String(), &peak
+}
+
+// TestDM8High1ExecWithHeavyReadsIsPaced proves MULTI + heavy reads + EXEC
+// cannot bypass MaxHeavyReadsPerPrincipal, and that denied EXECs release their
+// heavy-read gate cleanly.
+func TestDM8High1ExecWithHeavyReadsIsPaced(t *testing.T) {
+	upAddr, peak := startSlowExecMockRedis(t, 40*time.Millisecond)
+	tp := startProxy(t, upAddr, ModeEnforce, func(c *Config) {
+		c.Singleton = true
+		c.MaxHeavyReadsPerPrincipal = 4
+	})
+
+	const conns = 16
+	var wg sync.WaitGroup
+	for i := 0; i < conns; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			rc := tp.raw(t)
+			rc.login("dav1")
+			rc.send("MULTI")
+			for j := 0; j < 4; j++ {
+				rc.send("HGETALL", "d3")
+			}
+			rc.send("EXEC")
+			rc.flush()
+			mustOK(t, rc.read(), "MULTI")
+			for j := 0; j < 4; j++ {
+				mustOK(t, rc.read(), "QUEUED")
+			}
+			v := rc.read()
+			if v.Type != '*' || len(v.Elems) != 4 {
+				t.Errorf("MULTI+HGETALL EXEC reply: %+v", v)
+			}
+		}()
+	}
+	wg.Wait()
+	if got := peak.Load(); got > 4 {
+		t.Fatalf("HIGH-1 bypass: peak concurrent heavy-read EXECs = %d, want <= 4", got)
+	}
+
+	// Denied EXEC containing a heavy read must release its heavy-read gate.
+	rc := tp.raw(t)
+	rc.login("mac1")
+	rc.send("MULTI")
+	rc.send("HGETALL", "d3")
+	rc.send("SET", "setting", "nope")
+	rc.send("EXEC")
+	rc.flush()
+	mustOK(t, rc.read(), "MULTI")
+	mustOK(t, rc.read(), "QUEUED HGETALL")
+	mustOK(t, rc.read(), "QUEUED SET")
+	mustDeny(t, rc.read(), ReasonAdminOnly, "denied EXEC with heavy read")
+
+	tp.heavyMu.Lock()
+	remaining := len(tp.heavyReads)
+	tp.heavyMu.Unlock()
+	if remaining != 0 {
+		t.Fatalf("heavy-read gate leaked after EXECs: %d", remaining)
+	}
+}
+
+func redisUsedMemory(t *testing.T, addr string) int64 {
+	t.Helper()
+	rdb := direct2(addr)
+	defer rdb.Close()
+	info, err := rdb.Info(ctx5(t), "memory").Result()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, line := range strings.Split(info, "\r\n") {
+		if v, ok := strings.CutPrefix(line, "used_memory:"); ok {
+			n, err := strconv.ParseInt(strings.TrimSpace(v), 10, 64)
+			if err != nil {
+				t.Fatalf("parse used_memory %q: %v", v, err)
+			}
+			return n
+		}
+	}
+	t.Fatal("used_memory not found in INFO memory")
+	return 0
+}
+
+// TestDM8High2PoisonedMultiImmediatelyDiscardsInRedis proves poisoning a MULTI
+// immediately sends DISCARD upstream so Redis frees its client->mstate in
+// lockstep with dropHeld(), and that synthetic DISCARD/MULTI/WATCH/EXEC replies
+// remain protocol-aligned.
+func TestDM8High2PoisonedMultiImmediatelyDiscardsInRedis(t *testing.T) {
+	addr := redisAddr(t, false)
+	rdb := direct(t, addr)
+	tp := startProxy(t, addr, ModeEnforce, func(c *Config) {
+		c.MaxTxnBytes = 256 << 10
+		c.MaxTxnPerPrincipal = 256 << 10
+		c.MaxTxnTotal = 512 << 10
+	})
+
+	// Warm up one connection so baseline includes normal connection overhead.
+	chunk := strings.Repeat("m", 32<<10)
+	const nConns = 20
+	conns := make([]*rawConn, 0, nConns)
+	for i := 0; i < nConns; i++ {
+		rc := tp.raw(t)
+		rc.login("mac1")
+		conns = append(conns, rc)
+	}
+	memBefore := redisUsedMemory(t, addr)
+
+	// Queue ~192 KiB on each connection and poison with SELECT without sending
+	// EXEC or DISCARD, keeping all 20 connections open.
+	for i, rc := range conns {
+		mustOK(t, rc.do("MULTI"), fmt.Sprintf("c%d MULTI", i))
+		for j := 0; j < 6; j++ {
+			mustOK(t, rc.do("SET", "x10", chunk), fmt.Sprintf("c%d SET %d", i, j))
+		}
+		if v := rc.do("SELECT", strconv.Itoa(testDB)); v.Type != '-' {
+			t.Fatalf("c%d SELECT poison: %+v", i, v)
+		}
+	}
+	if tp.TxnHeld() != 0 || tp.TxnHeldByPrincipal("mac1") != 0 {
+		t.Fatalf("proxy held budget not 0 after poison: total=%d mac1=%d", tp.TxnHeld(), tp.TxnHeldByPrincipal("mac1"))
+	}
+	// Because DISCARD is sent immediately on poison, Redis must NOT retain
+	// ~20 * 192 KiB (~3.8+ MiB) of queued mstate across the open connections.
+	memAfter := redisUsedMemory(t, addr)
+	delta := memAfter - memBefore
+	if delta > 1<<20 {
+		t.Fatalf("HIGH-2 bypass: Redis used_memory grew by %d bytes (%0.2f MiB) across %d open poisoned MULTIs",
+			delta, float64(delta)/(1<<20), nConns)
+	}
+
+	// Verify synthetic replies on already-discarded poisoned transactions keep
+	// upstream out of MULTI/WATCH and leave the connection usable afterwards.
+	c0 := conns[0]
+	if v := c0.do("MULTI"); v.Type != '-' || !strings.Contains(string(v.Str), "nested") {
+		t.Fatalf("nested MULTI in poisoned txn: %+v", v)
+	}
+	if v := c0.do("WATCH", "i1"); v.Type != '-' || !strings.Contains(string(v.Str), "WATCH inside MULTI") {
+		t.Fatalf("WATCH in poisoned txn: %+v", v)
+	}
+	if v := c0.do("SET", "i1", "must-not-land"); v.Type != '+' || string(v.Str) != "QUEUED" {
+		t.Fatalf("queued cmd after poison: %+v", v)
+	}
+	if v := c0.do("DISCARD"); v.Type != '+' || string(v.Str) != "OK" {
+		t.Fatalf("synthetic DISCARD after poison: %+v", v)
+	}
+	if rdb.Exists(ctx5(t), "i1").Val() != 0 {
+		t.Fatal("poisoned SET landed in Redis")
+	}
+	mustOK(t, c0.do("SET", "i1", "after-discard"), "normal SET after synthetic DISCARD")
+	if got := rdb.Get(ctx5(t), "i1").Val(); got != "after-discard" {
+		t.Fatalf("i1 after discard = %q, want after-discard", got)
+	}
+
+	// Verify EXEC on a poisoned-and-discarded transaction also leaves conn clean.
+	c1 := conns[1]
+	mustDeny(t, c1.do("EXEC"), ReasonUnknownKey, "EXEC after poison+discard")
+	mustOK(t, c1.do("SET", "i2", "after-exec"), "normal SET after poisoned EXEC")
+	if got := rdb.Get(ctx5(t), "i2").Val(); got != "after-exec" {
+		t.Fatalf("i2 after exec = %q, want after-exec", got)
+	}
+}
+
+// TestDM8Medium1CloseDoesNotHangDuringFreshDialOrSetname proves Proxy.Close()
+// cancels fresh side-pool dials stalled in CLIENT SETNAME or upstream AUTH.
+func TestDM8Medium1CloseDoesNotHangDuringFreshDialOrSetname(t *testing.T) {
+	t.Run("stalled_client_setname_on_retry_dial", func(t *testing.T) {
+		setnameStalled := make(chan struct{})
+		release := make(chan struct{})
+		var dialN atomic.Int32
+		var once sync.Once
+
+		p, err := New(Config{
+			Upstream: "unused", Singleton: true, SingletonTTL: 30 * time.Second,
+			SingletonRenew: 50 * time.Millisecond, ModePoll: time.Hour, Logf: t.Logf,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var mu sync.Mutex
+		var servers []net.Conn
+		var wg sync.WaitGroup
+		p.side.dial = func() (net.Conn, *bufio.Reader, error) {
+			n := dialN.Add(1)
+			client, server := net.Pipe()
+			mu.Lock()
+			servers = append(servers, server)
+			mu.Unlock()
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				defer server.Close()
+				r := bufio.NewReader(server)
+				for {
+					args, err := ReadCommand(r)
+					if err != nil {
+						return
+					}
+					cmd := strings.ToUpper(string(args[0]))
+					if cmd == "CLIENT" && n == 2 {
+						once.Do(func() { close(setnameStalled) })
+						<-release
+						return
+					}
+					var frame string
+					switch cmd {
+					case "CLIENT", "SELECT", "SET":
+						frame = "+OK\r\n"
+					case "HGET", "GET":
+						frame = "$-1\r\n"
+					case "EVAL":
+						if len(args) > 1 && string(args[1]) == renewLua && n == 1 {
+							return // drop idle socket so DoTimeoutCancel retries via dialFreshCtx
+						}
+						frame = ":1\r\n"
+					default:
+						frame = "+OK\r\n"
+					}
+					if _, err := server.Write([]byte(frame)); err != nil {
+						return
+					}
+				}
+			}()
+			return client, bufio.NewReader(client), nil
+		}
+		defer func() {
+			close(release)
+			p.Close()
+			<-p.Done()
+			mu.Lock()
+			for _, s := range servers {
+				s.Close()
+			}
+			mu.Unlock()
+			wg.Wait()
+		}()
+
+		if err := p.Start(); err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case <-setnameStalled:
+		case <-time.After(3 * time.Second):
+			t.Fatal("retry dial did not reach CLIENT SETNAME")
+		}
+		start := time.Now()
+		_ = p.Close()
+		<-p.Done()
+		if d := time.Since(start); d > 1500*time.Millisecond {
+			t.Fatalf("MEDIUM-1: Close blocked for %v while dialFreshCtx stalled in CLIENT SETNAME", d)
+		}
+	})
+
+	t.Run("stalled_upstream_auth_on_retry_dial", func(t *testing.T) {
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		authStalled := make(chan struct{})
+		release := make(chan struct{})
+		var acceptN atomic.Int32
+		var once sync.Once
+		var wg sync.WaitGroup
+		var mu sync.Mutex
+		var srvConns []net.Conn
+		go func() {
+			for {
+				c, err := ln.Accept()
+				if err != nil {
+					return
+				}
+				n := acceptN.Add(1)
+				mu.Lock()
+				srvConns = append(srvConns, c)
+				mu.Unlock()
+				wg.Add(1)
+				go func(c net.Conn, n int32) {
+					defer wg.Done()
+					defer c.Close()
+					r := bufio.NewReader(c)
+					for {
+						args, err := ReadCommand(r)
+						if err != nil {
+							return
+						}
+						cmd := strings.ToUpper(string(args[0]))
+						if cmd == "AUTH" && n == 2 {
+							once.Do(func() { close(authStalled) })
+							<-release
+							return
+						}
+						var frame string
+						switch cmd {
+						case "AUTH", "CLIENT", "SELECT", "SET":
+							frame = "+OK\r\n"
+						case "HGET", "GET":
+							frame = "$-1\r\n"
+						case "INFO":
+							frame = "$32\r\nrun_id:mockrunid12345678901234\r\n\r\n"
+						case "EVAL":
+							if len(args) > 1 && string(args[1]) == renewLua && n == 1 {
+								return // drop idle socket so retry dials TCP and stalls on AUTH
+							}
+							frame = ":1\r\n"
+						default:
+							frame = "+OK\r\n"
+						}
+						if _, err := c.Write([]byte(frame)); err != nil {
+							return
+						}
+					}
+				}(c, n)
+			}
+		}()
+		defer func() {
+			close(release)
+			ln.Close()
+			mu.Lock()
+			for _, c := range srvConns {
+				c.Close()
+			}
+			mu.Unlock()
+			wg.Wait()
+		}()
+
+		p, err := New(Config{
+			Upstream: ln.Addr().String(), UpstreamPassword: "secret",
+			Singleton: true, SingletonTTL: 30 * time.Second,
+			SingletonRenew: 50 * time.Millisecond, ModePoll: time.Hour, Logf: t.Logf,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := p.Start(); err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case <-authStalled:
+		case <-time.After(3 * time.Second):
+			t.Fatal("retry dial did not reach upstream AUTH")
+		}
+		start := time.Now()
+		_ = p.Close()
+		<-p.Done()
+		if d := time.Since(start); d > 1500*time.Millisecond {
+			t.Fatalf("MEDIUM-1: Close blocked for %v while dialUpstreamContext stalled in AUTH", d)
+		}
+	})
+}
+
+// TestDM8Medium2ShortSingletonTTLAndConfigNormalization proves renewLoop bounds
+// attemptTimeout to remaining proof time (retrying before proofWindow expiry
+// and closing on time without waiting 5 s sideTimeout), and New() normalizes
+// non-positive config durations/budgets cleanly.
+func TestDM8Medium2ShortSingletonTTLAndConfigNormalization(t *testing.T) {
+	t.Run("short_ttl_retries_and_closes_on_time", func(t *testing.T) {
+		var calls atomic.Int32
+		release := make(chan struct{})
+		defer close(release)
+		p := singletonScripted(t, 1200*time.Millisecond, 200*time.Millisecond, func(a [][]byte) string {
+			if string(a[0]) == "SET" {
+				return "+OK\r\n"
+			}
+			if len(a) > 1 && string(a[1]) == renewLua {
+				calls.Add(1)
+				<-release // stalled Redis
+				return ":1\r\n"
+			}
+			return ":1\r\n"
+		})
+		start := time.Now()
+		if err := p.Start(); err != nil {
+			t.Fatal(err)
+		}
+		deadline := time.Now().Add(1700 * time.Millisecond)
+		for !p.closed.Load() {
+			if time.Now().After(deadline) {
+				t.Fatalf("MEDIUM-2: proxy did not close promptly at proofWindow (elapsed=%v fenced=%v calls=%d)",
+					time.Since(start), p.fenced(), calls.Load())
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
+		if !p.fenced() {
+			t.Fatal("proxy closed without fencing")
+		}
+		if calls.Load() < 2 {
+			t.Fatalf("expected fresh-socket retry before proofWindow expiry, got calls=%d", calls.Load())
+		}
+	})
+
+	t.Run("short_ttl_recovers_on_retry_after_stalled_socket", func(t *testing.T) {
+		var calls atomic.Int32
+		release := make(chan struct{})
+		defer close(release)
+		p := singletonScripted(t, 1200*time.Millisecond, 150*time.Millisecond, func(a [][]byte) string {
+			if string(a[0]) == "SET" {
+				return "+OK\r\n"
+			}
+			if len(a) > 1 && string(a[1]) == renewLua {
+				if calls.Add(1) == 1 {
+					<-release // first socket half-open / hung
+				}
+				return ":1\r\n"
+			}
+			return ":1\r\n"
+		})
+		if err := p.Start(); err != nil {
+			t.Fatal(err)
+		}
+		deadline := time.Now().Add(2 * time.Second)
+		for calls.Load() < 2 {
+			if p.closed.Load() || p.fenced() {
+				t.Fatalf("MEDIUM-2: proxy failed to recover on retry before proofWindow (calls=%d)", calls.Load())
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("timed out waiting for recovery retry (calls=%d)", calls.Load())
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
+		if p.closed.Load() || p.fenced() {
+			t.Fatalf("proxy closed/fenced after successful retry")
+		}
+	})
+
+	t.Run("negative_config_values_normalized", func(t *testing.T) {
+		p, err := New(Config{
+			Upstream:                  "127.0.0.1:1",
+			ModePoll:                  -1,
+			SingletonTTL:              -1,
+			SingletonRenew:            -1,
+			PreAuthTimeout:            -1,
+			MaxTxnBytes:               -1,
+			MaxTxnPerPrincipal:        -1,
+			MaxTxnTotal:               -1,
+			MaxTxnReads:               -1,
+			MaxTxnHeavyReads:          -1,
+			MaxHeavyReadsPerPrincipal: -1, // explicit disable must be preserved
+			HeavyReadWaitTimeout:      -1,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if p.cfg.SingletonTTL != singletonTTL || p.cfg.SingletonRenew != singletonRenew ||
+			p.cfg.HeavyReadWaitTimeout != defaultHeavyReadWaitTimeout ||
+			p.cfg.MaxTxnBytes != defaultMaxTxnBytes || p.cfg.MaxTxnPerPrincipal != defaultMaxTxnBytes ||
+			p.cfg.MaxTxnTotal != defaultMaxTxnTotal || p.cfg.MaxTxnReads != defaultMaxTxnReads ||
+			p.cfg.MaxTxnHeavyReads != defaultMaxTxnHeavyReads || p.cfg.ModePoll <= 0 || p.cfg.PreAuthTimeout <= 0 {
+			t.Fatalf("negative config not normalized: %+v", p.cfg)
+		}
+		if p.cfg.MaxHeavyReadsPerPrincipal != -1 {
+			t.Fatalf("explicit MaxHeavyReadsPerPrincipal=-1 overwritten: %d", p.cfg.MaxHeavyReadsPerPrincipal)
+		}
+	})
+}
+
+// TestDM8Medium3BoundMappingScriptsClassifiedAsHeavyReads proves the pinned
+// LRANGE 0 -1 scripts (boundMappingLua and boundMappingAttrLua) are classified
+// as heavy reads, capped inside MULTI, and paced when run bare.
+func TestDM8Medium3BoundMappingScriptsClassifiedAsHeavyReads(t *testing.T) {
+	addr := redisAddr(t, false)
+	rdb := direct(t, addr)
+	ctx := ctx5(t)
+	rdb.Set(ctx, "setting", `{"UUID":"u1","BlockSize":4096}`, 0)
+	rdb.RPush(ctx, "c1_0", "slice-bytes")
+	rdb.Set(ctx, "i1", strings.Repeat("a", 72), 0)
+
+	// Load both scripts in Redis so EVALSHA works cleanly.
+	const bodyBoundMapping = `
+if redis.call('TYPE', KEYS[1]).ok ~= 'string' then return redis.error_reply('JM_CACHE_FORMAT_INVALID') end
+local n = redis.call('STRLEN', KEYS[1])
+if n == 0 or n > 65536 then return redis.error_reply('JM_CACHE_FORMAT_INVALID') end
+local ok, f = pcall(cjson.decode, redis.call('GET', KEYS[1]))
+if not ok or type(f) ~= 'table' or f.UUID ~= ARGV[1] or tonumber(f.BlockSize) ~= tonumber(ARGV[2]) then
+  return redis.error_reply('JM_CACHE_VOLUME_MISMATCH')
+end
+if #KEYS == 1 then return 1 end
+return redis.call('LRANGE', KEYS[2], 0, -1)
+`
+	const bodyBoundMappingAttr = `
+if redis.call('TYPE', KEYS[1]).ok ~= 'string' then return redis.error_reply('JM_CACHE_FORMAT_INVALID') end
+local n = redis.call('STRLEN', KEYS[1])
+if n == 0 or n > 65536 then return redis.error_reply('JM_CACHE_FORMAT_INVALID') end
+local ok, f = pcall(cjson.decode, redis.call('GET', KEYS[1]))
+if not ok or type(f) ~= 'table' or f.UUID ~= ARGV[1] or tonumber(f.BlockSize) ~= tonumber(ARGV[2]) then
+  return redis.error_reply('JM_CACHE_VOLUME_MISMATCH')
+end
+local a = ''
+if redis.call('TYPE', KEYS[3]).ok == 'string' then
+  local an = redis.call('STRLEN', KEYS[3])
+  if an == 72 or an == 80 then a = redis.call('GET', KEYS[3]) end
+end
+local s = redis.call('LRANGE', KEYS[2], 0, -1)
+table.insert(s, 1, a)
+return s
+`
+	if got := ScriptSHA([]byte(bodyBoundMapping)); got != shaBoundMapping {
+		t.Fatalf("shaBoundMapping mismatch: got %s want %s", got, shaBoundMapping)
+	}
+	if got := ScriptSHA([]byte(bodyBoundMappingAttr)); got != shaBoundMappingAttr {
+		t.Fatalf("shaBoundMappingAttr mismatch: got %s want %s", got, shaBoundMappingAttr)
+	}
+	if _, err := rdb.ScriptLoad(ctx, bodyBoundMapping).Result(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rdb.ScriptLoad(ctx, bodyBoundMappingAttr).Result(); err != nil {
+		t.Fatal(err)
+	}
+
+	tp := startProxy(t, addr, ModeEnforce)
+	for _, tc := range []struct {
+		name string
+		sha  string
+		args []string
+	}{
+		{"boundMappingLua", shaBoundMapping, []string{"EVALSHA", shaBoundMapping, "2", "setting", "c1_0", "u1", "4096"}},
+		{"boundMappingAttrLua", shaBoundMappingAttr, []string{"EVALSHA", shaBoundMappingAttr, "3", "setting", "c1_0", "i1", "u1", "4096"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if !isHeavyRead("EVALSHA", tc.sha) {
+				t.Fatalf("MEDIUM-3: %s not classified as heavy read", tc.name)
+			}
+			rc := tp.raw(t)
+			rc.login("mac1")
+			// Bare legitimate call still works.
+			mustOK(t, rc.do(tc.args...), "bare "+tc.name)
+
+			// More than MaxTxnHeavyReads inside MULTI must be refused.
+			rc.send("MULTI")
+			for i := 0; i < defaultMaxTxnHeavyReads+2; i++ {
+				rc.send(tc.args...)
+			}
+			rc.send("EXEC")
+			rc.flush()
+			mustOK(t, rc.read(), "MULTI")
+			var refused bool
+			for i := 0; i < defaultMaxTxnHeavyReads+2; i++ {
+				v := rc.read()
+				if i == defaultMaxTxnHeavyReads && v.Type == '-' && strings.Contains(string(v.Str), "too many heavy reads") {
+					refused = true
+				}
+			}
+			if !refused {
+				t.Fatalf("MEDIUM-3: excess %s inside MULTI was not refused at MaxTxnHeavyReads", tc.name)
+			}
+			mustDeny(t, rc.read(), ReasonAdminOnly, "EXEC after excess "+tc.name)
+		})
+	}
+}
