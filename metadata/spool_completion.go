@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"time"
 	"unicode/utf8"
 )
 
@@ -247,6 +248,12 @@ func (s *Store) ApplyLegacyDrainEffects(item DrainCommitItem, result DrainCommit
 		return ErrMirrorConflict
 	}
 	fn(result)
+	now := time.Now().UnixNano()
+	s.mu.Lock()
+	if cached := s.pathCache[item.NFSPath]; cached != nil {
+		cached.ObservedAt = now
+	}
+	s.mu.Unlock()
 	s.NoteUploaded(backingInode(item.BackingIdentity)) // again: setting its rights moved its change time
 	return nil
 }

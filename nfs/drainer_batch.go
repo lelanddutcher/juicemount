@@ -444,6 +444,7 @@ func (d *Drainer) finishAcknowledged(p *pendingDrain, result metadata.DrainCommi
 		d.holdCompletion(p.row, errBatchResultMissing)
 		return
 	}
+	uploadStep("done", p.row)
 	if err := d.spool.Meta().ValidateDrainCompletion(item, result); err != nil {
 		d.holdCompletion(p.row, err)
 		return

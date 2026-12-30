@@ -331,7 +331,7 @@ func (s *Store) CompleteOnlineMutation(m OnlineMutation, mtime time.Time) (*Entr
 
 // CompleteOnlineMutationDated is CompleteOnlineMutation; exact says that the
 // server has mtime to the nanosecond. Otherwise mtime is only shown, until the
-// date of the server follows (ShowOwnMtime, the feed).
+// date of the server follows with the feed.
 func (s *Store) CompleteOnlineMutationDated(m OnlineMutation, mtime time.Time, exact bool) (*Entry, error) {
 	if err := validOnlineMutation(m, true); err != nil {
 		return nil, err

@@ -2,6 +2,8 @@
 
 # JuiceMount
 
+**JuiceMount is an open-source Mac app for editing video straight off your own NAS.** It is a self-hosted alternative to LucidLink, built on JuiceFS.
+
 [![License: Apache-2.0](assets/readme/badges/license-apache-2.0.svg)](LICENSE)
 ![Platform: macOS 26+](assets/readme/badges/platform-macos-26plus.svg)
 [![Built on JuiceFS](assets/readme/badges/built-on-juicefs.svg)](https://github.com/juicedata/juicefs)

@@ -3,6 +3,7 @@ package farm
 import (
 	"encoding/binary"
 	"fmt"
+	"io"
 	"os"
 
 	"github.com/zeebo/xxh3"
@@ -40,6 +41,11 @@ func SampleHashFile(f *os.File, size int64) (string, error) {
 	if f == nil {
 		return "", fmt.Errorf("samplehash: nil file")
 	}
+	return SampleHashReader(f, size)
+}
+
+// SampleHashReader is the same recipe for a file that has no descriptor here.
+func SampleHashReader(f io.ReaderAt, size int64) (string, error) {
 	if size < 0 {
 		return "", fmt.Errorf("samplehash: negative size %d", size)
 	}

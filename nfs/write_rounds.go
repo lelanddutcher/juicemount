@@ -200,6 +200,7 @@ func (f *writeFile) writeRounds(op *namespaceOperation, m metadata.OnlineMutatio
 	// one after them: the helper has its bytes, and its upload has not begun.
 	var waiting []*writeRound
 	var loaded *writeRound
+	limit := roundsFor
 	start := func(r *writeRound) {
 		r.sent, r.kept = make(chan struct{}), make(chan roundEnd, 1)
 		go func() {
@@ -211,6 +212,16 @@ func (f *writeFile) writeRounds(op *namespaceOperation, m metadata.OnlineMutatio
 		waiting = append(waiting, r)
 	}
 	start(first)
+	// held is the round that was kept last, when none is behind it. Its WRITEs wait for
+	// the end of the turn when no more come: their answers then bring the date of the
+	// file, which is known only there, and the COMMIT behind them has none to bring.
+	var held *writeRound
+	answer := func(r *writeRound) {
+		gate.settle(lead.name, r.with, true, false)
+		if r == first && lead.answer != nil && lead.answer() {
+			limit = roundsLong // the WRITE that has the turn has its answer too
+		}
+	}
 	// failed is the first round that failed, and why. It and those after it are
 	// not answered.
 	failed, why := math.MaxInt, error(nil)
@@ -221,7 +232,7 @@ func (f *writeFile) writeRounds(op *namespaceOperation, m metadata.OnlineMutatio
 	}
 	fits := func(other *gatherPart) bool { return other.file == f.file && other.end() <= m.TargetEOF }
 	var last EngineMetaAttr // what the look of the last good round saw
-	sent, rounds, limit := first.bytes, 1, roundsFor
+	sent, rounds := first.bytes, 1
 	for {
 		var newest *writeRound
 		if len(waiting) > 0 {
@@ -267,6 +278,10 @@ func (f *writeFile) writeRounds(op *namespaceOperation, m metadata.OnlineMutatio
 				with, full, _ = gate.claim(lead.name, fits, pace.most(), gatherMostParts, true)
 			}
 			if len(with) > 0 {
+				if held != nil {
+					answer(held)
+					held = nil
+				}
 				r := &writeRound{no: rounds, with: with, full: full}
 				rounds++
 				for _, w := range with {
@@ -314,17 +329,19 @@ func (f *writeFile) writeRounds(op *namespaceOperation, m metadata.OnlineMutatio
 			pace.note(r.bytes, took, r.full)
 			logGathered(f.name, len(r.parts), r.bytes, took, pace.most())
 		}
-		if r != first || done {
-			// Each one answers now. A look at the name gets the attributes of
-			// before the operation until the turn ends.
-			if done {
-				lead.answered(r.with)
-			}
-			gate.settle(lead.name, r.with, done, !done && refused(why))
+		// Each one answers now. A look at the name gets the attributes of
+		// before the operation until the turn ends.
+		switch {
+		case !done && r != first:
+			gate.settle(lead.name, r.with, false, refused(why))
+		case done && len(waiting) == 0 && loaded == nil:
+			held = r
+		case done:
+			answer(r)
 		}
-		if r == first && done && lead.answer != nil && lead.answer() {
-			limit = roundsLong // the WRITE that has the turn has its answer too
-		}
+	}
+	if held != nil {
+		lead.took(held.with, true, false)
 	}
 	if failed == 0 {
 		// The first round failed. A helper that died took its bytes along: they go

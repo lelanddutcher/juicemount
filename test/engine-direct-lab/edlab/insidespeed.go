@@ -189,13 +189,16 @@ type macConn struct {
 	mu   sync.Mutex
 	next uint32
 	wait map[uint32]chan uint32 // xid -> the NFS status of the answer
+	body map[uint32]chan []byte // xid -> what is behind the status, for a caller that asks
 	err  error
+	// answer, when set, sees each answer before its caller, in the order in which they come.
+	answer func(xid, status uint32, body []byte)
 }
 
 func dialMac() *macConn {
 	conn, err := net.Dial("tcp", fmt.Sprintf("127.0.0.1:%d", nfsPort))
 	must(err, "NFS connection")
-	c := &macConn{conn: conn, next: 1000, wait: map[uint32]chan uint32{}}
+	c := &macConn{conn: conn, next: 1000, wait: map[uint32]chan uint32{}, body: map[uint32]chan []byte{}}
 	go c.read()
 	return c
 }
@@ -239,10 +242,20 @@ func (c *macConn) read() {
 			status = binary.BigEndian.Uint32(reply[at+4:])
 		}
 		xid := binary.BigEndian.Uint32(reply)
+		if at += 8; at > len(reply) {
+			at = len(reply)
+		}
+		if c.answer != nil {
+			c.answer(xid, status, reply[at:])
+		}
 		c.mu.Lock()
-		ch := c.wait[xid]
+		ch, body := c.wait[xid], c.body[xid]
 		delete(c.wait, xid)
+		delete(c.body, xid)
 		c.mu.Unlock()
+		if body != nil {
+			body <- reply[at:]
+		}
 		if ch != nil {
 			ch <- status
 		}
@@ -251,6 +264,18 @@ func (c *macConn) read() {
 
 // write sends one WRITE, now, and returns where its NFS status will come.
 func (c *macConn) write(fh []byte, off int, part []byte) (chan uint32, error) {
+	return c.call(&struct {
+		rpc.Header
+		FH            []byte
+		Offset        uint64
+		Count, Stable uint32
+		Data          []byte
+	}{nfsHeader(nfsc.NFSProc3Write), fh, uint64(off), uint32(len(part)), 0, part}, nil)
+}
+
+// call sends one call, now, and returns where its NFS status will come. sent, when set,
+// hears its number before it goes.
+func (c *macConn) call(args any, sent func(xid uint32)) (chan uint32, error) {
 	c.mu.Lock()
 	if c.err != nil {
 		c.mu.Unlock()
@@ -259,19 +284,16 @@ func (c *macConn) write(fh []byte, off int, part []byte) (chan uint32, error) {
 	c.next++
 	xid, ch := c.next, make(chan uint32, 1)
 	c.wait[xid] = ch
+	if sent != nil {
+		sent(xid)
+	}
 	c.mu.Unlock()
 	call := new(bytes.Buffer)
 	call.Write([]byte{0, 0, 0, 0})
 	err := xdr.Write(call, &struct {
 		Xid, Type uint32
 		Body      any
-	}{xid, 0, &struct {
-		rpc.Header
-		FH            []byte
-		Offset        uint64
-		Count, Stable uint32
-		Data          []byte
-	}{nfsHeader(nfsc.NFSProc3Write), fh, uint64(off), uint32(len(part)), 0, part}})
+	}{xid, 0, args})
 	if err != nil {
 		return nil, err
 	}
