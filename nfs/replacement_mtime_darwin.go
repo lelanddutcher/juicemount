@@ -22,3 +22,11 @@ func replacementFDSetMtime(fd int, ns int64) error {
 	}
 	return nil
 }
+
+// dirFDSetMtimeDefault sets mtime on an open directory descriptor using
+// FD-pinned POSIX utimensat(fd, ".") rather than SYS_FSETATTRLIST, which can
+// silently no-op on macFUSE directory descriptors.
+func dirFDSetMtimeDefault(fd int, ns int64) error {
+	stamp := unix.NsecToTimespec(ns)
+	return unix.UtimesNanoAt(fd, ".", []unix.Timespec{stamp, stamp}, 0)
+}
