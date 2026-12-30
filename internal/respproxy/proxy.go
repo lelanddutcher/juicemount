@@ -64,23 +64,27 @@ type Config struct {
 	// MaxConns caps client connections (default 4096).
 	//
 	// MaxPreAuthPerIP (default 16) bounds how many connections from one IP
-	// may be AUTHENTICATING at once; further ones WAIT (up to
-	// PreAuthTimeout) in a queue of MaxPreAuthQueuePerIP (default 1024)
-	// and are refused only when that queue is full. A queue, not a
-	// refusal: a juicefs mount or several containers behind one NAT IP open
-	// their whole go-redis pool at once (default pool 10 x GOMAXPROCS), and
-	// juicefs with io-retries=0 does not retry a refused dial (review
-	// H8B-L1c #6: a burst of 64 lost 38). AUTH of a cached credential takes
-	// microseconds, so a waiting connection is served almost at once; the
-	// argon2 cost per unknown credential still bounds a flood.
+	// may be actively AUTHENTICATING at once (holding a slot only after
+	// sending AUTH or HELLO AUTH, so silent/half-open sockets from one dead
+	// client behind shared NAT cannot starve another client's login);
+	// further ones WAIT (up to PreAuthTimeout) in a queue of
+	// MaxPreAuthQueuePerIP (default 256, strictly below MaxPreAuthTotal so
+	// one IP cannot starve other IPs) and are refused only when that queue
+	// is full. A queue, not a refusal: a juicefs mount or several containers
+	// behind one NAT IP open their whole go-redis pool at once (default pool
+	// 10 x GOMAXPROCS), and juicefs with io-retries=0 does not retry a
+	// refused dial (review H8B-L1c #6: a burst of 64 lost 38). AUTH of a
+	// cached credential takes microseconds, so a waiting connection is
+	// served almost at once; the argon2 cost per unknown credential still
+	// bounds a flood.
 	MaxConns             int
 	MaxPreAuthPerIP      int
 	MaxPreAuthQueuePerIP int
-	// MaxPreAuthTotal (default 256) caps unauthenticated connections,
+	// MaxPreAuthTotal (default 512) caps unauthenticated connections,
 	// waiting or authenticating, across ALL IPs, so a few IPs cannot hold
 	// the global MaxConns with idle unauthenticated sockets (review
-	// H8B-L1d #7). 256 covers every server container plus a studio of Macs
-	// reconnecting at once; each holds at most PreAuthTimeout.
+	// H8B-L1d #7). Strictly above MaxPreAuthQueuePerIP (256) so no single IP
+	// can exhaust all pre-auth capacity; each holds at most PreAuthTimeout.
 	MaxPreAuthTotal int
 	// MaxPendingBytes / MaxPendingReplies cap one connection's queue of
 	// replies the client has not read yet (defaults 64 MiB / 1,000,000). A
@@ -221,10 +225,10 @@ func New(cfg Config) (*Proxy, error) {
 		cfg.MaxPreAuthPerIP = 16
 	}
 	if cfg.MaxPreAuthQueuePerIP == 0 {
-		cfg.MaxPreAuthQueuePerIP = 1024
+		cfg.MaxPreAuthQueuePerIP = 256
 	}
 	if cfg.MaxPreAuthTotal == 0 {
-		cfg.MaxPreAuthTotal = 256
+		cfg.MaxPreAuthTotal = 512
 	}
 	if cfg.MaxPendingBytes == 0 {
 		cfg.MaxPendingBytes = 64 << 20
@@ -753,19 +757,20 @@ type conn struct {
 	overflow bool  // q exceeded its caps (guarded by mu)
 
 	// command goroutine only
-	preAuthIP    string
-	preAuthSlot  bool
-	principal    *Principal
-	authOwner    *Authenticator // fixed at first successful AUTH; handle defer unbinds
-	resp3        bool
-	subscribed   bool // RESP2 pub/sub: only (P|S)(UN)SUBSCRIBE, PING, QUIT
-	db           int
-	txn          *txnState
-	watched      []string
-	watchedBytes int
-	watchAck     chan struct{} // closed when the last WATCH's reply was read
-	shared       bool          // true unless strictly parsing/classifying; panic with shared=true exits
-	heavySem     chan struct{} // per-connection heavy-read concurrency cap
+	preAuthIP       string
+	preAuthSlot     bool
+	preAuthWriteErr bool
+	principal       *Principal
+	authOwner       *Authenticator // fixed at first successful AUTH; handle defer unbinds
+	resp3           bool
+	subscribed      bool // RESP2 pub/sub: only (P|S)(UN)SUBSCRIBE, PING, QUIT
+	db              int
+	txn             *txnState
+	watched         []string
+	watchedBytes    int
+	watchAck        chan struct{} // closed when the last WATCH's reply was read
+	shared          bool          // true unless strictly parsing/classifying; panic with shared=true exits
+	heavySem        chan struct{} // per-connection heavy-read concurrency cap
 
 	// upID: the CLIENT ID of the upstream connection, stored by the reply
 	// goroutine (Unit.upstreamID).
@@ -798,11 +803,24 @@ type ipGate struct {
 	queued int
 }
 
-// enterPreAuth waits for the IP's authentication slot. False: timed out or
-// the proxy is closing.
-func (c *conn) enterPreAuth() bool {
+// enterPreAuth waits until deadline for one of the IP's active
+// authentication slots (MaxPreAuthPerIP). Only connections that have sent a
+// login command call this, so silent or half-open sockets behind a shared NAT
+// do not occupy slots and starve another client's login.
+func (c *conn) enterPreAuth(deadline time.Time) bool {
+	if c.preAuthSlot {
+		return true
+	}
+	if c.p.closed.Load() {
+		return false
+	}
 	gate := c.gate()
-	t := time.NewTimer(c.p.cfg.PreAuthTimeout)
+	rem := time.Until(deadline)
+	if rem <= 0 {
+		c.p.Stats.connRefused.Add(1)
+		return false
+	}
+	t := time.NewTimer(rem)
 	defer t.Stop()
 	select {
 	case gate.sem <- struct{}{}:
@@ -814,6 +832,44 @@ func (c *conn) enterPreAuth() bool {
 	case <-c.p.stop:
 		return false
 	}
+}
+
+// releasePreAuthSlot releases the IP's active authentication slot while
+// keeping the connection counted in gate.queued / preAuthTotal until it
+// authenticates or disconnects.
+func (c *conn) releasePreAuthSlot() {
+	if !c.preAuthSlot || c.preAuthIP == "" {
+		return
+	}
+	c.p.mu.Lock()
+	if g := c.p.preAuth[c.preAuthIP]; g != nil && c.preAuthSlot {
+		<-g.sem
+		c.preAuthSlot = false
+	}
+	c.p.mu.Unlock()
+}
+
+// helloHasAuth reports whether a HELLO command carries an AUTH user pass
+// option (the only case in which hello() runs authentication or dials upstream).
+func helloHasAuth(args [][]byte) bool {
+	if len(args) < 2 {
+		return false
+	}
+	ver := string(args[1])
+	if ver != "2" && ver != "3" {
+		return false
+	}
+	for i := 2; i < len(args); {
+		switch strings.ToUpper(string(args[i])) {
+		case "AUTH":
+			return i+2 < len(args)
+		case "SETNAME":
+			i += 2
+		default:
+			return false
+		}
+	}
+	return false
 }
 
 func (c *conn) gate() *ipGate {
@@ -901,7 +957,7 @@ func (p *Proxy) handle(client net.Conn, ip string) {
 	if p.closed.Load() {
 		return
 	}
-	if !c.enterPreAuth() || !c.preAuth() {
+	if !c.preAuth() {
 		return
 	}
 	c.commandLoop()
@@ -976,7 +1032,8 @@ func (c *conn) revokeTransport() { c.shutdown() }
 // preAuth serves the connection until it authenticates. It returns false if
 // the connection should close.
 func (c *conn) preAuth() bool {
-	c.client.SetReadDeadline(time.Now().Add(c.p.cfg.PreAuthTimeout))
+	deadline := time.Now().Add(c.p.cfg.PreAuthTimeout)
+	c.client.SetDeadline(deadline)
 	for c.principal == nil {
 		c.shared = false
 		args, err := ReadCommandLimits(c.cr, PreAuthLimits)
@@ -997,22 +1054,39 @@ func (c *conn) preAuth() bool {
 		var ok bool
 		switch info.Name {
 		case "AUTH":
+			if !c.enterPreAuth(deadline) {
+				return false
+			}
 			ok = c.auth(args)
+			if c.principal == nil {
+				c.releasePreAuthSlot()
+			}
 		case "HELLO":
+			if helloHasAuth(args) {
+				if !c.enterPreAuth(deadline) {
+					return false
+				}
+			}
 			ok = c.hello(args)
+			if c.principal == nil {
+				c.releasePreAuthSlot()
+			}
 		case "QUIT":
 			c.reply([]byte("+OK\r\n"))
 			return false
 		default:
 			c.p.Stats.unauthRefused.Add(1)
 			c.reply((&Denial{Reason: ReasonAuthRequired}).Reply())
+			if c.preAuthWriteErr {
+				return false
+			}
 			continue
 		}
-		if !ok {
+		if !ok || c.preAuthWriteErr {
 			return false
 		}
 	}
-	c.client.SetReadDeadline(time.Time{})
+	c.client.SetDeadline(time.Time{})
 	c.leavePreAuth()
 	return c.flushUpstream() == nil // the SETNAME/HELLO that completes the login
 }
@@ -1061,8 +1135,13 @@ func (c *conn) startUpstream() error {
 func (c *conn) reply(b []byte) {
 	c.p.Stats.synthetic.Add(1)
 	if c.up == nil { // pre-auth: no reply goroutine yet
-		c.cw.Write(b)
-		c.cw.Flush()
+		if _, err := c.cw.Write(b); err != nil {
+			c.preAuthWriteErr = true
+			return
+		}
+		if err := c.cw.Flush(); err != nil {
+			c.preAuthWriteErr = true
+		}
 		return
 	}
 	c.mu.Lock()
