@@ -458,3 +458,40 @@ func TestADeleteAfterALookThatAChangeOvertakes(t *testing.T) {
 		a.ends(map[string][]byte{"x.json": teamTheirs})
 	})
 }
+
+// TestAuditFinding2OnlineRemoveOverWaitingOfflineSaveKeepsTeammate verifies that
+// an online REMOVE over a waiting offline save (which has negative CtimeNs upper bound)
+// never downgrades to an unchecked fsRemove and destroys a teammate's newer version.
+func TestAuditFinding2OnlineRemoveOverWaitingOfflineSaveKeepsTeammate(t *testing.T) {
+	eachEngine(t, func(t *testing.T, a *offlineApp) {
+		a.onServer("/x", teamOld)
+		a.known("x")
+
+		// Save over /x while offline -> waiting save gets SpoolBaseReplace with CtimeNs < 0.
+		a.offline()
+		a.saveByRename("x", teamMine)
+		save := a.srv.Handler().localSave("x")
+		if !save.waits || save.base.CtimeNs >= 0 {
+			t.Fatalf("precondition: want waiting save with negative CtimeNs, got waits=%v base=%+v", save.waits, save.base)
+		}
+		if !(shownFile{entry: a.store.LookupByPath("x"), save: save}).namesAFile() {
+			t.Fatal("shownFile.namesAFile() returned false for waiting offline save with negative CtimeNs")
+		}
+
+		// Teammate replaces /x on the server while Mac A is offline.
+		theirs := patternedPayload(len(teamOld)+23, 83)
+		a.behindTheLink(func() error { a.teammate("x", theirs); return nil })
+
+		// Mac A reconnects online with drainer paused so the waiting save is still pending,
+		// and issues REMOVE /x. The teammate's version on the server MUST NOT be deleted.
+		a.uploads(false)
+		a.online()
+		if st := a.c.remove("/x"); st != stOK {
+			t.Fatalf("REMOVE /x returned status %v, want stOK", st)
+		}
+		got := a.onServerNow("x")
+		if !bytes.Equal(got, theirs) {
+			t.Fatalf("teammate's /x was destroyed or altered by REMOVE over waiting offline save: got len=%d, want len=%d", len(got), len(theirs))
+		}
+	})
+}

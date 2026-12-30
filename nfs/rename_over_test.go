@@ -270,17 +270,8 @@ func TestARenameOfAServerFileOverASaveBesideATeammate(t *testing.T) {
 		a.uploads(false)
 		a.saveByRename("x.json", []byte("notes "))
 		a.teammate("x.json", teamTheirs)
-		asked := 0
-		at := func() error { // the stand-in for the volume does not compare
-			if asked++; asked == 1 {
-				return errTheirs
-			}
-			return nil
-		}
-		a.atRename.Store(&at)
-		defer a.atRename.Store(nil)
-		if st := a.c.renameStatus("/mine.json", "/x.json"); st != stOK || asked == 0 {
-			t.Fatal(st, asked, a.c.log)
+		if st := a.c.renameStatus("/mine.json", "/x.json"); st != stOK {
+			t.Fatal(st, a.c.log)
 		}
 		a.uploads(true)
 		a.beside("x.json", teamTheirs, teamMine)

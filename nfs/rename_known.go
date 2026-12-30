@@ -42,7 +42,7 @@ func (h *JuiceMountHandler) renameKnown(from, to string, dest shownFile, guess r
 	if dest.late && d != nil {
 		return errTheirs
 	}
-	if d == nil || (h.redisClient.Load() == nil && !dest.save.waits) || pin.IsOffline() {
+	if d == nil || (!d.nsRoute().active() && h.redisClient.Load() == nil && !dest.save.waits) || pin.IsOffline() {
 		return ends.rename(0) // a folder that stands for the volume (tests), or a refusal
 	}
 	if spool := h.spool.Load(); spool != nil && !dest.save.waits && (spool.conflicts.unseen(to, h) != nil || h.unopened(dest.entry)) {
@@ -89,7 +89,10 @@ func (h *JuiceMountHandler) renameKnown(from, to string, dest shownFile, guess r
 				preParentIno = p
 			}
 		}
-		if err = h.renameOver(src, over, func() error { return ends.rename(0) }); !nameTaken(err) {
+		if err = h.renameOverChecked(src, over, !looked, func() error { return ends.rename(0) }); errors.Is(err, errControlUnsupported) {
+			known = false
+			continue
+		} else if !nameTaken(err) {
 			if errors.Is(err, errExpectNotSaid) {
 				return errNotSent
 			}
@@ -159,10 +162,8 @@ func (s shownFile) lookedAt(d *Drainer, name string) (over metadata.FileNow, err
 		return over, errFUSETimeout
 	}
 	if s.save.waits {
-		if b := s.save.base; !fileOfBaseKnown(b) || b.Kind == metadata.SpoolBaseReplace || b.Kind == metadata.SpoolBaseAbsent {
-			if d.saveIsAbout(rt, s.save, d.backendPath(name), &now, false) {
-				return fileNow(&now), nil
-			}
+		if d.saveIsAbout(rt, s.save, d.backendPath(name), &now, false) {
+			return fileNow(&now), nil
 		}
 		return over, errTheirs
 	}
@@ -182,10 +183,16 @@ func (s shownFile) lookedAt(d *Drainer, name string) (over metadata.FileNow, err
 	if !known {
 		return over, errTheirs
 	}
+	// If the server already holds a different file than what this Mac showed,
+	// fail closed immediately (essential when patch 0048 is absent and cannot
+	// bounce the rename with EBUSY, and avoids a doomed rename round trip even
+	// when patch 0048 is present).
+	there := fileNow(&now)
+	if !sameButForCtime(over, there) || (over.CtimeNs != 0 && over.CtimeNs != there.CtimeNs) {
+		return over, errTheirs
+	}
 	return over, nil
 }
-
-func fileOfBaseKnown(b metadata.SpoolBase) bool { _, known := fileOfBase(b); return known }
 
 // comparedInACall is the longest file whose bytes are compared while a program waits
 // for its rename or delete. A longer one counts as a teammate's.
