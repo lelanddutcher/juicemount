@@ -300,6 +300,10 @@ func TestLIFE30SettleLoopSuccessDuringStopDeletesActiveOp(t *testing.T) {
 // to hand out an op.settles=true entry once stop() has marked c.stopping=true,
 // preventing drainer.settleOnlineWrites from racing after namespace stop.
 func TestLIFE30ReclaimRefusedAfterNamespaceStop(t *testing.T) {
+	was := pin.IsUserOffline()
+	pin.SetOffline(true)
+	t.Cleanup(func() { pin.SetOffline(was) })
+
 	var c namespaceCoordinator
 	c.settle = func([]string) error { return errHeldByJournal }
 

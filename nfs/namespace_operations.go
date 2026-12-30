@@ -573,10 +573,11 @@ func (c *namespaceCoordinator) stop(timeout time.Duration) bool {
 		done := true
 		for op := range c.active {
 			if op.failed && !op.settling {
-				if op.settles {
+				if op.settles && pin.IsOffline() {
 					// Failed in-place write or truncate whose intent row is
-					// durably recorded in online_mutations; settleLoop has
-					// stopped and next boot settles it when the server returns.
+					// durably recorded in online_mutations; while offline the
+					// server cannot settle it now and next boot settles it when
+					// the link returns. Online unresolved mutations still fail closed.
 					continue
 				}
 				c.mu.Unlock()
