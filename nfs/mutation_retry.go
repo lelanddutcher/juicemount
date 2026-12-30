@@ -266,6 +266,11 @@ func (jfs *juiceFS) renameOnce(oldpath, newpath string, op *namespaceOperation) 
 		jfs.flushNames(waits || jfs.handler.spool.Load().waitsForServer(cleanNamespaceName(newpath)), newpath)
 		jfs.handler.clearExclusiveCreate(oldpath)
 		jfs.handler.clearExclusiveCreate(newpath)
+		now := jfs.handler.shownRow(newpath)
+		if now != nil && (source == nil || !jfs.handler.store.SameFile(source.Inode, now.Inode)) {
+			now = nil // a teammate's: the file went beside it
+		}
+		jfs.handler.movedHere(oldpath, newpath, now)
 		return nil
 	})
 }

@@ -8,6 +8,14 @@ It waits for three agents (agent.py): "a" and "b", the two clients, and
 holds. Then it runs the cases one after another:
 
   see      how long until the other Mac shows a save, a delete, a rename
+  fresh    one saves; the other opens the file 0.1, 1 and 5 s after the save
+           is on the server: how long until the first read with the new bytes
+  many     one copies --files files into a folder; the other opens them one
+           after the other: the seconds for each file
+  reads    both save and read the same files at random; every read must show
+           one whole version that existed
+  alone    one reads --files files twice while nobody changes anything: the
+           requests that reach the server
   same     both save the same files at the same moment
   open     one has a file open; the other replaces, moves or deletes it
   folder   one copies files into a folder that the other renames or empties
@@ -335,6 +343,287 @@ class Run:
                 if bad:
                     numbers["wrong"] = bad[:3]
                 self.row("%s: %s, %s to %s" % (label, way, writer.name, reader.name), not bad, n=len(times), **numbers)
+
+    def case_fresh(self):
+        """One Mac saves a file. The other one opens it a moment after the save is on the server.
+
+        The number is the time from that open to the first read with the new bytes.
+        --delays are the moments, --rounds the files of each line, --par the lines
+        that run at the same time, each in its own folder. The reader has read the
+        old file just before the save ("known"), or it never asked for the name.
+        """
+        delays = [float(d) for d in self.o.delays.split(",")]
+        writer, reader = (self.a, self.b) if self.o.reader == "b" else (self.b, self.a)
+        ways = [w for w in self.kept(("new", "cp", "rename", "swap", "inplace")) if self.can(writer, w)]
+        cells = [(way, knows, d) for way in ways for knows in (True, False) for d in delays]
+
+        def cell(n, way, knows, d):
+            w = "fresh%d" % n  # a thread of its own in each agent
+            folder = "%s/fresh-%s-%s-%g" % (self.top, way, "known" if knows else "new-name", d)
+            self.server.run({"op": "mkdir", "path": folder}, worker=w)
+            files = {"%s/f%02d" % (folder, i): None for i in range(self.o.rounds)}
+            if way != "new":
+                files = {p: self.sid() for p in files}
+                self.server.run(*[{"op": "save", "path": p, "id": i, "how": "new", "size": self.o.size} for p, i in files.items()], worker=w)
+            # The writer knows every file. The reader knows only the folder.
+            end = now() + 90
+            for mac in (writer, reader):
+                while mac.run({"op": "stat", "paths": [folder]}, worker=w)[0].get("at", {}).get(folder) is None:
+                    if now() > end:
+                        raise SystemExit("mac %s does not see %s" % (mac.name, folder))
+                    time.sleep(0.2)
+            for p, i in files.items():
+                r = writer.run({"op": "watch", "path": p, "want": i or "gone", "timeout": 90}, worker=w)[0]
+                if r.get("err"):
+                    raise SystemExit("mac %s does not read %s: %s" % (writer.name, p, r))
+            times, uploads, firsts, odd, bad, slow = [], [], collections.Counter(), collections.Counter(), [], 0.0
+            for path, was in files.items():
+                sid = self.sid(writer.name)
+                if knows:
+                    r = reader.run({"op": "watch", "path": path, "want": was or "gone", "timeout": 90}, worker=w)[0]
+                    if r.get("err"):
+                        bad.append("before the save the reader had %s" % r.get("last"))
+                        continue
+                on_server = self.server.start({"op": "watch", "path": path, "want": sid, "was": was, "every": 0.01, "timeout": 120}, worker=w)
+                done = writer.run({"op": "save", "path": path, "id": sid, "parent": was, "how": way, "size": self.o.size}, worker=w)[0]
+                there = wait(on_server, 150)[0]
+                if done.get("err") or there.get("err"):
+                    bad.append(done.get("err") or "not on the server: %s" % there.get("last"))
+                    continue
+                seen = wait(reader.start({"op": "watch", "path": path, "want": sid, "was": was, "every": 0.02, "timeout": 120}, worker=w, at=there["seen"] + d), 150)[0]
+                self.note("fresh", way=way, known=knows, delay=d, path=path, done=done, there=there, seen=seen)
+                odd.update({k.split(" of a save")[0]: v for k, v in seen.get("odd", {}).items()})
+                if seen.get("err"):
+                    bad.append("%s, last seen: %s" % (seen["err"], seen.get("last")))
+                    continue
+                times.append(max(0.0, seen["seen"] - seen["t0"]))
+                uploads.append(max(0.0, there["seen"] - done["t1"]))
+                firsts["new" if seen["first"] == sid else "old" if seen["first"] == was else "none" if seen["first"] == "gone" else seen["first"]] += 1
+                slow = max(slow, seen["longest"])
+            numbers = {"median_s": round(statistics.median(times), 3), "max_s": round(max(times), 3), "longest_call_s": round(slow, 3),
+                       "first_look": dict(firsts), "upload_median_s": round(statistics.median(uploads), 2)} if times else {}
+            if odd:
+                numbers["seen_on_the_way"] = dict(odd)
+            if bad:
+                numbers["wrong"] = bad[:3]
+            self.row("fresh: %s, %s, %g s after the save" % (way, "known" if knows else "new name", d), not bad, n=len(times), **numbers)
+
+        def safe(n, c):
+            try:
+                cell(n, *c)
+            except SystemExit as e:
+                self.row("fresh: %s, %s, %g s after the save" % (c[0], "known" if c[1] else "new name", c[2]), False, stopped=str(e))
+
+        queue = list(enumerate(cells))
+        lock = threading.Lock()
+
+        def work():
+            while True:
+                with lock:
+                    if not queue:
+                        return
+                    n, c = queue.pop(0)
+                safe(n, c)
+
+        threads = [threading.Thread(target=work) for _ in range(max(1, self.o.par))]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+
+    def case_many(self):
+        """A teammate copies --files files into a folder. The other Mac opens them one after the other.
+
+        The reads start when the server has all the files. With --churn the server
+        goes on to add a file to the folder every 0.1 s meanwhile, as a teammate who
+        still copies. The numbers are the seconds for one file.
+        """
+        writer, reader = (self.a, self.b) if self.o.reader == "b" else (self.b, self.a)
+        n, folder, sid = self.o.files, self.folder("many"), self.sid(writer.name)
+        filled = writer.run({"op": "fill", "path": folder, "id": sid, "files": n, "size": 16384}, timeout=3600)[0]
+        if filled.get("err") or filled.get("refused"):
+            raise SystemExit("the copy failed: %s" % str(filled)[:300])
+        end = now() + 1800
+        while True:
+            have = self.server.run({"op": "tree", "path": folder, "names_only": True}, timeout=600)[0].get("files", {})
+            if sum(1 for v in have.values() if v == 16384) >= n:
+                break
+            if now() > end:
+                raise SystemExit("the server has %d of %d files after 30 minutes" % (len(have), n))
+            time.sleep(0.2)
+        stop = threading.Event()
+
+        def churn():
+            k = 0
+            while not stop.is_set():
+                self.server.run({"op": "save", "path": "%s/more%05d" % (folder, k), "id": self.sid(), "how": "new", "size": 4096}, worker="churn")
+                k += 1
+                time.sleep(0.1)
+
+        more = threading.Thread(target=churn)
+        if self.o.churn:
+            more.start()
+        began = now()
+        got = reader.run(*[{"op": "watch", "path": "%s/f%04d" % (folder, i), "want": "%s.%d" % (sid, i), "every": 0.02, "timeout": 120} for i in range(n)], timeout=7200)
+        took = now() - began
+        stop.set()
+        if self.o.churn:
+            more.join()
+        times = sorted(r["t1"] - r["t0"] for r in got if "seen" in r)
+        bad = [r.get("err") or r.get("last") for r in got if "seen" not in r]
+        first = collections.Counter("new" if r.get("looks") == 1 else "later" for r in got if "seen" in r)
+        self.note("many", times=times, bad=bad[:20])
+        self.row("many: %d fresh files%s" % (n, ", the folder still changes" if self.o.churn else ""), not bad and len(times) == n, n=len(times),
+                 median_s=round(statistics.median(times), 4) if times else None, p95_s=round(times[int(len(times) * 0.95)], 4) if times else None,
+                 max_s=round(times[-1], 3) if times else None, all_s=round(took, 1), first_look=dict(first), **({"wrong": bad[:3]} if bad else {}))
+
+    def case_alone(self):
+        """One Mac reads --files files twice while nobody changes anything.
+
+        The numbers are the commands that reached the server's Redis proxy in that
+        time, and its round trips (--counter), beside those of 20 s without work.
+        """
+        if not self.o.counter:
+            raise SystemExit("this case needs --counter")
+        reader, n, folder = (self.b if self.o.reader == "b" else self.a), self.o.files, self.folder("alone")
+        filled = self.server.run({"op": "fill", "path": folder, "id": self.sid(), "files": n, "size": 16384}, timeout=3600)[0]
+        if filled.get("err") or filled.get("refused"):
+            raise SystemExit("the copy failed: %s" % str(filled)[:300])
+        self.everywhere(folder, n, limit=900)
+        time.sleep(30)  # the news of the copy is read
+
+        def count():
+            return json.loads(subprocess.run(shlex.split(self.o.counter), check=True, capture_output=True, timeout=60).stdout)
+
+        idle = count()
+        time.sleep(20)
+        before, began = count(), now()
+        numbers = {"idle_20s_commands": before["commands"] - idle["commands"], "idle_20s_round_trips": before["flushes"] - idle["flushes"]}
+        for name in ("first", "second"):
+            got = reader.run({"op": "tree", "path": folder}, timeout=7200)[0]
+            good = sum(1 for v in got.get("files", {}).values() if v and v[1] == 16384 and not v[2])
+            if got.get("err") or good != n:
+                raise SystemExit("the %s read gave %d of %d files: %s" % (name, good, n, str(got.get("err") or got.get("errors"))[:200]))
+            after = count()
+            numbers[name + "_commands"], numbers[name + "_round_trips"] = after["commands"] - before["commands"], after["flushes"] - before["flushes"]
+            numbers[name + "_s"] = round(now() - began, 1)
+            before, began = after, now()
+        self.row("alone: %d files read twice" % n, True, **numbers)
+
+    def case_reads(self):
+        """Both Macs save and read the same files at random, --saves saves in all.
+
+        Each file has one writer, so its versions have an order. Every read must
+        show one whole version, one that was saved before the read ended, and no
+        older one than this Mac showed before. A file whose writer moves it away to
+        save it (swap) may be missing for a moment. Two things are counted and are
+        no fault: "stale file handle" once from the Linux client when a file gets
+        another number, and a half-written file on the Mac that writes it in place. The last number is how old the
+        oldest answer was: the time since the save call of the next version ended.
+        """
+        folder = self.folder("reads")
+        files = self.base(folder, 16, size=65536)
+        paths = list(files)
+        ways = [w for w in self.kept(("rename", "rename", "swap", "cp")) if w not in self.o.not_inside or w not in INSIDE]
+        if not ways:
+            raise SystemExit("no way to save is left")
+        pick = random.Random(self.o.seed)
+        # A file keeps its way to save: one that is moved away can be missing, the others never.
+        way = {p: ways[i // 2 % len(ways)] for i, p in enumerate(paths)}
+        owner = {p: (self.a, self.b)[i % 2] for i, p in enumerate(paths)}
+        versions = {p: [{"id": i, "t0": 0.0, "t1": 0.0}] for p, i in files.items()}
+        lock, left, reads, crashed = threading.Lock(), [self.o.saves], [], []
+        done = threading.Event()
+
+        def write(mac, seed):
+            r, mine = random.Random(seed), [p for p in paths if owner[p] is mac]
+            try:
+                while True:
+                    with lock:
+                        if left[0] <= 0:
+                            return
+                        left[0] -= 1
+                        path = r.choice(mine)
+                        v = {"id": self.sid(mac.name), "t0": now(), "t1": None}
+                        parent = versions[path][-1]["id"]
+                        versions[path].append(v)
+                    got = mac.run({"op": "save", "path": path, "id": v["id"], "parent": parent, "how": way[path], "size": r.choice((9000, 65536, 65536, 300000, 1 << 20))}, worker="w", timeout=300)[0]
+                    with lock:
+                        v["t1"], v["err"] = now(), got.get("err")
+                    time.sleep(r.choice((0, 0.2, 1, 3)))
+            except Exception as e:
+                crashed.append(repr(e))
+
+        def read(mac, seed):
+            r = random.Random(seed)
+            try:
+                while not done.is_set():
+                    path = r.choice(paths)
+                    got = mac.run({"op": "read", "path": path}, worker="r", timeout=300)[0]
+                    with lock:
+                        reads.append((mac.name, path, got))
+                    time.sleep(r.choice((0, 0.05, 0.5)))
+            except Exception as e:
+                crashed.append(repr(e))
+
+        writers = [threading.Thread(target=write, args=(m, pick.random())) for m in (self.a, self.b)]
+        readers = [threading.Thread(target=read, args=(m, pick.random())) for m in (self.a, self.b)]
+        for t in writers + readers:
+            t.start()
+        for t in writers:
+            t.join()
+        time.sleep(10)  # the last saves reach the other Mac
+        done.set()
+        for t in readers:
+            t.join()
+        wrong, shown, oldest, missing, slowest, times = collections.Counter(), {}, 0.0, 0, 0.0, []
+        known = collections.Counter()  # counted, and no fault of the volume
+        examples, when = [], time.time() - now()  # when: a read's time on the clock of the servers' logs
+
+        def note(kind, mac, path, got):
+            wrong[kind] += 1
+            if len(times) < 40:
+                times.append({"kind": kind, "mac": mac, "file": os.path.basename(path), "way": way[path],
+                              "from": time.strftime("%H:%M:%S", time.gmtime(got["t0"] + when)) + ("%.3f" % ((got["t0"] + when) % 1))[1:],
+                              "s": round(got["t1"] - got["t0"], 3), "said": got.get("err") or got.get("bad")})
+            if len(examples) < 6:
+                examples.append("%s on %s, %s: %s" % (kind, mac, os.path.basename(path), str({k: got.get(k) for k in ("id", "bad", "err", "ids", "size")})[:160]))
+
+        for mac, path, got in reads:
+            slowest = max(slowest, got["t1"] - got["t0"])
+            order = [v["id"] for v in versions[path]]
+            if got.get("err"):
+                if got.get("errno") == errno.ENOENT and way[path] == "swap":
+                    missing += 1
+                elif got.get("errno") == errno.ESTALE:
+                    known["stale once"] += 1  # the Linux client, when a file gets another number (test/safe-save/README.md)
+                else:
+                    note("error", mac, path, got)
+                continue
+            if got.get("bad"):
+                if way[path] in INSIDE and owner[path].name == mac:
+                    known["half-written on the Mac that writes it"] += 1  # its own "cat >" is under way
+                else:
+                    note("not one whole version", mac, path, got)
+                continue
+            if got["id"] not in order:
+                note("a version of another file", mac, path, got)
+                continue
+            n = order.index(got["id"])
+            if versions[path][n]["t0"] > got["t1"]:
+                note("a version from the future", mac, path, got)
+            if n < shown.get((mac, path), 0):
+                note("an older version than before", mac, path, got)
+            shown[(mac, path)] = max(n, shown.get((mac, path), 0))
+            if n + 1 < len(order) and versions[path][n + 1]["t1"] and not versions[path][n + 1].get("err"):
+                oldest = max(oldest, got["t0"] - versions[path][n + 1]["t1"])
+        saves = sum(len(v) - 1 for v in versions.values())
+        refused = [v["err"] for vs in versions.values() for v in vs if v.get("err")]
+        self.note("reads", wrong=dict(wrong), examples=examples, refused=refused[:10], wrong_reads=times)
+        self.row("reads: two writers, two readers", not wrong and not crashed and not refused, saves=saves, reads=len(reads), seed=self.o.seed,
+                 missing_during_a_swap=missing, oldest_answer_s=round(oldest, 1), slowest_read_s=round(slowest, 1), **{"known: " + k: v for k, v in known.items()},
+                 **({"wrong": dict(wrong), "examples": examples} if wrong else {}), **({"refused_saves": refused[:3]} if refused else {}),
+                 **({"driver_error": crashed} if crashed else {}))
 
     def case_same(self, label="same moment", pairs=(("cp", "cp"), ("bincp", "bincp"), ("rename", "rename"), ("swap", "swap"), ("rename", "cp"), ("cp", "rename"), ("inplace", "inplace"))):
         for left, right in [p for p in pairs if len(self.kept(p)) == 2 and self.can(self.a, p[0]) and self.can(self.b, p[1])]:
@@ -986,11 +1275,17 @@ def main():
     a.add_argument("--window", default="4,10", help="gone: a delete comes this many seconds (from,to) after its save")
     a.add_argument("--lead", type=float, default=0, help="gone: b reads the file this many seconds before the save")
     a.add_argument("--again", action="store_true", help="gone with --lead: b reads the file again just before the delete")
-    a.add_argument("--counter", default="", help="cost: a command that prints the server's count of requests")
     a.add_argument("--minutes", type=float, default=10)
     a.add_argument("--settle", type=float, default=240, help="most seconds until all show the same")
     a.add_argument("--gaps", default="0.2,0.5,1,1.5,2,3,4,6", help="behind: seconds between the two saves")
     a.add_argument("--outage", type=float, default=20)
+    a.add_argument("--delays", default="0.1,1,5", help="fresh: seconds between the save on the server and the open")
+    a.add_argument("--size", type=int, default=65536, help="fresh: bytes of each file")
+    a.add_argument("--par", type=int, default=1, help="fresh: lines that run at the same time")
+    a.add_argument("--reader", default="b", choices=MACS, help="fresh: the Mac that opens; the other one saves")
+    a.add_argument("--counter", default="", help="alone/cost: command that prints the proxy's counters as JSON (commands, flushes) or server request count")
+    a.add_argument("--churn", action="store_true", help="many: the folder goes on to change during the reads")
+    a.add_argument("--saves", type=int, default=300, help="reads: saves in all")
     a.add_argument("--cuts", action="store_true", help="mix: cut one Mac off now and then")
     a.add_argument("--inplace", action="store_true", help="mix: also saves that write inside a file")
     a.add_argument("--seed", type=int, default=int(time.time()) % 100000)
@@ -998,7 +1293,7 @@ def main():
     o = a.parse_args()
     unknown = [c for c in o.cases if not hasattr(Run, "case_" + c)]
     if unknown or not o.cases or not o.listen:
-        a.error("name the cases: see same behind again users open folder folder_far folder_offline offline far mix (and --listen, --token)")
+        a.error("name the cases: see fresh many reads alone same gone mine cost behind again users open folder folder_far folder_offline offline far mix (and --listen, --token)")
     os.makedirs(o.out, exist_ok=True)
     with open(o.token) as f:
         tokens = f.read().split()

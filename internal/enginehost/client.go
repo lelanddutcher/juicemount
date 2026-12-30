@@ -53,7 +53,7 @@ const numClasses = 5
 func DefaultClassLimits() map[wire.Class]int {
 	return map[wire.Class]int{
 		wire.ClassCtl:   16,
-		wire.ClassRead:  32,
+		wire.ClassRead:  96, // as many as the helper works on at once: a folder of small files on a far link (nfs/far_line.go)
 		wire.ClassMeta:  24, // eight files that are changed in place look at their names
 		wire.ClassWrite: 16, // a change in place holds one until the server has it
 		wire.ClassBulk:  12,

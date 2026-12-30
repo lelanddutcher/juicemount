@@ -153,8 +153,9 @@ func (h *JuiceMountHandler) removeOffline(name string, save localSave) (local bo
 }
 
 // renameOffline decides about a RENAME without a link: nil when the volume has no part
-// in it, what the volume has to do later (waiting_moves.go), or the refusal.
-func (h *JuiceMountHandler) renameOffline(oldpath, newpath string, save localSave) (*serverChange, error) {
+// in it, what the volume has to do later (waiting_moves.go), or the refusal. late: what
+// this Mac shows at newpath is not what the program saw there (late_rename.go).
+func (h *JuiceMountHandler) renameOffline(oldpath, newpath string, save localSave, late bool) (*serverChange, error) {
 	source := h.store.LookupByPath(oldpath)
 	spool := h.spool.Load()
 	if spool != nil && !save.waits {
@@ -170,7 +171,11 @@ func (h *JuiceMountHandler) renameOffline(oldpath, newpath string, save localSav
 			return nil, h.keepOpenFile(oldpath, newpath)
 		}
 	}
-	return h.moveAlone(oldpath, newpath, source, h.store.LookupByPath(newpath), save)
+	dest := h.store.LookupByPath(newpath)
+	if late {
+		dest = nil // the server's rename finds it, and goes beside it
+	}
+	return h.moveAlone(oldpath, newpath, source, dest, save)
 }
 
 func (h *JuiceMountHandler) keepOpenFile(name, hidden string) error {

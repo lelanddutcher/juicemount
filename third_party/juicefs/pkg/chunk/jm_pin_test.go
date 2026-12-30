@@ -767,6 +767,7 @@ func TestJMPinOneWorkerLimitsAllFills(t *testing.T) {
 	ss := &peakStorage{ObjectStorage: mem}
 	store := pinStoreFor(t, ss, 64)
 	defer jmPinDownloads.setLimit(jmPinMaxDownloads)
+	store.JMPinSetWorkers(1)
 	var wg sync.WaitGroup
 	for i, d := range [][]byte{a, b} {
 		wg.Add(1)
@@ -781,6 +782,7 @@ func TestJMPinOneWorkerLimitsAllFills(t *testing.T) {
 	if p := ss.takePeak(); p != 1 {
 		t.Fatalf("two one-worker fills downloaded %d blocks at once, want 1", p)
 	}
+	store.JMPinSetWorkers(4)
 	if err := store.JMPinFill(context.Background(), 3, whole(483, c), JMPinAttr{}, 4, nil); err != nil {
 		t.Fatal(err)
 	}
@@ -792,6 +794,8 @@ func TestJMPinOneWorkerLimitsAllFills(t *testing.T) {
 // PR #90 review MEDIUM-2: with demand-first on, only a one-worker fill (the
 // app's slow or metered link) waits for demand reads of other blocks. A
 // four-worker fill (lan, fast) does not wait while unpinned playback runs.
+// Since patch 0059 this is the rule of JM_PIN_GIVE_WAY=0 (jm_give_way_test.go
+// has the new one).
 func TestJMPinWaitsForDemandReadsOnlyWithOneWorker(t *testing.T) {
 	mem, _ := object.CreateStorage("mem", "", "", "", "")
 	wide := writeBlocks(t, mem, 491, 2)
@@ -800,6 +804,8 @@ func TestJMPinWaitsForDemandReadsOnlyWithOneWorker(t *testing.T) {
 	conf.DemandFirst = true
 	store := NewCachedStore(mem, conf, nil).(*cachedStore)
 	defer jmPinDownloads.setLimit(jmPinMaxDownloads)
+	jmGiveWayOn = false
+	defer func() { jmGiveWayOn = true }()
 	store.demand.deferMax = time.Hour
 	end := store.demand.beginDemand("a block an editor plays")
 	defer end()
