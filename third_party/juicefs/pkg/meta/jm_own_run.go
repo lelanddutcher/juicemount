@@ -37,8 +37,19 @@ type JMFileState struct{ Mtime, Ctime int64 }
 type JMOwnRun struct {
 	ID         uint64 // of this run, never 0; the numbers of one process go up
 	Born       bool   // it began when this process made the file: Start says nothing
+	Seen       bool   // Start matches the exact (Mtime, Ctime) this process saw when opening/listing the file (patch 0060)
 	Start, End JMFileState
 	used       uint64
+}
+
+type jmSeenState struct {
+	state       JMFileState
+	conflict    bool // true when another Ctime was observed under the same Mtime
+	hasOwn      bool
+	hasOwnStart bool
+	ownStart    JMFileState
+	ownEnd      JMFileState
+	used        uint64
 }
 
 type jmOwnRuns struct {
@@ -46,10 +57,71 @@ type jmOwnRuns struct {
 	files map[Ino]*JMOwnRun
 	last  uint64
 	clock uint64
+
+	// seenMu protects seen and seenClock independently of the embedded Mutex so
+	// read-path observations (see) never block on write-path notes (note).
+	// Lock order when both are held (in note): Mutex -> seenMu.
+	seenMu    sync.Mutex
+	seen      map[Ino]*jmSeenState
+	seenClock uint64
 }
 
 func jmStateOf(a *Attr) JMFileState {
 	return JMFileState{Mtime: a.Mtime*1e9 + int64(a.Mtimensec), Ctime: a.Ctime*1e9 + int64(a.Ctimensec)}
+}
+
+// see records the (Mtime, Ctime) of a regular file that this process read from Redis
+// when opening, stating, looking up, or listing it (patch 0060). If a different Ctime
+// is observed under the same Mtime (not belonging to this process's own current run),
+// conflict is latched so the first write cannot claim Seen.
+func (r *jmOwnRuns) see(inode Ino, attr *Attr) {
+	if inode == 0 || attr == nil || attr.Typ != TypeFile {
+		return
+	}
+	st := jmStateOf(attr)
+	r.seenMu.Lock()
+	defer r.seenMu.Unlock()
+	if r.seen == nil {
+		r.seen = make(map[Ino]*jmSeenState)
+	}
+	r.seenClock++
+	prev := r.seen[inode]
+	if prev != nil && prev.hasOwn && (prev.ownEnd == st || (prev.hasOwnStart && prev.ownStart == st)) {
+		prev.used = r.seenClock
+		return
+	}
+	switch {
+	case prev == nil:
+		r.seen[inode] = &jmSeenState{state: st, used: r.seenClock}
+	case prev.state == st:
+		prev.used = r.seenClock
+	case prev.state.Mtime == st.Mtime:
+		// Another Ctime under the exact same Mtime: keep the earlier state and mark
+		// conflict so the first write fails safe.
+		prev.conflict = true
+		prev.used = r.seenClock
+	default:
+		if prev.hasOwn && prev.ownEnd == prev.state && st.Ctime < prev.state.Ctime {
+			// Stale concurrent read from before our own run: ignore.
+			prev.used = r.seenClock
+			return
+		}
+		r.seen[inode] = &jmSeenState{
+			state:       st,
+			hasOwn:      prev.hasOwn,
+			hasOwnStart: prev.hasOwnStart,
+			ownStart:    prev.ownStart,
+			ownEnd:      prev.ownEnd,
+			used:        r.seenClock,
+		}
+	}
+	if len(r.seen) > jmOwnRunsMax {
+		for ino, old := range r.seen {
+			if old.used+jmOwnRunsMax/2 < r.seenClock {
+				delete(r.seen, ino)
+			}
+		}
+	}
 }
 
 // note records a change that is on the server: from the state before, which its
@@ -59,25 +131,51 @@ func jmStateOf(a *Attr) JMFileState {
 func (r *jmOwnRuns) note(inode Ino, before, after *Attr) {
 	r.Lock()
 	defer r.Unlock()
+	r.seenMu.Lock()
+	defer r.seenMu.Unlock()
 	if r.files == nil {
 		r.files = make(map[Ino]*JMOwnRun)
+	}
+	if r.seen == nil {
+		r.seen = make(map[Ino]*jmSeenState)
 	}
 	run := r.files[inode]
 	if before == nil || run == nil || run.End != jmStateOf(before) {
 		r.last++
 		run = &JMOwnRun{ID: r.last, Born: before == nil}
 		if before != nil {
-			run.Start = jmStateOf(before)
+			b := jmStateOf(before)
+			run.Start = b
+			if s := r.seen[inode]; s != nil && !s.conflict && s.state == b {
+				run.Seen = true
+			}
 		}
 		r.files[inode] = run
 	}
 	r.clock++
-	run.End, run.used = jmStateOf(after), r.clock
+	r.seenClock++
+	afterState := jmStateOf(after)
+	run.End, run.used = afterState, r.clock
+	r.seen[inode] = &jmSeenState{
+		state:       afterState,
+		hasOwn:      true,
+		hasOwnStart: !run.Born,
+		ownStart:    run.Start,
+		ownEnd:      afterState,
+		used:        r.seenClock,
+	}
 	if len(r.files) > jmOwnRunsMax {
 		// The half that was not used for the longest time goes.
 		for ino, old := range r.files {
 			if old.used+jmOwnRunsMax/2 < r.clock {
 				delete(r.files, ino)
+			}
+		}
+	}
+	if len(r.seen) > jmOwnRunsMax {
+		for ino, old := range r.seen {
+			if old.used+jmOwnRunsMax/2 < r.seenClock {
+				delete(r.seen, ino)
 			}
 		}
 	}

@@ -19,17 +19,24 @@ import (
 	"github.com/willscott/go-nfs-client/nfs/rpc"
 	"github.com/willscott/go-nfs-client/nfs/xdr"
 
+	"github.com/lelanddutcher/juicemount/cache"
 	nfslib "github.com/lelanddutcher/juicemount/internal/nfs"
 	"github.com/lelanddutcher/juicemount/metadata"
 )
 
-// juicefsBook stands for what juicefs knows of its own changes (patch 0056), over a
-// folder: the state of a file before and after each change of the app.
+type bookSeen struct {
+	state    ownFileState
+	conflict bool
+}
+
+// juicefsBook stands for what juicefs knows of its own changes (patches 0056 and 0060),
+// over a folder: the state of a file seen on open/list and before/after each change.
 type juicefsBook struct {
 	t    *testing.T
 	p    *peerApp
 	mu   sync.Mutex
 	runs map[uint64]*ownRun
+	seen map[uint64]*bookSeen
 	last uint64
 	// before and between run in the next change of the app: before its first bytes, and
 	// between its bytes and its last ones. A teammate changes the file there.
@@ -47,9 +54,10 @@ func stateOnDisk(t *testing.T, name string) (uint64, ownFileState) {
 }
 
 func keepBook(t *testing.T, p *peerApp) *juicefsBook {
-	b := &juicefsBook{t: t, p: p, runs: map[uint64]*ownRun{}}
+	b := &juicefsBook{t: t, p: p, runs: map[uint64]*ownRun{}, seen: map[uint64]*bookSeen{}}
 	h := p.srv.Handler()
 	h.testBeforeInPlaceMutation = func(name, _ string) error {
+		b.see(name) // OpenFile / Lookup in JuiceFS sees the file before the write
 		if f := b.take(&b.before); f != nil {
 			f()
 		}
@@ -75,6 +83,28 @@ func keepBook(t *testing.T, p *peerApp) *juicefsBook {
 	return b
 }
 
+func (b *juicefsBook) see(name string) {
+	ino, st := stateOnDisk(b.t, b.p.volume(name))
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if r := b.runs[ino]; r != nil && (r.end == st || r.start == st) {
+		return
+	}
+	prev := b.seen[ino]
+	switch {
+	case prev == nil:
+		b.seen[ino] = &bookSeen{state: st}
+	case prev.state == st:
+	case prev.state.mtime == st.mtime:
+		prev.conflict = true
+	default:
+		if r := b.runs[ino]; r != nil && r.end == prev.state && st.ctime < prev.state.ctime {
+			return
+		}
+		b.seen[ino] = &bookSeen{state: st}
+	}
+}
+
 func (b *juicefsBook) take(f *func()) func() {
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -89,7 +119,9 @@ func (b *juicefsBook) starts(name string) {
 	defer b.mu.Unlock()
 	if r := b.runs[ino]; r == nil || r.end != now {
 		b.last++
-		b.runs[ino] = &ownRun{process: 1, id: b.last, start: now}
+		s := b.seen[ino]
+		matched := s != nil && !s.conflict && s.state == now
+		b.runs[ino] = &ownRun{process: 1, id: b.last, seen: matched, start: now}
 	}
 }
 
@@ -104,6 +136,7 @@ func (b *juicefsBook) ends(name string) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.runs[ino].end = is
+	b.seen[ino] = &bookSeen{state: is}
 }
 
 // born: the app itself has made the file.
@@ -113,6 +146,7 @@ func (b *juicefsBook) born(name string) {
 	defer b.mu.Unlock()
 	b.last++
 	b.runs[ino] = &ownRun{process: 1, id: b.last, born: true, end: is}
+	b.seen[ino] = &bookSeen{state: is}
 }
 
 const macPage = 1 << 10
@@ -319,6 +353,7 @@ func TestATeammatesChangeBesideAWriteInPlaceIsNeverHidden(t *testing.T) {
 					did = append(did, "look")
 				default:
 					page := r.IntN(pages)
+					b.see(name)
 					m.read(page)
 					did = append(did, fmt.Sprintf("READ %d", page))
 				}
@@ -651,15 +686,18 @@ func TestTheFirstWriteIntoAnOldFile(t *testing.T) {
 	now := time.Now()
 	for name, tc := range map[string]struct {
 		start ownFileState
+		seen  bool
 		still bool
 	}{
-		"old":                           {ownFileState{500, now.Add(-time.Hour).UnixNano()}, true},
-		"changed a moment ago":          {ownFileState{500, now.Add(-time.Second).UnixNano()}, false},
-		"another date than clients see": {ownFileState{501, now.Add(-time.Hour).UnixNano()}, false},
+		"old":                           {ownFileState{500, now.Add(-time.Hour).UnixNano()}, false, true},
+		"changed a moment ago":          {ownFileState{500, now.Add(-time.Second).UnixNano()}, false, false},
+		"changed a moment ago and seen": {ownFileState{500, now.Add(-time.Second).UnixNano()}, true, true},
+		"another date than clients see": {ownFileState{501, now.Add(-time.Hour).UnixNano()}, false, false},
+		"seen but another date":         {ownFileState{501, now.Add(-time.Second).UnixNano()}, true, false},
 	} {
 		h := &JuiceMountHandler{}
 		at := now.Add(time.Millisecond)
-		published, theirs := h.inPlaceDates.changed(&row, at, now, ownRun{process: 1, id: 1, start: tc.start, end: ownFileState{at.UnixNano(), 7}}, false)
+		published, theirs := h.inPlaceDates.changed(&row, at, now, ownRun{process: 1, id: 1, seen: tc.seen, start: tc.start, end: ownFileState{at.UnixNano(), 7}}, false)
 		published(true)
 		after := row
 		after.Mtime = at
@@ -710,6 +748,16 @@ func TestOwnRunAnswer(t *testing.T) {
 	want := ownRun{process: 5, id: 5, born: true, start: ownFileState{5, 5}, end: ownFileState{5, 5}}
 	if got, err := decodeOwnRun(good); err != nil || got != want {
 		t.Errorf("%+v, %v", got, err)
+	}
+	seenOnly := append([]byte{0, 2}, bytes.Repeat([]byte{0, 0, 0, 0, 0, 0, 0, 5}, 6)...)
+	wantSeen := ownRun{process: 5, id: 5, seen: true, start: ownFileState{5, 5}, end: ownFileState{5, 5}}
+	if got, err := decodeOwnRun(seenOnly); err != nil || got != wantSeen {
+		t.Errorf("seen flag: %+v, %v", got, err)
+	}
+	bornAndSeen := append([]byte{0, 3}, bytes.Repeat([]byte{0, 0, 0, 0, 0, 0, 0, 5}, 6)...)
+	wantBoth := ownRun{process: 5, id: 5, born: true, seen: true, start: ownFileState{5, 5}, end: ownFileState{5, 5}}
+	if got, err := decodeOwnRun(bornAndSeen); err != nil || got != wantBoth {
+		t.Errorf("born+seen flags: %+v, %v", got, err)
 	}
 	for _, bad := range [][]byte{nil, {0}, {byte(syscall.EINVAL)}, {byte(syscall.ENODATA)}, good[:49], append(good, 0)} {
 		if got, err := decodeOwnRun(bad); err == nil || got.known() {
@@ -991,4 +1039,275 @@ func TestOurNewModeAfterANewJuicefs(t *testing.T) {
 			t.Error("macOS forgets the file at our own new mode")
 		}
 	})
+}
+
+// SPEED-18: after a teammate edits a file less than 10 minutes ago, opening/listing and
+// then streaming a long in-place write must not move the date unexpectedly on the first
+// write (which made macOS stall ls waiting for all in-flight WRITEs).
+func TestTeammateEditThenLongInPlaceWriteNoStall(t *testing.T) {
+	t.Setenv("JM_PEER_REFRESH_INTERVAL", "20ms")
+	overBothEngines(t, func(t *testing.T) {
+		p := startPeerApp(t)
+		defer p.stop()
+		p.redis.mu.Lock()
+		p.redis.slices = true
+		p.redis.mu.Unlock()
+		b, c := keepBook(t, p), p.dial()
+		const name = "/f.mov"
+		uploadedPages(t, p, c, 6, name)
+
+		// Teammate edits the file just now (< 10 min ago). JuiceFS did NOT make this change.
+		time.Sleep(10 * time.Millisecond)
+		at := p.volume(name)
+		mateNow := time.Now()
+		if err := os.WriteFile(at, patternedPayload(6*macPage, 9), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chtimes(at, mateNow, mateNow); err != nil {
+			t.Fatal(err)
+		}
+		p.redis.changed("i", name)
+		untilTrue(t, "mirror sees teammate edit", func() bool {
+			row := p.store.LookupByPath("f.mov")
+			return row != nil && row.MtimeNsecKnown && row.Mtime.Equal(mateNow)
+		})
+
+		// Mac A opens/lists and reads page 5 of the teammate's version.
+		b.see(name)
+		m := openOnMac(t, p, c, name)
+		m.read(5)
+		m.drops = 0
+		knownDate := m.date()
+
+		// Slow each server write by 100 ms so a 12-write stream spans ~1.2 s (modeling the
+		// 30 MB slow-link stream in test/engine-direct-lab insidedate).
+		h := p.srv.Handler()
+		origAfter := h.testAfterInPlaceMutation
+		h.testAfterInPlaceMutation = func(path, kind string) {
+			time.Sleep(100 * time.Millisecond)
+			origAfter(path, kind)
+		}
+
+		// Separate NFS client for ls (GETATTR) and a mutex around client-side knownDate
+		// so concurrent WRITEs and GETATTRs are race-free.
+		lsClient := p.dial()
+		var out sync.WaitGroup
+		var hold sync.Mutex
+		var stateMu sync.Mutex
+		var unexpected int
+		var longestLook time.Duration
+		stop, looked := make(chan struct{}), make(chan struct{})
+		go func() {
+			defer close(looked)
+			for {
+				select {
+				case <-stop:
+					return
+				case <-time.After(35 * time.Millisecond):
+				}
+				start := time.Now()
+				hold.Lock()
+				gotDate, err := lsClient.date(name)
+				if err != nil {
+					t.Errorf("GETATTR during write: %v", err)
+					hold.Unlock()
+					return
+				}
+				stateMu.Lock()
+				changed := gotDate != knownDate
+				if changed {
+					knownDate = gotDate
+				}
+				stateMu.Unlock()
+				if changed {
+					unexpected++
+					out.Wait() // macOS flushes all in-flight WRITEs before returning ls
+				}
+				hold.Unlock()
+				if d := time.Since(start); d > longestLook {
+					longestLook = d
+				}
+			}
+		}()
+
+		const writes = 12
+		for i := range writes {
+			hold.Lock()
+			out.Add(1)
+			page := i % 4 // leave page 5 untouched
+			body := bytes.Repeat([]byte{byte(i + 1)}, macPage)
+			wClient := p.dial()
+			fh := m.fh
+			go func() {
+				defer out.Done()
+				mc := &macClient{t: t, v: wClient.v}
+				call := writeCallAt(fh, uint64(page*macPage), body).(*struct {
+					rpc.Header
+					FH            []byte
+					Offset        uint64
+					Count, Stable uint32
+					Data          []byte
+				})
+				call.Stable = 0
+				st, r := mc.call("WRITE", call)
+				if st != stOK {
+					t.Errorf("WRITE: %d", st)
+					return
+				}
+				md := &macDate{c: mc, fh: fh}
+				stateMu.Lock()
+				md.known = [2]uint32{uint32(knownDate / 1e9), uint32(knownDate % 1e9)}
+				md.answered(fmt.Sprintf("WRITE %d", i), r, true)
+				knownDate = int64(md.known[0])*1e9 + int64(md.known[1])
+				stateMu.Unlock()
+			}()
+			hold.Unlock()
+			time.Sleep(25 * time.Millisecond)
+		}
+		out.Wait()
+		close(stop)
+		<-looked
+		m.commitNow()
+
+		t.Logf("SPEED-18 measurement: unexpected_date_changes=%d longest_ls=%v", unexpected, longestLook.Round(time.Millisecond))
+		if unexpected != 0 {
+			t.Errorf("ls saw %d unexpected date change(s) during long write after recent teammate edit (longest ls %v)", unexpected, longestLook.Round(time.Millisecond))
+		}
+		if longestLook > 200*time.Millisecond {
+			t.Errorf("longest ls beside write = %v, want <= 200ms", longestLook.Round(time.Millisecond))
+		}
+		if _, is := stateOnDisk(t, at); m.date() != is.mtime {
+			t.Errorf("after COMMIT date is %d ns off server's", m.date()-is.mtime)
+		}
+	})
+}
+
+// SPEED-18 safety: if a teammate DOES edit the file between our open/list and our first
+// write (either with a new mtime or preserving the exact same mtime), it is caught
+// immediately: NotifyContentChanged fires and macOS drops its stale cached pages.
+func TestTeammateEditBetweenOpenAndFirstWriteCaught(t *testing.T) {
+	t.Setenv("JM_PEER_REFRESH_INTERVAL", "20ms")
+	for _, tc := range []struct {
+		name      string
+		sameMtime bool
+		afterOpen bool // edit happens between OpenFile and WriteAt (b.before)
+		seeBefore bool // Mac A observed V1 through JuiceFS before the intervening edit
+	}{
+		{"same_mtime_before_write_open", true, false, true},
+		{"same_mtime_between_open_and_write", true, true, true},
+		{"same_mtime_never_seen_in_juicefs", true, false, false},
+		{"new_mtime_before_write_open", false, false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			overBothEngines(t, func(t *testing.T) {
+				p := startPeerApp(t)
+				defer p.stop()
+				p.redis.mu.Lock()
+				p.redis.slices = true
+				p.redis.mu.Unlock()
+				b, c := keepBook(t, p), p.dial()
+				const name = "/f.mov"
+				uploadedPages(t, p, c, 6, name)
+
+				// Teammate creates/updates recent version V1 (< 10 min ago).
+				time.Sleep(10 * time.Millisecond)
+				at := p.volume(name)
+				v1Date := time.Now()
+				if err := os.WriteFile(at, patternedPayload(6*macPage, 9), 0o644); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Chtimes(at, v1Date, v1Date); err != nil {
+					t.Fatal(err)
+				}
+				p.redis.changed("i", name)
+				untilTrue(t, "mirror sees V1", func() bool {
+					row := p.store.LookupByPath("f.mov")
+					return row != nil && row.MtimeNsecKnown && row.Mtime.Equal(v1Date)
+				})
+
+				// Mac A opens/lists and reads page 5 of V1.
+				if tc.seeBefore {
+					b.see(name)
+				}
+				m := openOnMac(t, p, c, name)
+				m.read(5)
+				m.drops = 0
+
+				var contentNotified atomic.Int32
+				p.store.SetOnContentChanged(func(string, uint64) { contentNotified.Add(1) })
+
+				teammateEdit := func() {
+					if tc.sameMtime {
+						theirPage(t, at, v1Date)
+					} else {
+						time.Sleep(6 * time.Millisecond)
+						theirPage(t, at, time.Now())
+					}
+				}
+				if tc.afterOpen {
+					b.before = teammateEdit
+				} else {
+					teammateEdit()
+				}
+
+				// First write into page 0 (leaving page 5 untouched): must catch the
+				// intervening teammate edit immediately without hiding it!
+				m.writeHow(0, bytes.Repeat([]byte{0x42}, macPage), 0)
+				m.look("after first write")
+				if contentNotified.Load() == 0 {
+					t.Error("expected NotifyContentChanged to fire when teammate edited between open and first write")
+				}
+				if m.drops == 0 {
+					t.Error("expected macOS to drop stale cached pages immediately when teammate edited between open and first write")
+				}
+				if m.pages[5] != nil {
+					t.Error("stale V1 page 5 was retained in macOS cache")
+				}
+			})
+		})
+	}
+}
+
+type stubKnownVersion struct {
+	ctime int64
+	ok    bool
+}
+
+func (s stubKnownVersion) KnownVersion(uint64, cache.ResidentAttr) ([32]byte, int64, bool) {
+	return [32]byte{}, s.ctime, s.ok
+}
+
+type stubObservedCtime struct {
+	ctime int64
+	ok    bool
+}
+
+func (s stubObservedCtime) ObservedCtime(uint64, int64) (int64, bool) {
+	return s.ctime, s.ok
+}
+
+// SPEED-18: when cacheReader served a read bypassing JuiceFS or the Redis feed recorded a
+// different ctime under the same mtime, verifySeenState must clear run.seen so inPlaceDates
+// fails safe.
+func TestVerifySeenState(t *testing.T) {
+	row := &metadata.Entry{Path: "f", Inode: 9, Size: 4096, Mtime: time.Unix(0, 500), MtimeNsecKnown: true}
+	for name, tc := range map[string]struct {
+		store    observedCtimeStore
+		reader   knownVersionReader
+		wantSeen bool
+	}{
+		"unread_in_cache_and_unknown_feed": {stubObservedCtime{0, false}, stubKnownVersion{0, false}, true},
+		"cached_and_feed_same_ctime":       {stubObservedCtime{1000, true}, stubKnownVersion{1000, true}, true},
+		"cached_different_ctime":           {stubObservedCtime{1000, true}, stubKnownVersion{999, true}, false},
+		"cached_ambiguous_ctime0":          {stubObservedCtime{1000, true}, stubKnownVersion{0, true}, false},
+		"feed_different_ctime_no_cache":    {stubObservedCtime{999, true}, stubKnownVersion{0, false}, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			run := ownRun{process: 1, id: 1, seen: true, start: ownFileState{mtime: 500, ctime: 1000}}
+			verifySeenState(tc.store, tc.reader, 9, row, &run)
+			if run.seen != tc.wantSeen {
+				t.Errorf("%s: run.seen = %v, want %v", name, run.seen, tc.wantSeen)
+			}
+		})
+	}
 }

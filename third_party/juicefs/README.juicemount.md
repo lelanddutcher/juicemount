@@ -495,3 +495,10 @@ In the pinned `github.com/juicedata/go-fuse/v2` fork, `Server.Shutdown` does not
 - **Guards.** Marked as a write control command (`EROFS` on read-only mounts/engines). Checks the caller's own write+search permission on `destParent` (`m.Access(ctx, destParent, MODE_MASK_W|MODE_MASK_X, nil)`), verifies `(trashDir, trashName)` still resolves to `expectedIno` as `TypeFile`, and runs `m.Rename` with `RenameNoReplace` (never overwrites an existing name, updates dir stats and quotas, passes `respproxy` enforce mode) and invalidates directory handles and kernel entries for `(destParent, destName)`.
 - **Gates.** `pkg/meta/redis_jm_rescue_trash_test.go` (`TestJMRescueTrash*`, CI with `-race`), `pkg/vfs/jm_rescue_trash_test.go` (`TestJMControlRescueTrash`, CI with `-race`).
 - **Version.** The build suffix moved to `-jm44`.
+
+## Patch 0061
+
+`patches/0061-seen-state-before-first-write.patch` records the `(mtime, ctime)` attributes this process observed during `doLookup`, `doGetAttr`, `doOpen`, and `doReaddir` (`pkg/meta/redis.go`, `pkg/meta/jm_own_run.go`, `pkg/vfs/jm_own_changes.go`) so `JMChanges` can report whether the state immediately before the first in-place write was already seen by this process.
+- **Why.** When a teammate edits a file before this Mac starts an in-place write, relying on a fresh `Open` alone can self-certify the teammate's version as already seen. Recording seen states in `jmOwnRuns` and exposing the `Seen` bit lets JuiceMount verify positive ctime proof before treating an in-place save as safe.
+- **Gates.** `pkg/meta/jm_own_run_test.go`, `pkg/vfs/jm_own_changes_test.go`.
+- **Version.** The build suffix moved to `-jm45`.

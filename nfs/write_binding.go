@@ -10,6 +10,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/lelanddutcher/juicemount/cache"
 	"github.com/lelanddutcher/juicemount/internal/cache/pin"
 	"github.com/lelanddutcher/juicemount/internal/jmlog"
 	"github.com/lelanddutcher/juicemount/metadata"
@@ -772,6 +773,17 @@ func (f *writeFile) publishMutation(m metadata.OnlineMutation, from, to time.Tim
 			run = ownRun{} // an answer about another process, or an older operation
 		}
 	}
+	// Cross-check run.seen before NoteOwnState updates attrObs to run.end.
+	if run.seen && !run.born {
+		if prevRow := f.handler.store.LookupByPath(f.name); prevRow != nil {
+			ino, _ := serverFileOf(m.BackingIdentity)
+			var reader knownVersionReader
+			if cr := f.handler.cacheReader.Load(); cr != nil {
+				reader = cr
+			}
+			verifySeenState(f.handler.store, reader, ino, prevRow, &run)
+		}
+	}
 	if run.known() {
 		f.handler.store.NoteOwnState(f.name, m.TargetEOF, run.forFeed())
 		if ino, ok := serverFileOf(m.BackingIdentity); ok {
@@ -824,6 +836,42 @@ func (f *writeFile) publishMutation(m metadata.OnlineMutation, from, to time.Tim
 	f.handler.invalidateReadCaches(f.name)
 	f.handler.publishEvent(metadata.MetadataEvent{Op: "create", Path: f.name, Size: e.Size, Mtime: at.Unix(), MtimeNsec: uint32(at.Nanosecond()), Inode: e.Inode})
 	return nil
+}
+
+// knownVersionReader is the subset of *cache.Reader needed to cross-check cached reads
+// against JuiceFS's open/list-to-first-write proof.
+type knownVersionReader interface {
+	KnownVersion(inode uint64, expected cache.ResidentAttr) ([sha256.Size]byte, int64, bool)
+}
+
+// observedCtimeStore is the subset of *metadata.Store needed to cross-check Redis feed
+// ctime observations against JuiceFS's open/list-to-first-write proof.
+type observedCtimeStore interface {
+	ObservedCtime(inode uint64, mtimeNS int64) (int64, bool)
+}
+
+// verifySeenState clears run.seen if either:
+//  1. this Mac read inode through cacheReader (bypassing JuiceFS) and the cached version's
+//     ctime differs from run.start.ctime (or is unknown/ambiguous, ctime == 0); or
+//  2. the metadata feed previously observed a different ctime for row.Inode under the same
+//     mtime (catching a same-mtime teammate edit even when JuiceFS first opened the file
+//     at write time and cacheReader never cached it).
+func verifySeenState(store observedCtimeStore, reader knownVersionReader, ino uint64, row *metadata.Entry, run *ownRun) {
+	if !run.seen || run.born || row == nil || !row.MtimeNsecKnown {
+		return
+	}
+	mtimeNS := row.NFSMtime().UnixNano()
+	if reader != nil && ino != 0 {
+		if _, cacheCtime, cached := reader.KnownVersion(ino, cache.ResidentAttr{Size: row.Size, MtimeNS: mtimeNS, Valid: true}); cached && cacheCtime != run.start.ctime {
+			run.seen = false
+			return
+		}
+	}
+	if store != nil {
+		if obsCtime, known := store.ObservedCtime(row.Inode, mtimeNS); known && obsCtime != run.start.ctime {
+			run.seen = false
+		}
+	}
 }
 
 // operationDate is the date that JuiceFS gave the operation between from and to.
