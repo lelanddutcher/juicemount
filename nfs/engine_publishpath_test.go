@@ -226,7 +226,8 @@ func (c *pubDoorClient) OpenWrite(ctx context.Context, ino uint64, flags uint32)
 	if flags&wire.OpenFlagTrunc != 0 {
 		c.data[ino] = nil
 		a.Size = 0
-		a.Ctime = time.Now().UnixNano()
+		now := time.Now().UnixNano()
+		a.Mtime, a.Ctime = now, now
 		c.attrs[ino] = a
 	}
 	c.fhNext++
@@ -305,6 +306,7 @@ func (c *pubDoorClient) SetAttr(ctx context.Context, req wire.SetAttrRequest) (w
 	if req.Set&wire.SetAttrGid != 0 {
 		a.Gid = req.Gid
 	}
+	now := time.Now().UnixNano()
 	if req.Set&wire.SetAttrSize != 0 {
 		sz := int(req.Size)
 		buf := c.data[req.Ino]
@@ -317,6 +319,9 @@ func (c *pubDoorClient) SetAttr(ctx context.Context, req wire.SetAttrRequest) (w
 		}
 		c.data[req.Ino] = buf
 		a.Size = req.Size
+		if req.Set&wire.SetAttrMtime == 0 {
+			a.Mtime = now
+		}
 	}
 	if req.Set&wire.SetAttrAtime != 0 {
 		a.Atime = req.Atime*1e9 + int64(req.Atimensec)
@@ -324,7 +329,7 @@ func (c *pubDoorClient) SetAttr(ctx context.Context, req wire.SetAttrRequest) (w
 	if req.Set&wire.SetAttrMtime != 0 {
 		a.Mtime = req.Mtime*1e9 + int64(req.Mtimensec)
 	}
-	a.Ctime = time.Now().UnixNano()
+	a.Ctime = now
 	c.attrs[req.Ino] = a
 	return a, nil
 }
