@@ -1904,7 +1904,7 @@ func (rc *RedisClient) reconcileDirOnce(dirInode, generation uint64, strict, alo
 	// guards syncMetadata uses (Layer C pin guard, Layer A FUSE-present guard).
 	// Reusing these guards is mandatory to not re-open the QA-30 ESTALE bug.
 	// storeParent (not parentPath) is the children-index key — see above.
-	ownedSpared, err := rc.scopedPruneOwned(storeParent, freshNames, &token, from)
+	ownedSpared, pruned, err := rc.scopedPruneOwned(storeParent, freshNames, &token, from)
 	if err != nil {
 		if strict && errors.Is(err, errScanPublicationInvalidated) && rc.onlyPublicationMoved(token) {
 			return errFolderChanged
@@ -1932,16 +1932,15 @@ func (rc *RedisClient) reconcileDirOnce(dirInode, generation uint64, strict, alo
 		rc.ownedDeferrals.clearAgain(dirInode)
 	}
 
-	// The directory-key notification itself is authoritative evidence that this
-	// directory's membership changed. Advance a memory-only NFS visibility
-	// generation even when the backend's second-resolution mtime did not move
-	// (mkdir+create commonly land in the same second). Without this, macOS can
-	// retain an empty READDIR/name-cache result after push has already inserted
-	// the children into the mirror. This is deliberately after upsert/prune so
-	// a client invalidated by the new mtime can only observe the new child set.
+	// Advance the memory-only NFS visibility generation only when membership
+	// actually changed (upserted or pruned rows). An empty or unchanged
+	// reconcile (such as the post-discovery requeue of a new empty folder) must
+	// not clobber an explicit historical directory mtime with time.Now().
 	rc.lifecycleMu.Lock()
 	if rc.scanTokenValidLocked(token) {
-		rc.store.NoteDirectoryChanged(parentPath)
+		if len(toUpsert) > 0 || pruned > 0 {
+			rc.store.NoteDirectoryChanged(parentPath)
+		}
 		rc.publicationGeneration++
 	} else {
 		rc.lifecycleMu.Unlock()
@@ -2029,19 +2028,20 @@ func (rc *RedisClient) scopedPrune(parentPath string, freshNames map[string]stru
 }
 
 func (rc *RedisClient) scopedPruneWithToken(parentPath string, freshNames map[string]struct{}, token *scanBaselineToken) error {
-	_, err := rc.scopedPruneOwned(parentPath, freshNames, token, nil)
+	_, _, err := rc.scopedPruneOwned(parentPath, freshNames, token, nil)
 	return err
 }
 
 // scopedPruneOwned is scopedPruneWithToken that spares (with their ancestors)
-// rows a foreground mutation owns and reports whether it spared any, so the
-// caller requeues the folder instead of treating it as a failure
-// (foreground_owner.go; review H1 of #100). from has the rows' versions from
-// before the listing was asked for: a "._" row that is not among them stays.
-func (rc *RedisClient) scopedPruneOwned(parentPath string, freshNames map[string]struct{}, token *scanBaselineToken, from map[string]MirrorToken) (ownedSpared bool, err error) {
+// rows a foreground mutation owns and reports whether it spared any and how
+// many entries were pruned, so the caller requeues the folder instead of
+// treating it as a failure (foreground_owner.go; review H1 of #100). from has
+// the rows' versions from before the listing was asked for: a "._" row that is
+// not among them stays.
+func (rc *RedisClient) scopedPruneOwned(parentPath string, freshNames map[string]struct{}, token *scanBaselineToken, from map[string]MirrorToken) (ownedSpared bool, pruned int, err error) {
 	children, err := rc.store.ListChildren(parentPath)
 	if err != nil || len(children) == 0 {
-		return ownedSpared, nil
+		return ownedSpared, 0, nil
 	}
 
 	var candidates []string // internal paths to delete
@@ -2095,7 +2095,7 @@ func (rc *RedisClient) scopedPruneOwned(parentPath string, freshNames map[string
 	}
 	if len(candidates) == 0 {
 		rc.folderDecided(rc.folderInode(parentPath))
-		return ownedSpared, nil
+		return ownedSpared, 0, nil
 	}
 	atOnce := namesPerRead()
 	if len(candidates) > atOnce {
@@ -2116,7 +2116,7 @@ func (rc *RedisClient) scopedPruneOwned(parentPath string, freshNames map[string
 	outage := rc.RecentlyDegraded(outageRest)
 	if left := rc.newsFirst(); outage && left > 0 {
 		rc.readFolderAfterNews(rc.folderInode(parentPath), left)
-		return ownedSpared, nil
+		return ownedSpared, 0, nil
 	}
 	more := false // names are left for the next read
 	if outage {
@@ -2132,7 +2132,7 @@ func (rc *RedisClient) scopedPruneOwned(parentPath string, freshNames map[string
 		}
 		rc.readFolderAfterOutage(rc.folderInode(parentPath))
 		if candidates = proven; len(candidates) == 0 {
-			return ownedSpared, nil
+			return ownedSpared, 0, nil
 		}
 	}
 	// Capture the candidate subtree before the FUSE absence probe. The Store
@@ -2142,7 +2142,7 @@ func (rc *RedisClient) scopedPruneOwned(parentPath string, freshNames map[string
 		var err error
 		subtrees[p], err = rc.collectSubtreeEntries(p)
 		if err != nil {
-			return ownedSpared, err
+			return ownedSpared, 0, err
 		}
 	}
 
@@ -2156,7 +2156,7 @@ func (rc *RedisClient) scopedPruneOwned(parentPath string, freshNames map[string
 		jmlog.Warn("scoped prune: FUSE identity gate failed — skipping",
 			"parent", parentPath, "reason", identReason,
 			"would_have_pruned", len(candidates))
-		return ownedSpared, nil
+		return ownedSpared, 0, nil
 	}
 
 	// === QA-30 Layer D: never prune a spool-pending path ===
@@ -2181,7 +2181,7 @@ func (rc *RedisClient) scopedPruneOwned(parentPath string, freshNames map[string
 				"count", spared, "parent", parentPath)
 		}
 		if len(candidates) == 0 {
-			return ownedSpared, nil
+			return ownedSpared, 0, nil
 		}
 	}
 
@@ -2190,7 +2190,7 @@ func (rc *RedisClient) scopedPruneOwned(parentPath string, freshNames map[string
 	if perr != nil {
 		jmlog.Warn("metadata keyspace push: pin-checker error, skipping scoped prune",
 			"error", perr.Error(), "would_have_pruned", len(candidates), "parent", parentPath)
-		return ownedSpared, nil
+		return ownedSpared, 0, nil
 	}
 	pinnedInternal := make(map[string]struct{}, len(pinned))
 	if len(pinned) > 0 {
@@ -2207,7 +2207,7 @@ func (rc *RedisClient) scopedPruneOwned(parentPath string, freshNames map[string
 		candidates = filtered
 	}
 	if len(candidates) == 0 {
-		return ownedSpared, nil
+		return ownedSpared, 0, nil
 	}
 
 	// === QA-30 Layer A: per-path FUSE Lstat verification ===
@@ -2264,7 +2264,7 @@ func (rc *RedisClient) scopedPruneOwned(parentPath string, freshNames map[string
 		if degraded() {
 			jmlog.Warn("metadata keyspace push: FUSE degraded, skipping scoped prune",
 				"timeouts", lstatTimeouts, "candidates", len(candidates), "parent", parentPath)
-			return ownedSpared, nil
+			return ownedSpared, 0, nil
 		}
 		candidates = verified
 	}
@@ -2272,7 +2272,7 @@ func (rc *RedisClient) scopedPruneOwned(parentPath string, freshNames map[string
 	candidates, elsewhere := rc.movedElsewhere(parentPath, candidates, candidateEntries, subtrees)
 	ownedSpared = ownedSpared || elsewhere // this folder is read again after the other one
 	if len(candidates) == 0 {
-		return ownedSpared, nil
+		return ownedSpared, 0, nil
 	}
 
 	// Expand directory candidates to their full subtrees. Neither Delete nor
@@ -2334,7 +2334,7 @@ func (rc *RedisClient) scopedPruneOwned(parentPath string, freshNames map[string
 				"count", spared, "parent", parentPath)
 		}
 		if len(toDelete) == 0 {
-			return ownedSpared, nil
+			return ownedSpared, 0, nil
 		}
 	}
 
@@ -2345,18 +2345,18 @@ func (rc *RedisClient) scopedPruneOwned(parentPath string, freshNames map[string
 	if identOK, identReason := pin.FUSEIdentityFresh(); !identOK {
 		jmlog.Warn("scoped prune: FUSE identity changed after probes — skipping",
 			"parent", parentPath, "reason", identReason)
-		return ownedSpared, nil
+		return ownedSpared, 0, nil
 	}
 	err = rc.fencedScanMutation(token, func() error {
 		return rc.store.DeleteLost(toDelete)
 	})
 	if IsForegroundOwned(err) {
 		// An owner began after the spare above: nothing deleted, try again.
-		return true, nil
+		return true, 0, nil
 	}
 	if err != nil {
 		jmlog.Warn("metadata keyspace push: scoped prune delete", "parent", parentPath, "error", err.Error())
-		return ownedSpared, err
+		return ownedSpared, 0, err
 	}
 	jmlog.Info("metadata keyspace push: scoped prune",
 		"parent", parentPath, "removed_roots", len(candidates), "removed_total", len(toDelete))
@@ -2365,7 +2365,7 @@ func (rc *RedisClient) scopedPruneOwned(parentPath string, freshNames map[string
 	if read := rc.keyspaceRequeue.Load(); more && read != nil {
 		(*read)(rc.folderInode(parentPath))
 	}
-	return ownedSpared, nil
+	return ownedSpared, len(toDelete), nil
 }
 
 // namesPerRead is how many missing names one read of a folder deals with. The

@@ -162,14 +162,29 @@ func (s *Store) ChangeWaitingAttrs(inode uint64, change func(w *WaitingAttrs)) e
 	return nil
 }
 
-// ShownDate is the date that a program here gave the file of inode, while it waits.
-// The row keeps the server's: a save over the file is compared with that one.
-func (s *Store) ShownDate(inode uint64) (time.Time, bool) {
+// ShownDateWithChange returns the date that a program here gave the file or
+// folder of inode while it waits, together with when that date was recorded.
+// The row keeps the server's: a save over a file is compared with that one,
+// and a directory's visibility overlay only supersedes a waiting date when a
+// membership change happens after changedAt.
+func (s *Store) ShownDateWithChange(inode uint64) (mtime, changedAt time.Time, ok bool) {
 	w, ok := s.WaitingAttrsOf(inode)
-	if !ok || !w.SetsDate || w.Dir {
-		return time.Time{}, false
+	if !ok || !w.SetsDate {
+		return time.Time{}, time.Time{}, false
 	}
-	return time.Unix(0, w.Date), true
+	var ct time.Time
+	if w.DateAt > 0 {
+		ct = time.Unix(0, w.DateAt)
+	}
+	return time.Unix(0, w.Date), ct, true
+}
+
+// ShownDate is the date that a program here gave the file or folder of inode,
+// while it waits. The row keeps the server's: a save over a file is compared
+// with that one.
+func (s *Store) ShownDate(inode uint64) (time.Time, bool) {
+	at, _, ok := s.ShownDateWithChange(inode)
+	return at, ok
 }
 
 // UploadWaitsBelow reports whether a save, a folder or a link below dir is still to

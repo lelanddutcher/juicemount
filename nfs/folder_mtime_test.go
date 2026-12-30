@@ -10,7 +10,9 @@ import (
 	"testing"
 	"time"
 
+	nfsc "github.com/willscott/go-nfs-client/nfs"
 	"github.com/willscott/go-nfs-client/nfs/rpc"
+	"github.com/willscott/go-nfs-client/nfs/xdr"
 
 	"github.com/lelanddutcher/juicemount/internal/cache/pin"
 	"github.com/lelanddutcher/juicemount/metadata"
@@ -18,11 +20,22 @@ import (
 
 func (c *macClient) setMtime(name string, at time.Time) uint32 {
 	c.t.Helper()
+	st, _ := c.setMtimePostAttr(name, at)
+	return st
+}
+
+func (c *macClient) setMtimePostAttr(name string, at time.Time) (uint32, nfsc.Fattr) {
+	c.t.Helper()
 	st, fh := c.lookup(name)
 	if st != stOK {
 		c.t.Fatalf("LOOKUP %s: status %d", name, st)
 	}
-	st, _ = c.call("SETATTR "+name, &struct {
+	return c.setMtimeFHPostAttr(fh, name, at)
+}
+
+func (c *macClient) setMtimeFHPostAttr(fh []byte, name string, at time.Time) (uint32, nfsc.Fattr) {
+	c.t.Helper()
+	st, r := c.call("SETATTR "+name, &struct {
 		rpc.Header
 		Handle                           []byte
 		SetMode, SetUID, SetGID, SetSize uint32
@@ -30,12 +43,57 @@ func (c *macClient) setMtime(name string, at time.Time) uint32 {
 		SetMtime, MtimeSec, MtimeNsec    uint32
 		Guard                            uint32
 	}{
-		Header:   hdr(2),
+		Header:   hdr(nfsc.NFSProc3SetAttr),
 		Handle:   fh,
 		SetAtime: 2, AtimeSec: uint32(at.Unix()), AtimeNsec: uint32(at.Nanosecond()),
 		SetMtime: 2, MtimeSec: uint32(at.Unix()), MtimeNsec: uint32(at.Nanosecond()),
 	})
-	return st
+	if st != stOK {
+		return st, nfsc.Fattr{}
+	}
+	hasPre, err := xdr.ReadUint32(r)
+	if err != nil {
+		c.t.Fatalf("SETATTR %s read pre_op_attr flag: %v", name, err)
+	}
+	if hasPre == 1 {
+		var pre struct {
+			Size       uint64
+			Msec, Mnsc uint32
+			Csec, Cnsc uint32
+		}
+		if err := xdr.Read(r, &pre); err != nil {
+			c.t.Fatalf("SETATTR %s read pre_op_attr: %v", name, err)
+		}
+	}
+	hasPost, err := xdr.ReadUint32(r)
+	if err != nil || hasPost != 1 {
+		c.t.Fatalf("SETATTR %s post_op_attr flag=%d err=%v", name, hasPost, err)
+	}
+	var attr nfsc.Fattr
+	if err := xdr.Read(r, &attr); err != nil {
+		c.t.Fatalf("SETATTR %s read post_op_attr: %v", name, err)
+	}
+	return st, attr
+}
+
+func (c *macClient) getattrFattr(fh []byte) nfsc.Fattr {
+	c.t.Helper()
+	st, r := c.call("GETATTR", &struct {
+		rpc.Header
+		FH []byte
+	}{hdr(nfsc.NFSProc3GetAttr), fh})
+	if st != stOK {
+		c.t.Fatalf("GETATTR: status %d", st)
+	}
+	var attr nfsc.Fattr
+	if err := xdr.Read(r, &attr); err != nil {
+		c.t.Fatalf("GETATTR read fattr3: %v", err)
+	}
+	return attr
+}
+
+func fattrMtime(attr nfsc.Fattr) time.Time {
+	return time.Unix(int64(attr.Mtime.Seconds), int64(attr.Mtime.Nseconds))
 }
 
 // fakeStatFileInfo wraps an os.FileInfo while overriding Sys() so unit tests
@@ -978,4 +1036,454 @@ func TestDateDirVolumeRootSkipsParentFDFallback(t *testing.T) {
 			t.Fatalf("parentCalls = %d, want 1", parentCalls)
 		}
 	})
+}
+
+// Reproduces the macOS XNU default_setxattr clobber sequence on peer/server
+// folders while waiting_attrs is still queued:
+//  1. Peer folder exists with creation mtime, pre-serialized GETATTR cache is
+//     warmed, and a prior NoteDirectoryChanged overlay is present.
+//  2. Client sends NFS3PROC_SETATTR(mtime = 1600000000); SETATTR post_op_attr
+//     MUST immediately report 1600000000 (not creation time or visibility now).
+//  3. Client sends NFS3PROC_GETATTR while waiting_attrs is still pending;
+//     GETATTR MUST report 1600000000 (not stale pre-serialized XDR bytes).
+//  4. Simulated XNU default_setxattr sends NFS3PROC_SETATTR #2 with the mtime
+//     observed from GETATTR.
+//  5. Drainer settles waiting_attrs -> BOTH the server directory AND post-settle
+//     NFS3PROC_GETATTR MUST keep mtime == 1600000000 (never reverting to
+//     creation time once waiting_attrs clears).
+func TestDirMtimeXNUDefaultSetXattrSequencePreservesDate(t *testing.T) {
+	target := time.Unix(1600000000, 0)
+
+	t.Run("while_waiting_attrs_gated_on_mount_engine", func(t *testing.T) {
+		prevFD := dirFDSetMtime
+		releaseDrain := make(chan struct{})
+		var releaseOnce atomic.Bool
+		release := func() {
+			if releaseOnce.CompareAndSwap(false, true) {
+				close(releaseDrain)
+			}
+		}
+		t.Cleanup(func() {
+			release()
+			dirFDSetMtime = prevFD
+		})
+		dirFDSetMtime = func(fd int, ns int64) error {
+			<-releaseDrain
+			return prevFD(fd, ns)
+		}
+
+		a := startOfflineApp(t)
+		dir := filepath.Join(a.nas, "d-dated")
+		if err := os.Mkdir(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		created := time.Unix(1700000000, 0)
+		if err := os.Chtimes(dir, created, created); err != nil {
+			t.Fatal(err)
+		}
+		fi, err := os.Lstat(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		row := metadata.MakeEntry("d-dated", true, 0, fi.ModTime(), statInode(fi))
+		row.Mode = fs.ModeDir | 0o755
+		if err := a.store.Insert(row); err != nil {
+			t.Fatal(err)
+		}
+
+		st, fh := a.c.lookup("/d-dated")
+		if st != stOK {
+			t.Fatalf("LOOKUP /d-dated: status %d", st)
+		}
+		// Warm the pre-serialized GETATTR XDR cache with creation time, and
+		// also install a stale NoteDirectoryChanged visibility overlay.
+		if got := fattrMtime(a.c.getattrFattr(fh)); !got.Equal(created) {
+			t.Fatalf("initial GETATTR mtime = %v, want %v", got, created)
+		}
+		a.store.NoteDirectoryChanged("d-dated")
+		if got := fattrMtime(a.c.getattrFattr(fh)); !got.After(created) {
+			t.Fatalf("post-NoteDirectoryChanged GETATTR mtime = %v, want > %v", got, created)
+		}
+
+		// SETATTR #1: client dates the peer folder to 1600000000.
+		st, post1 := a.c.setMtimeFHPostAttr(fh, "/d-dated", target)
+		if st != stOK {
+			t.Fatalf("SETATTR #1: status %d", st)
+		}
+		if got := fattrMtime(post1); !got.Equal(target) {
+			t.Fatalf("SETATTR #1 post_op_attr mtime = %v, want %v", got, target)
+		}
+
+		// GETATTR while waiting_attrs is still pending must return 1600000000
+		// (never stale cached XDR bytes or stale visibility mtime).
+		observed := fattrMtime(a.c.getattrFattr(fh))
+		if !observed.Equal(target) {
+			t.Fatalf("GETATTR while waiting = %v, want %v", observed, target)
+		}
+		if n := a.store.CountWaitingAttrs(); n != 1 {
+			t.Fatalf("waiting_attrs count while gated = %d, want 1", n)
+		}
+
+		// Simulated XNU default_setxattr: SETATTR #2 re-writes observed mtime.
+		st, post2 := a.c.setMtimeFHPostAttr(fh, "/d-dated", observed)
+		if st != stOK {
+			t.Fatalf("SETATTR #2: status %d", st)
+		}
+		if got := fattrMtime(post2); !got.Equal(target) {
+			t.Fatalf("SETATTR #2 post_op_attr mtime = %v, want %v", got, target)
+		}
+
+		// Let the drainer settle waiting_attrs to 0.
+		release()
+		a.arrives()
+		if n := a.store.CountWaitingAttrs(); n != 0 {
+			t.Fatalf("waiting_attrs count after settle = %d, want 0", n)
+		}
+
+		// Backend directory AND post-settle wire GETATTR must both keep 1600000000.
+		_, srvMtime, there := a.has("d-dated")
+		if !there || !srvMtime.Equal(target) {
+			t.Fatalf("server d-dated there=%v mtime=%v, want %v", there, srvMtime, target)
+		}
+		if got := fattrMtime(a.c.getattrFattr(fh)); !got.Equal(target) {
+			t.Fatalf("post-settle GETATTR mtime = %v, want %v", got, target)
+		}
+	})
+
+	t.Run("both_engines", func(t *testing.T) {
+		onBothEngines(t, func(t *testing.T, start func(*testing.T) *offlineApp) {
+			a := start(t)
+			var ino uint64
+			var created time.Time
+			if a.cl != nil {
+				at, err := a.cl.Mkdir(t.Context(), 1, "d-dated", 0o755, 0)
+				if err != nil {
+					t.Fatal(err)
+				}
+				ino, created = at.Inode, time.Unix(0, at.Mtime)
+			} else {
+				dir := filepath.Join(a.nas, "d-dated")
+				if err := os.Mkdir(dir, 0o755); err != nil {
+					t.Fatal(err)
+				}
+				fi, err := os.Lstat(dir)
+				if err != nil {
+					t.Fatal(err)
+				}
+				ino, created = statInode(fi), fi.ModTime()
+			}
+			row := metadata.MakeEntry("d-dated", true, 0, created, ino)
+			row.Mode = fs.ModeDir | 0o755
+			if err := a.store.Insert(row); err != nil {
+				t.Fatal(err)
+			}
+
+			st, fh := a.c.lookup("/d-dated")
+			if st != stOK {
+				t.Fatalf("LOOKUP /d-dated: status %d", st)
+			}
+			_ = a.c.getattrFattr(fh) // warm GETATTR cache
+
+			st, post1 := a.c.setMtimeFHPostAttr(fh, "/d-dated", target)
+			if st != stOK {
+				t.Fatalf("SETATTR #1: status %d", st)
+			}
+			if got := fattrMtime(post1); !got.Equal(target) {
+				t.Fatalf("SETATTR #1 post_op_attr mtime = %v, want %v", got, target)
+			}
+			observed := fattrMtime(a.c.getattrFattr(fh))
+			if !observed.Equal(target) {
+				t.Fatalf("GETATTR after SETATTR #1 = %v, want %v", observed, target)
+			}
+			// Simulated XNU default_setxattr re-write.
+			if st, _ := a.c.setMtimeFHPostAttr(fh, "/d-dated", observed); st != stOK {
+				t.Fatalf("SETATTR #2: status %d", st)
+			}
+
+			a.arrives()
+			if n := a.store.CountWaitingAttrs(); n != 0 {
+				t.Fatalf("waiting_attrs count after settle = %d, want 0", n)
+			}
+			_, srvMtime, there := a.has("d-dated")
+			if !there || !srvMtime.Equal(target) {
+				t.Fatalf("server d-dated there=%v mtime=%v, want %v", there, srvMtime, target)
+			}
+			if got := fattrMtime(a.c.getattrFattr(fh)); !got.Equal(target) {
+				t.Fatalf("post-settle GETATTR mtime = %v, want %v", got, target)
+			}
+		})
+	})
+}
+
+// Verifies that after an explicit historical directory Chtimes (both while
+// waiting and after settle), a subsequent child mutation inside the folder
+// still advances the NFS GETATTR directory visibility mtime so macOS/Finder
+// invalidates its directory cache.
+func TestDirMtimeSubsequentChildMutationAdvancesVisibility(t *testing.T) {
+	target := time.Unix(1600000000, 0)
+
+	t.Run("while_waiting", func(t *testing.T) {
+		prevFD := dirFDSetMtime
+		releaseDrain := make(chan struct{})
+		var releaseOnce atomic.Bool
+		release := func() {
+			if releaseOnce.CompareAndSwap(false, true) {
+				close(releaseDrain)
+			}
+		}
+		t.Cleanup(func() {
+			release()
+			dirFDSetMtime = prevFD
+		})
+		dirFDSetMtime = func(fd int, ns int64) error {
+			<-releaseDrain
+			return prevFD(fd, ns)
+		}
+
+		a := startOfflineApp(t)
+		dir := filepath.Join(a.nas, "d-dated")
+		if err := os.Mkdir(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		fi, err := os.Lstat(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		row := metadata.MakeEntry("d-dated", true, 0, fi.ModTime(), statInode(fi))
+		row.Mode = fs.ModeDir | 0o755
+		if err := a.store.Insert(row); err != nil {
+			t.Fatal(err)
+		}
+
+		st, fh := a.c.lookup("/d-dated")
+		if st != stOK {
+			t.Fatalf("LOOKUP /d-dated: status %d", st)
+		}
+		if st, _ := a.c.setMtimeFHPostAttr(fh, "/d-dated", target); st != stOK {
+			t.Fatalf("SETATTR: status %d", st)
+		}
+		if got := fattrMtime(a.c.getattrFattr(fh)); !got.Equal(target) {
+			t.Fatalf("GETATTR while waiting = %v, want %v", got, target)
+		}
+
+		// Subsequent child mutation immediately after Chtimes (no sleep) must
+		// strictly advance visibility mtime even within the same wall-clock tick.
+		a.store.NoteDirectoryChanged("d-dated")
+		if got := fattrMtime(a.c.getattrFattr(fh)); !got.After(target) {
+			t.Fatalf("GETATTR after child mutation while waiting = %v, want > %v", got, target)
+		}
+		release()
+		a.arrives()
+	})
+
+	t.Run("while_waiting_backward_clock", func(t *testing.T) {
+		prevFD := dirFDSetMtime
+		releaseDrain := make(chan struct{})
+		var releaseOnce atomic.Bool
+		release := func() {
+			if releaseOnce.CompareAndSwap(false, true) {
+				close(releaseDrain)
+			}
+		}
+		t.Cleanup(func() {
+			release()
+			dirFDSetMtime = prevFD
+		})
+		dirFDSetMtime = func(fd int, ns int64) error {
+			<-releaseDrain
+			return prevFD(fd, ns)
+		}
+
+		a := startOfflineApp(t)
+		dir := filepath.Join(a.nas, "d-skew")
+		if err := os.Mkdir(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		fi, err := os.Lstat(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ino := statInode(fi)
+		row := metadata.MakeEntry("d-skew", true, 0, fi.ModTime(), ino)
+		row.Mode = fs.ModeDir | 0o755
+		if err := a.store.Insert(row); err != nil {
+			t.Fatal(err)
+		}
+
+		st, fh := a.c.lookup("/d-skew")
+		if st != stOK {
+			t.Fatalf("LOOKUP /d-skew: status %d", st)
+		}
+		if st, _ := a.c.setMtimeFHPostAttr(fh, "/d-skew", target); st != stOK {
+			t.Fatalf("SETATTR: status %d", st)
+		}
+		// Simulate a backward wall-clock step so time.Now() < w.DateAt.
+		skewedDateAt := time.Now().Add(10 * time.Second)
+		if err := a.store.ChangeWaitingAttrs(ino, func(w *metadata.WaitingAttrs) {
+			w.DateAt = skewedDateAt.UnixNano()
+		}); err != nil {
+			t.Fatal(err)
+		}
+		a.store.ClearDirectoryVisibilityMtime("d-skew")
+		if got := fattrMtime(a.c.getattrFattr(fh)); !got.Equal(target) {
+			t.Fatalf("GETATTR before child mutation = %v, want %v", got, target)
+		}
+
+		a.store.NoteDirectoryChanged("d-skew")
+		if got := fattrMtime(a.c.getattrFattr(fh)); !got.After(skewedDateAt) {
+			t.Fatalf("GETATTR after child mutation under backward clock = %v, want > %v", got, skewedDateAt)
+		}
+		release()
+		a.arrives()
+	})
+
+	t.Run("future_explicit_mtime_while_waiting_and_after_settle", func(t *testing.T) {
+		future := time.Now().Add(time.Hour).Truncate(time.Second)
+		prevFD := dirFDSetMtime
+		releaseDrain := make(chan struct{})
+		var releaseOnce atomic.Bool
+		release := func() {
+			if releaseOnce.CompareAndSwap(false, true) {
+				close(releaseDrain)
+			}
+		}
+		t.Cleanup(func() {
+			release()
+			dirFDSetMtime = prevFD
+		})
+		dirFDSetMtime = func(fd int, ns int64) error {
+			<-releaseDrain
+			return prevFD(fd, ns)
+		}
+
+		a := startOfflineApp(t)
+		dir := filepath.Join(a.nas, "d-future")
+		if err := os.Mkdir(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		fi, err := os.Lstat(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		row := metadata.MakeEntry("d-future", true, 0, fi.ModTime(), statInode(fi))
+		row.Mode = fs.ModeDir | 0o755
+		if err := a.store.Insert(row); err != nil {
+			t.Fatal(err)
+		}
+
+		st, fh := a.c.lookup("/d-future")
+		if st != stOK {
+			t.Fatalf("LOOKUP /d-future: status %d", st)
+		}
+		if st, post := a.c.setMtimeFHPostAttr(fh, "/d-future", future); st != stOK || !fattrMtime(post).Equal(future) {
+			t.Fatalf("SETATTR future: status=%d post=%v want=%v", st, fattrMtime(post), future)
+		}
+		// Immediate first child mutation while future date is waiting must
+		// strictly advance GETATTR past future (never stay equal or jump back).
+		a.store.NoteDirectoryChanged("d-future")
+		if got := fattrMtime(a.c.getattrFattr(fh)); !got.After(future) {
+			t.Fatalf("GETATTR after first child mutation while future waiting = %v, want > %v", got, future)
+		}
+
+		// Settle the future mtime, verify GETATTR equals future, then verify
+		// an immediate first child mutation strictly advances GETATTR past future.
+		release()
+		a.arrives()
+		if got := fattrMtime(a.c.getattrFattr(fh)); !got.Equal(future) {
+			t.Fatalf("GETATTR after settle future = %v, want %v", got, future)
+		}
+		a.store.NoteDirectoryChanged("d-future")
+		if got := fattrMtime(a.c.getattrFattr(fh)); !got.After(future) {
+			t.Fatalf("GETATTR after first child mutation post-settle future = %v, want > %v", got, future)
+		}
+	})
+
+	t.Run("after_settle", func(t *testing.T) {
+		a := startOfflineApp(t)
+		dir := filepath.Join(a.nas, "d-dated")
+		if err := os.Mkdir(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		fi, err := os.Lstat(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		row := metadata.MakeEntry("d-dated", true, 0, fi.ModTime(), statInode(fi))
+		row.Mode = fs.ModeDir | 0o755
+		if err := a.store.Insert(row); err != nil {
+			t.Fatal(err)
+		}
+
+		st, fh := a.c.lookup("/d-dated")
+		if st != stOK {
+			t.Fatalf("LOOKUP /d-dated: status %d", st)
+		}
+		if st, _ := a.c.setMtimeFHPostAttr(fh, "/d-dated", target); st != stOK {
+			t.Fatalf("SETATTR: status %d", st)
+		}
+		a.arrives()
+		if got := fattrMtime(a.c.getattrFattr(fh)); !got.Equal(target) {
+			t.Fatalf("GETATTR after settle = %v, want %v", got, target)
+		}
+
+		// Subsequent child mutation advances visibility mtime past 1600000000.
+		a.store.NoteDirectoryChanged("d-dated")
+		if got := fattrMtime(a.c.getattrFattr(fh)); !got.After(target) {
+			t.Fatalf("GETATTR after child mutation post-settle = %v, want > %v", got, target)
+		}
+	})
+}
+
+// Verifies that dateFolder still persists the settled mtime into the mirror
+// row and clears stale dirVisibilityMtime when a concurrent peer rename moves
+// the mirror entry from d-old to d-new before dateFolder completes (so
+// LookupByPath("d-old") is nil).
+func TestDateFolderPersistsMtimeAfterConcurrentPeerRename(t *testing.T) {
+	jfs, _, d, root := newSpoolWiredHandlerNoDrain(t)
+	d.ns = jfs.handler
+	jfs.handler.drainer.Store(d)
+
+	oldDir := filepath.Join(root, "d-old")
+	if err := os.Mkdir(oldDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	created := time.Unix(1700000000, 0)
+	if err := os.Chtimes(oldDir, created, created); err != nil {
+		t.Fatal(err)
+	}
+	fi, err := os.Lstat(oldDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ino := statInode(fi)
+	row := metadata.MakeEntry("d-old", true, 0, created, ino)
+	row.Mode = fs.ModeDir | 0o755
+	if err := jfs.handler.store.Insert(row); err != nil {
+		t.Fatal(err)
+	}
+	// Mirror already processed a peer rename d-old -> d-new (and bumped
+	// visibility at d-new) while the backend still answered at d-old.
+	src, dst, err := jfs.handler.store.CaptureRename("d-old", "d-new")
+	if err != nil {
+		t.Fatalf("CaptureRename: %v", err)
+	}
+	if _, err := jfs.handler.store.RenameExpected(src, dst); err != nil {
+		t.Fatalf("RenameExpected: %v", err)
+	}
+	jfs.handler.store.NoteDirectoryChanged("d-new")
+	if jfs.handler.store.LookupByPath("d-old") != nil {
+		t.Fatal("d-old unexpectedly still present in mirror")
+	}
+
+	target := time.Unix(1600000000, 0)
+	if err := jfs.handler.dateFolder("d-old", ino, target); err != nil {
+		t.Fatalf("dateFolder after mirror rename: %v", err)
+	}
+	moved := jfs.handler.store.LookupByPath("d-new")
+	if moved == nil || !moved.Mtime.Equal(target) {
+		t.Fatalf("d-new mirror row = %+v, want mtime=%v", moved, target)
+	}
+	if vis := jfs.handler.store.DirectoryVisibilityMtime("d-new", moved.Mtime); !vis.Equal(target) {
+		t.Fatalf("d-new DirectoryVisibilityMtime = %v, want %v", vis, target)
+	}
 }
