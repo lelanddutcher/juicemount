@@ -42,8 +42,8 @@ type Entry struct {
 	// preserved mtimes as stale and deleting them.
 	Ctime     time.Time
 	Inode     uint64
-	Mode           fs.FileMode
-	LocalOnly      bool // true = created locally, not yet confirmed in Redis
+	Mode      fs.FileMode
+	LocalOnly bool // true = created locally, not yet confirmed in Redis
 	// Version identifies the durable mirror observation carried by this entry.
 	// Zero means an unversioned legacy producer, not a newly captured observation.
 	Version MirrorToken
@@ -165,7 +165,7 @@ func (fi *FileInfo) ModTime() time.Time {
 	return fi.entry.NFSMtime()
 }
 func (fi *FileInfo) ChangeTime() time.Time {
-	if fi.entry.Ctime.IsZero() {
+	if !validCtime(fi.entry.Ctime) {
 		return fi.ModTime()
 	}
 	if !fi.mtimeOverride.IsZero() && fi.mtimeOverride.After(fi.entry.Ctime) {

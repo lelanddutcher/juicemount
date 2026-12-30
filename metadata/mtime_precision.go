@@ -23,19 +23,30 @@ func (e *Entry) restoreMtime(seconds int64, fraction sql.NullInt64) {
 	e.Mtime = time.Unix(seconds, ns)
 }
 
+func validCtime(t time.Time) bool {
+	return !t.IsZero() && t.UnixNano() > 0
+}
+
+func mtimeFloorNs(t time.Time) int64 {
+	if t.IsZero() || t.Unix() <= 0 {
+		return 0
+	}
+	return t.UnixNano()
+}
+
 func (e *Entry) ctimeNsSQL() any {
 	return ctimeValSQL(e.Ctime)
 }
 
 func ctimeValSQL(t time.Time) any {
-	if t.IsZero() {
+	if !validCtime(t) {
 		return nil
 	}
 	return t.UnixNano()
 }
 
 func (e *Entry) restoreCtime(ns sql.NullInt64) {
-	if !ns.Valid {
+	if !ns.Valid || ns.Int64 <= 0 {
 		e.Ctime = time.Time{}
 		return
 	}
@@ -45,7 +56,7 @@ func (e *Entry) restoreCtime(ns sql.NullInt64) {
 // NFSCtime returns the status change time reported over NFS, falling back to
 // NFSMtime when no separate ctime was recorded.
 func (e *Entry) NFSCtime() time.Time {
-	if !e.Ctime.IsZero() {
+	if validCtime(e.Ctime) {
 		return e.Ctime
 	}
 	return e.NFSMtime()

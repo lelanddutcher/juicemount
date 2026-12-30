@@ -2274,12 +2274,13 @@ func ftsExternalUpsert(tx *sql.Tx, e *Entry, deferFTS bool) error {
 	default:
 		return fmt.Errorf("fts upsert read old %q: %w", e.Path, err)
 	}
+	mtimeNsec := e.mtimeNsecSQL()
 	res, err := tx.Exec(
 		incarnationUpsertSQL,
 		e.Path, e.Name, e.ParentPath,
 		boolToInt(e.IsDir), e.Size, e.Mtime.Unix(),
-		int64(e.Inode), uint32(e.Mode), boolToInt(e.LocalOnly), e.mtimeNsecSQL(),
-		e.ctimeNsSQL(), e.Path, int64(e.Inode), boolToInt(e.IsDir),
+		int64(e.Inode), uint32(e.Mode), boolToInt(e.LocalOnly), mtimeNsec,
+		e.ctimeNsSQL(), e.Path, int64(e.Inode), boolToInt(e.IsDir), e.Size, e.Mtime.Unix(), mtimeNsec, e.Mtime.Nanosecond(), mtimeNsec, mtimeNsec, mtimeFloorNs(e.Mtime),
 		e.Path, int64(e.Inode), boolToInt(e.IsDir), e.Path,
 	)
 	if err != nil {
@@ -2654,10 +2655,11 @@ func (s *Store) bulkInsertBatchWithEpoch(batch []*Entry, incremental bool, expec
 			err = ftsExternalUpsert(tx, e, s.ftsDefer)
 		} else {
 			var result sql.Result
+			mtimeNsec := e.mtimeNsecSQL()
 			result, err = tx.Exec(incarnationUpsertSQL,
 				e.Path, e.Name, e.ParentPath, boolToInt(e.IsDir), e.Size, e.Mtime.Unix(),
-				int64(e.Inode), uint32(e.Mode), boolToInt(e.LocalOnly), e.mtimeNsecSQL(),
-				e.ctimeNsSQL(), e.Path, int64(e.Inode), boolToInt(e.IsDir),
+				int64(e.Inode), uint32(e.Mode), boolToInt(e.LocalOnly), mtimeNsec,
+				e.ctimeNsSQL(), e.Path, int64(e.Inode), boolToInt(e.IsDir), e.Size, e.Mtime.Unix(), mtimeNsec, e.Mtime.Nanosecond(), mtimeNsec, mtimeNsec, mtimeFloorNs(e.Mtime),
 				e.Path, int64(e.Inode), boolToInt(e.IsDir), e.Path)
 			if err == nil {
 				err = exactlyOneRow(result)

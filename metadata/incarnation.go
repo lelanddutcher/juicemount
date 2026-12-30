@@ -57,7 +57,7 @@ var ErrMirrorConflict = errors.New("mirror observation no longer current")
 const incarnationUpsertSQL = `INSERT OR REPLACE INTO entries
  (path, name, parent_path, is_dir, size, mtime, inode, mode, local_only, mtime_nsec, ctime_ns, incarnation, revision)
  VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
- COALESCE(?, (SELECT ctime_ns FROM entries WHERE path=? AND inode=? AND is_dir=?)),
+ COALESCE(?, (SELECT ctime_ns FROM entries WHERE path=? AND inode=? AND is_dir=? AND size=? AND mtime=? AND ((? IS NULL AND ? = 0) OR (? IS NOT NULL AND mtime_nsec IS ?)) AND ctime_ns >= ?)),
  COALESCE((SELECT incarnation FROM entries WHERE path=? AND inode=? AND is_dir=?), lower(hex(randomblob(16)))),
  COALESCE((SELECT revision+1 FROM entries WHERE path=?), 1))`
 

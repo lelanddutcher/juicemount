@@ -92,3 +92,39 @@ func TestToFileAttributeFallsBackToMtimeWhenCtimeZero(t *testing.T) {
 		t.Fatalf("zero ctime fallback: Ctime = %+v, want Mtime %+v", attr.Ctime, attr.Mtime)
 	}
 }
+
+func TestToFileAttributeEpochZeroCtimeFallsBackToMtime(t *testing.T) {
+	oldMtime := time.Date(2020, 6, 15, 10, 20, 30, 0, time.UTC)
+	fi := &ctimeMockFileInfo{
+		mockFileInfo: mockFileInfo{name: "._epoch0"},
+		mtime:        oldMtime,
+		ctime:        time.Unix(0, 0),
+		sys:          &syscall.Stat_t{Ino: 89, Uid: 501, Gid: 20, Nlink: 1},
+	}
+
+	attr := ToFileAttribute(fi, "/._epoch0")
+	if attr.Ctime != attr.Mtime {
+		t.Fatalf("epoch-0 ctime leaked 1970: Ctime = %+v, want Mtime %+v", attr.Ctime, attr.Mtime)
+	}
+}
+
+func TestHeardWCCPreservesDistinctCtime(t *testing.T) {
+	oldMtime := time.Date(2020, 1, 1, 0, 0, 0, 0, time.UTC)
+	freshCtime := time.Date(2026, 12, 29, 12, 0, 0, 500, time.UTC)
+
+	wcc := (Heard{Size: 128, Date: oldMtime, Ctime: freshCtime}).wcc()
+	if wcc == nil {
+		t.Fatal("expected non-nil wcc")
+	}
+	if want := ToNFSTime(oldMtime); wcc.Mtime != want {
+		t.Fatalf("wcc.Mtime = %+v, want %+v", wcc.Mtime, want)
+	}
+	if want := ToNFSTime(freshCtime); wcc.Ctime != want {
+		t.Fatalf("wcc.Ctime = %+v, want %+v", wcc.Ctime, want)
+	}
+
+	fallback := (Heard{Size: 128, Date: oldMtime}).wcc()
+	if fallback.Ctime != fallback.Mtime {
+		t.Fatalf("zero-ctime Heard fallback: Ctime = %+v, want Mtime %+v", fallback.Ctime, fallback.Mtime)
+	}
+}

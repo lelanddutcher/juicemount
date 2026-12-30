@@ -881,7 +881,7 @@ func (s *SpoolStore) newEntryLocked(nfsPath string, base metadata.SpoolBase, epo
 	entry.writing.Store(true)
 	entry.lastWrite.Store(time.Now())
 	entry.readDateLocked()
-	entry.noteChange(time.Now())
+	entry.noteChange(entry.ModTime())
 	s.index.Insert(nfsPath, entry)
 	return entry, nil
 }
@@ -1046,7 +1046,7 @@ func (s *SpoolStore) OpenWriteSeeded(nfsPath string, seed []byte) (*SpoolEntry, 
 		entry.writing.Store(true)
 		entry.lastWrite.Store(time.Now())
 		entry.readDateLocked()
-		entry.noteChange(time.Now())
+		entry.noteChange(entry.ModTime())
 		s.index.Insert(nfsPath, entry)
 		shard.Unlock()
 		return entry, nil
@@ -3660,7 +3660,7 @@ func (e *SpoolEntry) writeAt(p []byte, off int64, place callerPlace, from writeS
 	if n > 0 {
 		e.noteFreshLocked(off, p[:n])
 		end := off + int64(n)
-		before = nfslib.Heard{Size: e.writtenEnd, Date: e.ShownDate()}
+		before = nfslib.Heard{Size: e.writtenEnd, Date: e.ShownDate(), Ctime: e.ChangeTime()}
 		e.still.Store(&before.Date) // before the date moves
 		e.readDateLocked()
 		e.tellDateLocked(max(end, e.writtenEnd), newest)

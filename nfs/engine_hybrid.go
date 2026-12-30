@@ -592,7 +592,7 @@ func wireAttrToEngineAttr(a wire.Attr) EngineAttr {
 		mode |= fs.ModeIrregular // never a regular file
 	}
 	var ctime time.Time
-	if a.Ctime != 0 {
+	if a.Ctime > 0 {
 		ctime = time.Unix(0, a.Ctime)
 	}
 	return EngineAttr{Ino: a.Inode, Mode: mode, Size: int64(min(a.Size, math.MaxInt64)), Mtime: time.Unix(0, a.Mtime), Ctime: ctime}

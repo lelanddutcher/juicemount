@@ -3416,13 +3416,17 @@ func (jfs *juiceFS) entryToFileInfo(e *metadata.Entry) os.FileInfo {
 		mtime := jfs.handler.store.DirectoryVisibilityMtime(e.Path, e.Mtime)
 		return e.FileInfoWithModTime(mtime)
 	}
-	if at, waits := jfs.handler.store.ShownDate(e.Inode); waits {
+	if at, ct, waits := jfs.handler.store.ShownDateWithChange(e.Inode); waits {
 		clone := *e
+		if ct.After(clone.Ctime) {
+			clone.Ctime = ct
+		}
 		clone.ResetGetAttrCache()
 		return clone.FileInfoWithModTime(at).WithNumber(jfs.number(e.Inode))
 	}
-	if at := jfs.handler.shownDate(e); !at.Equal(e.NFSMtime()) {
+	if at, ct, frozen := jfs.handler.shownDates(e); frozen || !at.Equal(e.NFSMtime()) {
 		clone := *e
+		clone.Ctime = ct
 		clone.ResetGetAttrCache()
 		return clone.FileInfoWithModTime(at).WithNumber(jfs.number(e.Inode))
 	}
@@ -3848,6 +3852,7 @@ func (jfs *juiceFS) ReadDir(dirname string) ([]os.FileInfo, error) {
 		return nil, err
 	}
 	jfs.handler.freshFolder(dir, true) // a teammate's change that is not read (fresh_folder.go)
+	jfs.handler.noteReadDirForSidecarGuard(dir)
 	for range 2 {
 		mark := store.MovesEnded()
 		infos, err := jfs.readDir(dirname)
@@ -4972,6 +4977,7 @@ func (jfs *juiceFS) openFileExpected(op *namespaceOperation, filename string, fl
 					}
 				}
 			}
+			shownMtime, shownCtime, _ := jfs.handler.shownDates(e)
 			return &cachedFile{
 				cacheIdentityConflict: conflict,
 				cacheIdentity:         identity,
@@ -4997,8 +5003,8 @@ func (jfs *juiceFS) openFileExpected(op *namespaceOperation, filename string, fl
 					name:  e.Name,
 					size:  e.Size,
 					mode:  e.Mode,
-					mtime: jfs.handler.shownDate(e),
-					ctime: e.NFSCtime(),
+					mtime: shownMtime,
+					ctime: shownCtime,
 					isDir: e.IsDir,
 					inode: jfs.number(e.Inode),
 				},
@@ -6546,7 +6552,7 @@ func (jfs *juiceFS) remove(filename string, rmdir bool, op *namespaceOperation) 
 	if err := jfs.removeKind(filename, rmdir); err != nil {
 		return err
 	}
-	if !rmdir && jfs.handler.preserveMovedSidecarOnRemove(filename) {
+	if !rmdir && jfs.handler.preserveMovedSidecarOnRemove(filename, jfs.retryPrincipal) {
 		jfs.handler.store.NoteDirectoryChanged(path.Dir(filename))
 		return nil
 	}

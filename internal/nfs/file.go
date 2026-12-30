@@ -163,10 +163,10 @@ func toFileAttribute(info os.FileInfo, filePath string, wantProof bool) (*FileAt
 	if ct, ok := info.(ChangeTimeInfo); ok {
 		ctime = ct.ChangeTime()
 	}
-	if ctime.IsZero() && a != nil {
+	if (ctime.IsZero() || ctime.UnixNano() <= 0) && a != nil {
 		ctime = a.Ctime
 	}
-	if !ctime.IsZero() {
+	if !ctime.IsZero() && ctime.UnixNano() > 0 {
 		f.Ctime = ToNFSTime(ctime)
 	} else {
 		f.Ctime = f.Mtime

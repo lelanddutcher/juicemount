@@ -464,7 +464,7 @@ func (h *JuiceMountHandler) replacementOf(row *metadata.Entry, name string, caus
 	if errors.As(cause, &replaced) {
 		attr = replaced.attr
 	} else if fi, ok := h.lstatRel(metrics.FUSESrcForeground, name, wait); ok && fi != nil {
-		attr = EngineAttr{Ino: statInode(fi), Mode: fi.Mode(), Size: fi.Size(), Mtime: fi.ModTime()}
+		attr = EngineAttr{Ino: statInode(fi), Mode: fi.Mode(), Size: fi.Size(), Mtime: fi.ModTime(), Ctime: fileInfoCtime(fi)}
 	}
 	if attr.Ino == 0 || attr.Ino == row.Inode || !attr.Mode.IsRegular() {
 		return EngineAttr{}, false

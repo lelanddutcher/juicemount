@@ -128,9 +128,9 @@ func checkOffset(off int64, n int) error {
 func statToMeta(st *unix.Stat_t) EngineMetaAttr {
 	return EngineMetaAttr{
 		EngineAttr: EngineAttr{Ino: uint64(st.Ino), Dev: uint64(st.Dev), Mode: fuseFileMode(uint32(st.Mode)), //nolint:unconvert // int32 on Darwin
-			Size: st.Size, Mtime: time.Unix(st.Mtim.Unix())},
+			Size: st.Size, Mtime: time.Unix(st.Mtim.Unix()), Ctime: unixTimespecNonZero(st.Ctim)},
 		Uid: uint32(st.Uid), Gid: uint32(st.Gid), Nlink: uint32(st.Nlink), //nolint:unconvert // uint16 on Darwin
-		Atime: time.Unix(st.Atim.Unix()), Ctime: time.Unix(st.Ctim.Unix()),
+		Atime: time.Unix(st.Atim.Unix()),
 	}
 }
 

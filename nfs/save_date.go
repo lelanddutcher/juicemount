@@ -555,6 +555,12 @@ func (f *engineEffectFile) SetMtime(at time.Time) (time.Time, error) {
 	return engineDate(ctx, f.rt.we, f.ref, at)
 }
 
+func (f *engineEffectFile) SetMtimeTimes(at time.Time) (mtime, ctime time.Time, err error) {
+	ctx, cancel := writeCtx()
+	defer cancel()
+	return engineDateTimes(ctx, f.rt.we, f.ref, at)
+}
+
 // dateUploaded gives the uploaded file the date of its save, through the
 // descriptor f that wrote it, or by its number over the engine. It returns the
 // date that the file has then.
@@ -619,9 +625,15 @@ func (d *Drainer) settleDate(p *pendingDrain) {
 	case p.fd != nil:
 		got, gotCtime, err = dateFileTimes(p.fd, want)
 	case p.engFD != nil:
-		got, err = p.engFD.SetMtime(want)
-		if err == nil {
-			gotCtime = time.Now()
+		if setter, ok := p.engFD.(interface {
+			SetMtimeTimes(time.Time) (time.Time, time.Time, error)
+		}); ok {
+			got, gotCtime, err = setter.SetMtimeTimes(want)
+		} else {
+			got, err = p.engFD.SetMtime(want)
+			if err == nil {
+				gotCtime = time.Now()
+			}
 		}
 	default:
 		return

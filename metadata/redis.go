@@ -2148,13 +2148,23 @@ func (rc *RedisClient) applyFeedEventLocked(evt MetadataEvent, generation uint64
 			rc.store.NoteDirectoryChanged(evt.Path)
 			return
 		}
+		eventMtime := rc.eventDate(&evt, existing)
+		var eventCtime time.Time
+		if existing != nil && !evt.IsDir && existing.Inode == evt.Inode &&
+			(existing.Size != evt.Size || !existing.Mtime.Equal(eventMtime)) {
+			eventCtime = time.Now()
+			if eventMtime.After(eventCtime) {
+				eventCtime = eventMtime
+			}
+		}
 		e := &Entry{
 			Path:       evt.Path,
 			Name:       path.Base(evt.Path),
 			ParentPath: path.Dir(evt.Path),
 			IsDir:      evt.IsDir,
 			Size:       evt.Size,
-			Mtime:      rc.eventDate(&evt, existing),
+			Mtime:      eventMtime,
+			Ctime:      eventCtime,
 			Inode:      evt.Inode,
 			Mode:       mode,
 			// juicemount:metadata is an unversioned visibility feed and echoes

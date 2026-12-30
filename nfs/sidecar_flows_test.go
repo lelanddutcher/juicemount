@@ -4,12 +4,15 @@ import (
 	"bytes"
 	"encoding/binary"
 	"io"
+	"os"
 	"path"
 	"sort"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
+	"github.com/juicedata/juicefs/pkg/jmengine/wire"
 	nfsc "github.com/willscott/go-nfs-client/nfs"
 	"github.com/willscott/go-nfs-client/nfs/rpc"
 	"github.com/willscott/go-nfs-client/nfs/xdr"
@@ -353,16 +356,16 @@ func TestSidecarFlowRmtreeSidecarOrder(t *testing.T) {
 					t.Fatalf("mkdir /tree/sub: %d", st)
 				}
 				files := map[string][]byte{
-					"/tree/clip.mov":           []byte("video-bytes"),
-					"/tree/._clip.mov":         []byte("appledouble-clip"),
-					"/tree/._sub":              []byte("appledouble-dir-tag"),
-					"/tree/sub/inner.txt":      []byte("inner-body"),
-					"/tree/sub/._inner.txt":    []byte("appledouble-inner"),
-					"/tree/caf\u00e9.mov":      []byte("nfc-body"),
-					"/tree/._caf\u00e9.mov":    []byte("appledouble-nfc"),
-					"/tree/ClipUpper.mov":      []byte("upper-body"),
-					"/tree/._ClipUpper.mov":    []byte("appledouble-upper"),
-					"/tree/._orphan":           []byte("orphan-sidecar"),
+					"/tree/clip.mov":        []byte("video-bytes"),
+					"/tree/._clip.mov":      []byte("appledouble-clip"),
+					"/tree/._sub":           []byte("appledouble-dir-tag"),
+					"/tree/sub/inner.txt":   []byte("inner-body"),
+					"/tree/sub/._inner.txt": []byte("appledouble-inner"),
+					"/tree/caf\u00e9.mov":   []byte("nfc-body"),
+					"/tree/._caf\u00e9.mov": []byte("appledouble-nfc"),
+					"/tree/ClipUpper.mov":   []byte("upper-body"),
+					"/tree/._ClipUpper.mov": []byte("appledouble-upper"),
+					"/tree/._orphan":        []byte("orphan-sidecar"),
 				}
 				for p, body := range files {
 					if !a.c.save(p, body) {
@@ -766,5 +769,482 @@ func TestSidecarPrincipalPathHelpers(t *testing.T) {
 		if got != tc.want || ok != tc.ok {
 			t.Errorf("sidecarPrincipalPath(%q) = (%q, %v), want (%q, %v)", tc.in, got, ok, tc.want, tc.ok)
 		}
+	}
+}
+
+// When RENAME src/x -> dst/x outlives the RPC mutation timeout (NFS3ERR_JUKEBOX)
+// and macOS resends after backoff (> sidecarProtectTTL, <= completedMutationTTL),
+// completedMutations replays NFS3_OK and re-arms dst/._x protection so XNU's
+// immediate follow-up REMOVE dst/._x preserves dst/._x.
+func TestSidecarFlowRenameGuardJukeboxReplay(t *testing.T) {
+	jfs, store, root := newIntegrityHarness(t)
+	h := jfs.handler
+	holds := installPhaseHolds(jfs)
+
+	var clockMu sync.Mutex
+	now := time.Now()
+	clock := func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		return now
+	}
+	h.completedMutations.now = clock
+	h.sidecarRename.nowFunc = clock
+
+	for _, d := range []string{"src", "dst"} {
+		if err := os.MkdirAll(path.Join(root, d), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := jfs.MkdirAll(d, 0o755); err != nil && !os.IsExist(err) {
+			t.Fatal(err)
+		}
+	}
+	for rel, body := range map[string]string{"src/x": "body", "src/._x": "appledouble-tag"} {
+		full := path.Join(root, rel)
+		if err := os.WriteFile(full, []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		fi, err := os.Lstat(full)
+		if err != nil {
+			t.Fatal(err)
+		}
+		e := entryOf(rel, fi)
+		e.MtimeNsecKnown = true
+		if err := store.Insert(e); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Step 1: RENAME src/._x -> dst/._x succeeds normally.
+	if err := jfs.Rename("src/._x", "dst/._x"); err != nil {
+		t.Fatalf("step 1 rename: %v", err)
+	}
+	// Step 2: RENAME src/x -> dst/x hits JUKEBOX while background worker finishes.
+	jukeboxed(t, jfs, holds, "publish", "src/x", renameCall(jfs, "src/x", "dst/x"))
+
+	// Advance clock by 6s (past sidecarProtectTTL=2s, within completedMutationTTL=40s).
+	clockMu.Lock()
+	now = now.Add(6 * time.Second)
+	clockMu.Unlock()
+
+	// Client resends RENAME src/x -> dst/x: completedMutations replays nil AND re-arms protection.
+	if err := jfs.Rename("src/x", "dst/x"); err != nil {
+		t.Fatalf("replayed rename: %v", err)
+	}
+	// XNU immediately sends REMOVE dst/._x: guard must preserve dst/._x!
+	if err := jfs.Remove("dst/._x"); err != nil {
+		t.Fatalf("xnu follow-up remove: %v", err)
+	}
+	if _, err := jfs.Lstat("dst/._x"); err != nil {
+		t.Fatalf("dst/._x lost after JUKEBOX replay: %v", err)
+	}
+	// Subsequent explicit REMOVE dst/._x deletes it (one-shot guard consumed).
+	if err := jfs.Remove("dst/._x"); err != nil {
+		t.Fatalf("explicit remove after replay: %v", err)
+	}
+	wantNoEnt(t, "Lstat dst/._x after explicit remove", func() error {
+		_, err := jfs.Lstat("dst/._x")
+		return err
+	}())
+}
+
+// Moving src/x elsewhere, overwriting src/x with an untagged file,
+// or atomic untagged overwrite of dst/x must evict stale move/protect entries so
+// stale dst/._x is properly deleted by XNU's cleanup REMOVE.
+func TestSidecarFlowRenameGuardInvalidationGaps(t *testing.T) {
+	onBothEngines(t, func(t *testing.T, start func(*testing.T) *offlineApp) {
+		t.Run("src_principal_moved_elsewhere", func(t *testing.T) {
+			a := start(t)
+			a.hasFolder("src")
+			a.hasFolder("dst")
+			a.hasFolder("other")
+			if !a.c.save("/src/x", []byte("orig-x")) || !a.c.save("/src/._x", []byte("orig-tag")) {
+				t.Fatal("setup")
+			}
+			a.arrives()
+			xnuRenameEntryModelsKpiVFS(t, a.c, "/src/._x", "/dst/._x")
+			// Move original src/x elsewhere and put a brand-new untagged file at src/x.
+			if st := a.c.renameStatus("/src/x", "/other/x"); st != stOK {
+				t.Fatalf("rename src/x -> other/x: %d", st)
+			}
+			if !a.c.save("/src/x", []byte("untagged-replacement")) {
+				t.Fatal("save new untagged /src/x")
+			}
+			xnuRenameEntryModelsKpiVFS(t, a.c, "/src/x", "/dst/x")
+			if st, _ := a.c.lookup("/dst/._x"); st != stNoEnt {
+				t.Fatalf("stale /dst/._x survived after src/x moved elsewhere (status %d)", st)
+			}
+		})
+
+		t.Run("src_principal_overwritten_before_step2", func(t *testing.T) {
+			a := start(t)
+			a.hasFolder("src")
+			a.hasFolder("dst")
+			if !a.c.save("/src/x", []byte("orig-x")) ||
+				!a.c.save("/src/._x", []byte("orig-tag")) ||
+				!a.c.save("/src/tmp", []byte("untagged-tmp")) {
+				t.Fatal("setup")
+			}
+			a.arrives()
+			xnuRenameEntryModelsKpiVFS(t, a.c, "/src/._x", "/dst/._x")
+			if st := a.c.renameStatus("/src/tmp", "/src/x"); st != stOK {
+				t.Fatalf("overwrite src/x with untagged tmp: %d", st)
+			}
+			xnuRenameEntryModelsKpiVFS(t, a.c, "/src/x", "/dst/x")
+			if st, _ := a.c.lookup("/dst/._x"); st != stNoEnt {
+				t.Fatalf("stale /dst/._x survived after src/x overwritten (status %d)", st)
+			}
+		})
+
+		t.Run("untagged_overwrite_clears_armed_dst_protect", func(t *testing.T) {
+			a := start(t)
+			a.hasFolder("src")
+			a.hasFolder("dst")
+			if !a.c.save("/src/x", []byte("orig-x")) ||
+				!a.c.save("/src/._x", []byte("orig-tag")) ||
+				!a.c.save("/src/tmp", []byte("untagged-overwrite")) {
+				t.Fatal("setup")
+			}
+			a.arrives()
+			// Arm protect["dst/._x"] without consuming it via XNU REMOVE yet.
+			if st := a.c.renameStatus("/src/._x", "/dst/._x"); st != stOK {
+				t.Fatalf("step 1: %d", st)
+			}
+			if st := a.c.renameStatus("/src/x", "/dst/x"); st != stOK {
+				t.Fatalf("step 2: %d", st)
+			}
+			// Now an untagged atomic overwrite lands at /dst/x and XNU removes /dst/._x.
+			xnuRenameEntryModelsKpiVFS(t, a.c, "/src/tmp", "/dst/x")
+			if st, _ := a.c.lookup("/dst/._x"); st != stNoEnt {
+				t.Fatalf("stale /dst/._x survived untagged overwrite of armed /dst/x (status %d)", st)
+			}
+		})
+	})
+}
+
+// shutil.rmtree(/dst) immediately after moving /src/._x and /src/x
+// WITHOUT an intervening XNU REMOVE (e.g. non-XNU client) must succeed with
+// zero NFS3ERR_NOTEMPTY because READDIR/READDIRPLUS /dst clears armed guards.
+func TestSidecarFlowRmtreeRightAfterMoveWithoutXNURemove(t *testing.T) {
+	onBothEngines(t, func(t *testing.T, start func(*testing.T) *offlineApp) {
+		a := start(t)
+		a.hasFolder("src")
+		a.hasFolder("dst")
+		if !a.c.save("/src/x", []byte("body")) || !a.c.save("/src/._x", []byte("tag")) {
+			t.Fatal("setup")
+		}
+		a.arrives()
+
+		if st := a.c.renameStatus("/src/._x", "/dst/._x"); st != stOK {
+			t.Fatalf("rename ._x: %d", st)
+		}
+		if st := a.c.renameStatus("/src/x", "/dst/x"); st != stOK {
+			t.Fatalf("rename x: %d", st)
+		}
+		// Immediately run rmtree(/dst) without any XNU REMOVE in between.
+		xnuRmTreeModelsKpiVFS(t, a.c, "/dst")
+		if st := a.c.sidecarFlowRmDir("/dst"); st != stOK {
+			t.Fatalf("RMDIR /dst after move without XNU REMOVE: status %d (want 0, not ENOTEMPTY)", st)
+		}
+	})
+}
+
+// Spool birth Ctime == Mtime (0 ns skew), WRITE WCC pre_op_attr.Ctime carries
+// real Ctime after SETATTR(mtime=2020), and inPlaceDates freezes Ctime alongside
+// Mtime during queued in-place writes.
+func TestSidecarFlowWriteCtimeStabilityAndWCCCtime(t *testing.T) {
+	t.Run("spool_birth_and_wcc_pre_op_ctime", func(t *testing.T) {
+		a := startOfflineApp(t)
+		fh, _ := a.c.createWithMode("/._wcc.mov", 0, 0o644)
+		at0 := a.c.sidecarFlowGetAttr(fh)
+		if at0.Ctime != at0.Mtime {
+			t.Fatalf("fresh spool entry Ctime=%+v != Mtime=%+v", at0.Ctime, at0.Mtime)
+		}
+
+		// Backdate mtime to 2020: GETATTR now has Mtime=2020, Ctime=fresh.
+		oldMtime := time.Unix(1600000000, 0)
+		if st := a.c.sidecarFlowSetMtime("/._wcc.mov", oldMtime); st != stOK {
+			t.Fatalf("setattr: %d", st)
+		}
+		at1 := a.c.sidecarFlowGetAttr(fh)
+		if int64(at1.Mtime.Seconds) != oldMtime.Unix() || int64(at1.Ctime.Seconds) <= oldMtime.Unix() {
+			t.Fatalf("post-setattr GETATTR Mtime=%+v Ctime=%+v", at1.Mtime, at1.Ctime)
+		}
+
+		// Raw WRITE must return pre_op_attr.Ctime == at1.Ctime (NOT 2020!).
+		body := []byte("hello-wcc")
+		st, r := a.c.call("WRITE", &struct {
+			rpc.Header
+			FH            []byte
+			Offset        uint64
+			Count, Stable uint32
+			Data          []byte
+		}{hdr(nfsc.NFSProc3Write), fh, 0, uint32(len(body)), 0, body})
+		if st != stOK {
+			t.Fatalf("WRITE: status %d", st)
+		}
+		hasPre, err := xdr.ReadUint32(r)
+		if err != nil || hasPre != 1 {
+			t.Fatalf("WRITE pre_op_attr present=%d err=%v", hasPre, err)
+		}
+		var preSize uint64
+		var preMsec, preMnsec, preCsec, preCnsec uint32
+		if err := binary.Read(r, binary.BigEndian, &preSize); err != nil {
+			t.Fatal(err)
+		}
+		if err := binary.Read(r, binary.BigEndian, &preMsec); err != nil {
+			t.Fatal(err)
+		}
+		if err := binary.Read(r, binary.BigEndian, &preMnsec); err != nil {
+			t.Fatal(err)
+		}
+		if err := binary.Read(r, binary.BigEndian, &preCsec); err != nil {
+			t.Fatal(err)
+		}
+		if err := binary.Read(r, binary.BigEndian, &preCnsec); err != nil {
+			t.Fatal(err)
+		}
+		if preMsec != at1.Mtime.Seconds || preMnsec != at1.Mtime.Nseconds {
+			t.Fatalf("WRITE pre_op_attr.Mtime = %d.%09d, want %d.%09d", preMsec, preMnsec, at1.Mtime.Seconds, at1.Mtime.Nseconds)
+		}
+		if preCsec != at1.Ctime.Seconds || preCnsec != at1.Ctime.Nseconds {
+			t.Fatalf("WRITE pre_op_attr.Ctime = %d.%09d, want %d.%09d (not Mtime)", preCsec, preCnsec, at1.Ctime.Seconds, at1.Ctime.Nseconds)
+		}
+	})
+
+	t.Run("in_place_write_keeps_ctime_frozen_with_mtime", func(t *testing.T) {
+		jfs, store, _ := newIntegrityHarness(t)
+		h := jfs.handler
+		t0 := time.Date(2026, 12, 29, 12, 0, 0, 100000000, time.UTC)
+		initCtime := t0.Add(5 * time.Second)
+		e := metadata.MakeEntry("inplace.mov", false, 4096, t0, 5001)
+		e.MtimeNsecKnown = true
+		e.Ctime = initCtime
+		if err := store.Insert(e); err != nil {
+			t.Fatal(err)
+		}
+
+		// Simulate an in-place write burst where inPlaceDates holds (shown, shownCtime)
+		// while the mirror row advances to new (mtime, ctime).
+		row := store.LookupByPath("inplace.mov")
+		t1 := t0.Add(20 * time.Millisecond)
+		run := ownRun{process: 1, id: 1, born: true, start: ownFileState{t0.UnixNano(), initCtime.UnixNano()}, end: ownFileState{t1.UnixNano(), t1.Add(time.Millisecond).UnixNano()}}
+		pub, _ := h.inPlaceDates.changed(row, t1, t0, run, false)
+		row1 := store.LookupByPath("inplace.mov")
+		row1.Mtime, row1.Ctime = t1, t1.Add(time.Millisecond)
+		if err := store.Insert(row1); err != nil {
+			t.Fatal(err)
+		}
+		pub(true)
+
+		fi1, err := jfs.Lstat("inplace.mov")
+		if err != nil {
+			t.Fatal(err)
+		}
+		a1 := nfslib.ToFileAttribute(fi1, "inplace.mov")
+
+		// Second write in the same burst advances row.Ctime further.
+		t2 := t1.Add(20 * time.Millisecond)
+		run2 := ownRun{process: 1, id: 1, start: run.end, end: ownFileState{t2.UnixNano(), t2.Add(2 * time.Millisecond).UnixNano()}}
+		pub2, _ := h.inPlaceDates.changed(store.LookupByPath("inplace.mov"), t2, t1, run2, false)
+		row2 := store.LookupByPath("inplace.mov")
+		row2.Mtime, row2.Ctime = t2, t2.Add(2*time.Millisecond)
+		if err := store.Insert(row2); err != nil {
+			t.Fatal(err)
+		}
+		pub2(true)
+
+		fi2, err := jfs.Lstat("inplace.mov")
+		if err != nil {
+			t.Fatal(err)
+		}
+		a2 := nfslib.ToFileAttribute(fi2, "inplace.mov")
+		if a1.Mtime != a2.Mtime || a1.Ctime != a2.Ctime {
+			t.Fatalf("in-place write jittered attrs while frozen: a1=(M=%+v,C=%+v) a2=(M=%+v,C=%+v)", a1.Mtime, a1.Ctime, a2.Mtime, a2.Ctime)
+		}
+		if a1.Mtime != nfslib.ToNFSTime(t0) || a1.Ctime != nfslib.ToNFSTime(initCtime) {
+			t.Fatalf("frozen attrs = (M=%+v,C=%+v), want (M=%+v,C=%+v)", a1.Mtime, a1.Ctime, nfslib.ToNFSTime(t0), nfslib.ToNFSTime(initCtime))
+		}
+
+		// TellDate releases the held burst and reports the matching pre-op (Mtime, Ctime).
+		before, now := jfs.TellDate("inplace.mov", false, func() bool { return true })
+		if !before.Date.Equal(t0) || !before.Ctime.Equal(initCtime) || !now.Equal(t2) {
+			t.Fatalf("TellDate = (before.Date=%v before.Ctime=%v now=%v), want (%v, %v, %v)", before.Date, before.Ctime, now, t0, initCtime, t2)
+		}
+		fi3, err := jfs.Lstat("inplace.mov")
+		if err != nil {
+			t.Fatal(err)
+		}
+		a3 := nfslib.ToFileAttribute(fi3, "inplace.mov")
+		if a3.Mtime != nfslib.ToNFSTime(t2) || a3.Ctime != nfslib.ToNFSTime(t2.Add(2*time.Millisecond)) {
+			t.Fatalf("post-TellDate attrs = (M=%+v,C=%+v), want (M=%+v,C=%+v)", a3.Mtime, a3.Ctime, nfslib.ToNFSTime(t2), nfslib.ToNFSTime(t2.Add(2*time.Millisecond)))
+		}
+	})
+}
+
+// wire.Attr with Ctime == 0 must not leak 1970-01-01 through EngineMetaAttr.
+func TestWireAttrZeroCtimeFallsBackToMtime(t *testing.T) {
+	oldMtime := time.Date(2020, 9, 13, 12, 26, 40, 0, time.UTC)
+	meta := wireAttrToEngineMetaAttr(wire.Attr{
+		Inode: 42,
+		Type:  1,
+		Mode:  0o644,
+		Size:  64,
+		Mtime: oldMtime.UnixNano(),
+		Ctime: 0,
+	})
+	if !meta.Ctime.IsZero() {
+		t.Fatalf("wireAttrToEngineMetaAttr(Ctime=0).Ctime = %v, want zero", meta.Ctime)
+	}
+	fi := engineFileInfo{name: "._x", a: meta}
+	attr := nfslib.ToFileAttribute(fi, "/._x")
+	if attr.Ctime != nfslib.ToNFSTime(oldMtime) {
+		t.Fatalf("NFS Ctime = %+v, want fallback to Mtime %+v (not 1970-01-01)", attr.Ctime, nfslib.ToNFSTime(oldMtime))
+	}
+}
+
+// Intercepted REMOVE dst/._x must advance parent dir's wcc_data post-op mtime
+// via store.NoteDirectoryChanged so client dir/name caches invalidate.
+func TestSidecarFlowGuardRemoveAdvancesParentDirWCC(t *testing.T) {
+	a := startOfflineApp(t)
+	a.hasFolder("src")
+	a.hasFolder("dst")
+	if !a.c.save("/src/x", []byte("body")) || !a.c.save("/src/._x", []byte("tag")) {
+		t.Fatal("setup")
+	}
+	a.arrives()
+	if st := a.c.renameStatus("/src/._x", "/dst/._x"); st != stOK {
+		t.Fatalf("step 1: %d", st)
+	}
+	if st := a.c.renameStatus("/src/x", "/dst/x"); st != stOK {
+		t.Fatalf("step 2: %d", st)
+	}
+
+	// Send raw REMOVE /dst/._x and decode wcc_data (pre_op_attr and post_op_attr).
+	st, r := a.c.call("REMOVE /dst/._x", &struct {
+		rpc.Header
+		Dir  []byte
+		Name string
+	}{hdr(nfsc.NFSProc3Remove), a.c.dir("/dst/._x"), "._x"})
+	if st != stOK {
+		t.Fatalf("guarded REMOVE /dst/._x: status %d", st)
+	}
+	hasPre, err := xdr.ReadUint32(r)
+	if err != nil || hasPre != 1 {
+		t.Fatalf("pre_op_attr present=%d err=%v", hasPre, err)
+	}
+	var preSize uint64
+	var preMsec, preMnsec, preCsec, preCnsec uint32
+	_ = binary.Read(r, binary.BigEndian, &preSize)
+	_ = binary.Read(r, binary.BigEndian, &preMsec)
+	_ = binary.Read(r, binary.BigEndian, &preMnsec)
+	_ = binary.Read(r, binary.BigEndian, &preCsec)
+	_ = binary.Read(r, binary.BigEndian, &preCnsec)
+
+	hasPost, err := xdr.ReadUint32(r)
+	if err != nil || hasPost != 1 {
+		t.Fatalf("post_op_attr present=%d err=%v", hasPost, err)
+	}
+	post, err := readFattr3(r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	preT := time.Unix(int64(preMsec), int64(preMnsec))
+	postT := time.Unix(int64(post.Mtime.Seconds), int64(post.Mtime.Nseconds))
+	if !postT.After(preT) {
+		t.Fatalf("guarded REMOVE did not advance parent dir WCC mtime: pre=%v post=%v", preT, postT)
+	}
+}
+
+// preserveMovedSidecarOnRemove must refuse to swallow REMOVE if the principal
+// disappeared or the destination sidecar's inode changed after the guard was armed.
+func TestSidecarFlowGuardChecksPrincipalAndInodeAtRemove(t *testing.T) {
+	t.Run("principal_deleted_after_arm", func(t *testing.T) {
+		a := startOfflineApp(t)
+		h := a.srv.Handler()
+		a.hasFolder("src")
+		a.hasFolder("dst")
+		if !a.c.save("/src/x", []byte("body")) || !a.c.save("/src/._x", []byte("tag")) {
+			t.Fatal("setup")
+		}
+		a.arrives()
+		if st := a.c.renameStatus("/src/._x", "/dst/._x"); st != stOK {
+			t.Fatalf("step 1: %d", st)
+		}
+		if st := a.c.renameStatus("/src/x", "/dst/x"); st != stOK {
+			t.Fatalf("step 2: %d", st)
+		}
+		// Simulate principal disappearing in the store without going through noteRemove.
+		if err := h.store.Delete("dst/x"); err != nil {
+			t.Fatal(err)
+		}
+		if st := a.c.remove("/dst/._x"); st != stOK {
+			t.Fatalf("remove /dst/._x: %d", st)
+		}
+		if st, _ := a.c.lookup("/dst/._x"); st != stNoEnt {
+			t.Fatalf("guard swallowed REMOVE after principal disappeared (status %d)", st)
+		}
+	})
+
+	t.Run("sidecar_inode_replaced_after_arm", func(t *testing.T) {
+		a := startOfflineApp(t)
+		h := a.srv.Handler()
+		a.hasFolder("src")
+		a.hasFolder("dst")
+		if !a.c.save("/src/x", []byte("body")) || !a.c.save("/src/._x", []byte("tag")) {
+			t.Fatal("setup")
+		}
+		a.arrives()
+		if st := a.c.renameStatus("/src/._x", "/dst/._x"); st != stOK {
+			t.Fatalf("step 1: %d", st)
+		}
+		if st := a.c.renameStatus("/src/x", "/dst/x"); st != stOK {
+			t.Fatalf("step 2: %d", st)
+		}
+		oldIno := h.sidecarGuardInode("dst/._x")
+		// Replace dst/._x on the server and mirror (simulating a peer
+		// replacement observed by this Mac before the delete).
+		a.teammate("dst/._x", []byte("new-tag"))
+		a.syncMirror("dst/._x")
+		if newIno := h.sidecarGuardInode("dst/._x"); newIno == 0 || newIno == oldIno {
+			t.Fatalf("expected peer replacement to change dst/._x inode: old=%d new=%d", oldIno, newIno)
+		}
+		if st := a.c.remove("/dst/._x"); st != stOK {
+			t.Fatalf("remove /dst/._x: %d", st)
+		}
+		if st, _ := a.c.lookup("/dst/._x"); st != stNoEnt {
+			t.Fatalf("guard swallowed REMOVE after sidecar inode changed (status %d)", st)
+		}
+	})
+}
+
+// Chmod on a waiting, backdated spool file must advance its Ctime while
+// keeping its preserved historical Mtime intact.
+func TestSidecarFlowChmodOnBackdatedSpoolFileAdvancesCtime(t *testing.T) {
+	a := startOfflineApp(t)
+	if !a.c.save("/._chmod.mov", []byte("appledouble")) {
+		t.Fatal("save")
+	}
+	oldMtime := time.Unix(1600000000, 0)
+	if st := a.c.sidecarFlowSetMtime("/._chmod.mov", oldMtime); st != stOK {
+		t.Fatalf("setattr mtime: %d", st)
+	}
+	st, fh := a.c.lookup("/._chmod.mov")
+	if st != stOK {
+		t.Fatalf("lookup: %d", st)
+	}
+	before := a.c.sidecarFlowGetAttr(fh)
+	beforeCtime := time.Unix(int64(before.Ctime.Seconds), int64(before.Ctime.Nseconds))
+
+	time.Sleep(5 * time.Millisecond)
+	a.c.chmodFH(fh, 0o600)
+
+	after := a.c.sidecarFlowGetAttr(fh)
+	afterCtime := time.Unix(int64(after.Ctime.Seconds), int64(after.Ctime.Nseconds))
+	if int64(after.Mtime.Seconds) != oldMtime.Unix() {
+		t.Fatalf("Chmod clobbered Mtime: got %d, want %d", after.Mtime.Seconds, oldMtime.Unix())
+	}
+	if !afterCtime.After(beforeCtime) {
+		t.Fatalf("Chmod on waiting spool file did not advance Ctime: before=%v after=%v", beforeCtime, afterCtime)
 	}
 }
