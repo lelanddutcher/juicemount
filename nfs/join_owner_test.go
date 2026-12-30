@@ -49,16 +49,43 @@ func TestSaveInPlaceAsksRedisForTheOwner(t *testing.T) {
 				}
 				t.Cleanup(func() { redisFileAt = (*metadata.RedisClient).FileAt })
 				if when == "at the save" {
-					base, _, ok, err := h.baseOver("x", h.store.LookupByPath("x"))
-					if err != nil || ok != c.newFile {
-						t.Fatalf("a new file takes its place: %v, %v; base %+v", ok, err, base)
+					// Even for another user's writable file (or while Redis is silent),
+					// the save spools with Keep=true so concurrent edits become conflict
+					// copies; the upload asks Redis for the owner before deciding whether
+					// to replace or write in place.
+					base, _, epoch, ok, err := h.baseOver("x", h.store.LookupByPath("x"))
+					if err != nil || !ok || base.Kind != metadata.SpoolBaseReplace || !base.Keep {
+						t.Fatalf("online save over file: %+v, %v, %v", base, ok, err)
+					}
+					e, err := spool.openOver("x", base, epoch)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if _, err := e.WriteAt(teamMine, 0); err != nil {
+						t.Fatal(err)
+					}
+					if err := e.Close(); err != nil {
+						t.Fatal(err)
+					}
+					before := inodeAt(t, dest)
+					drainAllForTest(t, d)
+					if c.silent {
+						wantFiles(t, dest, teamOld)
+						if row, err := spool.Meta().Get(e.ID()); err != nil || row.DrainState != metadata.DrainReady {
+							t.Errorf("the save is %s, %v", row.DrainState, err)
+						}
+						return
+					}
+					wantFiles(t, dest, teamMine)
+					if after := inodeAt(t, dest); (after != before) != c.newFile {
+						t.Errorf("the server's file had the number %d and has %d", before, after)
 					}
 					return
 				}
 				// Without a link nobody can say whose the file is, and the save is taken.
 				pin.SetOffline(true)
 				t.Cleanup(func() { pin.SetOffline(false) })
-				base, epoch, ok, err := h.baseOver("x", h.store.LookupByPath("x"))
+				base, _, epoch, ok, err := h.baseOver("x", h.store.LookupByPath("x"))
 				if err != nil || !ok || base.Kind != metadata.SpoolBaseReplace || !base.Keep {
 					t.Fatalf("offline: %+v, %v, %v", base, ok, err)
 				}

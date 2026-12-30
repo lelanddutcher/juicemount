@@ -804,7 +804,7 @@ func (s *SpoolStore) OpenWrite(nfsPath string) (*SpoolEntry, error) {
 			continue
 		}
 
-		entry, err := s.newEntryLocked(nfsPath, probedBase, probedEpoch, false)
+		entry, err := s.newEntryLocked(nfsPath, probedBase, probedEpoch, false, false)
 		shard.Unlock()
 		return entry, err
 	}
@@ -833,8 +833,9 @@ func spoolFilePrefix(nfsPath string) string {
 
 // newEntryLocked makes the row, the local copy and the entry of a new save. The
 // caller holds the shard of nfsPath and found no entry there. over: the save is of
-// a file that the server has (save_in_place.go).
-func (s *SpoolStore) newEntryLocked(nfsPath string, base metadata.SpoolBase, epoch uint64, over bool) (*SpoolEntry, error) {
+// a file that the server has (save_in_place.go). ordered: follow-up WRITEs must keep
+// taking writeTurns in FIFO order (whole-file in-place writes without O_TRUNC).
+func (s *SpoolStore) newEntryLocked(nfsPath string, base metadata.SpoolBase, epoch uint64, over, ordered bool) (*SpoolEntry, error) {
 	// Spool file basename: SHA-256(nfs_path) hex prefix + a microsecond
 	// timestamp. SHA prefix avoids filesystem-path-character issues
 	// (slashes, spaces, unicode). Timestamp suffix avoids collisions on
@@ -861,18 +862,19 @@ func (s *SpoolStore) newEntryLocked(nfsPath string, base metadata.SpoolBase, epo
 	}
 
 	entry := &SpoolEntry{
-		id:        id,
-		nfsPath:   nfsPath,
-		spoolFile: spoolFile,
-		file:      f,
-		hasher:    sha256.New(),
-		hashValid: true,
-		store:     s,
-		refcount:  1,
-		over:      over,
-		rec:       recordState{size: -1},
-		base:      base,
-		epoch:     epoch,
+		id:            id,
+		nfsPath:       nfsPath,
+		spoolFile:     spoolFile,
+		file:          f,
+		hasher:        sha256.New(),
+		hashValid:     true,
+		store:         s,
+		refcount:      1,
+		over:          over,
+		orderedWrites: ordered,
+		rec:           recordState{size: -1},
+		base:          base,
+		epoch:         epoch,
 	}
 	entry.initialIdentity, _ = liveSpoolIdentity(f)
 	entry.cohortID.Store(id)
@@ -3193,6 +3195,7 @@ type SpoolEntry struct {
 	shutdownSealed bool        // no further writes after shutdown proof begins
 	coverageLost   bool        // legacy finalization once advanced across unwritten gaps
 	over           bool        // it replaces a file of the server (save_in_place.go); never changes
+	orderedWrites  bool        // opened from an in-place WRITE without O_TRUNC; follow-up WRITEs stay in writeTurns; never changes
 	lost           lostWrites  // what found no room (save_in_place.go)
 	lostSigned     atomic.Bool // the local copy says so (signLostLocked)
 	serverAway     atomic.Bool // it found no room because nothing went up (room.go)

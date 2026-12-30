@@ -3275,6 +3275,8 @@ type juiceFS struct {
 	// (who_writes.go). Nothing is given or refused by it.
 	senderUID   uint32
 	senderNamed bool
+	// noWholeOver: skip wholeOverFile on the direct-write fallback inside it.
+	noWholeOver bool
 }
 
 // SetWriteSender implements internal/nfs.WriteSenderSetter.
@@ -4812,7 +4814,7 @@ func (jfs *juiceFS) openFileExpected(op *namespaceOperation, filename string, fl
 			}
 		}
 	}
-	if isWrite && jfs.handler.unreadAtServer(filename) {
+	if isWrite && jfs.handler.unreadAtServer(filename) && !jfs.writesWholeFile(filename, flag, cohort) {
 		jmlog.Warn("a write into a teammate's version that nobody on this Mac has read; refused", "path", filename)
 		return nil, syscall.EROFS
 	}
@@ -5222,6 +5224,13 @@ func (jfs *juiceFS) openFileExpected(op *namespaceOperation, filename string, fl
 				jfs.handler.incActiveWriterFrom(filename, "open-seeded-online")
 				return &spoolWriteFile{name: filename, entry: sentry, handler: jfs.handler}, nil
 			}
+		}
+
+		// A single WRITE from offset 0 covering the entire mirrored file leaves no
+		// old bytes to keep, so route it through the local copy atomically on write
+		// (wholeOverFile in save_in_place.go).
+		if op != nil && jfs.writesWholeFile(filename, flag, cohort) {
+			return &wholeOverFile{jfs: jfs, name: filename, flag: flag, perm: perm}, nil
 		}
 
 		// No spool shadow means this is an in-place edit of a backend-resident
