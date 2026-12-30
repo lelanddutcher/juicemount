@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"sync"
 )
 
 // WHAT AN UPLOAD LEFT ON THE SERVER, WHEN ITS ROW SAYS SOMETHING ELSE NOW.
@@ -44,6 +45,57 @@ CREATE TABLE IF NOT EXISTS spool_sent_files (
 );
 `
 
+// neverSent are the rows whose text no upload was about to give a name on the server. The
+// server cannot have such a text, so no record of it is needed: a record holds sentRecordsMax
+// texts, and a program that saves more often than the uploads run would push out the one text
+// that did reach the server. The upload would then take that file for a teammate's.
+//
+// It is memory only. A row that is not here counts as sent, also after a restart: a record too
+// many does no harm.
+type neverSent struct {
+	mu  sync.Mutex
+	ids map[int64]struct{}
+}
+
+const neverSentMax = 1 << 16
+
+func (u *neverSent) add(id int64) {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	if u.ids == nil || len(u.ids) >= neverSentMax {
+		u.ids = make(map[int64]struct{})
+	}
+	u.ids[id] = struct{}{}
+}
+
+// follow: the text of row id has another row now.
+func (u *neverSent) follow(id, now int64) {
+	if u.has(id) {
+		u.add(now)
+		u.drop(id)
+	}
+}
+
+func (u *neverSent) drop(id int64) {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	delete(u.ids, id)
+}
+
+func (u *neverSent) has(id int64) bool {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	_, ok := u.ids[id]
+	return ok
+}
+
+// Unsent reports that the server cannot have the text of row id.
+func (s *SpoolStore) Unsent(id int64) bool { return s.unsent.has(id) }
+
+// NoteSending says that an upload is about to give the text of row id a name on the server, or
+// may have done so. The caller owns the name, so the program does not change the text now.
+func (s *SpoolStore) NoteSending(id int64) { s.unsent.drop(id) }
+
 // AddSent adds a save with this checksum and length to those that the claimed
 // file can have.
 func (b *SpoolBase) AddSent(sum []byte, length int64) {
@@ -66,8 +118,12 @@ func (s *SpoolStore) NoteSentFile(f SentFile) (formerCopy string, _ error) {
 
 // noteReplacingSave records what a save that replaces a file of the server has now, before
 // the program changes it. An upload of it can have ended without an answer, and the name
-// then has these bytes. It is part of the change that opens the save again.
-func noteReplacingSave(tx *sql.Tx, id int64) error {
+// then has these bytes. It is part of the change that opens the save again. was is the number
+// that the row had for its uploads until now.
+func (s *SpoolStore) noteReplacingSave(tx *sql.Tx, id, was int64) error {
+	if s.unsent.has(was) {
+		return nil
+	}
 	var name string
 	var ino, mtime, ctime, length, replaced, size int64
 	var sum []byte
@@ -175,18 +231,14 @@ func (s *SpoolStore) execSent(query string, args ...any) error {
 	return nil
 }
 
-// SaveOfFile returns the waiting save whose base is the server's file ino, or nil.
+// SaveOfFile returns the waiting save whose base is the server's file ino, or nil. It is one
+// question: a save that a program goes on with gets a new number (TakeBackDraining), and
+// between two questions it looked as if there were none.
 func (s *SpoolStore) SaveOfFile(ino uint64) (*SpoolRow, error) {
-	var id int64
-	err := s.db.QueryRow(`SELECT id FROM spool_entries WHERE base_ino=? AND retired_by=0
-	 AND drain_state IN ('writing','ready','draining') ORDER BY id DESC LIMIT 1`, int64(ino)).Scan(&id)
-	if errors.Is(err, sql.ErrNoRows) {
-		return nil, nil
-	}
-	if err != nil {
-		return nil, err
-	}
-	row, err := s.Get(id)
+	row, err := scanSpoolRow(s.db.QueryRow(
+		`SELECT id, nfs_path, spool_file, size, sha256, drain_state, drain_attempts, last_error, suspect_zero_tail, punched_end, created_at, updated_at, pause_since_ns, retry_after_ns, qualification_hold, retired_by
+		 FROM spool_entries WHERE base_ino=? AND retired_by=0
+		 AND drain_state IN ('writing','ready','draining') ORDER BY id DESC LIMIT 1`, int64(ino)).Scan)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}

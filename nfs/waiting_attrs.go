@@ -410,6 +410,22 @@ func (d *Drainer) settleAttr(rt drainRoute, name string, w metadata.WaitingAttrs
 	if _, _, ok := d.attrsDue(name, w, below); !ok {
 		return
 	}
+	if !w.Dir {
+		if err := d.ns.ownFileFirst(name); err != nil { // hidden_names.go
+			if errors.Is(err, errFUSETimeout) {
+				d.scheduleDelayedWake(200 * time.Millisecond)
+				return
+			}
+			// Teammate changed x in place or server permanently refused separating
+			// x from .nfs...: drop the waiting attr so the drainer does not spin.
+			_ = d.ns.store.ChangeWaitingAttrs(w.Inode, func(now *metadata.WaitingAttrs) {
+				if *now == w {
+					*now = metadata.WaitingAttrs{Inode: w.Inode}
+				}
+			})
+			return
+		}
+	}
 	store := d.ns.store
 	admit := d.onDirAdmission
 	if !w.Dir {
@@ -529,8 +545,12 @@ func (d *Drainer) compareAttrs(rt drainRoute, name string, w metadata.WaitingAtt
 	}
 	if perm != want {
 		store.NoteOwnAttrChange(name)
+		known := !w.Dir && d.ns.asKnown(name, row)
 		if err := now.chmod(want); err != nil {
 			return w, err
+		}
+		if known {
+			d.ns.noteVerifiedOwnAttr(now.inode)
 		}
 	}
 	if !modeNow {

@@ -143,6 +143,11 @@ func (m *redisMeta) doJMCreateFiles(ctx Context, parent Ino, files []*JMNewFile)
 			}
 			return nil
 		})
+		for _, f := range files { // patch 0056
+			if err == nil && f.Errno == 0 && !f.recognized {
+				m.jmOwn.note(f.Inode, nil, &f.Attr)
+			}
+		}
 		return err
 	}, m.inodeKey(parent), m.entryKey(parent)))
 }

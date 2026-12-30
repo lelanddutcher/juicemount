@@ -684,6 +684,7 @@ func TestSecondGapInAMinuteGetsItsLook(t *testing.T) {
 		t.Run(fmt.Sprintf("trusted=%v", trusted), func(t *testing.T) {
 			l := newFeedLab(t)
 			catchUpSpread = func() time.Duration { return time.Hour }
+			testFeedSilence = time.Minute // a busy computer must not cut the feed: a cut is a gap
 			l.start()
 			if _, err := l.rc.store.ListChildrenForReadDir("media"); err != nil {
 				t.Fatal(err)

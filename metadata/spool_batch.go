@@ -313,9 +313,13 @@ func (s *Store) completeDrains(items []DrainCommitItem, exactSize bool) ([]Drain
 		if ok {
 			save = it.saveInode(e.Inode)
 		}
-		s.noteNumbersLocked(it.NFSPath, save, backingInode(it.BackingIdentity), true)
+		landed := backingInode(it.BackingIdentity)
+		s.noteNumbersLocked(it.NFSPath, save, landed, true)
 		if ok && exactSize && it.MtimeExact {
 			s.noteOwnDate(e, inodes[it.NFSPath], it.Size, it.Mtime)
+			if landed > 1 && landed != inodes[it.NFSPath] {
+				s.own.noteDone(landed, it.Size, it.Mtime)
+			}
 		}
 		if !exactSize && it.Size == 0 {
 			continue
@@ -341,6 +345,7 @@ func (s *Store) completeDrains(items []DrainCommitItem, exactSize bool) ([]Drain
 				e.Mtime = it.Mtime
 			}
 			e.MtimeNsecKnown = it.MtimeExact
+			e.ObservedAt = time.Now().UnixNano()
 			e.ResetGetAttrCache()
 			if !e.Version.IsZero() {
 				e.Version.Revision++

@@ -277,6 +277,37 @@ func (h *JuiceMountHandler) volumeLstat(rel string) (os.FileInfo, error) {
 	return fi, nil
 }
 
+// endReplaced ends the save that waited at name, after a rename has put a file of the server
+// there. Before the server's answer it must not: the rename can still be refused, and that
+// save is the only copy of its text. The operation of the caller owns the name.
+func (h *JuiceMountHandler) endReplaced(name string) error {
+	spool := h.spool.Load()
+	if spool == nil {
+		return nil
+	}
+	had, remove, err := spool.cancelSave(name)
+	if err != nil {
+		return err
+	}
+	(&juiceFS{handler: h}).flushNames(had, name)
+	_ = remove() // it says so in the log
+	return nil
+}
+
+// keepReplaced is endReplaced for a rename that the server has not made yet: the local copy
+// of the save stays until then (kept_saves.go).
+func (h *JuiceMountHandler) keepReplaced(name string) error {
+	spool := h.spool.Load()
+	if spool == nil {
+		return nil
+	}
+	if _, moved := spool.movedTo(name); !moved {
+		return h.endReplaced(name) // the server has the file under this name
+	}
+	_, err := spool.keepReplaced(name)
+	return err
+}
+
 // settleNames is the coordinator's settle: each name on its own.
 func (h *JuiceMountHandler) settleNames(names []string) error {
 	for _, name := range names {
@@ -436,15 +467,18 @@ func (h *JuiceMountHandler) dropNameCaches(name string) {
 // renameDone stands for "the source left its old name" in settleRename.
 const renameDone = ^uint64(0)
 
-// isSource reports whether fi is the file that the mirror had at the old name.
-func isSource(row *metadata.Entry, fi os.FileInfo) bool {
+// isSource reports whether fi, what the volume has at newpath, is the file that the mirror
+// had at the old name. Without the server's number only the length and the second say so,
+// and an older version of the file at newpath can have both. That is not enough when a save
+// waits there: a yes ends it, and it is the only copy of its text.
+func (h *JuiceMountHandler) isSource(row *metadata.Entry, fi os.FileInfo, newpath string) bool {
 	if row == nil || fi == nil || row.IsDir != fi.IsDir() {
 		return false
 	}
-	if st, ok := fi.Sys().(*syscall.Stat_t); ok && !syntheticInode(row.Inode) {
-		return uint64(st.Ino) == row.Inode //nolint:unconvert // platform-dependent
+	if ino, now := h.numberOnServer(row), statInode(fi); ino != 0 && now != 0 {
+		return ino == now
 	}
-	return !row.IsDir && row.Size == fi.Size() && row.Mtime.Unix() == fi.ModTime().Unix()
+	return !row.IsDir && row.Size == fi.Size() && row.Mtime.Unix() == fi.ModTime().Unix() && !h.waitsHere(newpath)
 }
 
 // renameLanded reports whether a backend rename that returned an error has
@@ -465,7 +499,7 @@ func (h *JuiceMountHandler) renameLanded(row *metadata.Entry, oldpath, newpath s
 		return true, nil // the source was in the spool only
 	}
 	newInfo, err := h.volumeLstat(newpath)
-	return err == nil && isSource(row, newInfo), err
+	return err == nil && h.isSource(row, newInfo, newpath), err
 }
 
 // settleRename ends a rename that failed half way, forward when a part of it
@@ -501,7 +535,12 @@ func (h *JuiceMountHandler) settleRename(row *metadata.Entry, oldpath, newpath s
 	if err != nil {
 		return false, err
 	}
-	moved = oldInfo == nil && !h.waitsHere(oldpath) && (h.waitsHere(newpath) || isSource(row, newInfo))
+	moved = oldInfo == nil && !h.waitsHere(oldpath) && (localMoved && h.waitsHere(newpath) || h.isSource(row, newInfo, newpath))
+	if moved && !localMoved {
+		if err := h.endReplaced(newpath); err != nil {
+			return false, err
+		}
+	}
 	if moved && h.store.LookupByPath(oldpath) != nil {
 		from, to, err := h.store.CaptureRename(oldpath, newpath)
 		if err != nil {

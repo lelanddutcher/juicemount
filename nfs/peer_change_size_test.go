@@ -47,6 +47,8 @@ type volumeRedis struct {
 	noEcho bool
 	// slices: a change of a file's bytes changes its slices, as in JuiceFS.
 	slices bool
+	// wrong: what it says when it is asked for a name in a folder: "error", or "nothing".
+	wrong string
 	// lists are the block lists of every file, nil: no answer about them.
 	lists []string
 }
@@ -158,10 +160,25 @@ func (m *volumeRedis) serve(c net.Conn) {
 				}
 			}
 			reply = bulks(out...)
+		case "HSCAN": // the whole folder in one answer
+			var out []string
+			if m.wrong == "error" {
+				reply = "-ERR out of order\r\n"
+				break
+			}
+			for _, f := range m.files() {
+				if m.wrong == "" && "d"+f.parent == args[1] {
+					out = append(out, f.name, string(binary.BigEndian.AppendUint64([]byte{f.kind()}, f.ino)))
+				}
+			}
+			reply = "*2\r\n" + bulk("0") + bulks(out...)
 		case "HGET":
 			reply = "$-1\r\n"
+			if m.wrong == "error" {
+				reply = "-ERR out of order\r\n"
+			}
 			for _, f := range m.files() {
-				if "d"+f.parent == args[1] && f.name == args[2] {
+				if m.wrong == "" && "d"+f.parent == args[1] && f.name == args[2] {
 					reply = bulk(string(binary.BigEndian.AppendUint64([]byte{f.kind()}, f.ino)))
 				}
 			}
@@ -288,6 +305,8 @@ func (f volumeFile) attr() string {
 	binary.BigEndian.PutUint64(b[35:], uint64(ctime.Sec))
 	binary.BigEndian.PutUint32(b[43:], uint32(ctime.Nsec))
 	binary.BigEndian.PutUint64(b[51:], uint64(f.Size()))
+	parent, _ := strconv.ParseUint(f.parent, 10, 64)
+	binary.BigEndian.PutUint64(b[63:], parent)
 	return string(b)
 }
 

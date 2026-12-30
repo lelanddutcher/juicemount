@@ -40,6 +40,7 @@ type localSave struct {
 	epoch     uint64
 	created   time.Time
 	neverSent bool
+	unsent    bool   // the server cannot have its text (metadata.SpoolStore.Unsent)
 	file      string // the local copy
 	sum       []byte // its checksum and size, when the save is finished
 	size      int64
@@ -58,7 +59,7 @@ func (h *JuiceMountHandler) localSave(name string) localSave {
 	if err != nil {
 		return localSave{}
 	}
-	return localSave{waits: true, base: base, epoch: epoch, created: row.CreatedAt, file: row.SpoolFile, sum: row.SHA256, size: row.Size,
+	return localSave{waits: true, base: base, epoch: epoch, created: row.CreatedAt, file: row.SpoolFile, sum: row.SHA256, size: row.Size, unsent: spool.Meta().Unsent(row.ID),
 		neverSent: row.DrainAttempts == 0 && row.LastError == "" &&
 			(row.DrainState == metadata.DrainWriting || row.DrainState == metadata.DrainReady)}
 }
@@ -195,6 +196,9 @@ type knownFile struct {
 	offline bool
 	// own, when set, is the base of the save that moves, after the move.
 	own *metadata.SpoolBase
+	// held: the file has a hidden name on this Mac, and the server has it at this name
+	// still (hidden_names.go). Its base counts, as that of a waiting save does.
+	held bool
 }
 
 func (h *JuiceMountHandler) knownFile(name string, e *metadata.Entry, offline bool) *knownFile {
@@ -224,6 +228,21 @@ func (h *JuiceMountHandler) knownBase(e *metadata.Entry, save localSave) metadat
 	heard, ino := time.Now(), h.numberOnServer(e)
 	if since := pin.OfflineSince(); !since.IsZero() {
 		heard = h.store.HeardUntil(ino, since) // an app that started without a link heard nothing since
+	} else if e.ObservedAt > 0 {
+		heard = time.Unix(0, e.ObservedAt)
+		if h.store.Followed() {
+			if f := h.store.HeardUntil(ino, time.Now()); f.After(heard) {
+				heard = f
+			}
+		}
+	} else if opened := h.store.OpenedAt(); !opened.IsZero() {
+		// A row loaded from SQLite at boot has no live ObservedAt: use the prior
+		// run's persisted HeardUntil when following a server, or boot time otherwise.
+		if h.store.Followed() {
+			heard = h.store.HeardUntil(ino, time.Now())
+		} else {
+			heard = opened
+		}
 	}
 	fromRow := metadata.SpoolBase{Kind: metadata.SpoolBaseReplace, Ino: ino, MtimeNs: rowMtimeNs(e), Len: e.Size, CtimeNs: -heard.UnixNano()}
 	if save.waits {
@@ -276,7 +295,7 @@ func (h *JuiceMountHandler) keepSent(oldpath string, save localSave, newpath str
 	if over != nil && over.waits {
 		there = h.localSave(newpath)
 	}
-	replaced := there.waits && (there.base.Kind == metadata.SpoolBaseClaimed || there.base.Kind == metadata.SpoolBaseReplace && len(there.sum) > 0)
+	replaced := there.waits && (there.base.Kind == metadata.SpoolBaseClaimed || there.base.Kind == metadata.SpoolBaseReplace && len(there.sum) > 0 && !there.unsent)
 	if !left && !replaced {
 		return func() {}, nil
 	}
