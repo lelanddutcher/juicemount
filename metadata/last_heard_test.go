@@ -91,7 +91,7 @@ func (l *feedLab) lastHeard() time.Time {
 
 func (l *feedLab) lastHeardOnDisk() time.Time {
 	l.t.Helper()
-	at, _, _, _, _ := l.rc.store.heardBefore(time.Now())
+	at, _, _, _, _, _ := l.rc.store.heardBefore(time.Now())
 	return time.Unix(0, at)
 }
 
@@ -469,9 +469,9 @@ func TestNoteVerifiedOwnChangePersistsAcrossRestart(t *testing.T) {
 // and same-clock runs all record and persist freshness in server time.
 func TestLastHeardServerTimeSkew(t *testing.T) {
 	for name, offset := range map[string]time.Duration{
-		"mac_10m_ahead_of_server":  -10 * time.Minute,
-		"mac_10m_behind_server":    +10 * time.Minute,
-		"same_clock_as_server":     0,
+		"mac_10m_ahead_of_server": -10 * time.Minute,
+		"mac_10m_behind_server":   +10 * time.Minute,
+		"same_clock_as_server":    0,
 	} {
 		t.Run(name, func(t *testing.T) {
 			settleNetprofileLAN(t)
@@ -677,7 +677,7 @@ func TestLastHeardServerTimeBoundsAndDrift(t *testing.T) {
 			t.Fatalf("after server clock rollback, HeardUntil = %v, want neverHeard", got)
 		}
 		// Disk must also hold neverHeard, not the stale future time.
-		at, _, _, _, _ := s.heardBefore(cur)
+		at, _, _, _, _, _ := s.heardBefore(cur)
 		if at != neverHeard {
 			t.Fatalf("persisted last_heard after rollback = %d, want neverHeard (%d)", at, neverHeard)
 		}
@@ -799,6 +799,202 @@ func TestLastHeardServerTimeBoundsAndDrift(t *testing.T) {
 		s.NoteServerTimeFailed()
 		if got := s.HeardUntil(7, time.Now()); got.UnixNano() != neverHeard {
 			t.Fatalf("after NoteServerTimeFailed without synced TIME, HeardUntil = %v, want neverHeard", got)
+		}
+	})
+
+	t.Run("wide_rtt_enters_server_domain_and_clears_unverified_own", func(t *testing.T) {
+		s := openTestStore(t)
+		s.followServer()
+		// Mac A is +10m ahead of server; NoteUploaded runs before first TIME probe.
+		s.NoteUploaded(7)
+		t0 := time.Now()
+		if ok := s.NoteServerTime(t0, t0.Add(-10*time.Minute), t0.Add(serverTimeMaxRTT+time.Second)); ok {
+			t.Fatal("expected wide RTT TIME sample to be rejected")
+		}
+		if got := s.HeardUntil(7, t0.Add(time.Hour)); got.UnixNano() != neverHeard {
+			t.Fatalf("after rejected wide-RTT TIME, HeardUntil = %v, want neverHeard", got)
+		}
+	})
+
+	t.Run("note_uploaded_rejects_stale_earlier_offset_after_restart", func(t *testing.T) {
+		db := filepath.Join(t.TempDir(), "m.db")
+		s, err := Open(db)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Run 1: Mac A was 10 minutes behind server (offset = +10m).
+		tRun1 := time.Unix(1_750_000_000, 0).UTC()
+		trueSrv1 := tRun1.Add(10 * time.Minute)
+		s.heard.clockNow = func() time.Time { return tRun1 }
+		s.followServer()
+		if !s.NoteServerTime(tRun1, trueSrv1, tRun1.Add(time.Millisecond)) {
+			t.Fatal("Run 1 NoteServerTime failed")
+		}
+		if !s.NoteHeardLocal(tRun1) {
+			t.Fatal("Run 1 NoteHeardLocal failed")
+		}
+		s.SaveHeard()
+		_ = s.Close()
+
+		// Between runs, NTP fixes Mac A's clock (+10m forward: now synced to server at trueSrv2).
+		s2, err := Open(db)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer s2.Close()
+		trueSrv2 := trueSrv1.Add(time.Minute)
+		s2.heard.clockNow = func() time.Time { return trueSrv2 }
+		s2.followServer()
+
+		// Before live TIME succeeds, drainer finishes uploading inode 42.
+		// Must NOT stamp h.own[42] with trueSrv2 + 10m from stale persisted earlierOffset!
+		s2.NoteUploaded(42)
+		teammateCtime := trueSrv2.Add(30 * time.Second)
+		heard := s2.HeardUntil(42, trueSrv2.Add(time.Hour))
+		if heard.After(trueSrv1.Add(time.Second)) || !heard.Before(teammateCtime) {
+			t.Fatalf("NoteUploaded trusted stale earlierOffset: HeardUntil=%v (trueSrv1=%v, teammate=%v)",
+				heard, trueSrv1, teammateCtime)
+		}
+	})
+
+	t.Run("legacy_upgrade_ahead_clock_stopped_earlier_resets", func(t *testing.T) {
+		db := filepath.Join(t.TempDir(), "m.db")
+		s, err := Open(db)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Run 1 (legacy local-clock): Mac A was +10m ahead and stopped 15m before T0,
+		// so persisted local-clock last_heard is T0 - 5m (<= T0, yet 10m ahead of true T0-15m).
+		t0 := time.Unix(1_750_000_000, 0).UTC()
+		s.heard.clockNow = func() time.Time { return t0.Add(-5 * time.Minute) }
+		s.NoteHeard(t0.Add(-5 * time.Minute))
+		s.NoteUploaded(9)
+		s.SaveHeard()
+		_ = s.Close()
+
+		s2, err := Open(db)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer s2.Close()
+		s2.heard.clockNow = func() time.Time { return t0.Add(10 * time.Minute) }
+		s2.followServer()
+
+		// Live Redis TIME at server T0 (local wall is T0+10m, offset=-10m).
+		if !s2.NoteServerTime(t0.Add(10*time.Minute), t0, t0.Add(10*time.Minute+time.Millisecond)) {
+			t.Fatal("NoteServerTime failed")
+		}
+		if got := s2.HeardUntil(7, t0.Add(time.Hour)); got.UnixNano() != neverHeard {
+			t.Fatalf("legacy earlier stopped before skew was not reset: HeardUntil=%v, want neverHeard", got)
+		}
+		if got := s2.HeardUntil(9, t0.Add(time.Hour)); got.UnixNano() != neverHeard {
+			t.Fatalf("legacy own entry was not cleared on upgrade: HeardUntil=%v, want neverHeard", got)
+		}
+		if at, _, _, _, _, _ := s2.heardBefore(t0.Add(10 * time.Minute)); at != neverHeard {
+			t.Fatalf("disk still held legacy last_heard %d after upgrade reset", at)
+		}
+	})
+
+	t.Run("sleep_does_not_persist_fake_offset_and_wall_only_subtracts_small_drift", func(t *testing.T) {
+		db := filepath.Join(t.TempDir(), "m.db")
+		s, err := Open(db)
+		if err != nil {
+			t.Fatal(err)
+		}
+		s.followServer()
+		t0 := time.Now()
+		srv := t0.Round(0)
+		t1 := time.Now()
+		if !s.NoteServerTime(t0, srv, t1) {
+			t.Fatal("NoteServerTime failed")
+		}
+		if !s.NoteHeardLocal(time.Now()) {
+			t.Fatal("NoteHeardLocal failed")
+		}
+
+		// Small forward wall drift (1s <= serverTimeDriftLimit): wall-only timestamp
+		// conversion must still subtract drift > 0.
+		s.heard.mu.Lock()
+		s.heard.clock.wallAt = s.heard.clock.wallAt.Add(-time.Second)
+		s.heard.mu.Unlock()
+		wallOnlyNow := time.Now().Round(0)
+		if conv, ok := s.ServerTimeFor(wallOnlyNow); !ok {
+			t.Fatal("ServerTimeFor failed on small drift")
+		} else if conv.After(srv.Add(500 * time.Millisecond)) {
+			t.Fatalf("wall-only ServerTimeFor did not subtract 1s forward drift: conv=%v srv=%v", conv, srv)
+		}
+
+		// Simulate 1-hour Mac sleep before shutdown SaveHeard().
+		s.heard.mu.Lock()
+		s.heard.clock.wallAt = s.heard.clock.wallAt.Add(-time.Hour)
+		s.heard.dirty = true
+		savedPreSleep := s.heard.at
+		s.heard.mu.Unlock()
+		if off, ok := s.ServerClockOffset(); ok {
+			t.Fatalf("ServerClockOffset after 1h sleep = (%v, %v), want (_, false)", off, ok)
+		}
+		s.SaveHeard()
+		_ = s.Close()
+
+		// After offline restart: pre-sleep server-time at is preserved, no bogus -1h
+		// offset is loaded, and ServerTimeFor fails safe until live TIME runs.
+		s2, err := Open(db)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer s2.Close()
+		s2.followServer()
+		if off, ok := s2.ServerClockOffset(); ok {
+			t.Fatalf("restarted ServerClockOffset after sleep = (%v, %v), want (_, false)", off, ok)
+		}
+		if got := s2.HeardUntil(7, time.Now().Add(-30*time.Second)); got.UnixNano() != savedPreSleep {
+			t.Fatalf("restarted HeardUntil = %v, want preserved pre-sleep server time %v", got, time.Unix(0, savedPreSleep))
+		}
+		if _, ok := s2.ServerTimeFor(time.Now()); ok {
+			t.Fatal("expected ServerTimeFor to fail safe across restart after unrefreshed sleep")
+		}
+	})
+
+	t.Run("concurrent_save_heard_serialized_across_rollback", func(t *testing.T) {
+		db := filepath.Join(t.TempDir(), "m.db")
+		s, err := Open(db)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer s.Close()
+		base := time.Unix(1_750_000_000, 0).UTC()
+		cur := base.Add(10 * time.Second)
+		s.heard.clockNow = func() time.Time { return cur }
+		s.followServer()
+		if !s.NoteServerTime(base, base, base.Add(time.Millisecond)) {
+			t.Fatal("initial NoteServerTime failed")
+		}
+		if !s.NoteHeardLocal(base.Add(time.Second)) {
+			t.Fatal("initial NoteHeardLocal failed")
+		}
+
+		var wg sync.WaitGroup
+		for range 8 {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for range 20 {
+					s.heard.mu.Lock()
+					s.heard.dirty = true
+					s.heard.mu.Unlock()
+					s.SaveHeard()
+				}
+			}()
+		}
+		// Trigger rollback while concurrent SaveHeard calls run.
+		if !s.NoteServerTime(cur, base.Add(-10*time.Minute), cur.Add(time.Millisecond)) {
+			t.Fatal("rollback NoteServerTime failed")
+		}
+		wg.Wait()
+
+		at, _, _, _, _, _ := s.heardBefore(cur)
+		if at != neverHeard {
+			t.Fatalf("concurrent SaveHeard overwrote rollback on disk: got %d, want neverHeard (%d)", at, neverHeard)
 		}
 	})
 }

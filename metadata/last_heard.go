@@ -2,6 +2,7 @@ package metadata
 
 import (
 	"context"
+	"math"
 	"strconv"
 	"strings"
 	"sync"
@@ -77,16 +78,18 @@ type serverClock struct {
 }
 
 type lastHeard struct {
-	mu sync.Mutex
+	saveMu sync.Mutex // serializes SaveHeard persistence; lock order: saveMu -> mu
+	mu     sync.Mutex
 	// earlier is up to when the runs before this one heard. It counts from follow on
 	// until this run has heard of every change itself (whole).
-	earlier         int64
-	earlierServer   bool          // earlier and persisted own are in Redis server time
-	earlierOffset   time.Duration // persisted server - local wall offset from the previous run
-	earlierWall     time.Time     // persisted local wall clock when earlier was written
-	followed, whole bool
-	at, saved       int64
-	savedAt         time.Time // with Go's own clock, which nobody sets
+	earlier            int64
+	earlierServer      bool          // earlier and persisted own are in Redis server time
+	earlierOffset      time.Duration // persisted server - local wall offset from the previous run
+	earlierOffsetValid bool          // true when earlierOffset was verified (not drifted/slept)
+	earlierWall        time.Time     // persisted local wall clock when earlier was written
+	followed, whole    bool
+	at, saved          int64
+	savedAt            time.Time // with Go's own clock, which nobody sets
 	// own are the files that this Mac changed after at (before whole: all since earlier),
 	// and when: it knows these versions. ownNew: some are not on the disk yet.
 	own    map[uint64]int64
@@ -119,16 +122,16 @@ func (s *Store) followServer() {
 		return
 	}
 	h.followed = true
-	h.earlier, h.own, h.earlierServer, h.earlierOffset, h.earlierWall = s.heardBefore(h.nowLocked())
+	h.earlier, h.own, h.earlierServer, h.earlierOffset, h.earlierOffsetValid, h.earlierWall = s.heardBefore(h.nowLocked())
 	if h.earlierServer {
 		h.serverDomain = true
 	}
 }
 
 // heardBefore reads what the last run wrote down: the time, an optional server-clock
-// record ("srv=<offset_ns>,<saved_wall_ns>"), and then the files that this Mac changed
+// record ("srv=<offset_ns|?>,<saved_wall_ns>"), and then the files that this Mac changed
 // after it, each as number=time.
-func (s *Store) heardBefore(now time.Time) (at int64, own map[uint64]int64, srv bool, offset time.Duration, savedWall time.Time) {
+func (s *Store) heardBefore(now time.Time) (at int64, own map[uint64]int64, srv bool, offset time.Duration, offsetValid bool, savedWall time.Time) {
 	read := func(key string) (int64, []string) {
 		raw, ok, err := s.GetMeta(key)
 		if err != nil || !ok {
@@ -149,18 +152,28 @@ func (s *Store) heardBefore(now time.Time) (at int64, own map[uint64]int64, srv 
 		srv = true
 		rest := strings.TrimPrefix(files[0], "srv=")
 		offStr, wallStr, ok := strings.Cut(rest, ",")
-		offNs, err1 := strconv.ParseInt(offStr, 10, 64)
 		wallNs, err2 := strconv.ParseInt(wallStr, 10, 64)
-		if !ok || err1 != nil || err2 != nil || wallNs <= 0 {
+		if !ok || err2 != nil || wallNs <= 0 {
 			jmlog.Warn("the saved server-clock record is damaged; saves without a link are kept beside the server's files")
-			return neverHeard, nil, false, 0, time.Time{}
+			return neverHeard, nil, false, 0, false, time.Time{}
 		}
-		offset = time.Duration(offNs)
+		if offStr == "?" {
+			offsetValid = false
+		} else {
+			offNs, err1 := strconv.ParseInt(offStr, 10, 64)
+			if err1 != nil {
+				jmlog.Warn("the saved server-clock record is damaged; saves without a link are kept beside the server's files")
+				return neverHeard, nil, false, 0, false, time.Time{}
+			}
+			offset = time.Duration(offNs)
+			offsetValid = true
+		}
 		savedWall = time.Unix(0, wallNs)
 		files = files[1:]
 	}
 	if at <= 0 {
 		srv = false
+		offsetValid = false
 		if sec, _ := read(metaKeyLastSyncTime); sec > 0 && sec < 1<<33 {
 			at = time.Unix(sec, 0).Add(-scanLongest).UnixNano()
 		}
@@ -171,20 +184,26 @@ func (s *Store) heardBefore(now time.Time) (at int64, own map[uint64]int64, srv 
 		if nowWall.Add(serverTimeDriftLimit).Before(savedWall) {
 			jmlog.Warn("this Mac's clock was set back since the app last heard from the server; saves without a link are kept beside the server's files",
 				"last_heard", time.Unix(0, at).UTC().Format(time.RFC3339))
-			return neverHeard, nil, false, 0, time.Time{}
+			return neverHeard, nil, false, 0, false, time.Time{}
 		}
-		maxValid = nowWall.Add(offset).Add(serverTimeDriftLimit).UnixNano()
-		if at > maxValid {
-			jmlog.Warn("this Mac's clock drifted ahead of the saved server time; saves without a link are kept beside the server's files",
-				"last_heard", time.Unix(0, at).UTC().Format(time.RFC3339))
-			return neverHeard, nil, false, 0, time.Time{}
+		if offsetValid {
+			maxValid = nowWall.Add(offset).Add(serverTimeDriftLimit).UnixNano()
+			if at > maxValid {
+				jmlog.Warn("this Mac's clock drifted ahead of the saved server time; saves without a link are kept beside the server's files",
+					"last_heard", time.Unix(0, at).UTC().Format(time.RFC3339))
+				return neverHeard, nil, false, 0, false, time.Time{}
+			}
+		} else {
+			// Offset was marked unverified after sleep/wall drift before shutdown; at and
+			// own are already in server time and will be checked against live Redis TIME.
+			maxValid = math.MaxInt64
 		}
 	} else {
 		maxValid = now.UnixNano()
 		if at > maxValid {
 			jmlog.Warn("this Mac's clock was set back since the app last heard from the server; saves without a link are kept beside the server's files",
 				"last_heard", time.Unix(0, at).UTC().Format(time.RFC3339))
-			return neverHeard, nil, false, 0, time.Time{}
+			return neverHeard, nil, false, 0, false, time.Time{}
 		}
 	}
 	own = map[uint64]int64{}
@@ -196,7 +215,30 @@ func (s *Store) heardBefore(now time.Time) (at int64, own map[uint64]int64, srv 
 			own[inode] = changed
 		}
 	}
-	return max(at, neverHeard), own, srv, offset, savedWall
+	return max(at, neverHeard), own, srv, offset, offsetValid, savedWall
+}
+
+// enterServerDomainLocked transitions h from legacy local-clock mode to Redis server-time
+// mode, resetting any unverified local-clock persisted earlier bound and own entries so
+// clock skew on upgrade can never exceed true server time.
+func (h *lastHeard) enterServerDomainLocked() bool {
+	reset := false
+	if !h.serverDomain {
+		h.serverDomain = true
+		if !h.whole && !h.earlierServer && h.earlier > neverHeard {
+			jmlog.Warn("upgrading local-clock last_heard to Redis server time; resetting to safe bound",
+				"last_heard", time.Unix(0, h.earlier).UTC().Format(time.RFC3339))
+			h.earlier = neverHeard
+			h.dirty = true
+			reset = true
+		}
+		if !h.clock.synced && !h.earlierServer && len(h.own) > 0 {
+			h.own = nil
+			h.dirty = true
+			reset = true
+		}
+	}
+	return reset
 }
 
 // NoteServerTime records a Redis TIME measurement taken between local t0 and t1.
@@ -208,8 +250,17 @@ func (s *Store) NoteServerTime(t0, serverNow, t1 time.Time) bool {
 	h := &s.heard
 	h.mu.Lock()
 	if serverNow.IsZero() || serverNow.UnixNano() <= neverHeard || rtt < 0 || rtt > serverTimeMaxRTT {
+		reset := h.enterServerDomainLocked()
 		h.clock.failed = true
+		if !h.clock.synced && !h.earlierServer && len(h.own) > 0 {
+			h.own = nil
+			h.dirty = true
+			reset = true
+		}
 		h.mu.Unlock()
+		if reset {
+			s.SaveHeard()
+		}
 		return false
 	}
 	srv := serverNow.Round(0)
@@ -217,7 +268,7 @@ func (s *Store) NoteServerTime(t0, serverNow, t1 time.Time) bool {
 	offset := srv.Sub(wall)
 	limitNs := srv.Add(serverTimeDriftLimit).UnixNano()
 
-	reset := false
+	reset := h.enterServerDomainLocked()
 	if h.whole && h.at > limitNs {
 		jmlog.Warn("server clock moved backward past last_heard; resetting to safe bound",
 			"last_heard", time.Unix(0, h.at).UTC().Format(time.RFC3339),
@@ -233,6 +284,7 @@ func (s *Store) NoteServerTime(t0, serverNow, t1 time.Time) bool {
 			"server_time", srv.UTC().Format(time.RFC3339))
 		h.earlier = neverHeard
 		h.earlierServer = false
+		h.earlierOffsetValid = false
 		h.own = nil
 		h.dirty = true
 		reset = true
@@ -241,6 +293,7 @@ func (s *Store) NoteServerTime(t0, serverNow, t1 time.Time) bool {
 		if changed > limitNs {
 			delete(h.own, inode)
 			h.dirty = true
+			reset = true
 		}
 	}
 	h.clock = serverClock{
@@ -264,30 +317,44 @@ func (s *Store) NoteServerTime(t0, serverNow, t1 time.Time) bool {
 func (s *Store) NoteServerTimeFailed() {
 	h := &s.heard
 	h.mu.Lock()
-	h.serverDomain = true
+	reset := h.enterServerDomainLocked()
 	h.clock.failed = true
 	if !h.clock.synced && !h.earlierServer && len(h.own) > 0 {
 		// Drop any unverified local-clock own entries: without Redis TIME we cannot
 		// prove they do not lie ahead of the server's clock.
 		h.own = nil
+		h.dirty = true
+		reset = true
 	}
 	h.mu.Unlock()
+	if reset {
+		s.SaveHeard()
+	}
+}
+
+func (h *lastHeard) clockDriftedLocked(now time.Time) bool {
+	if !h.clock.synced || !hasMonotonic(now) || !hasMonotonic(h.clock.localAt) {
+		return false
+	}
+	drift := now.Round(0).Sub(h.clock.wallAt) - now.Sub(h.clock.localAt)
+	return drift.Abs() > serverTimeDriftLimit
 }
 
 // ServerClockOffset returns the active (server - local wall) clock offset and true when
-// anchored to Redis TIME (either live in this run or persisted from the previous run).
+// anchored to Redis TIME (either live and undrifted in this run, or verified and
+// persisted from the previous run).
 func (s *Store) ServerClockOffset() (time.Duration, bool) {
 	h := &s.heard
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if h.clock.synced {
 		now := h.nowLocked()
-		if srvNow, ok := h.toServerLocked(now, now, false); ok {
-			return srvNow.Sub(now.Round(0)), true
+		if h.clockDriftedLocked(now) {
+			return 0, false
 		}
 		return h.clock.offset, true
 	}
-	if h.earlierServer {
+	if h.earlierServer && h.earlierOffsetValid {
 		return h.earlierOffset, true
 	}
 	return 0, false
@@ -351,7 +418,7 @@ func (h *lastHeard) toServerLocked(t, now time.Time, strict bool) (time.Time, bo
 				return time.Time{}, false
 			}
 			adj := time.Duration(0)
-			if drift > serverTimeDriftLimit {
+			if drift > 0 {
 				adj = drift
 			}
 			return h.clock.serverAt.Add(t.Round(0).Sub(h.clock.wallAt) - adj), true
@@ -365,13 +432,13 @@ func (h *lastHeard) toServerLocked(t, now time.Time, strict bool) (time.Time, bo
 	if strict {
 		return time.Time{}, false
 	}
-	if h.earlierServer {
+	if h.earlierServer && h.earlierOffsetValid {
 		if now.Round(0).Add(serverTimeDriftLimit).Before(h.earlierWall) {
 			return time.Time{}, false
 		}
 		return t.Round(0).Add(h.earlierOffset), true
 	}
-	if h.serverDomain {
+	if h.serverDomain || h.earlierServer {
 		return time.Time{}, false
 	}
 	return t, true
@@ -414,14 +481,19 @@ func (s *Store) NoteHeard(at time.Time) {
 func (s *Store) NoteHeardLocal(at time.Time) bool {
 	h := &s.heard
 	h.mu.Lock()
-	h.serverDomain = true
+	reset := h.enterServerDomainLocked()
 	now := h.nowLocked()
 	srvAt, ok := h.toServerLocked(at, now, true)
 	if !ok {
 		if !h.clock.synced && !h.earlierServer && len(h.own) > 0 {
 			h.own = nil
+			h.dirty = true
+			reset = true
 		}
 		h.mu.Unlock()
+		if reset {
+			s.SaveHeard()
+		}
 		return false
 	}
 	h.whole, h.at = true, max(h.at, srvAt.UnixNano())
@@ -430,7 +502,7 @@ func (s *Store) NoteHeardLocal(at time.Time) bool {
 			delete(h.own, inode)
 		}
 	}
-	due := h.savedAt.IsZero() || now.Sub(h.savedAt) >= heardEvery
+	due := reset || h.savedAt.IsZero() || now.Sub(h.savedAt) >= heardEvery
 	h.mu.Unlock()
 	if due {
 		s.SaveHeard()
@@ -442,6 +514,8 @@ func (s *Store) NoteHeardLocal(at time.Time) bool {
 // asks HeardUntil does not wait for the database.
 func (s *Store) SaveHeard() {
 	h := &s.heard
+	h.saveMu.Lock()
+	defer h.saveMu.Unlock()
 	h.mu.Lock()
 	at := h.earlier
 	if h.whole {
@@ -454,21 +528,28 @@ func (s *Store) SaveHeard() {
 	now := h.nowLocked()
 	text := strconv.AppendInt(nil, at, 10)
 	if h.clock.synced {
-		if srvNow, ok := h.toServerLocked(now, now, false); ok {
-			wall := now.Round(0)
-			off := srvNow.Sub(wall)
-			text = append(text, " srv="...)
-			text = strconv.AppendInt(text, off.Nanoseconds(), 10)
-			text = append(text, ',')
-			text = strconv.AppendInt(text, wall.UnixNano(), 10)
+		wall := now.Round(0)
+		text = append(text, " srv="...)
+		if h.clockDriftedLocked(now) {
+			// Mac slept or wall clock jumped before TIME refreshed: keep at in server
+			// time without persisting a fake sleep-adjusted offset.
+			text = append(text, '?')
+		} else {
+			text = strconv.AppendInt(text, h.clock.offset.Nanoseconds(), 10)
 		}
+		text = append(text, ',')
+		text = strconv.AppendInt(text, wall.UnixNano(), 10)
 	} else if h.earlierServer {
 		wall := now.Round(0)
 		if wall.Before(h.earlierWall) {
 			wall = h.earlierWall
 		}
 		text = append(text, " srv="...)
-		text = strconv.AppendInt(text, h.earlierOffset.Nanoseconds(), 10)
+		if h.earlierOffsetValid {
+			text = strconv.AppendInt(text, h.earlierOffset.Nanoseconds(), 10)
+		} else {
+			text = append(text, '?')
+		}
 		text = append(text, ',')
 		text = strconv.AppendInt(text, wall.UnixNano(), 10)
 	}
@@ -558,9 +639,12 @@ func (h *lastHeard) noteOwnLocked(inode uint64) {
 	}
 	now := h.nowLocked()
 	if h.serverDomain || h.clock.synced || h.earlierServer {
-		srvNow, ok := h.toServerLocked(now, now, false)
+		// Require a live, fresh, undrifted Redis TIME anchor (strict=true) so a stale
+		// persisted offset across restarts (e.g. after NTP fixes the local clock) can
+		// never stamp h.own ahead of true server time.
+		srvNow, ok := h.toServerLocked(now, now, true)
 		if !ok {
-			return // fail safe when server clock is unknown/stepped
+			return
 		}
 		h.noteOwnAtLocked(inode, srvNow.UnixNano())
 		return
