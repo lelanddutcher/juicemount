@@ -684,3 +684,211 @@ func TestRenameKnownOverDeletedUnreadFileDoesNotConflict(t *testing.T) {
 		}
 	})
 }
+
+// Crashing after moving an in-place beside save while still DrainWriting must
+// never re-alias x2 to the teammate's real inode from the pre-rename on-disk
+// record (both when settleMovedSave already wrote x2 and when the crash fell
+// before mirror settlement).
+func TestMovedInPlaceBesideSaveCrashReopenKeepsSyntheticInode(t *testing.T) {
+	for _, midRename := range []bool{false, true} {
+		name := "settled_before_crash"
+		if midRename {
+			name = "crash_before_mirror_settled"
+		}
+		t.Run(name, func(t *testing.T) {
+			askingEngines(t, func(t *testing.T, a *offlineApp, restart func()) {
+				a.onServer("/x", teamOld)
+				a.known("x")
+				a.uploads(false)
+				a.steps(textEditSaves("x", teamMine, false)...)
+				a.teammate("x", teamTheirs)
+				number := hearTeammate(t, a, "x")
+				a.steps(stepMove("x", "x1")) // restores x as unread teammate T
+				a.saveOver("x", teamAgain)   // in-place beside save (DrainWriting, rec.Inode=T)
+				a.steps(stepMove("x", "x2")) // moves SQL row to x2, settles synthetic syn2
+				synBefore := a.store.LookupByPath("x2").Inode
+				if !syntheticInode(synBefore) {
+					t.Fatalf("before crash mirror x2 inode = %x, want synthetic", synBefore)
+				}
+				if midRename {
+					if err := a.store.Delete("x2"); err != nil {
+						t.Fatalf("simulate mid-rename crash by deleting mirror x2: %v", err)
+					}
+				}
+				restartPaused(t, a, restart, true)
+				active, ok := a.spool.LookupActive("x2")
+				if !ok {
+					t.Fatal("after crash: no active save at x2")
+				}
+				gotIno := active.Inode()
+				if !syntheticInode(gotIno) || gotIno == number {
+					t.Errorf("after crash: active(x2).Inode() = %x (teammate=%x), want synthetic != teammate", gotIno, number)
+				}
+				if !midRename && gotIno != synBefore {
+					t.Errorf("after crash: active(x2).Inode() = %x, want preserved %x", gotIno, synBefore)
+				}
+				if p, ok := a.store.SyntheticHandlePath(gotIno); !ok || p != "x2" {
+					t.Errorf("after crash: SyntheticHandlePath(%x) = %q, %v; want \"x2\", true", gotIno, p, ok)
+				}
+				deadline := time.Now().Add(10 * time.Second)
+				for time.Now().Before(deadline) {
+					r1, r2 := a.store.LookupByPath("x"), a.store.LookupByPath("x2")
+					if r1 != nil && r1.Inode == number && r2 != nil && r2.Inode == gotIno {
+						break
+					}
+					time.Sleep(20 * time.Millisecond)
+				}
+				if row := a.store.LookupByPath("x"); row == nil || row.Inode != number {
+					t.Errorf("after crash: mirror x = %+v, want teammate inode %x", row, number)
+				}
+				if row2 := a.store.LookupByPath("x2"); row2 == nil || row2.Inode != gotIno || !syntheticInode(row2.Inode) {
+					t.Errorf("after crash: mirror x2 = %+v, want synthetic inode %x", row2, gotIno)
+				}
+				a.uploads(true)
+				a.spool.sweepOnce(0)
+				a.nothingWaits(20 * time.Second)
+				names, _ := a.server()
+				if !slices.Equal(names, []string{"x", "x1", "x2"}) {
+					t.Errorf("server files = %q, want [\"x\" \"x1\" \"x2\"]", names)
+				}
+				for f, want := range map[string][]byte{"x": teamTheirs, "x1": teamMine, "x2": teamAgain} {
+					if body, _ := a.serverFile(f); !bytes.Equal(body, want) {
+						t.Errorf("server %s len = %d, want %d", f, len(body), len(want))
+					}
+				}
+			})
+		})
+	}
+}
+
+// Directly removing a shadowed waiting save (rm x) must forget its synthetic
+// handle from the active spool entry even when the mirror holds the teammate's
+// real inode, so a late READ on fh(S) cannot read teammate's /x or clear
+// unread_files protection.
+func TestDirectRemoveShadowedSaveForgetsSyntheticHandle(t *testing.T) {
+	askingEngines(t, func(t *testing.T, a *offlineApp, restart func()) {
+		a.onServer("/x", teamOld)
+		a.known("x")
+		a.uploads(false)
+		a.steps(textEditSaves("x", teamMine, false)...)
+		a.teammate("x", teamTheirs)
+		number := hearTeammate(t, a, "x")
+		a.steps(stepMove("x", "x1")) // restores x as unread teammate T
+		a.saveOver("x", teamAgain)   // in-place beside save over unread T
+		a.spool.sweepOnce(0)
+		restartPaused(t, a, restart, false) // x now has synthetic S shadowing mirror T
+
+		st, fh := a.c.lookup("/x")
+		if st != stOK {
+			t.Fatalf("LOOKUP /x status %d", st)
+		}
+		syn, err := a.srv.Handler().export.inode(fh)
+		if err != nil || !syntheticInode(syn) {
+			t.Fatalf("lookup /x inode = %x, err = %v", syn, err)
+		}
+		a.steps(stepRemove("x"))
+		if p, ok := a.store.SyntheticHandlePath(syn); ok {
+			t.Errorf("after rm x: SyntheticHandlePath(%x) = %q, true; want forgotten", syn, p)
+		}
+		// Ensure teammate's /x is back in the mirror before probing the stale handle.
+		deadline := time.Now().Add(5 * time.Second)
+		for time.Now().Before(deadline) {
+			if row := a.store.LookupByPath("x"); row != nil && row.Inode == number {
+				break
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+		if rst, _ := a.c.readBy(fh); rst == stOK {
+			t.Errorf("READ on deleted synthetic handle succeeded after rm x — read teammate /x")
+		}
+		if a.spool.conflicts.unseen("x", a.srv.Handler()) == nil {
+			t.Errorf("late READ on deleted handle cleared unread_files protection on teammate /x")
+		}
+		a.saveByRename("x", teamAgain)
+		a.uploads(true)
+		a.nothingWaits(20 * time.Second)
+		if body, _ := a.serverFile("x"); !bytes.Equal(body, teamTheirs) {
+			t.Errorf("server x len = %d, want teammate teamTheirs (%d)", len(body), len(teamTheirs))
+		}
+		names, _ := a.server()
+		if len(names) != 3 {
+			t.Errorf("server files = %q, want 3 files (x, x1, conflict copy)", names)
+		}
+	})
+}
+
+// Renaming another file over an unuploaded synthetic save (standalone from a
+// server file or local waiting save, shadowed hitting renameBeside, or shadowed
+// offline via keepReplaced) must forget the overwritten save's synthetic handle
+// so a late READ on its old handle never returns the replacing or teammate
+// file's bytes.
+func TestRenameOverUnuploadedSyntheticSaveForgetsHandle(t *testing.T) {
+	for _, mode := range []string{"standalone", "standalone_from_save", "shadowed_beside", "shadowed_offline"} {
+		t.Run(mode, func(t *testing.T) {
+			askingEngines(t, func(t *testing.T, a *offlineApp, restart func()) {
+				if mode != "standalone_from_save" {
+					a.onServer("/y", moveBackup)
+					a.known("y")
+				}
+				switch mode {
+				case "shadowed_beside", "shadowed_offline":
+					a.onServer("/x", teamOld)
+					a.known("x")
+					a.uploads(false)
+					a.steps(textEditSaves("x", teamMine, false)...)
+					a.spool.sweepOnce(0)
+					a.teammate("x", teamTheirs)
+					hearTeammate(t, a, "x")
+					restartPaused(t, a, restart, false)
+					if mode == "shadowed_offline" {
+						a.offline()
+					}
+				case "standalone_from_save":
+					a.uploads(false)
+					a.saveByRename("y", moveBackup)
+					a.saveByRename("x", teamMine)
+					a.spool.sweepOnce(0)
+				default:
+					a.uploads(false)
+					a.saveByRename("x", teamMine)
+					a.spool.sweepOnce(0)
+				}
+				st, fh := a.c.lookup("/x")
+				if st != stOK {
+					t.Fatalf("LOOKUP /x status %d", st)
+				}
+				syn, err := a.srv.Handler().export.inode(fh)
+				if err != nil || !syntheticInode(syn) {
+					t.Fatalf("lookup /x inode = %x, err = %v", syn, err)
+				}
+				a.steps(stepMove("y", "x"))
+				if p, ok := a.store.SyntheticHandlePath(syn); ok {
+					t.Errorf("after mv y x: SyntheticHandlePath(%x) = %q, true; want forgotten", syn, p)
+				}
+				if rst, body := a.c.readBy(fh); rst == stOK {
+					t.Errorf("READ on overwritten synthetic handle succeeded (len=%d, eq y=%v); want STALE", len(body), bytes.Equal(body, moveBackup))
+				}
+				if mode == "shadowed_offline" {
+					a.online()
+				}
+				a.uploads(true)
+				a.nothingWaits(20 * time.Second)
+				switch mode {
+				case "standalone", "standalone_from_save":
+					if body, _ := a.serverFile("x"); !bytes.Equal(body, moveBackup) {
+						t.Errorf("server x len = %d, want moveBackup (%d)", len(body), len(moveBackup))
+					}
+				case "shadowed_beside", "shadowed_offline":
+					// Teammate's unread /x must remain intact while y lands in a conflict copy.
+					if body, _ := a.serverFile("x"); !bytes.Equal(body, teamTheirs) {
+						t.Errorf("server x len = %d, want teamTheirs (%d)", len(body), len(teamTheirs))
+					}
+					names, _ := a.server()
+					if len(names) != 2 {
+						t.Errorf("server files = %q, want 2 files (x and conflict copy of y)", names)
+					}
+				}
+			})
+		})
+	}
+}

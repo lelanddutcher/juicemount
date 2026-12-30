@@ -568,13 +568,18 @@ func (s *Store) SyntheticHandlePath(inode uint64) (string, bool) {
 }
 
 // ForgetSyntheticHandle drops a synthetic handle mapping that no longer refers
-// to a live file (for example after an unuploaded local file is removed).
+// to a live file (for example after an unuploaded local file is removed or
+// replaced). Any stale inodeCache alias pointing at a different inode is also
+// removed so the old handle cannot resolve to the replacing file.
 func (s *Store) ForgetSyntheticHandle(inode uint64) {
 	if inode&(1<<63) == 0 {
 		return
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if cur := s.inodeCache[inode]; cur != nil && cur.Inode != inode {
+		delete(s.inodeCache, inode)
+	}
 	if _, ok := s.syntheticHandles[inode]; !ok {
 		return
 	}

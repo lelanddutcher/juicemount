@@ -6025,7 +6025,13 @@ func (jfs *juiceFS) rename(oldpath, newpath string, op *namespaceOperation) erro
 		}
 		known.alone = true
 	}
+	var destActiveIno uint64
 	if spool := jfs.handler.spool.Load(); spool != nil {
+		if oldpath != newpath {
+			if active, ok := spool.LookupActive(newpath); ok {
+				destActiveIno = active.Inode()
+			}
+		}
 		if alone != nil {
 			written, undo, err := alone.record(newpath)
 			if err != nil {
@@ -6470,6 +6476,18 @@ func (jfs *juiceFS) rename(oldpath, newpath string, op *namespaceOperation) erro
 	jfs.handler.noteSingleChildInsert(newpath)
 
 	// Update visibility and durable rows while both names remain reserved.
+	forgetReplacedDest := func() {
+		if oldpath == newpath {
+			return
+		}
+		if destActiveIno != 0 && (oldEntry == nil || !jfs.handler.store.SameFile(oldEntry.Inode, destActiveIno)) {
+			jfs.handler.forgetUnuploadedSynthetic(destActiveIno, newpath, false)
+		}
+		if destEntry != nil && (oldEntry == nil || !jfs.handler.store.SameFile(oldEntry.Inode, destEntry.Inode)) {
+			jfs.handler.forgetUnuploadedSynthetic(destEntry.Inode, newpath, destEntry.IsDir)
+		}
+	}
+
 	// oldEntry was resolved above (the pooled-fd invalidation needs its type);
 	// nothing between there and here mutates the mirror.
 	if oldEntry != nil {
@@ -6490,6 +6508,7 @@ func (jfs *juiceFS) rename(oldpath, newpath string, op *namespaceOperation) erro
 				}
 				moved, settleErr := settle()
 				if settleErr != nil || !moved {
+					forgetReplacedDest()
 					op.mutated = settleErr != nil
 					op.settle = func() error {
 						_, err := settle()
@@ -6523,6 +6542,7 @@ func (jfs *juiceFS) rename(oldpath, newpath string, op *namespaceOperation) erro
 		// pub/sub AND peers) rebuilds the destination entry from the event alone,
 		// and without the discriminator it collapses a renamed symlink back to a
 		// 0644 regular file — re-clobbering the type the clone above preserved.
+		forgetReplacedDest()
 		if syntheticInode(oldEntry.Inode) && oldpath != newpath {
 			jfs.handler.store.RecordSyntheticHandle(oldEntry.Inode, newpath)
 		}
@@ -6558,8 +6578,10 @@ func (jfs *juiceFS) rename(oldpath, newpath string, op *namespaceOperation) erro
 		// the volume then failed the rename for good: the file is not there yet.
 		// settleName does not follow a link: a renamed symlink stays one.
 		if err := jfs.handler.settleName(newpath); err != nil {
+			forgetReplacedDest()
 			return err
 		}
+		forgetReplacedDest()
 		if jfs.handler.store.LookupByPath(newpath) == nil {
 			return &os.PathError{Op: "rename", Path: newpath, Err: syscall.ENOENT}
 		}
@@ -6568,8 +6590,8 @@ func (jfs *juiceFS) rename(oldpath, newpath string, op *namespaceOperation) erro
 }
 
 // forgetUnuploadedSynthetic drops a synthetic handle mapping when an unuploaded
-// regular file is removed, so stale handles cannot later fall back to a
-// different file at its old path.
+// regular file is removed or replaced, so stale handles cannot later fall back
+// to a different file at its old path.
 func (h *JuiceMountHandler) forgetUnuploadedSynthetic(inode uint64, name string, isDir bool) {
 	if !syntheticInode(inode) || isDir || isSidecarName(path.Base(name)) {
 		return
@@ -6646,7 +6668,11 @@ func (jfs *juiceFS) remove(filename string, rmdir bool, op *namespaceOperation) 
 	// mid-flight drain can't resurrect the file we're about to delete. A
 	// drain already copying to FUSE undoes its write when it finds the row
 	// gone at MarkDrainComplete.
+	var activeIno uint64
 	if spool := jfs.handler.spool.Load(); spool != nil && !held {
+		if active, ok := spool.LookupActive(filename); ok {
+			activeIno = active.Inode()
+		}
 		changed, err := spool.cancelForDelete(filename)
 		op.mutated = changed
 		if err != nil {
@@ -6771,6 +6797,7 @@ func (jfs *juiceFS) remove(filename string, rmdir bool, op *namespaceOperation) 
 	jfs.handler.clearWriteSize(filename)
 	jfs.handler.inPlaceHoles.forget(filename)
 	jfs.handler.forgetUnuploadedSynthetic(removedIno, filename, e != nil && e.IsDir)
+	jfs.handler.forgetUnuploadedSynthetic(activeIno, filename, false)
 	if spool := jfs.handler.spool.Load(); spool != nil && !skipBackendRemove && !kept {
 		spool.conflicts.over(filename, true)
 	}

@@ -285,12 +285,17 @@ func (h *JuiceMountHandler) endReplaced(name string) error {
 	if spool == nil {
 		return nil
 	}
+	var activeIno uint64
+	if active, ok := spool.LookupActive(name); ok {
+		activeIno = active.Inode()
+	}
 	had, remove, err := spool.cancelSave(name)
 	if err != nil {
 		return err
 	}
 	(&juiceFS{handler: h}).flushNames(had, name)
 	_ = remove() // it says so in the log
+	h.forgetUnuploadedSynthetic(activeIno, name, false)
 	return nil
 }
 
@@ -304,7 +309,14 @@ func (h *JuiceMountHandler) keepReplaced(name string) error {
 	if _, moved := spool.movedTo(name); !moved {
 		return h.endReplaced(name) // the server has the file under this name
 	}
+	var activeIno uint64
+	if active, ok := spool.LookupActive(name); ok {
+		activeIno = active.Inode()
+	}
 	_, err := spool.keepReplaced(name)
+	if err == nil {
+		h.forgetUnuploadedSynthetic(activeIno, name, false)
+	}
 	return err
 }
 
