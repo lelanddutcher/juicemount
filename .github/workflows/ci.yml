@@ -115,6 +115,7 @@ jobs:
           # Patch 0051: a wait for a server that is gone ends.
           # Patch 0053: a flush that moves does not end.
           # Patch 0055: a flush of what is written so far holds no later write.
+          # Patch 0058: what an unlink may remove (TestJMControlUnlinkExpect).
           go test -count=1 -race -run 'TestInodeSliceAllocationSerializesInitialAndFlush|TestJMUploadLane|TestJMPin|TestJMLink|TestReadError|TestJMWaited|TestJMRefresh|TestJMWriterMark|TestJMControl|TestJMAskAhead|TestJMFlush' ./pkg/vfs
           # Fork-owned packages (replacement guards, slice graph, engine helper,
           # signal policy, link state) plus the non-Darwin FUSE rename-flag check.
@@ -133,7 +134,7 @@ jobs:
         # 0036 (read compaction gate), 0046 (a rename with a guess, answers asked
         # ahead, no quota walk), 0047 (former names), 0048 (what a rename may replace),
         # 0049 (one owner), 0050 (the trash folder of the hour), 0051 (calls end when the
-        # server is gone) and etcd TLS with -race; then upstream's whole Redis
+        # server is gone), 0058 (what an unlink may remove) and etcd TLS with -race; then upstream's whole Redis
         # metadata suite, which uses DB 10 (the smart-folder tests below flush it
         # before use).
         env:
@@ -144,7 +145,7 @@ jobs:
           # uses this Redis while the step runs.
           JM_WATCH_BATCH_CHAOS_REDIS_URL: redis://127.0.0.1:6379/4
         run: |
-          go test -count=1 -race -run 'TestJMWatchBatch|TestBirth|Rename|TestCommittedRecord|TestJMMkdirInode|TestJMReserveInodes|TestJMReleaseInodes|TestJMCreateFile|TestJMOpen|TestJMGetAttr|TestJMRefresh|TestJMReadCompactionGate|TestJMOneOwner|TestJMAskAhead|TestJMNoDirQuotas|TestJMScript|TestJMFirstReplace|TestJMTrashFolder|TestJMFormerName|TestJMCallEnds|TestJMCommitOf|TestEtcdTLS' ./pkg/meta
+          go test -count=1 -race -run 'TestJMWatchBatch|TestBirth|Rename|TestCommittedRecord|TestJMMkdirInode|TestJMReserveInodes|TestJMReleaseInodes|TestJMCreateFile|TestJMOpen|TestJMGetAttr|TestJMRefresh|TestJMReadCompactionGate|TestJMOneOwner|TestJMAskAhead|TestJMNoDirQuotas|TestJMScript|TestJMFirstReplace|TestJMTrashFolder|TestJMFormerName|TestJMCallEnds|TestJMCommitOf|TestJMOwnRun|TestJMUnlink|TestEtcdTLS' ./pkg/meta
           go test -count=1 -race -run 'TestJMCreateFiles' ./pkg/vfs
           go test -count=1 -run 'TestRedisClient$' ./pkg/meta
       - name: Unit and integration-safe tests
@@ -184,6 +185,11 @@ jobs:
           JM_FARM_TEST_REDIS_URL: redis://127.0.0.1:6379/15
           JM_FARM_TEST_REDIS_FLUSH: '1'
         run: go test -count=1 ./internal/farmqueue
+      - name: Atomic conditional unlink wire test (patch 0058 what=3)
+        # DB 1 is unused by every other step in this job.
+        env:
+          JM_UNLINK_TEST_REDIS_URL: redis://127.0.0.1:6379/1
+        run: go test -v -count=1 -race -tags nosqlite,nomysql,nopg,notikv,nobadger,noetcd -run '^TestUnlinkIfWireEndToEnd$' ./nfs
       - name: Static analysis
         run: go vet ./...
       - name: Scan both shipped Go module graphs
@@ -309,7 +315,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        part: [nfs 1/6, nfs 2/6, nfs 3/6, nfs 4/6, nfs 5/6, nfs 6/6, others]
+        part: [nfs 1/8, nfs 2/8, nfs 3/8, nfs 4/8, nfs 5/8, nfs 6/8, nfs 7/8, nfs 8/8, others]
     services:
       redis:
         image: redis:7.4-alpine@sha256:ff02b58f971e7d7d156a1267e283fcbbeee91773b6aa36c49dac28ecfe28eadf  # same digest as server/docker-compose.yml; the acceptance tests require Redis 7.4.11
@@ -358,7 +364,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        part: [1/2, 2/2]
+        part: [1/3, 2/3, 3/3]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0

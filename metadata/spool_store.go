@@ -7,6 +7,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"path"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -66,6 +67,7 @@ type SpoolRow struct {
 type SpoolStore struct {
 	db      *sql.DB
 	kept    keptRows
+	unsent  neverSent
 	writeMu sync.Mutex
 	owner   atomic.Pointer[Store]
 	// Test-only reply-loss seam after a real READY COMMIT, before admission.
@@ -169,6 +171,8 @@ func (s *SpoolStore) InsertWithBase(nfsPath, spoolFile string, base SpoolBase, a
 	if base.Kind == SpoolBaseReplace {
 		replaced = base.CtimeNs
 	}
+	folder := s.FolderNumberOf(nfsPath)
+	ancestors := EncodeFolderAncestors(s.FolderAncestorsOf(nfsPath))
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
 	if err := rejectCompletionPath(s.db, nfsPath, false); err != nil {
@@ -184,9 +188,9 @@ func (s *SpoolStore) InsertWithBase(nfsPath, spoolFile string, base SpoolBase, a
 	}
 	res, err := s.db.Exec(
 		`INSERT INTO spool_entries (nfs_path, spool_file, size, drain_state, drain_attempts, created_at, updated_at,
-		 base_ino, base_mtime_ns, base_ctime_ns, base_len, accepted_epoch, claim_ctime_ns, base_blocks)
-		 VALUES (?, ?, 0, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		nfsPath, spoolFile, DrainWriting, now, now, ino, mt, ct, ln, int64(acceptedEpoch), replaced, base.blocksColumn(),
+		 base_ino, base_mtime_ns, base_ctime_ns, base_len, accepted_epoch, claim_ctime_ns, folder_ino, folder_path, folder_ancestors, base_blocks)
+		 VALUES (?, ?, 0, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		nfsPath, spoolFile, DrainWriting, now, now, ino, mt, ct, ln, int64(acceptedEpoch), replaced, int64(folder), path.Dir(nfsPath), ancestors, base.blocksColumn(),
 	)
 	if err != nil {
 		return 0, fmt.Errorf("spool insert %q: %w", nfsPath, err)
@@ -195,6 +199,7 @@ func (s *SpoolStore) InsertWithBase(nfsPath, spoolFile string, base SpoolBase, a
 	if err != nil {
 		return 0, fmt.Errorf("spool insert lastid %q: %w", nfsPath, err)
 	}
+	s.unsent.add(id)
 	return id, nil
 }
 
@@ -303,12 +308,13 @@ func (s *SpoolStore) ReopenReady(id int64) (bool, error) {
 	if n, err := res.RowsAffected(); err != nil || n == 0 {
 		return false, err
 	}
-	if err := noteReplacingSave(tx, id); err != nil {
+	if err := s.noteReplacingSave(tx, id, id); err != nil {
 		return false, err
 	}
 	if err := tx.Commit(); err != nil {
 		return false, fmt.Errorf("spool reopen ready %d: %w", id, err)
 	}
+	s.unsent.add(id) // the text that the program writes now
 	return true, nil
 }
 
@@ -436,7 +442,36 @@ func (s *SpoolStore) DeleteActiveByPath(nfsPath string) ([]*SpoolRow, error) {
 	if err := rejectCompletionPath(s.db, nfsPath, false); err != nil {
 		return nil, err
 	}
-	rows, err := s.db.Query(
+	out, err := activeRows(s.db, nfsPath)
+	if err != nil || len(out) == 0 {
+		return nil, err
+	}
+	// Test-only sync point between the SELECT (decision-to-delete) and the
+	// DELETE, used by the QA-37 concurrent-interleaving regression test to force
+	// the exact bug window. nil in production (zero cost). Fires only when the
+	// SELECT actually collected rows — i.e. the cancel has decided to delete.
+	if hook := deleteActiveByPathSelectHook; hook != nil {
+		hook(nfsPath)
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+	if err := deleteActiveRows(tx, nfsPath); err != nil {
+		return out, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// activeRows returns the saves of nfsPath that are not uploaded.
+func activeRows(q interface {
+	Query(string, ...any) (*sql.Rows, error)
+}, nfsPath string) ([]*SpoolRow, error) {
+	rows, err := q.Query(
 		`SELECT id, nfs_path, spool_file, size, sha256, drain_state, drain_attempts, last_error, suspect_zero_tail, punched_end, created_at, updated_at, pause_since_ns, retry_after_ns, qualification_hold, retired_by
 		 FROM spool_entries WHERE nfs_path=? AND drain_state IN ('writing','ready','draining')`,
 		nfsPath,
@@ -458,38 +493,25 @@ func (s *SpoolStore) DeleteActiveByPath(nfsPath string) ([]*SpoolRow, error) {
 	if errRows != nil {
 		return nil, errRows
 	}
-	if len(out) == 0 {
-		return nil, nil
-	}
-	// Test-only sync point between the SELECT (decision-to-delete) and the
-	// DELETE, used by the QA-37 concurrent-interleaving regression test to force
-	// the exact bug window. nil in production (zero cost). Fires only when the
-	// SELECT actually collected rows — i.e. the cancel has decided to delete.
-	if hook := deleteActiveByPathSelectHook; hook != nil {
-		hook(nfsPath)
-	}
-	tx, err := s.db.Begin()
-	if err != nil {
-		return nil, err
-	}
-	defer tx.Rollback()
+	return out, nil
+}
+
+// deleteActiveRows deletes them.
+func deleteActiveRows(tx *sql.Tx, nfsPath string) error {
 	// A canceled accepted save cannot make an older failed image current.
 	if _, err := tx.Exec(`UPDATE spool_entries SET retired_by=(SELECT MAX(id) FROM spool_entries
 	 WHERE nfs_path=? AND drain_state IN ('writing','ready','draining'))
 	 WHERE nfs_path=? AND retired_by=0 AND id<(SELECT MAX(id) FROM spool_entries
 	 WHERE nfs_path=? AND drain_state IN ('writing','ready','draining'))`, nfsPath, nfsPath, nfsPath); err != nil {
-		return nil, fmt.Errorf("spool delete-active retire history %q: %w", nfsPath, err)
+		return fmt.Errorf("spool delete-active retire history %q: %w", nfsPath, err)
 	}
 	if _, err := tx.Exec(
 		`DELETE FROM spool_entries WHERE nfs_path=? AND drain_state IN ('writing','ready','draining')`,
 		nfsPath,
 	); err != nil {
-		return out, fmt.Errorf("spool delete-active-by-path delete %q: %w", nfsPath, err)
+		return fmt.Errorf("spool delete-active-by-path delete %q: %w", nfsPath, err)
 	}
-	if err := tx.Commit(); err != nil {
-		return nil, err
-	}
-	return out, nil
+	return nil
 }
 
 // SpoolPathMigration describes one row moved by MigrateActivePaths.
@@ -535,18 +557,34 @@ func (s *SpoolStore) MigrateActivePaths(oldPath, newPath string) ([]SpoolPathMig
 // Every migrated row also leaves any project wait: its project may have
 // changed with its path.
 func (s *SpoolStore) MigrateActivePathsWithBase(oldPath, newPath string, resolve func(newRowPath string, old SpoolBase, oldEpoch uint64) (SpoolBase, uint64)) ([]SpoolPathMigration, error) {
-	return s.migrateActive(oldPath, newPath, 0, resolve, nil)
+	return s.migrateActive(oldPath, newPath, 0, resolve, nil, nil)
+}
+
+// RenameOver is MigrateActivePathsWithBase for a rename that replaces newPath. The save
+// that waits there for its upload is deleted in the same transaction, as DeleteActiveByPath
+// does it, and returned. So after an error or a crash both saves are as they were: the
+// moved one can be the only one with the text of the other. When no row moves, that save
+// stays: the file that replaces it is on the server, which can still refuse.
+func (s *SpoolStore) RenameOver(oldPath, newPath string, resolve func(newRowPath string, old SpoolBase, oldEpoch uint64) (SpoolBase, uint64)) (moved []SpoolPathMigration, replaced []*SpoolRow, err error) {
+	moved, err = s.migrateActive(oldPath, newPath, 0, resolve, &replaced, nil)
+	if err != nil {
+		return nil, nil, err
+	}
+	return moved, replaced, nil
 }
 
 // migrateActive is MigrateActivePathsWithBase. With only (not 0) it moves that row
-// and no other one. also runs in the same transaction, for each moved row.
+// and no other one. With replaced (not nil) it deletes the saves at newPath first, when a
+// row moves, and puts them there. also runs in the same transaction, for each moved row.
 func (s *SpoolStore) migrateActive(oldPath, newPath string, only int64, resolve func(newRowPath string, old SpoolBase, oldEpoch uint64) (SpoolBase, uint64),
-	also func(*sql.Tx, SpoolPathMigration) error) ([]SpoolPathMigration, error) {
+	replaced *[]*SpoolRow, also func(*sql.Tx, SpoolPathMigration) error) ([]SpoolPathMigration, error) {
 	if oldPath == "" || oldPath == newPath {
 		return nil, nil
 	}
 	now := time.Now().Unix()
 	prefix := oldPath + "/"
+	newFolder := s.FolderNumberOf(newPath)
+	newAncestors := s.FolderAncestorsOf(newPath)
 
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
@@ -602,17 +640,34 @@ func (s *SpoolStore) migrateActive(oldPath, newPath string, only int64, resolve 
 	}
 	if len(active) == 0 {
 		// No file rows, but an empty pending folder (or one holding only
-		// pending folders) still moves: its rows are the whole rename.
-		n, err := movePendingDirsTx(tx, oldPath, newPath)
+		// pending folders or pending symlinks) still moves: its rows are the whole rename.
+		nDirs, err := movePendingDirsTx(tx, oldPath, newPath, newFolder, newAncestors)
 		if err != nil {
 			return nil, err
 		}
-		if n > 0 {
+		var nLinks int
+		if only == 0 {
+			nLinks, err = movePendingSymlinksTx(tx, oldPath, newPath, newFolder, newAncestors, replaced != nil)
+			if err != nil {
+				return nil, err
+			}
+		}
+		if nDirs > 0 || nLinks > 0 {
 			if err := tx.Commit(); err != nil {
 				return nil, fmt.Errorf("spool migrate-paths commit: %w", err)
 			}
 		}
 		return nil, nil
+	}
+	if replaced != nil {
+		if *replaced, err = activeRows(tx, newPath); err != nil {
+			return nil, err
+		}
+		if len(*replaced) > 0 {
+			if err := deleteActiveRows(tx, newPath); err != nil {
+				return nil, err
+			}
+		}
 	}
 	// Birth paths and files are immutable custody. A rename of any member of
 	// this cohort would either detach the row from its birth tuple or requeue
@@ -658,6 +713,21 @@ func (s *SpoolStore) migrateActive(oldPath, newPath string, only int64, resolve 
 		var oIno, oMt, oCt, oLen, oEpoch, claimCt, claimSize, claimDone int64
 		var oHold string
 		var claimSHA, claimEarlier, blocks []byte
+		// A file that goes to another folder gets the number of that one. A renamed folder
+		// keeps its number, and with it the saves inside.
+		folder := newFolder
+		ancestors := newAncestors
+		if r.NFSPath != oldPath || path.Dir(oldPath) == path.Dir(newPath) {
+			var oldAnc []uint64
+			if folder, oldAnc, err = folderRefOfRow(tx, r.ID); err != nil {
+				return nil, err
+			}
+			if r.NFSPath == oldPath {
+				ancestors = oldAnc
+			} else {
+				ancestors = replaceAncestorPrefix(oldPath, newPath, oldAnc, newAncestors)
+			}
+		}
 		if err := tx.QueryRow(`SELECT base_ino, base_mtime_ns, base_ctime_ns, base_len, accepted_epoch, clone_hold,
 		 claim_ctime_ns, claim_sha256, claim_size, claim_done, claim_earlier, base_blocks FROM spool_entries WHERE id=?`, r.ID).
 			Scan(&oIno, &oMt, &oCt, &oLen, &oEpoch, &oHold, &claimCt, &claimSHA, &claimSize, &claimDone, &claimEarlier, &blocks); err != nil {
@@ -755,13 +825,21 @@ func (s *SpoolStore) migrateActive(oldPath, newPath string, only int64, resolve 
 				return nil, err
 			}
 		}
+		if err := setFolderTx(tx, m.NewID, m.NewPath, folder, ancestors); err != nil {
+			return nil, err
+		}
 		out = append(out, m)
 	}
-	// Pending folders move in the same transaction as the files inside them:
-	// a drain must never see a file at its new path without its pending
-	// folder, or it would create that folder with a new inode.
-	if _, err := movePendingDirsTx(tx, oldPath, newPath); err != nil {
+	// Pending folders and pending symlinks move in the same transaction as the
+	// files inside them: a drain must never see a file or link at its new path
+	// without its pending folder, or vice versa.
+	if _, err := movePendingDirsTx(tx, oldPath, newPath, newFolder, newAncestors); err != nil {
 		return nil, err
+	}
+	if only == 0 {
+		if _, err := movePendingSymlinksTx(tx, oldPath, newPath, newFolder, newAncestors, replaced != nil); err != nil {
+			return nil, err
+		}
 	}
 	if also != nil {
 		for _, m := range out {
@@ -779,6 +857,11 @@ func (s *SpoolStore) migrateActive(oldPath, newPath string, only int64, resolve 
 	}
 	if err := tx.Commit(); err != nil {
 		return nil, fmt.Errorf("spool migrate-paths commit: %w", err)
+	}
+	for _, m := range out {
+		if m.Requeued {
+			s.unsent.follow(m.OldID, m.NewID)
+		}
 	}
 	return out, nil
 }
@@ -1526,8 +1609,10 @@ func (s *SpoolStore) DeleteDone(cutoff time.Time) (int64, error) {
 // pending_symlinks row.
 type PendingSymlink struct {
 	ID        int64
-	LinkPath  string // in-mount path of the link (UNIQUE key)
-	Target    string // verbatim target string (relative or absolute)
+	LinkPath  string   // in-mount path of the link (UNIQUE key)
+	Target    string   // verbatim target string (relative or absolute)
+	Folder    uint64   // the number of the folder that it is in, or 0 (save_folder.go)
+	Ancestors []uint64 // server folder inodes from root down to path.Dir(LinkPath)
 	CreatedAt time.Time
 }
 
@@ -1540,13 +1625,16 @@ type PendingSymlink struct {
 // reflects the most recent intent.
 func (s *SpoolStore) PutPendingSymlink(linkPath, target string) error {
 	now := time.Now().Unix()
+	folder := s.FolderNumberOf(linkPath)
+	ancestors := EncodeFolderAncestors(s.FolderAncestorsOf(linkPath))
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
 	if _, err := s.db.Exec(
-		`INSERT INTO pending_symlinks (link_path, target, created_at)
-		 VALUES (?, ?, ?)
-		 ON CONFLICT(link_path) DO UPDATE SET target=excluded.target, created_at=excluded.created_at`,
-		linkPath, target, now,
+		`INSERT INTO pending_symlinks (link_path, target, created_at, folder_ino, folder_path, folder_ancestors)
+		 VALUES (?, ?, ?, ?, ?, ?)
+		 ON CONFLICT(link_path) DO UPDATE SET target=excluded.target, created_at=excluded.created_at,
+		 folder_ino=excluded.folder_ino, folder_path=excluded.folder_path, folder_ancestors=excluded.folder_ancestors`,
+		linkPath, target, now, int64(folder), path.Dir(linkPath), ancestors, //nolint:gosec // two's complement in the table
 	); err != nil {
 		return fmt.Errorf("put pending symlink %q: %w", linkPath, err)
 	}
@@ -1567,13 +1655,44 @@ func (s *SpoolStore) GetPendingSymlink(linkPath string) (string, error) {
 	return target, nil
 }
 
+func scanPendingSymlink(scan func(...any) error) (PendingSymlink, error) {
+	var p PendingSymlink
+	var createdAt, folder int64
+	var in, rawAnc string
+	if err := scan(&p.ID, &p.LinkPath, &p.Target, &createdAt, &folder, &in, &rawAnc); err != nil {
+		return PendingSymlink{}, err
+	}
+	if in == path.Dir(p.LinkPath) {
+		p.Folder = uint64(folder) //nolint:gosec // two's complement in the table
+		if anc := DecodeFolderAncestors(rawAnc); len(anc) == pathDepth(in) {
+			p.Ancestors = anc
+		}
+	}
+	p.CreatedAt = time.Unix(createdAt, 0)
+	return p, nil
+}
+
+// GetPendingSymlinkByID returns the current persisted row for id, or sql.ErrNoRows.
+func (s *SpoolStore) GetPendingSymlinkByID(id int64) (PendingSymlink, error) {
+	return scanPendingSymlink(s.db.QueryRow(
+		`SELECT id, link_path, target, created_at, folder_ino, folder_path, folder_ancestors FROM pending_symlinks WHERE id=?`, id,
+	).Scan)
+}
+
+// LookupPendingSymlink returns the current persisted row for linkPath, or sql.ErrNoRows.
+func (s *SpoolStore) LookupPendingSymlink(linkPath string) (PendingSymlink, error) {
+	return scanPendingSymlink(s.db.QueryRow(
+		`SELECT id, link_path, target, created_at, folder_ino, folder_path, folder_ancestors FROM pending_symlinks WHERE link_path=?`, linkPath,
+	).Scan)
+}
+
 // ListPendingSymlinks returns every pending symlink, oldest first, so the
 // drainer's reconnect hook materializes them in creation order. Unfiltered:
 // the table only ever holds links not yet materialized (each is deleted on
 // success), so its size is bounded by the offline working set.
 func (s *SpoolStore) ListPendingSymlinks() ([]PendingSymlink, error) {
 	rows, err := s.db.Query(
-		`SELECT id, link_path, target, created_at FROM pending_symlinks ORDER BY created_at ASC, id ASC`,
+		`SELECT id, link_path, target, created_at, folder_ino, folder_path, folder_ancestors FROM pending_symlinks ORDER BY created_at ASC, id ASC`,
 	)
 	if err != nil {
 		return nil, fmt.Errorf("list pending symlinks: %w", err)
@@ -1581,12 +1700,10 @@ func (s *SpoolStore) ListPendingSymlinks() ([]PendingSymlink, error) {
 	defer rows.Close()
 	var out []PendingSymlink
 	for rows.Next() {
-		var p PendingSymlink
-		var createdAt int64
-		if err := rows.Scan(&p.ID, &p.LinkPath, &p.Target, &createdAt); err != nil {
+		p, err := scanPendingSymlink(rows.Scan)
+		if err != nil {
 			return nil, err
 		}
-		p.CreatedAt = time.Unix(createdAt, 0)
 		out = append(out, p)
 	}
 	return out, rows.Err()
@@ -1602,6 +1719,94 @@ func (s *SpoolStore) CountPendingSymlinks() (int, error) {
 	return count, nil
 }
 
+// MovePendingSymlink gives the link the path to: a teammate renamed its folder.
+func (s *SpoolStore) MovePendingSymlink(id int64, to string, folder uint64, ancestors ...uint64) error {
+	encAnc := ""
+	if len(ancestors) == pathDepth(path.Dir(to)) {
+		encAnc = EncodeFolderAncestors(ancestors)
+	}
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+	res, err := s.db.Exec(`UPDATE pending_symlinks SET link_path=?, folder_ino=?, folder_path=?, folder_ancestors=? WHERE id=?`,
+		to, int64(folder), path.Dir(to), encAnc, id) //nolint:gosec // two's complement in the table
+	if err != nil {
+		return fmt.Errorf("move pending symlink to %q: %w", to, err)
+	}
+	return exactlyOneRow(res)
+}
+
+// movePendingSymlinksTx moves pending symlinks at or beneath oldPath to newPath
+// inside the caller's transaction. newFolder is the server folder number of
+// path.Dir(newPath); symlinks deeper in a moved folder keep their own folder.
+func movePendingSymlinksTx(tx *sql.Tx, oldPath, newPath string, newFolder uint64, newAncestors []uint64, replaceDest bool) (int, error) {
+	if oldPath == newPath {
+		return 0, nil
+	}
+	rows, err := tx.Query(`SELECT id, link_path, folder_path, folder_ancestors FROM pending_symlinks`)
+	if err != nil {
+		return 0, err
+	}
+	type move struct {
+		id   int64
+		path string
+		fdir string
+		anc  string
+	}
+	var moves []move
+	for rows.Next() {
+		var m move
+		if err := rows.Scan(&m.id, &m.path, &m.fdir, &m.anc); err != nil {
+			rows.Close()
+			return 0, err
+		}
+		if PathAtOrUnder(m.path, oldPath) {
+			moves = append(moves, m)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return 0, err
+	}
+	rows.Close()
+	if len(moves) == 0 {
+		return 0, nil
+	}
+	for _, m := range moves {
+		to := newPath + m.path[len(oldPath):]
+		if replaceDest && m.path == oldPath {
+			if _, err := tx.Exec(`DELETE FROM pending_symlinks WHERE link_path=? AND id<>?`, to, m.id); err != nil {
+				return 0, fmt.Errorf("replace pending symlink %q: %w", to, err)
+			}
+		}
+		var anc []uint64
+		if m.fdir == path.Dir(m.path) {
+			if oldAnc := DecodeFolderAncestors(m.anc); len(oldAnc) == pathDepth(m.fdir) {
+				if m.path == oldPath && path.Dir(oldPath) == path.Dir(newPath) {
+					anc = oldAnc
+				} else if m.path != oldPath {
+					anc = replaceAncestorPrefix(oldPath, newPath, oldAnc, newAncestors)
+				}
+			}
+		}
+		if m.path == oldPath && path.Dir(oldPath) != path.Dir(newPath) {
+			anc = newAncestors
+		}
+		encAnc := ""
+		if len(anc) == pathDepth(path.Dir(to)) {
+			encAnc = EncodeFolderAncestors(anc)
+		}
+		_, err := tx.Exec(`UPDATE pending_symlinks SET folder_path=CASE WHEN folder_path=? THEN ? ELSE '' END, folder_ancestors=CASE WHEN folder_path=? THEN ? ELSE '' END, link_path=? WHERE id=?`,
+			path.Dir(m.path), path.Dir(to), path.Dir(m.path), encAnc, to, m.id)
+		if err == nil && m.path == oldPath && path.Dir(oldPath) != path.Dir(newPath) {
+			_, err = tx.Exec(`UPDATE pending_symlinks SET folder_ino=?, folder_path=?, folder_ancestors=? WHERE id=?`, int64(newFolder), path.Dir(to), encAnc, m.id) //nolint:gosec // two's complement in the table
+		}
+		if err != nil {
+			return 0, fmt.Errorf("move pending symlink %q -> %q: %w", oldPath, newPath, err)
+		}
+	}
+	return len(moves), nil
+}
+
 // DeletePendingSymlink removes the row for linkPath once it has been
 // materialized on FUSE (or is otherwise no longer pending — e.g. the link's
 // path was deleted before reconnect). Idempotent: deleting an absent row is a
@@ -1614,6 +1819,21 @@ func (s *SpoolStore) DeletePendingSymlink(linkPath string) error {
 		return fmt.Errorf("delete pending symlink %q: %w", linkPath, err)
 	}
 	return nil
+}
+
+// DeletePendingSymlinkByID removes the row only when its id, link_path, and target still match.
+func (s *SpoolStore) DeletePendingSymlinkByID(id int64, linkPath, target string) (bool, error) {
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+	res, err := s.db.Exec(`DELETE FROM pending_symlinks WHERE id=? AND link_path=? AND target=?`, id, linkPath, target)
+	if err != nil {
+		return false, fmt.Errorf("delete pending symlink %d (%q): %w", id, linkPath, err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return false, err
+	}
+	return n == 1, nil
 }
 
 // scanSpoolRow is the Scan callback adapter used by Get/ListReady/etc.
@@ -2003,6 +2223,7 @@ func addSentRecord(earlier, sent []byte, sentLen int64) []byte {
 // file can also still hold what an earlier send with its number carried, so these
 // stay on record.
 func (s *SpoolStore) ClaimDrainBaseOver(id int64, ino uint64, mtimeNs, ctimeNs, length int64) error {
+	s.NoteSending(id)
 	return s.claimDrainBase(id, SpoolBase{Kind: SpoolBaseClaimed, Ino: ino, MtimeNs: mtimeNs, CtimeNs: ctimeNs, Len: length}, true, true)
 }
 
@@ -2236,7 +2457,7 @@ func (s *SpoolStore) HoldRowsCopiedFromOtherMac() (int64, error) {
 	defer s.writeMu.Unlock()
 	// The other Mac looks after the files that its uploads left on the server, and
 	// after the names that it changed without a link.
-	for _, table := range []string{"spool_sent_files", "waiting_moves", "spool_fronts"} {
+	for _, table := range []string{"spool_sent_files", "waiting_moves", "hidden_holds", "spool_fronts"} {
 		if _, err := s.db.Exec(`DELETE FROM ` + table); err != nil {
 			return 0, fmt.Errorf("spool clone hold: %w", err)
 		}

@@ -146,25 +146,29 @@ func (s *SpoolStore) RecordSetAsideFiles(files []SetAsideFile) error {
 }
 
 func (s *SpoolStore) recordSetAsideFilesLocked(files []SetAsideFile) error {
-	return s.flushedTx(func(tx *sql.Tx) error {
-		for _, f := range files {
-			// A line without a name keeps the name and the reason of the one before: the
-			// scan of the folder finds a file again whose save it cannot name any more.
-			if _, err := tx.Exec(`INSERT INTO set_aside_files(file,path,size,reason,created_at) VALUES(?,?,?,?,?)
+	return s.flushedTx(func(tx *sql.Tx) error { return putSetAsideFiles(tx, files) })
+}
+
+func putSetAsideFiles(tx *sql.Tx, files []SetAsideFile) error {
+	for _, f := range files {
+		// A line without a name keeps the name and the reason of the one before: the
+		// scan of the folder finds a file again whose save it cannot name any more.
+		if _, err := tx.Exec(`INSERT INTO set_aside_files(file,path,size,reason,created_at) VALUES(?,?,?,?,?)
  ON CONFLICT(file) DO UPDATE SET size=excluded.size,
  reason=CASE WHEN excluded.path='' AND path<>'' THEN reason ELSE excluded.reason END,
  path=CASE WHEN excluded.path='' THEN path ELSE excluded.path END`,
-				f.File, f.Path, f.Size, f.Reason, time.Now().Unix()); err != nil {
-				return err
-			}
+			f.File, f.Path, f.Size, f.Reason, time.Now().Unix()); err != nil {
+			return err
 		}
-		return nil
-	})
+	}
+	return nil
 }
 
-// ListSetAsideFiles returns the newest recorded files first.
+// ListSetAsideFiles returns the newest recorded files first, without the kept saves whose
+// move still waits for the server (kept_saves.go).
 func (s *SpoolStore) ListSetAsideFiles(limit int) ([]SetAsideFile, error) {
-	rows, err := s.db.Query(`SELECT path,file,size,reason,created_at FROM set_aside_files ORDER BY created_at DESC,file LIMIT ?`, limit)
+	rows, err := s.db.Query(`SELECT path,file,size,reason,created_at FROM set_aside_files
+ WHERE file NOT IN (SELECT k.value FROM waiting_moves, json_each(waiting_moves.kept) AS k) ORDER BY created_at DESC,file LIMIT ?`, limit)
 	if err != nil {
 		return nil, fmt.Errorf("list set-aside files: %w", err)
 	}

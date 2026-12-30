@@ -327,6 +327,7 @@ func (d *Drainer) finishFront(rt drainRoute, row *metadata.SpoolRow, tgt *drainT
 		return
 	}
 	uploadStep("named", row)
+	jmlog.Info("drain: the hidden file of a large save has its name", "path", row.NFSPath, "bytes", row.Size, "upload_ms", time.Since(ph.t0).Milliseconds())
 	d.finishPublished(rt, row, dest, stage.ino, stage.dev, at, nil, ph)
 }
 

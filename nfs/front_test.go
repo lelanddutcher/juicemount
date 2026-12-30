@@ -722,6 +722,38 @@ func TestLargeSaveMovesToThisMac(t *testing.T) {
 	})
 }
 
+// The file system calls a freed piece "data", so it looks like a piece that is still here.
+// "Save to this Mac" goes by our own record and takes it from the server.
+func TestLargeSaveComesBackWithoutTheWordOfTheDisk(t *testing.T) {
+	body := patternedPayload(testLarge, 1)
+	eachSmallRoom(t, func(t *testing.T, a *offlineApp) {
+		size := a.halfUp(body)
+		f, err := a.spool.FailedSaves()
+		if err != nil || len(f) != 1 {
+			t.Fatal(f, err)
+		}
+		rw, err := os.OpenFile(f[0].file, os.O_RDWR, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		holes := holesOf(rw, int64(size))
+		if len(holes) == 0 || holes[0].end < 4<<20 {
+			t.Fatalf("setup: nothing is freed: %v", holes)
+		}
+		if _, err := rw.WriteAt(make([]byte, 4<<20), holes[0].start); err != nil { // zeros, with blocks
+			t.Fatal(err)
+		}
+		_ = rw.Close()
+		res, err := a.spool.TakeOutKept(t.TempDir(), "Studio", keptAt)
+		if err != nil || len(res.Saved) != 1 {
+			t.Fatalf("%+v, %v", res, err)
+		}
+		if got, err := os.ReadFile(res.Saved[0].File); err != nil || !bytes.Equal(got, body[:size]) {
+			t.Errorf("the file on this Mac has %d bytes, and not those of the program (%v)", len(got), err)
+		}
+	})
+}
+
 // A person who deletes the failed save also gets rid of its part on the server.
 func TestLargeSaveIsDiscarded(t *testing.T) {
 	eachSmallRoom(t, func(t *testing.T, a *offlineApp) {
@@ -1161,8 +1193,26 @@ func TestLargeSaveGoesOnWithRoom(t *testing.T) {
 		// Less than a block at the end can stay until the save ends.
 		untilTrue(t, "the rest goes up", func() bool { return moved() > testHalf-frontAlign })
 		const again = 5 << 20
+		// Cross the rewrite threshold (again > moved/8), let any move admitted
+		// before that threshold finish, then rewrite the range again if part of
+		// it moved before the threshold so at least `again` bytes (>= frontAlign)
+		// sit unmoved while steady is false.
 		a.put(fh, 0, body[:again])
-		time.Sleep(3 * frontPoll) // the save ends soon after that: here it needs 1.5 s of silence
+		untilTrue(t, "earlier move ends", func() bool {
+			_, busy := a.spool.fronts.busy.Load(e.spoolFile)
+			return !busy
+		})
+		if moved() > testHalf-again {
+			a.put(fh, 0, body[:again])
+		}
+		for range 3 {
+			e.lastWrite.Store(time.Now()) // keep the 1.5 s test sweeper from finalizing on a slow runner
+			a.spool.wakeFronts()
+			time.Sleep(frontPoll)
+		}
+		if e.IsClosed() {
+			t.Fatal("the save closed while the program was still rewriting it")
+		}
 		if n := moved(); n > testHalf-again {
 			t.Errorf("%d bytes are on the server, and the program writes them again", n)
 		} else if n < testHalf-again-2*frontAlign {

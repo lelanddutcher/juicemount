@@ -281,8 +281,8 @@ func (a *timeoutApp) refuseAt(name string, send func() uint32, change func()) ui
 	return send()
 }
 
-// The WRITE that waits while this Mac puts another file at its name gets the
-// error, as it always did, and not "try later".
+// The WRITE that waits while this Mac puts another file at its name hears that its file is
+// gone, once, and not "try later".
 func TestWriteWhoseFileWasReplacedIsNotSentAgain(t *testing.T) {
 	ours, theirs := patternedPayload(20<<10, 2), patternedPayload(20<<10, 7)
 	a, c := startQuietApp(t)
@@ -296,8 +296,8 @@ func TestWriteWhoseFileWasReplacedIsNotSentAgain(t *testing.T) {
 			t.Fatal(c2.log)
 		}
 	})
-	if st != stIO || len(c.log) != 1 {
-		t.Errorf("WRITE: %d after %d answers, want one I/O error", st, len(c.log))
+	if st != uint32(nfslib.NFSStatusStale) || len(c.log) != 1 {
+		t.Errorf("WRITE: %d after %d answers, want one \"stale\"", st, len(c.log))
 	}
 	if n := a.finish(); n != 0 || !bytes.Equal(a.volume("x"), theirs) {
 		t.Errorf("%d uploads are stuck; the volume holds the new save: %v", n, bytes.Equal(a.volume("x"), theirs))
@@ -903,8 +903,9 @@ func TestOnlyAChangedRowIsSentAgain(t *testing.T) {
 	if same, known := jfs.holdsFile("x", 0); same || !known {
 		t.Errorf("the volume has no such file: same %v, known %v", same, known)
 	}
-	if err := jfs.sendAgain("x", metadata.ErrMirrorConflict); err != metadata.ErrMirrorConflict {
-		t.Errorf("a changed row of a deleted file: %v, want the error", err)
+	var status *nfslib.NFSStatusError
+	if err := jfs.sendAgain("x", metadata.ErrMirrorConflict); !errors.As(err, &status) || status.NFSStatus != nfslib.NFSStatusStale {
+		t.Errorf("a changed row of a deleted file: %v, want \"stale\"", err)
 	}
 }
 
@@ -1306,4 +1307,34 @@ func TestSecondOpenKeepsTheHandle(t *testing.T) {
 	if jfs.file == 0 || wf.file != jfs.file {
 		t.Errorf("the descriptor belongs to handle %x, want %x", wf.file, jfs.file)
 	}
+}
+
+// Another program saves over the file while a WRITE opens it: the list changes under the
+// open. The WRITE hears that its file is gone, as it would a moment later, and not
+// "input/output error". A WRITE of the file that is there now is asked for again.
+func TestAWriteWhoseFileWasReplacedAtThatMoment(t *testing.T) {
+	eachEngine(t, func(t *testing.T, a *offlineApp) {
+		a.onServer("/x", teamOld)
+		a.known("x")
+		before := a.store.LookupByPath("x").Inode
+		a.uploads(false)
+		a.saveByRename("x", teamMine)
+		now := a.store.LookupByPath("x").Inode
+		if now == before {
+			t.Fatal("setup: the save has the number of the old file")
+		}
+		answer := func(file uint64) error {
+			return (&juiceFS{handler: a.srv.Handler(), file: file}).sendAgain("x", metadata.ErrMirrorConflict)
+		}
+		var status *nfslib.NFSStatusError
+		if err := answer(before); !errors.As(err, &status) || status.NFSStatus != nfslib.NFSStatusStale {
+			t.Errorf("the old file: %v, want stale", err)
+		}
+		if err := answer(now); !errors.Is(err, errFUSETimeout) {
+			t.Errorf("the file that is there: %v, want try later", err)
+		}
+		if err := answer(0); errors.As(err, &status) || errors.Is(err, errFUSETimeout) {
+			t.Errorf("no file known: %v, want the error itself", err)
+		}
+	})
 }

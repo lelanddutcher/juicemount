@@ -31,6 +31,12 @@ type NameDoubter interface {
 	NameInDoubt(path string) error
 }
 
+// NameFollower is implemented by a filesystem that can say where a name is now, when the
+// client knows its folder by a name that another client has changed. "" is: not known.
+type NameFollower interface {
+	FollowedName(path string) string
+}
+
 // LookupObserver is implemented by a filesystem that wants to know which names
 // a client was told exist.
 type LookupObserver interface {
@@ -211,6 +217,11 @@ func lookupIn(w *response, userHandle Handler, obj DirOpArg, in *[]string) error
 	// only for filesystems without the cache-only stat).
 	if cs, ok := fs.(cacheStater); ok {
 		_, found := cs.StatCacheOnly(fs.Join(reqPath...))
+		if follower, ok := fs.(NameFollower); ok && !found {
+			if to := follower.FollowedName(fs.Join(reqPath...)); to != "" {
+				reqPath, found = strings.Split(to, "/"), true
+			}
+		}
 		if !found {
 			// The folder can have a change that is known and not read yet. NOENT
 			// stays in the client for as long as the folder looks unchanged.
@@ -219,6 +230,11 @@ func lookupIn(w *response, userHandle Handler, obj DirOpArg, in *[]string) error
 			if fr, ok := fs.(FolderRefresher); ok {
 				fr.FolderChanged(fs.Join(p...))
 				_, found = cs.StatCacheOnly(fs.Join(reqPath...))
+				if follower, ok := fs.(NameFollower); ok && !found {
+					if to := follower.FollowedName(fs.Join(reqPath...)); to != "" {
+						reqPath, found = strings.Split(to, "/"), true
+					}
+				}
 			}
 		}
 		if !found {

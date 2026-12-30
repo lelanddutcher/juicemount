@@ -398,3 +398,69 @@ func TestTheNextRunKnowsTheLastUploads(t *testing.T) {
 	}
 	_ = s.Close()
 }
+
+// A verified own attr change (compared against the server file right before the change)
+// counts even when the feed is late or not whole yet, persists across a clean restart,
+// ignores inode 0, leaves unrelated inodes unchanged, and clears once the feed passes it.
+func TestNoteVerifiedOwnChangePersistsAcrossRestart(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		before func(s *Store, heard time.Time)
+		want   func(heard time.Time) time.Time
+	}{
+		{
+			name:   "feed late",
+			before: func(s *Store, heard time.Time) { s.NoteHeard(heard) },
+			want:   func(heard time.Time) time.Time { return heard },
+		},
+		{
+			name:   "feed not whole",
+			before: func(*Store, time.Time) {},
+			want:   func(time.Time) time.Time { return time.Unix(0, neverHeard) },
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db := filepath.Join(t.TempDir(), "m.db")
+			open := func() *Store {
+				s, err := Open(db)
+				if err != nil {
+					t.Fatal(err)
+				}
+				return s
+			}
+			heard := time.Now().Add(-time.Minute)
+			notice := time.Now().Add(time.Hour)
+
+			s := open()
+			s.followServer()
+			tc.before(s, heard)
+			began := time.Now()
+			s.NoteVerifiedOwnChange(0)
+			s.NoteVerifiedOwnChange(7)
+			if got := s.HeardUntil(7, notice); got.Before(began) || got.After(time.Now()) {
+				t.Fatalf("verified own change not recorded in memory: got %v, began %v", got, began)
+			}
+			if got := s.HeardUntil(9, notice); !got.Equal(tc.want(heard)) {
+				t.Fatalf("unrelated inode affected: got %v, want %v", got, tc.want(heard))
+			}
+			s.SaveHeard()
+			if err := s.Close(); err != nil {
+				t.Fatal(err)
+			}
+
+			s = open()
+			s.followServer()
+			if got := s.HeardUntil(7, notice); got.Before(began) || got.After(time.Now()) {
+				t.Fatalf("verified own change lost after restart: got %v, began %v", got, began)
+			}
+			if got := s.HeardUntil(9, notice); !got.Equal(tc.want(heard)) {
+				t.Fatalf("unrelated inode after restart: got %v, want %v", got, tc.want(heard))
+			}
+			s.NoteHeard(time.Now().Add(time.Second))
+			if len(s.heard.own) != 0 {
+				t.Fatalf("verified own change not cleared after newer NoteHeard: %+v", s.heard.own)
+			}
+			_ = s.Close()
+		})
+	}
+}

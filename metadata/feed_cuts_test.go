@@ -1383,6 +1383,10 @@ func TestFolderReadThatLostHasItsTurn(t *testing.T) {
 
 func testFolderTurn(t *testing.T, far bool) {
 	l := newFeedLab(t)
+	// This test hammers SQLite with reconcileDir(20) every 5 ms and checks
+	// publication-race turns, not feed-silence detection; use the production
+	// silence limit so a slow runner does not trip newFeedLab's 400 ms cut.
+	testFeedSilence = 0
 	l.tree.put(1, "other", feedChild{inode: 20, dir: true})
 	l.start()
 	l.wait("the other folder", func() bool { return l.rc.store.LookupByPath("other") != nil })

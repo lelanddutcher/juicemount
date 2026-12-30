@@ -147,6 +147,13 @@ def judge(saves, files):
     }
 
 
+def followed(files, old, new, count):
+    """Where the files of a folder are that got a new name. Nothing may be at the old one,
+    no empty folder either."""
+    return {"at_the_old_name": sum(p.split("/")[0] == old for p in files),
+            "at_the_new_name": sum(p.startswith(new + "/") and v is not None for p, v in files.items()), "wanted": count}
+
+
 class Run:
     def __init__(self, peers, options):
         self.p, self.o, self.n = peers, options, itertools.count(1)
@@ -219,21 +226,25 @@ class Run:
         """Wait until all three show the same files and nothing changes for 8 s."""
         limit = limit or self.o.settle
         began, last, since = now(), None, now()
+        stored, stored_at = None, began  # when the server got its last file
         while True:
             started = [p.start({"op": "tree", "path": folder}, worker="look") for p in (self.a, self.b, self.server)]
             trees = [wait(s, 180)[0] for s in started]
             same = all(not t.get("err") and not t["errors"] and t["files"] == trees[2].get("files") for t in trees)
+            if trees[2].get("files") != stored:
+                stored, stored_at = trees[2].get("files"), now()
             key = json.dumps([t.get("files") for t in trees], sort_keys=True)
             if key != last:
                 last, since = key, now()
             if same and now() - since >= 8:
-                took = max(0.0, since - began)
+                took, after = max(0.0, since - began), max(0.0, since - stored_at)
                 break
             if now() - began > limit:
-                took = None
+                took = after = None
                 break
             time.sleep(1)
-        out = {"settled_s": None if took is None else round(took, 1), "files": trees[2].get("files", {})}
+        out = {"settled_s": None if took is None else round(took, 1), "files": trees[2].get("files", {}),
+               "after_the_server_s": None if after is None else round(after, 1)}
         if took is None:
             out["differ"] = {p.name: {k: v for k, v in t.get("files", {}).items() if out["files"].get(k, 0) != v}
                              or {"missing": [k for k in out["files"] if k not in t.get("files", {})][:8], "errors": t.get("errors"), "err": t.get("err")}
@@ -241,8 +252,9 @@ class Run:
         self.note("tree", folder=folder, hidden=trees[2].get("hidden"), **out)
         return out
 
-    def verdict(self, case, folder, saves, extra_ok=True, count=None, at_the_name=(), **numbers):
-        """Settle, then hold every save against what the server has: also count files in all, and each of these saves under its own name."""
+    def verdict(self, case, folder, saves, extra_ok=True, count=None, at_the_name=(), at=None, **numbers):
+        """Settle, then hold every save against what the server has: also count files in all, and each of these saves under its own name.
+        at is (the former name of a folder, where its files are now, how many)."""
         self.note("saves", folder=folder, saves=saves)
         s = self.settle(folder)
         j = judge(saves, {"%s/%s" % (folder, k): v for k, v in s["files"].items()})
@@ -254,7 +266,10 @@ class Run:
         if at_the_name:
             show["replaced"] = sum((s["files"].get(os.path.relpath(c["path"], folder)) or [0])[0] == c["id"] for c in at_the_name)
             ok = ok and show["replaced"] == len(at_the_name)
-        show.update(saves=j["saves"], last=j["last_versions"], copies=j["copies_beside"], settled_s=s["settled_s"])
+        if at is not None:
+            show.update(followed(s["files"], *at), twice=len(j["twice"]))
+            ok = ok and not show["at_the_old_name"] and not j["twice"] and show["at_the_new_name"] == at[2]
+        show.update(saves=j["saves"], last=j["last_versions"], copies=j["copies_beside"], settled_s=s["settled_s"], after_the_server_s=s["after_the_server_s"])
         for k in ("lost", "old_version_shown", "damaged", "twice"):
             if j[k]:
                 show[k] = len(j[k])
@@ -740,23 +755,57 @@ class Run:
 
     def case_folder(self):
         for copier, other in ((self.a, self.b), (self.b, self.a)):
-            for what in ("renamed", "deleted"):
-                folder = self.folder("folder-%s-%s" % (what, copier.name))
-                sub = folder + "/in"
-                self.server.run({"op": "mkdir", "path": sub})
-                self.base(sub, 3, prefix="old")
-                sid = self.sid(copier.name)
-                filling = copier.start({"op": "fill", "path": sub, "id": sid, "files": 200, "gap": 0.02}, worker="fill")
-                other.run({"op": "watch", "path": sub + "/f0020", "want": sid + ".20", "timeout": 60})
-                op = {"op": "rename", "path": sub, "to": folder + "/out"} if what == "renamed" else {"op": "rmtree", "path": sub}
-                did = other.run(op)[0]
+            for what in ("renamed", "parent renamed", "deleted"):
+                self.copy_into(copier, other, what)
+
+    def case_folder_far(self):
+        """The same while the Mac that copies is 200 ms away."""
+        for copier, other in ((self.a, self.b), (self.b, self.a)):
+            self.link(copier, "far")
+            try:
+                time.sleep(5)
+                for what in ("renamed", "deleted"):
+                    self.copy_into(copier, other, what, note=", far")
+            finally:
+                self.link(copier, "near")
+                time.sleep(5)
+
+    def case_folder_offline(self):
+        """The Mac that copies has no link while the other one renames the folder."""
+        for copier, other in ((self.a, self.b), (self.b, self.a)):
+            self.copy_into(copier, other, "renamed", note=", offline", outage=self.o.outage)
+
+    def copy_into(self, copier, other, what, note="", outage=0):
+        folder = self.folder("folder%s-%s-%s-%s" % (next(self.n), note.strip(", "), what.replace(" ", "-"), copier.name))
+        # What the other one renames, its new name, and where the copy goes then.
+        top, to, sub, end = {"parent renamed": ("mid", "moved", "mid/in", "moved/in")}.get(what, ("in", "out", "in", "out"))
+        old, new = "%s/%s" % (folder, top), "%s/%s" % (folder, to)
+        sub = "%s/%s" % (folder, sub)
+        self.server.run(*[{"op": "mkdir", "path": p} for p in dict.fromkeys((old, sub))])
+        before = self.base(sub, 3, prefix="old")
+        sid = self.sid(copier.name)
+        filling = copier.start({"op": "fill", "path": sub, "id": sid, "files": self.o.copied, "gap": 0.02}, worker="fill")
+        other.run({"op": "watch", "path": sub + "/f0020", "want": sid + ".20", "timeout": 60})
+        op = {"op": "rmtree", "path": old} if what == "deleted" else {"op": "rename", "path": old, "to": new}
+        if outage:
+            self.link(copier, "cut")
+        try:
+            did = other.run(op)[0]
+            if outage:
                 filled = wait(filling, 300)[0]
-                self.note("fill", did=did, filled=filled)
-                saves = [{"id": i, "parent": None, "path": sub, "mac": copier.name, "how": "cp", "t1": t,
-                          # What was there before the delete ended may be gone: it was deleted.
-                          "ok": what == "renamed" or t > did.get("t1", 0)} for i, t, *_ in filled.get("saved", [])]
-                self.verdict("copy into a folder that %s has %s" % (other.name, what), folder, saves, extra_ok=not filled.get("err"),
-                             other=did.get("err", "done"), copied=len(filled.get("saved", [])), refused=len(filled.get("refused", [])), first_refusal=(filled.get("refused") or [[0, 0, "-"]])[0][2])
+                time.sleep(outage)
+        finally:
+            if outage:
+                self.link(copier, "near")
+        filled = filled if outage else wait(filling, 300)[0]
+        self.note("fill", did=did, filled=filled)
+        saves = [{"id": i, "parent": None, "path": sub, "mac": copier.name, "how": "cp", "t1": t,
+                  # What was there before the delete ended may be gone: it was deleted.
+                  "ok": what != "deleted" or t > did.get("t1", 0)} for i, t, *_ in filled.get("saved", [])]
+        numbers = {} if what == "deleted" else {"at": (top, end, len(before) + len(saves))}
+        self.verdict("copy into a folder that %s has %s%s" % (other.name, what, note), folder, saves, extra_ok=not filled.get("err"),
+                     other=did.get("err", "done"), copied=len(filled.get("saved", [])), refused=len(filled.get("refused", [])),
+                     first_refusal=(filled.get("refused") or [[0, 0, "-"]])[0][2], **numbers)
 
     def case_offline(self):
         for away, home in ((self.a, self.b), (self.b, self.a)):
@@ -1071,6 +1120,7 @@ def main():
     a.add_argument("--not-inside", default="", metavar="MACS", help="Macs (a, b or ab) that cannot write inside a file: they save in the other ways only")
     a.add_argument("--only", default="", help="only these ways to save")
     a.add_argument("--rounds", type=int, default=6)
+    a.add_argument("--copied", type=int, default=200, help="folder: how many files are copied, at least 40")
     a.add_argument("--files", type=int, default=20)
     a.add_argument("--minutes", type=float, default=10)
     a.add_argument("--settle", type=float, default=240, help="most seconds until all show the same")
@@ -1090,7 +1140,7 @@ def main():
     o = a.parse_args()
     unknown = [c for c in o.cases if not hasattr(Run, "case_" + c)]
     if unknown or not o.cases or not o.listen:
-        a.error("name the cases: see fresh many reads alone same behind again users open folder offline far mix (and --listen, --token)")
+        a.error("name the cases: see fresh many reads alone same behind again users open folder folder_far folder_offline offline far mix (and --listen, --token)")
     os.makedirs(o.out, exist_ok=True)
     with open(o.token) as f:
         tokens = f.read().split()

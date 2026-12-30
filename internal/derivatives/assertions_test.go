@@ -32,6 +32,10 @@ func TestAssertLWWAcceptThenReject(t *testing.T) {
 	if r.Accepted {
 		t.Fatalf("equal asserted_at must be rejected")
 	}
+	// the very same again → accepted: the client did not hear the first answer
+	if r, err = s.AssertLWW(ak, ns, k, `"clog3"`, "ol:a", "2026-06-27T18:40:00Z", 0); err != nil || !r.Accepted {
+		t.Fatalf("the same again: %+v, %v", r, err)
+	}
 
 	// the stored value must still be the original clog3
 	raws, err := s.AssertionsByAssetKey(ak)
