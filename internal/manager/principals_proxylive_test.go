@@ -113,9 +113,9 @@ func mustApprove(s *PrincipalStore, name string) error {
 }
 
 // mustOpenWindow is the same for the auto-approve window.
-func mustOpenWindow(s *PrincipalStore) error {
+func mustOpenWindow(s *PrincipalStore, max ...int) error {
 	defer longAckWait()()
-	_, err := s.SetAutoApproveWindow(time.Hour)
+	_, err := s.SetAutoApproveWindow(time.Hour, max...)
 	return err
 }
 
@@ -394,7 +394,7 @@ func TestH8BSerialApprovalsWithLiveProxy(t *testing.T) {
 	// Read before the test goes on: a late goroutine would take the next
 	// request for the one it started from, and never answer it.
 	last := readStringOK(filepath.Join(dir, reloadRequestName))
-	go func() { // the entrypoint's 2 s tick, starting from the current request
+	go func() { // scaled proxy tick (250 ms vs 60 ms approval spacing keeps the same ~4:1 multi-tick ratio as 2 s / 400 ms)
 		defer close(done)
 		for {
 			if req, ok := fakeProxyAckOnce(dir, last); ok {
@@ -404,7 +404,7 @@ func TestH8BSerialApprovalsWithLiveProxy(t *testing.T) {
 			select {
 			case <-stop:
 				return
-			case <-time.After(2 * time.Second):
+			case <-time.After(250 * time.Millisecond):
 			}
 		}
 	}()
@@ -414,18 +414,18 @@ func TestH8BSerialApprovalsWithLiveProxy(t *testing.T) {
 	}
 	refused := 0
 	for i, n := range names[1:] {
-		time.Sleep(400 * time.Millisecond)
+		time.Sleep(60 * time.Millisecond)
 		issued, err := approveIssuedRequests(s, n)
 		if err != nil {
 			refused++
-			t.Errorf("approve %d, 400 ms after the previous one: %v", i+1, err)
+			t.Errorf("approve %d, 60 ms after the previous one: %v", i+1, err)
 			continue
 		}
 		if issued != 2 {
 			t.Errorf("approve %d wrote %d reload requests, want 2 (its proof request and its change)", i+1, issued)
 		}
 	}
-	t.Logf("serial approvals 400 ms apart: %d/%d refused", refused, len(names)-1)
+	t.Logf("serial approvals 60 ms apart: %d/%d refused", refused, len(names)-1)
 }
 
 // TestH8BManagerIDPersistedAndSent: review 3 finding 6. The Manager mints a
@@ -980,7 +980,7 @@ func TestH8BAutoApproveWindowChangeHandsWaitingMacsToAdmin(t *testing.T) {
 			}
 			waitAutoIdleAtCleanup(t, s)
 			stop := startCurrentProxyImage(t, dir)
-			if _, err := s.SetAutoApproveWindow(time.Hour, 2); err != nil {
+			if err := mustOpenWindow(s, 2); err != nil {
 				t.Fatal(err)
 			}
 			stop()
@@ -1012,7 +1012,7 @@ func TestH8BAutoApproveWindowChangeHandsWaitingMacsToAdmin(t *testing.T) {
 			}
 			stopOld()
 			startCurrentProxyImage(t, dir)
-			if _, err := s.SetAutoApproveWindow(time.Hour, 2); err != nil {
+			if err := mustOpenWindow(s, 2); err != nil {
 				t.Fatal(err)
 			}
 			s.mu.Lock()

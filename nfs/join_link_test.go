@@ -556,7 +556,10 @@ func TestLooksWhileTheDatabaseIsBusy(t *testing.T) {
 			change("a new file", func(c *macClient) bool { return c.save("/new", moveTag) })
 			change("the record of a waiting name", func(*macClient) bool { return h.spool.Load().putMoves(nil, 4711) == nil })
 			stop := a.looksAt("/other", true)
-			for end := time.Now().Add(5 * time.Second); time.Now().Before(end); time.Sleep(20 * time.Millisecond) {
+			// Hold the SQLite write lock strictly longer than the 2 s look/owned
+			// threshold so any blocked read fails red, without burning 5 s of FUSE
+			// retry storms per engine.
+			for end := time.Now().Add(3 * time.Second); time.Now().Before(end); time.Sleep(20 * time.Millisecond) {
 				start := time.Now()
 				for _, n := range []string{"other", "x", "z", "new", name} {
 					h.store.ForegroundOwned(n)

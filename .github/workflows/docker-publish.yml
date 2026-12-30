@@ -1,8 +1,10 @@
 # Build and publish the JuiceMount container images to GHCR.
 #
 # Triggers:
-#   - push to main / production-hardening  → tags: <branch>, <branch>-<sha>
-#   - tag push matching v*.*.*             → tag: <version>
+#   - push to main                         → tags: <branch>, <branch>-<sha>
+#                                            (skipped when only docs/labs/other workflows changed)
+#   - tag push matching v*.*.*             → tag: <version> (always runs)
+#   - workflow_dispatch                    → always runs
 #
 # Five runtime images plus one compatibility alias are published in parallel:
 #   ghcr.io/<owner>/juicemount-server    NFSv3 gateway daemon
@@ -27,16 +29,88 @@ on:
   push:
     branches:
       - main
-      - production-hardening
     tags:
       - 'v*.*.*'
   workflow_dispatch:
+
+concurrency:
+  group: docker-publish-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
 
 env:
   REGISTRY: ghcr.io
 
 jobs:
+  # Tag pushes and manual dispatches always run the full release pipeline.
+  # On main pushes, skip quality/file-server/mac-app/build when only docs,
+  # lab harnesses, or unrelated workflows changed. (Kept as a gate job rather
+  # than on.push.paths so v*.*.* tags are never path-filtered.)
+  changes:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      should_run: ${{ steps.filter.outputs.should_run }}
+    steps:
+      - name: Always run on tags and manual dispatch
+        id: always
+        if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/')
+        run: echo "should_run=true" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout for push path check
+        if: steps.always.outputs.should_run != 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+
+      - name: Decide whether shipped artifacts are affected
+        id: filter
+        env:
+          ALWAYS_RUN: ${{ steps.always.outputs.should_run }}
+          BEFORE_SHA: ${{ github.event.before }}
+          AFTER_SHA: ${{ github.sha }}
+        run: |
+          if [ "$ALWAYS_RUN" = "true" ]; then
+            echo "should_run=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [ -z "$BEFORE_SHA" ] || [ "$BEFORE_SHA" = "0000000000000000000000000000000000000000" ] \
+             || ! git cat-file -e "${BEFORE_SHA}^{commit}" 2>/dev/null; then
+            echo "Base commit unavailable; running full publish pipeline."
+            echo "should_run=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          changed="$(git diff --name-only "$BEFORE_SHA" "$AFTER_SHA")"
+          if [ -z "$changed" ]; then
+            echo "No changed files reported; running full publish pipeline."
+            echo "should_run=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          should_run=false
+          while IFS= read -r path; do
+            [ -n "$path" ] || continue
+            case "$path" in
+              internal/manager/static/*|.github/workflows/docker-publish.yml)
+                should_run=true
+                break
+                ;;
+              *.md|docs/*|assets/readme/*|skills/*|test/*|.githooks/*|.github/workflows/*|LICENSE|NOTICE)
+                ;;
+              *)
+                should_run=true
+                break
+                ;;
+            esac
+          done <<< "$changed"
+          echo "should_run=$should_run" >> "$GITHUB_OUTPUT"
+          if [ "$should_run" = "false" ]; then
+            echo "Skipping docker-publish: only non-shipped files changed on main." >> "$GITHUB_STEP_SUMMARY"
+          fi
+
   quality:
+    needs: [changes]
+    if: needs.changes.outputs.should_run == 'true'
     runs-on: ubuntu-latest
     services:
       redis:
@@ -133,6 +207,8 @@ jobs:
   # take only some of them.
   file-server:
     name: file-server (${{ matrix.part }})
+    needs: [changes]
+    if: needs.changes.outputs.should_run == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 35
     permissions:
@@ -140,7 +216,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        part: [1/2, 2/2]
+        part: [1/3, 2/3, 3/3]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
@@ -151,6 +227,8 @@ jobs:
         run: scripts/go-test-shard.sh ./nfs ${{ matrix.part }} -timeout=25m
 
   mac-app:
+    needs: [changes]
+    if: needs.changes.outputs.should_run == 'true'
     runs-on: macos-26
     permissions:
       contents: read
@@ -273,6 +351,10 @@ jobs:
 
       - name: Build and push ${{ matrix.name }}
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        env:
+          # Avoid uploading .dockerbuild archive artifacts for every matrix
+          # image; GHCR provenance/sbom attestations and job summaries remain on.
+          DOCKER_BUILD_RECORD_UPLOAD: 'false'
         with:
           context: .
           file: ${{ matrix.dockerfile }}

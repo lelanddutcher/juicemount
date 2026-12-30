@@ -80,6 +80,7 @@ type SpoolStore struct {
 	root      string
 	capacity  int64 // 0 means unlimited — the CONFIGURED cap; see effectiveCapacity
 	used      atomic.Int64
+	peakUsed  atomic.Int64
 	meta      *metadata.SpoolStore
 	index     *SpoolIndex
 	// renamed: saves whose rename a crash may have cut in two (spool_resume.go).
@@ -1693,7 +1694,7 @@ func (s *SpoolStore) RecoverOnBoot(ctx context.Context) (RecoveryReport, error) 
 			case metadata.ReplacementPublicationSettled:
 				// checkReplacementRecovery verified exact private custody before
 				// reset, and the cleanup compares the checksum again. Retain capacity; normal cache reads own serving.
-				s.used.Add(r.Size)
+				s.recordPeakUsed(s.used.Add(r.Size))
 				s.replacementCleanupCharges.Store(r.ID, replacementCleanupCharge{size: r.Size})
 			case metadata.ReplacementPublicationCleaned:
 				// Historical receipt: preserve any unexpected file at this name.
@@ -1787,7 +1788,7 @@ func (s *SpoolStore) RecoverOnBoot(ctx context.Context) (RecoveryReport, error) 
 					return report, fmt.Errorf("recover: resume writing row %d: %w", r.ID, err)
 				}
 			} else {
-				s.used.Add(sz)
+				s.recordPeakUsed(s.used.Add(sz))
 				report.WritingResumed++
 			}
 
@@ -2818,7 +2819,17 @@ func (s *SpoolStore) tryReserveKeeping(delta int64, large bool) bool {
 			return false
 		}
 		if s.used.CompareAndSwap(cur, cur+delta) {
+			s.recordPeakUsed(cur + delta)
 			return true
+		}
+	}
+}
+
+func (s *SpoolStore) recordPeakUsed(v int64) {
+	for {
+		p := s.peakUsed.Load()
+		if v <= p || s.peakUsed.CompareAndSwap(p, v) {
+			return
 		}
 	}
 }
@@ -3955,6 +3966,17 @@ func (e *SpoolEntry) Finalize() error {
 const smallSpoolFinalizeBytes = 16 * 1024 * 1024 // 16 MiB
 const smallSpoolFinalizeIdle = 5 * time.Second
 
+// testSmallSpoolFinalizeIdle overrides smallSpoolFinalizeIdle when non-zero
+// (tests only; atomic because whoStop does not join whoLoop).
+var testSmallSpoolFinalizeIdle atomic.Int64
+
+func effectiveSmallSpoolFinalizeIdle() time.Duration {
+	if d := time.Duration(testSmallSpoolFinalizeIdle.Load()); d > 0 {
+		return d
+	}
+	return smallSpoolFinalizeIdle
+}
+
 // MarkCommitted records that the client issued an NFS COMMIT for this entry —
 // an explicit durability request that lets the sweeper finalize it on the short
 // idle even when large (#105). Idempotent; safe under concurrent COMMITs.
@@ -4062,7 +4084,7 @@ func (e *SpoolEntry) quietLocked(idle time.Duration) time.Duration {
 	if e.whoAwaitsFirstLookLocked() {
 		// Do not finalize a 1–16 MiB save on the 5 s small-file silence before its first
 		// open-file look finishes (bounded by whoFirstCap so a stuck walker cannot hang it).
-		quiet = max(quiet, whoFirstCap)
+		quiet = max(quiet, effectiveWhoFirstCap())
 	}
 	return quiet
 }
@@ -4078,7 +4100,7 @@ func (e *SpoolEntry) earlyLocked(idle time.Duration) time.Duration {
 	// (take_back.go). Large UNcommitted files keep the full window.
 	small := e.writtenEnd > 0 && e.writtenEnd <= smallSpoolFinalizeBytes
 	if e.committed || small {
-		return quietTime(smallSpoolFinalizeIdle, idle, e.wrongEnds)
+		return quietTime(effectiveSmallSpoolFinalizeIdle(), idle, e.wrongEnds)
 	}
 	return idle
 }

@@ -46,7 +46,9 @@ func (a *offlineApp) noHalfFile(e *SpoolEntry, d time.Duration, what string) {
 // again, at once or after a while. No program has a file open on the new mount, and nobody
 // closed one.
 func TestRemountIsNotAClose(t *testing.T) {
-	for _, gone := range []time.Duration{0, 1500 * time.Millisecond} {
+	oldIdle := testSmallSpoolFinalizeIdle.Swap(int64(time.Second))
+	t.Cleanup(func() { testSmallSpoolFinalizeIdle.Store(oldIdle) })
+	for _, gone := range []time.Duration{0, 400 * time.Millisecond} {
 		for _, committed := range []bool{false, true} {
 			name := "gone for " + gone.String()
 			if committed { // a COMMIT comes over the new mount, as when macOS or another program opens the file
@@ -68,7 +70,7 @@ func TestRemountIsNotAClose(t *testing.T) {
 				if committed {
 					a.c.commit(fh)
 				}
-				a.noHalfFile(e, 6500*time.Millisecond, "after the volume was mounted again")
+				a.noHalfFile(e, 1800*time.Millisecond, "after the volume was mounted again")
 			})
 		}
 	}

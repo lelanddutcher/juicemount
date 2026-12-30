@@ -274,8 +274,25 @@ func (c *saveClient) look(when, name string, want []byte, listed bool) {
 // uploaded waits until every save of names has left the spool.
 func (a *saveApp) uploaded(names ...string) {
 	a.t.Helper()
+	kick := func() {
+		kicked := false
+		for _, n := range names {
+			if e, ok := a.spool.LookupActive(n[1:]); ok {
+				silentFor(e, time.Minute)
+				kicked = true
+			}
+		}
+		if kicked {
+			// Backdating only the requested entries leaves parallel subtests'
+			// active writes untouched by sweepOnce(time.Second).
+			a.spool.sweepOnce(time.Second)
+			a.drainer.wakeNonBlocking()
+		}
+	}
+	kick()
 	var open, last string
 	for end := time.Now().Add(2 * time.Minute); time.Now().Before(end); time.Sleep(20 * time.Millisecond) {
+		kick()
 		open = ""
 		for _, n := range names {
 			var left int

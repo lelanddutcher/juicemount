@@ -4,27 +4,6 @@ name: history-lab
 # stack. It fails when any check is wrong.
 on:
   workflow_dispatch:
-  pull_request:
-    paths:
-      - 'test/history-lab/**'
-      - 'test/trash-lab/lab.py'
-      - 'internal/voltrash/**'
-      - 'internal/historypath/**'
-      - 'internal/manager/history*.go'
-      - 'internal/manager/trash*.go'
-      - 'internal/respproxy/decide.go'
-      - 'internal/respproxy/guard.go'
-      - 'internal/respproxy/server_rules.go'
-      - 'internal/respproxy/sidepool.go'
-      - 'internal/respproxy/txnunit.go'
-      - 'cmd/juicemount-manager/main.go'
-      - 'server/docker-compose.yml'
-      - 'server/redis.*'
-      - 'server/juicemount-manager/Dockerfile'
-      - 'third_party/juicefs/pkg/meta/base.go'
-      - 'third_party/juicefs/pkg/meta/redis.go'
-      - 'third_party/juicefs/pkg/meta/redis_jm_former_name.go'
-      - '.github/workflows/history-lab.yml'
 
 permissions:
   contents: read

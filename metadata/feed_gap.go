@@ -180,10 +180,11 @@ func FeedGapCounters() (gaps, catchUps int64) { return feedGaps.Load(), feedCatc
 
 // ---- the catch-up SCAN ----
 
+// catchUpSettle: when the link broke a moment ago too, the feed must be
+// up this long before a SCAN is worth starting. Variable for tests.
+var catchUpSettle = 5 * time.Second
+
 const (
-	// catchUpSettle: when the link broke a moment ago too, the feed must be
-	// up this long before a SCAN is worth starting.
-	catchUpSettle = 5 * time.Second
 	// catchUpRepeat: cuts closer together than this count as a series.
 	catchUpRepeat = time.Minute
 	// catchUpMaxWait bounds the wait after an expensive SCAN.
@@ -737,7 +738,11 @@ func (rc *RedisClient) settleByFolders(token scanBaselineToken, differ []*Entry,
 // it does, the end of the feed was not an outage: deletions keep their
 // ordinary proof instead of waiting a minute (RecentlyDegraded).
 func (rc *RedisClient) backendAnswers() bool {
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	timeout := 2 * time.Second
+	if feedStepTimeout < timeout {
+		timeout = feedStepTimeout
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 	return rc.redisDB().Ping(ctx).Err() == nil
 }

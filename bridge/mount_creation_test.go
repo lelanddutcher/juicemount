@@ -247,6 +247,9 @@ func TestNFSCustodyWithoutRememberedPathStillRetainsServingStack(t *testing.T) {
 }
 
 func TestNFSCustodyStopRefusesUnjoinedVerifier(t *testing.T) {
+	oldDisarm := nfsWriteVerifierDisarmTimeout
+	nfsWriteVerifierDisarmTimeout = 50 * time.Millisecond
+	t.Cleanup(func() { nfsWriteVerifierDisarmTimeout = oldDisarm })
 	for _, mode := range []string{"stop-mount", "shutdown"} {
 		t.Run(mode, func(t *testing.T) {
 			isolateNFSCustody(t)

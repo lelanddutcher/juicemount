@@ -4,13 +4,6 @@ name: volume-wait
 # volume and the rest of the Mac still answer (test/volume-wait)?
 on:
   workflow_dispatch:
-  pull_request:
-    paths:
-      - 'test/volume-wait/**'
-      - 'internal/nfs/**'
-      - 'internal/serve/mount_opts.go'
-      - 'internal/serve/write_size*'
-      - '.github/workflows/volume-wait.yml'
 
 permissions:
   contents: read
@@ -85,8 +78,28 @@ jobs:
             kill $server; wait $server 2>/dev/null || true
           done
           exit $status
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      - name: Summary
         if: always()
+        run: |
+          {
+            echo "### volume-wait (${{ job.status }})"
+            files=""
+            if [ -d "$RUNNER_TEMP/stacks" ]; then
+              files="$(cd "$RUNNER_TEMP/stacks" && find . -type f | sort)"
+            fi
+            if [ -n "$files" ]; then
+              echo ""
+              echo '```'
+              (cd "$RUNNER_TEMP/stacks" && while IFS= read -r f; do ls -lh "$f"; done <<< "$files")
+              echo '```'
+            else
+              echo "No kernel stack captures recorded."
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: failure()
         with:
           name: volume-wait
           path: ${{ runner.temp }}/stacks
+          retention-days: 5
+          if-no-files-found: warn

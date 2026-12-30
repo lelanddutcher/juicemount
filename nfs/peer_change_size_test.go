@@ -161,24 +161,30 @@ func (m *volumeRedis) serve(c net.Conn) {
 			}
 			reply = bulks(out...)
 		case "HSCAN": // the whole folder in one answer
+			m.mu.Lock()
+			wrong := m.wrong
+			m.mu.Unlock()
 			var out []string
-			if m.wrong == "error" {
+			if wrong == "error" {
 				reply = "-ERR out of order\r\n"
 				break
 			}
 			for _, f := range m.files() {
-				if m.wrong == "" && "d"+f.parent == args[1] {
+				if wrong == "" && "d"+f.parent == args[1] {
 					out = append(out, f.name, string(binary.BigEndian.AppendUint64([]byte{f.kind()}, f.ino)))
 				}
 			}
 			reply = "*2\r\n" + bulk("0") + bulks(out...)
 		case "HGET":
+			m.mu.Lock()
+			wrong := m.wrong
+			m.mu.Unlock()
 			reply = "$-1\r\n"
-			if m.wrong == "error" {
+			if wrong == "error" {
 				reply = "-ERR out of order\r\n"
 			}
 			for _, f := range m.files() {
-				if m.wrong == "" && "d"+f.parent == args[1] && f.name == args[2] {
+				if wrong == "" && "d"+f.parent == args[1] && f.name == args[2] {
 					reply = bulk(string(binary.BigEndian.AppendUint64([]byte{f.kind()}, f.ino)))
 				}
 			}
@@ -201,9 +207,12 @@ func (m *volumeRedis) serve(c net.Conn) {
 				}
 			}
 		case "GET":
+			m.mu.Lock()
+			broken := m.broken
+			m.mu.Unlock()
 			reply = "$-1\r\n"
 			for _, f := range m.files() {
-				if "i"+strconv.FormatUint(f.ino, 10) == args[1] && f.name != m.broken {
+				if "i"+strconv.FormatUint(f.ino, 10) == args[1] && f.name != broken {
 					reply = bulk(f.attr())
 				}
 			}
@@ -619,7 +628,9 @@ func TestLateRowOfOurOwnWriteDoesNotShrinkTheFile(t *testing.T) {
 			if body == nil {
 				t.FailNow()
 			}
-			time.Sleep(1500 * time.Millisecond) // the feeds have caught up
+			// Wait for the keyspace coalescer (200–400 ms LAN debounce) to settle setup events.
+			untilTrue(t, "initial sync caught up", func() bool { return !p.rc.LastSyncTime().IsZero() })
+			time.Sleep(450 * time.Millisecond)
 			info, err := os.Stat(p.volume(name))
 			if err != nil {
 				t.Fatal(err)
@@ -670,7 +681,7 @@ func TestLateRowOfOurOwnWriteDoesNotShrinkTheFile(t *testing.T) {
 				}
 			}
 			smallest := int64(1 << 40)
-			for end := time.Now().Add(1500 * time.Millisecond); time.Now().Before(end); time.Sleep(2 * time.Millisecond) {
+			for end := time.Now().Add(400 * time.Millisecond); time.Now().Before(end); time.Sleep(2 * time.Millisecond) {
 				smallest = min(smallest, c.sizeOf(name))
 			}
 			if smallest != int64(len(body)) {
@@ -694,7 +705,8 @@ func TestLateRowDoesNotUndoADate(t *testing.T) {
 			const name = "/copy.mov"
 			(&oldHandleCase{T: t, p: p, c: c, name: "/other.mov"}).uploadedFile()
 			(&oldHandleCase{T: t, p: p, c: c, name: name}).uploadedFile()
-			time.Sleep(1500 * time.Millisecond) // the feeds have caught up
+			untilTrue(t, "initial sync caught up", func() bool { return !p.rc.LastSyncTime().IsZero() })
+			time.Sleep(450 * time.Millisecond)
 			info, err := os.Stat(p.volume(name))
 			if err != nil {
 				t.Fatal(err)
@@ -740,7 +752,7 @@ func TestLateRowDoesNotUndoADate(t *testing.T) {
 				t.Fatal(err)
 			}
 			close(release)
-			for end := time.Now().Add(1500 * time.Millisecond); time.Now().Before(end); time.Sleep(2 * time.Millisecond) {
+			for end := time.Now().Add(400 * time.Millisecond); time.Now().Before(end); time.Sleep(2 * time.Millisecond) {
 				if got, err := c.date(name); err != nil || got != want {
 					t.Fatalf("the date stepped back to %v, %v", time.Unix(0, got), err)
 				}
