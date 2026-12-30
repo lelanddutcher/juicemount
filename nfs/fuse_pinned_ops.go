@@ -4,9 +4,11 @@ import (
 	"errors"
 	"os"
 	"path"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 
 	"github.com/lelanddutcher/juicemount/internal/cache/pin"
@@ -32,11 +34,32 @@ import (
 // testBeforePinnedOp is an optional white-box test hook invoked right after the
 // parent directory FD(s) are pinned and verified, immediately before the leaf
 // *at syscall runs.
-var testBeforePinnedOp func(op, root, rel string)
+var testBeforePinnedOp atomic.Pointer[func(op, root, rel string)]
 
-// defaultFuseUnlinkPtr identifies whether FUSEEngine's fuseUnlink test seam has
-// been replaced.
-var defaultFuseUnlinkPtr = reflect.ValueOf(unix.Unlink).Pointer()
+func setTestBeforePinnedOp(fn func(op, root, rel string)) func(op, root, rel string) {
+	var prev *func(op, root, rel string)
+	if fn == nil {
+		prev = testBeforePinnedOp.Swap(nil)
+	} else {
+		prev = testBeforePinnedOp.Swap(&fn)
+	}
+	if prev == nil {
+		return nil
+	}
+	return *prev
+}
+
+func callTestBeforePinnedOp(op, root, rel string) {
+	if p := testBeforePinnedOp.Load(); p != nil && *p != nil {
+		(*p)(op, root, rel)
+	}
+}
+
+// Function pointers identifying whether test seams have been replaced.
+var (
+	defaultFuseUnlinkPtr  = reflect.ValueOf(unix.Unlink).Pointer()
+	defaultKernelLstatPtr = reflect.ValueOf(unix.Lstat).Pointer()
+)
 
 func isDefaultHook(fn any, want uintptr) bool {
 	return fn != nil && reflect.ValueOf(fn).Pointer() == want
@@ -44,8 +67,8 @@ func isDefaultHook(fn any, want uintptr) bool {
 
 // Active FUSE mount roots registered by JuiceMountHandler / Drainer.
 // The default mount mutation hooks (defaultMountRename, defaultMountRemove,
-// defaultMountMkdirAll, defaultMountSymlink, defaultDrainRenameNoReplace,
-// defaultDrainRenameReplace) consult this registry so that even when test
+// defaultMountMkdirAll, defaultMountSymlink, defaultMountLink,
+// defaultDrainRenameNoReplace) consult this registry so that even when test
 // wrappers intercept and delegate to the underlying mount hooks, operations
 // under a volume root still execute through the root-pinned *at path.
 var (
@@ -54,11 +77,10 @@ var (
 )
 
 func normalizePinnedRoot(root string) string {
-	r := strings.TrimRight(root, "/")
-	if r == "" && root != "" {
-		return "/"
+	if root == "" {
+		return ""
 	}
-	return r
+	return filepath.Clean(root)
 }
 
 func registerPinnedRoot(root string) {
@@ -104,7 +126,10 @@ func ensurePinnedRoot(root string) {
 }
 
 func matchPinnedRoot(fullPath string) (root, rel string, ok bool) {
-	clean := strings.TrimRight(fullPath, "/")
+	if fullPath == "" {
+		return "", "", false
+	}
+	clean := filepath.Clean(fullPath)
 	pinnedRootsMu.RLock()
 	defer pinnedRootsMu.RUnlock()
 	for r := range pinnedRoots {
@@ -114,9 +139,15 @@ func matchPinnedRoot(fullPath string) (root, rel string, ok bool) {
 			}
 			continue
 		}
-		if len(fullPath) > len(r) && fullPath[len(r)] == '/' && strings.HasPrefix(fullPath, r) {
+		if r == "/" {
+			if len(r) > len(root) && strings.HasPrefix(clean, "/") {
+				root, rel, ok = r, clean[1:], true
+			}
+			continue
+		}
+		if len(clean) > len(r) && clean[len(r)] == '/' && strings.HasPrefix(clean, r) {
 			if len(r) > len(root) {
-				root, rel, ok = r, fullPath[len(r)+1:], true
+				root, rel, ok = r, clean[len(r)+1:], true
 			}
 		}
 	}
@@ -174,6 +205,21 @@ func defaultMountSymlink(target, fullPath string) error {
 	return os.Symlink(target, fullPath)
 }
 
+func defaultMountLink(oldPath, newPath string) error {
+	r1, rel1, ok1 := matchPinnedRoot(oldPath)
+	r2, rel2, ok2 := matchPinnedRoot(newPath)
+	if ok1 && ok2 {
+		if r1 != r2 {
+			return &os.LinkError{Op: "link", Old: oldPath, New: newPath, Err: syscall.EXDEV}
+		}
+		return pinnedLink(r1, rel1, rel2)
+	}
+	if ok1 || ok2 {
+		return &os.LinkError{Op: "link", Old: oldPath, New: newPath, Err: syscall.EXDEV}
+	}
+	return os.Link(oldPath, newPath)
+}
+
 const pinnedDirOpenFlags = unix.O_RDONLY | unix.O_DIRECTORY | unix.O_NOFOLLOW | unix.O_CLOEXEC
 
 func ignoringEINTR(fn func() error) error {
@@ -216,8 +262,11 @@ func fstatIgnoringEINTR(fd int, st *unix.Stat_t) error {
 }
 
 // openPinnedRoot opens the volume root without following a symlink at the mount
-// point itself, reads its st_dev, and checks the FUSE identity gate.
+// point itself, reads its st_dev, and checks the FUSE identity gate. Trailing
+// slashes are stripped first because POSIX resolves "symlink/" as "symlink/."
+// even under O_NOFOLLOW.
 func openPinnedRoot(root string) (int, unix.Stat_t, error) {
+	root = normalizePinnedRoot(root)
 	if root == "" {
 		return -1, unix.Stat_t{}, syscall.EIO
 	}
@@ -387,9 +436,7 @@ func pinnedRename(root, oldRel, newRel string, noReplace bool) error {
 		}
 	}
 
-	if testBeforePinnedOp != nil {
-		testBeforePinnedOp("rename", root, oldRel+"->"+newRel)
-	}
+	callTestBeforePinnedOp("rename", root, oldRel+"->"+newRel)
 	err = ignoringEINTR(func() error {
 		if noReplace {
 			return renameat2NoReplace(oldFD, oldBase, newFD, newBase)
@@ -417,9 +464,7 @@ func pinnedRemove(root, rel string) error {
 	}
 	defer unix.Close(dirFD)
 
-	if testBeforePinnedOp != nil {
-		testBeforePinnedOp("remove", root, rel)
-	}
+	callTestBeforePinnedOp("remove", root, rel)
 	e := ignoringEINTR(func() error { return unix.Unlinkat(dirFD, base, 0) })
 	if e == nil {
 		return nil
@@ -451,9 +496,7 @@ func pinnedMkdir(root, rel string, perm os.FileMode) error {
 	}
 	defer unix.Close(dirFD)
 
-	if testBeforePinnedOp != nil {
-		testBeforePinnedOp("mkdir", root, rel)
-	}
+	callTestBeforePinnedOp("mkdir", root, rel)
 	if err := ignoringEINTR(func() error { return unix.Mkdirat(dirFD, base, uint32(perm.Perm())) }); err != nil {
 		return &os.PathError{Op: "mkdir", Path: full, Err: err}
 	}
@@ -516,9 +559,7 @@ func pinnedMkdirAll(root, rel string, perm os.FileMode) error {
 	}
 	for i, seg := range segs {
 		curPath = path.Join(curPath, seg)
-		if testBeforePinnedOp != nil {
-			testBeforePinnedOp("mkdirall", root, strings.Join(segs[:i+1], "/"))
-		}
+		callTestBeforePinnedOp("mkdirall", root, strings.Join(segs[:i+1], "/"))
 		err := descend(seg)
 		if err == nil {
 			continue
@@ -561,11 +602,47 @@ func pinnedSymlink(root, target, rel string) error {
 	}
 	defer unix.Close(dirFD)
 
-	if testBeforePinnedOp != nil {
-		testBeforePinnedOp("symlink", root, rel)
-	}
+	callTestBeforePinnedOp("symlink", root, rel)
 	if err := ignoringEINTR(func() error { return unix.Symlinkat(target, dirFD, base) }); err != nil {
 		return &os.LinkError{Op: "symlink", Old: target, New: full, Err: err}
+	}
+	return nil
+}
+
+// pinnedLink creates a hard link dstRel -> srcRel under root through pinned
+// parent directory FDs. linkat with flags == 0 never follows a leaf symlink.
+func pinnedLink(root, srcRel, dstRel string) error {
+	srcFull, dstFull := path.Join(root, srcRel), path.Join(root, dstRel)
+	srcDir, srcBase, err := splitPinnedRel(srcRel, false)
+	if err != nil {
+		return &os.LinkError{Op: "link", Old: srcFull, New: dstFull, Err: err}
+	}
+	dstDir, dstBase, err := splitPinnedRel(dstRel, false)
+	if err != nil {
+		return &os.LinkError{Op: "link", Old: srcFull, New: dstFull, Err: err}
+	}
+	srcFD, _, srcDev, err := openPinnedDir(root, srcDir)
+	if err != nil {
+		return &os.LinkError{Op: "link", Old: srcFull, New: dstFull, Err: err}
+	}
+	defer unix.Close(srcFD)
+
+	dstFD := srcFD
+	if !sameDirRel(srcDir, dstDir) {
+		var dstDev uint64
+		dstFD, _, dstDev, err = openPinnedDir(root, dstDir)
+		if err != nil {
+			return &os.LinkError{Op: "link", Old: srcFull, New: dstFull, Err: err}
+		}
+		defer unix.Close(dstFD)
+		if dstDev != srcDev {
+			return &os.LinkError{Op: "link", Old: srcFull, New: dstFull, Err: syscall.EXDEV}
+		}
+	}
+
+	callTestBeforePinnedOp("link", root, srcRel+"->"+dstRel)
+	if err := ignoringEINTR(func() error { return unix.Linkat(srcFD, srcBase, dstFD, dstBase, 0) }); err != nil {
+		return &os.LinkError{Op: "link", Old: srcFull, New: dstFull, Err: err}
 	}
 	return nil
 }

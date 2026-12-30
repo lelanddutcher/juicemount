@@ -2481,7 +2481,6 @@ func (h *JuiceMountHandler) stopHandlerWithDeadline(deadline time.Duration) bool
 	if h.stopDone {
 		return true
 	}
-	unregisterPinnedRoot(h.fusePath)
 	h.endHiddenAll()
 	previewDone := h.readahead.beginPreviewStop()
 	metadataDone := h.beginMetadataPreparationStop()
@@ -2587,6 +2586,7 @@ func (h *JuiceMountHandler) stopHandlerWithDeadline(deadline time.Duration) bool
 		_ = h.engine.Close()
 	}
 	h.endExport()
+	unregisterPinnedRoot(h.fusePath)
 	h.stopDone = true
 	return true
 }

@@ -177,12 +177,54 @@ func fuseMut(ctx context.Context, fn func() error) error {
 	return err
 }
 
+// fuseCallWithFDs transfers ownership of fds to a bounded worker goroutine.
+// Every fd in fds is closed exactly once: synchronously before returning if
+// ctx is already ended (so the worker never starts), or via defer inside the
+// worker goroutine after fn finishes (even if the caller timed out/cancelled).
+func fuseCallWithFDs[T any](ctx context.Context, d time.Duration, fds []int, fn func() (T, error)) (T, error) {
+	closeAll := func() {
+		for _, fd := range fds {
+			if fd >= 0 {
+				_ = unix.Close(fd)
+			}
+		}
+	}
+	var zero T
+	if err := ctx.Err(); err != nil {
+		closeAll()
+		return zero, err
+	}
+	type result struct {
+		v   T
+		err error
+	}
+	ch := make(chan result, 1)
+	go func() {
+		defer closeAll()
+		v, err := fn()
+		ch <- result{v, err}
+	}()
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case r := <-ch:
+		return r.v, r.err
+	case <-ctx.Done():
+		return zero, ctx.Err()
+	case <-t.C:
+		return zero, errFUSETimeout
+	}
+}
+
 // openPinnedParent opens parent ref by walking from e.root with O_NOFOLLOW
 // and verifying root identity, st_dev invariance, and ref.Ino (when set).
 // Bounded by ctx and fuseStatTimeout; closes any late-arriving fd on timeout.
 func (e *FUSEEngine) openPinnedParent(ctx context.Context, ref NodeRef) (int, string, EngineMetaAttr, error) {
 	full, err := e.metaTarget(ctx, ref)
 	if err != nil {
+		return -1, "", EngineMetaAttr{}, err
+	}
+	if err := ctx.Err(); err != nil {
 		return -1, "", EngineMetaAttr{}, err
 	}
 	rel, err := filepath.Rel(e.root, full)
@@ -234,7 +276,7 @@ func (e *FUSEEngine) openPinnedParent(ctx context.Context, ref NodeRef) (int, st
 }
 
 // mutatePinned runs fn against a pinned parent directory FD, closing the FD
-// inside the mutation goroutine so a timed-out call never races Close.
+// on every exit path including pre-start ctx cancellation and timeout.
 func (e *FUSEEngine) mutatePinned(ctx context.Context, parent NodeRef, name string, fn func(dirFD int) error) error {
 	if err := checkWrite(ctx, e.live(ctx), []NodeRef{parent}, false, name); err != nil {
 		return err
@@ -243,10 +285,10 @@ func (e *FUSEEngine) mutatePinned(ctx context.Context, parent NodeRef, name stri
 	if err != nil {
 		return err
 	}
-	return fuseMut(ctx, func() error {
-		defer unix.Close(dirFD)
-		return fn(dirFD)
+	_, err = fuseCallWithFDs(ctx, fuseReadTimeout(), []int{dirFD}, func() (struct{}, error) {
+		return struct{}{}, fn(dirFD)
 	})
+	return err
 }
 
 // createdPinned is mutatePinned for an op that makes a node: it creates and
@@ -259,8 +301,7 @@ func (e *FUSEEngine) createdPinned(ctx context.Context, parent NodeRef, name str
 	if err != nil {
 		return EngineMetaAttr{}, err
 	}
-	return fuseCall(ctx, fuseReadTimeout(), func() (EngineMetaAttr, error) {
-		defer unix.Close(dirFD)
+	return fuseCallWithFDs(ctx, fuseReadTimeout(), []int{dirFD}, func() (EngineMetaAttr, error) {
 		if err := fn(dirFD); err != nil {
 			return EngineMetaAttr{}, err
 		}
@@ -354,11 +395,10 @@ func (e *FUSEEngine) Rename(ctx context.Context, parent NodeRef, name string, ne
 		_ = unix.Close(newFD)
 		return syscall.EXDEV
 	}
-	return fuseMut(ctx, func() error {
-		defer unix.Close(oldFD)
-		defer unix.Close(newFD)
-		return unix.Renameat(oldFD, name, newFD, newName)
+	_, err = fuseCallWithFDs(ctx, fuseReadTimeout(), []int{oldFD, newFD}, func() (struct{}, error) {
+		return struct{}{}, unix.Renameat(oldFD, name, newFD, newName)
 	})
+	return err
 }
 
 // Link makes a hard link to ref (never to a directory); linkat with no flags
@@ -383,24 +423,6 @@ func (e *FUSEEngine) Link(ctx context.Context, ref NodeRef, newParent NodeRef, n
 	if err != nil {
 		return EngineMetaAttr{}, err
 	}
-	var srcSt unix.Stat_t
-	if err := unix.Fstatat(srcParentFD, srcBase, &srcSt, unix.AT_SYMLINK_NOFOLLOW); err != nil {
-		_ = unix.Close(srcParentFD)
-		return EngineMetaAttr{}, err
-	}
-	srcAttr := statToMeta(&srcSt)
-	if ref.Ino != 0 && srcAttr.Ino != ref.Ino {
-		_ = unix.Close(srcParentFD)
-		return EngineMetaAttr{}, syscall.ESTALE
-	}
-	if srcAttr.Dev != srcParentAttr.Dev {
-		_ = unix.Close(srcParentFD)
-		return EngineMetaAttr{}, syscall.EXDEV
-	}
-	if srcAttr.Mode.IsDir() {
-		_ = unix.Close(srcParentFD)
-		return EngineMetaAttr{}, syscall.EPERM
-	}
 	dstParentFD, _, dstParentAttr, err := e.openPinnedParent(ctx, newParent)
 	if err != nil {
 		_ = unix.Close(srcParentFD)
@@ -411,9 +433,21 @@ func (e *FUSEEngine) Link(ctx context.Context, ref NodeRef, newParent NodeRef, n
 		_ = unix.Close(dstParentFD)
 		return EngineMetaAttr{}, syscall.EXDEV
 	}
-	return fuseCall(ctx, fuseReadTimeout(), func() (EngineMetaAttr, error) {
-		defer unix.Close(srcParentFD)
-		defer unix.Close(dstParentFD)
+	return fuseCallWithFDs(ctx, fuseReadTimeout(), []int{srcParentFD, dstParentFD}, func() (EngineMetaAttr, error) {
+		var srcSt unix.Stat_t
+		if err := unix.Fstatat(srcParentFD, srcBase, &srcSt, unix.AT_SYMLINK_NOFOLLOW); err != nil {
+			return EngineMetaAttr{}, err
+		}
+		srcAttr := statToMeta(&srcSt)
+		if ref.Ino != 0 && srcAttr.Ino != ref.Ino {
+			return EngineMetaAttr{}, syscall.ESTALE
+		}
+		if srcAttr.Dev != srcParentAttr.Dev {
+			return EngineMetaAttr{}, syscall.EXDEV
+		}
+		if srcAttr.Mode.IsDir() {
+			return EngineMetaAttr{}, syscall.EPERM
+		}
 		if err := unix.Linkat(srcParentFD, srcBase, dstParentFD, newName, 0); err != nil {
 			return EngineMetaAttr{}, err
 		}

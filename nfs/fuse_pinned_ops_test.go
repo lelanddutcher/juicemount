@@ -7,14 +7,17 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"syscall"
 	"testing"
+	"time"
 
 	"github.com/juicedata/juicefs/pkg/jmengine/wire"
 	"github.com/lelanddutcher/juicemount/internal/cache/pin"
 	"github.com/lelanddutcher/juicemount/metadata"
+	"golang.org/x/sys/unix"
 )
 
 // newPinnedFUSEFixture creates a JuiceMountHandler + Drainer + FUSEEngine backed
@@ -317,17 +320,17 @@ func TestSAVE42PinnedParentSurvivesPostOpenSymlinkSwap(t *testing.T) {
 		}
 	}
 
-	orig := testBeforePinnedOp
-	t.Cleanup(func() { testBeforePinnedOp = orig })
+	orig := setTestBeforePinnedOp(nil)
+	t.Cleanup(func() { setTestBeforePinnedOp(orig) })
 
 	// 1. Rename after post-open swap.
 	pRen := setupParent("p_ren")
-	testBeforePinnedOp = func(op, _, _ string) {
+	setTestBeforePinnedOp(func(op, _, _ string) {
 		if op == "rename" {
-			testBeforePinnedOp = nil
+			setTestBeforePinnedOp(nil)
 			swapWithSymlink(pRen)
 		}
-	}
+	})
 	if err := f.h.fsRename("p_ren/victim.txt", "p_ren/renamed.txt"); err != nil {
 		t.Fatalf("fsRename after post-open swap: %v", err)
 	}
@@ -338,12 +341,12 @@ func TestSAVE42PinnedParentSurvivesPostOpenSymlinkSwap(t *testing.T) {
 
 	// 2. Remove after post-open swap.
 	pRem := setupParent("p_rem")
-	testBeforePinnedOp = func(op, _, _ string) {
+	setTestBeforePinnedOp(func(op, _, _ string) {
 		if op == "remove" {
-			testBeforePinnedOp = nil
+			setTestBeforePinnedOp(nil)
 			swapWithSymlink(pRem)
 		}
-	}
+	})
 	if err := f.h.fsRemove("p_rem/victim.txt"); err != nil {
 		t.Fatalf("fsRemove after post-open swap: %v", err)
 	}
@@ -354,12 +357,12 @@ func TestSAVE42PinnedParentSurvivesPostOpenSymlinkSwap(t *testing.T) {
 
 	// 3. Mkdir after post-open swap.
 	pMkd := setupParent("p_mkd")
-	testBeforePinnedOp = func(op, _, _ string) {
+	setTestBeforePinnedOp(func(op, _, _ string) {
 		if op == "mkdir" {
-			testBeforePinnedOp = nil
+			setTestBeforePinnedOp(nil)
 			swapWithSymlink(pMkd)
 		}
-	}
+	})
 	rt := f.d.nsRoute()
 	if err := f.d.nsMkdir(rt, "p_mkd/newsub", 0o755); err != nil {
 		t.Fatalf("nsMkdir after post-open swap: %v", err)
@@ -372,12 +375,12 @@ func TestSAVE42PinnedParentSurvivesPostOpenSymlinkSwap(t *testing.T) {
 	// 4. MkdirAll after post-open swap at intermediate component.
 	pMkdAll := setupParent("p_mkdall")
 	swapped := false
-	testBeforePinnedOp = func(op, _, rel string) {
+	setTestBeforePinnedOp(func(op, _, rel string) {
 		if op == "mkdirall" && rel == "p_mkdall/child" && !swapped {
 			swapped = true
 			swapWithSymlink(pMkdAll)
 		}
-	}
+	})
 	if err := f.h.fsMkdirAll("p_mkdall/child/grandchild", 0o755); err != nil {
 		t.Fatalf("fsMkdirAll after post-open swap: %v", err)
 	}
@@ -388,18 +391,34 @@ func TestSAVE42PinnedParentSurvivesPostOpenSymlinkSwap(t *testing.T) {
 
 	// 5. Symlink after post-open swap.
 	pSym := setupParent("p_sym")
-	testBeforePinnedOp = func(op, _, _ string) {
+	setTestBeforePinnedOp(func(op, _, _ string) {
 		if op == "symlink" {
-			testBeforePinnedOp = nil
+			setTestBeforePinnedOp(nil)
 			swapWithSymlink(pSym)
 		}
-	}
+	})
 	if err := f.h.fsSymlink("target_val", "p_sym/my_link"); err != nil {
 		t.Fatalf("fsSymlink after post-open swap: %v", err)
 	}
 	assertSnapshotUnchanged(t, "outside after symlink swap", f.outside, outsideBefore)
 	if got, err := os.Readlink(filepath.Join(pSym+"_moved_aside", "my_link")); err != nil || got != "target_val" {
 		t.Fatalf("expected symlink inside original pinned dir, got %q, %v", got, err)
+	}
+
+	// 6. Hardlink after post-open swap.
+	pLnk := setupParent("p_lnk")
+	setTestBeforePinnedOp(func(op, _, _ string) {
+		if op == "link" {
+			setTestBeforePinnedOp(nil)
+			swapWithSymlink(pLnk)
+		}
+	})
+	if err := pinnedLink(f.root, "p_lnk/victim.txt", "p_lnk/linked.txt"); err != nil {
+		t.Fatalf("pinnedLink after post-open swap: %v", err)
+	}
+	assertSnapshotUnchanged(t, "outside after link swap", f.outside, outsideBefore)
+	if _, err := os.Stat(filepath.Join(pLnk+"_moved_aside", "linked.txt")); err != nil {
+		t.Fatalf("expected hardlink inside original pinned dir: %v", err)
 	}
 }
 
@@ -779,4 +798,502 @@ func BenchmarkSAVE42PinnedVsPathOps(b *testing.B) {
 			}
 		}
 	})
+}
+
+// ---- Review regression tests (H1-H5) ----------------------------------------
+
+// cancelOnNthErrCtx cancels on the Nth call to Err(), deterministically hitting
+// every cancellation window between openPinnedParent and fuseCallWithFDs.
+type cancelOnNthErrCtx struct {
+	context.Context
+	cancelAt int64
+	calls    atomic.Int64
+	done     chan struct{}
+	once     sync.Once
+}
+
+func newCancelOnNthErrCtx(n int64) *cancelOnNthErrCtx {
+	return &cancelOnNthErrCtx{
+		Context:  context.Background(),
+		cancelAt: n,
+		done:     make(chan struct{}),
+	}
+}
+
+func (c *cancelOnNthErrCtx) Err() error {
+	if c.calls.Add(1) >= c.cancelAt {
+		c.once.Do(func() { close(c.done) })
+		return context.Canceled
+	}
+	return nil
+}
+
+func (c *cancelOnNthErrCtx) Done() <-chan struct{} { return c.done }
+
+func countOpenFDs(t *testing.T) int {
+	t.Helper()
+	ents, err := os.ReadDir("/proc/self/fd")
+	if err != nil {
+		t.Skipf("/proc/self/fd unavailable on %s: %v", runtime.GOOS, err)
+	}
+	return len(ents)
+}
+
+// TestSAVE42RegressionH1FUSEEngineFDLeakOnCtxCancel verifies that cancelling
+// ctx at ANY point during FUSEEngine.Mkdir/Unlink/Rmdir/Symlink/Rename/Link
+// leaks 0 file descriptors.
+func TestSAVE42RegressionH1FUSEEngineFDLeakOnCtxCancel(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("/proc/self/fd check is Linux-specific")
+	}
+	root := t.TempDir()
+	e := NewFUSEEngine(root)
+	t.Cleanup(func() { _ = e.Close() })
+	if err := os.MkdirAll(filepath.Join(root, "a"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(root, "b"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	ops := []struct {
+		name string
+		run  func(ctx context.Context, n int64)
+	}{
+		{
+			name: "Mkdir",
+			run: func(ctx context.Context, n int64) {
+				_, _ = e.Mkdir(ctx, NodeRef{RelPath: "a"}, fmt.Sprintf("m_%d", n), 0o755)
+			},
+		},
+		{
+			name: "Unlink",
+			run: func(ctx context.Context, n int64) {
+				name := fmt.Sprintf("u_%d", n)
+				_ = os.WriteFile(filepath.Join(root, "a", name), []byte("x"), 0o644)
+				_ = e.Unlink(ctx, NodeRef{RelPath: "a"}, name)
+			},
+		},
+		{
+			name: "Rmdir",
+			run: func(ctx context.Context, n int64) {
+				name := fmt.Sprintf("r_%d", n)
+				_ = os.Mkdir(filepath.Join(root, "a", name), 0o755)
+				_ = e.Rmdir(ctx, NodeRef{RelPath: "a"}, name)
+			},
+		},
+		{
+			name: "Symlink",
+			run: func(ctx context.Context, n int64) {
+				_, _ = e.Symlink(ctx, NodeRef{RelPath: "a"}, fmt.Sprintf("s_%d", n), "target")
+			},
+		},
+		{
+			name: "Rename",
+			run: func(ctx context.Context, n int64) {
+				name := fmt.Sprintf("rn_%d", n)
+				_ = os.WriteFile(filepath.Join(root, "a", name), []byte("x"), 0o644)
+				_ = e.Rename(ctx, NodeRef{RelPath: "a"}, name, NodeRef{RelPath: "b"}, name+"_dst", 0)
+			},
+		},
+		{
+			name: "Link",
+			run: func(ctx context.Context, n int64) {
+				name := fmt.Sprintf("ln_%d", n)
+				_ = os.WriteFile(filepath.Join(root, "a", name), []byte("x"), 0o644)
+				_, _ = e.Link(ctx, NodeRef{RelPath: "a/" + name}, NodeRef{RelPath: "b"}, name+"_hl")
+			},
+		},
+	}
+
+	for _, op := range ops {
+		t.Run(op.name, func(t *testing.T) {
+			before := countOpenFDs(t)
+			for n := int64(1); n <= 12; n++ {
+				ctx := newCancelOnNthErrCtx(n)
+				op.run(ctx, n)
+			}
+			// Give any in-flight bounded worker goroutine a moment to finish its defer Close.
+			deadline := time.Now().Add(2 * time.Second)
+			for {
+				after := countOpenFDs(t)
+				if after <= before {
+					break
+				}
+				if time.Now().After(deadline) {
+					t.Fatalf("%s leaked %d FDs across ctx-cancel sweep (before=%d after=%d)",
+						op.name, after-before, before, after)
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
+		})
+	}
+}
+
+// TestSAVE42RegressionH2ShutdownKeepsPinnedRootUntilWorkersStop verifies that:
+//  1. stopHandlerWithDeadline keeps h.fusePath registered during endHiddenAll()
+//     and unregisters it only after all workers stop (0 leaked entries).
+//  2. If stopHandlerWithDeadline times out (returning false), h.fusePath stays
+//     registered so active mutations still refuse symlink escapes.
+//  3. A Drainer created via NewDrainer holds its own pinned-root registration so
+//     stopping a handler on the same root cannot unpin the live drainer.
+func TestSAVE42RegressionH2ShutdownKeepsPinnedRootUntilWorkersStop(t *testing.T) {
+	// Part 1: endHiddenAll runs while root is still registered, and StopHandler
+	// cleans up the registry entry at the very end.
+	t.Run("endHiddenAll_stays_pinned_and_cleans_up", func(t *testing.T) {
+		root := t.TempDir()
+		outside := t.TempDir()
+		populateSentinels(t, outside)
+		before := snapshotDir(t, outside)
+
+		if err := os.Symlink(outside, filepath.Join(root, "esc")); err != nil {
+			t.Fatal(err)
+		}
+		store, err := metadata.Open(filepath.Join(t.TempDir(), "meta.db"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer store.Close()
+		h := NewHandler(store, root)
+		// Wire a live drainer so endHiddenAll() actually executes removeHeld() -> fsRemove(k.hidden)
+		// during StopHandler(), exercising the exact shutdown race window from H2.
+		if err := metadata.InitSpoolSchema(store.DB()); err != nil {
+			t.Fatal(err)
+		}
+		spool, err := NewSpoolStore(t.TempDir(), 0, metadata.NewSpoolStore(store.DB()))
+		if err != nil {
+			t.Fatal(err)
+		}
+		d, err := NewDrainer(spool, DrainerConfig{FuseRoot: root})
+		if err != nil {
+			t.Fatal(err)
+		}
+		d.ns = h
+		h.spool.Store(spool)
+		h.drainer.Store(d)
+
+		// Seed a hiddenHold whose hidden path traverses the symlinked parent "esc".
+		h.hidden.mu.Lock()
+		if h.hidden.by == nil {
+			h.hidden.by = map[string]*hiddenHold{}
+		}
+		h.hidden.by["esc/victim.txt"] = &hiddenHold{
+			file:   42,
+			name:   "esc/victim.txt",
+			hidden: "esc/victim.txt",
+			linked: true,
+			timer:  time.NewTimer(time.Hour),
+		}
+		h.hidden.n.Store(int32(len(h.hidden.by)))
+		h.hidden.mu.Unlock()
+
+		if !h.StopHandler() {
+			t.Fatal("StopHandler returned false")
+		}
+		assertSnapshotUnchanged(t, "outside during StopHandler endHiddenAll", outside, before)
+
+		// Verify pinnedRoots entry was cleanly removed (no re-leak by endHiddenAll).
+		norm := normalizePinnedRoot(root)
+		pinnedRootsMu.RLock()
+		count := pinnedRoots[norm]
+		pinnedRootsMu.RUnlock()
+		if count != 0 {
+			t.Fatalf("pinnedRoots[%q] = %d after StopHandler, want 0", norm, count)
+		}
+	})
+
+	// Part 2: timed-out stopHandlerWithDeadline keeps root pinned.
+	t.Run("timed_out_stop_keeps_root_pinned", func(t *testing.T) {
+		root := t.TempDir()
+		outside := t.TempDir()
+		populateSentinels(t, outside)
+		before := snapshotDir(t, outside)
+		if err := os.Symlink(outside, filepath.Join(root, "esc")); err != nil {
+			t.Fatal(err)
+		}
+		store, err := metadata.Open(filepath.Join(t.TempDir(), "meta.db"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer store.Close()
+		h := NewHandler(store, root)
+		// Hold a namespace operation open so stopHandlerWithDeadline times out.
+		op := h.namespace.begin([]string{"busy"})
+		if op == nil {
+			t.Fatal("namespace.begin returned nil")
+		}
+		if h.stopHandlerWithDeadline(20 * time.Millisecond) {
+			t.Fatal("expected stopHandlerWithDeadline to time out while namespace op is held")
+		}
+		// Root MUST still be pinned while handler is live.
+		if err := mountRemove(filepath.Join(root, "esc", "victim.txt")); !errors.Is(err, syscall.ENOTDIR) {
+			t.Fatalf("mountRemove after timed-out stop = %v, want ENOTDIR", err)
+		}
+		assertSnapshotUnchanged(t, "outside after timed-out stop", outside, before)
+
+		op.finish(nil)
+		if !h.StopHandler() {
+			t.Fatal("second StopHandler returned false")
+		}
+	})
+
+	// Part 3: standalone Drainer retains its own registration when handler stops.
+	t.Run("drainer_retains_pin_across_handler_stop", func(t *testing.T) {
+		root := t.TempDir()
+		outside := t.TempDir()
+		populateSentinels(t, outside)
+		before := snapshotDir(t, outside)
+		if err := os.Symlink(outside, filepath.Join(root, "esc")); err != nil {
+			t.Fatal(err)
+		}
+		store, err := metadata.Open(filepath.Join(t.TempDir(), "meta.db"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer store.Close()
+		h := NewHandler(store, root)
+		if err := metadata.InitSpoolSchema(store.DB()); err != nil {
+			t.Fatal(err)
+		}
+		spool, err := NewSpoolStore(t.TempDir(), 0, metadata.NewSpoolStore(store.DB()))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer spool.Stop()
+		d, err := NewDrainer(spool, DrainerConfig{FuseRoot: root})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// Stop handler first; drainer is still alive and must remain pinned.
+		if !h.StopHandler() {
+			t.Fatal("StopHandler returned false")
+		}
+		if err := mountRemove(filepath.Join(root, "esc", "victim.txt")); !errors.Is(err, syscall.ENOTDIR) {
+			t.Fatalf("mountRemove while drainer live = %v, want ENOTDIR", err)
+		}
+		assertSnapshotUnchanged(t, "outside while drainer still live", outside, before)
+
+		if !d.Stop(5 * time.Second) {
+			t.Fatal("drainer.Stop returned false")
+		}
+		norm := normalizePinnedRoot(root)
+		pinnedRootsMu.RLock()
+		count := pinnedRoots[norm]
+		pinnedRootsMu.RUnlock()
+		if count != 0 {
+			t.Fatalf("pinnedRoots[%q] = %d after handler+drainer stop, want 0", norm, count)
+		}
+	})
+}
+
+// TestSAVE42RegressionH3UncleanFusePathStillPinned verifies that an uncleaned
+// fusePath/fuseRoot containing "//" or "/./" still matches the pinned root
+// registry and refuses symlink escapes rather than falling back to raw os.*.
+func TestSAVE42RegressionH3UncleanFusePathStillPinned(t *testing.T) {
+	realRoot := t.TempDir()
+	outside := t.TempDir()
+	populateSentinels(t, outside)
+	before := snapshotDir(t, outside)
+
+	if err := os.Symlink(outside, filepath.Join(realRoot, "esc")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(realRoot, "real"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(realRoot, "real", "src.txt"), []byte("vol"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	uncleanRoot := filepath.Dir(realRoot) + "//./" + filepath.Base(realRoot) + "//"
+	store, err := metadata.Open(filepath.Join(t.TempDir(), "meta.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	h := NewHandler(store, uncleanRoot)
+	defer h.StopHandler()
+	d := &Drainer{fuseRoot: uncleanRoot, ns: h}
+	rt := d.nsRoute()
+
+	if err := h.fsRemove("esc/victim.txt"); !errors.Is(err, syscall.ENOTDIR) {
+		t.Fatalf("unclean fsRemove = %v, want ENOTDIR", err)
+	}
+	if err := h.fsRename("real/src.txt", "esc/injected.txt"); !errors.Is(err, syscall.ENOTDIR) {
+		t.Fatalf("unclean fsRename = %v, want ENOTDIR", err)
+	}
+	if err := h.fsRenameNew("real/src.txt", "esc/injected_nr.txt"); !errors.Is(err, syscall.ENOTDIR) {
+		t.Fatalf("unclean fsRenameNew = %v, want ENOTDIR", err)
+	}
+	if err := h.fsMkdirAll("esc/pwned_dir/sub", 0o755); !errors.Is(err, syscall.ENOTDIR) {
+		t.Fatalf("unclean fsMkdirAll = %v, want ENOTDIR", err)
+	}
+	if err := h.fsSymlink("evil", "esc/pwned_sym"); !errors.Is(err, syscall.ENOTDIR) {
+		t.Fatalf("unclean fsSymlink = %v, want ENOTDIR", err)
+	}
+	if err := d.nsUnlink(rt, "esc/victim.txt"); !errors.Is(err, syscall.ENOTDIR) {
+		t.Fatalf("unclean nsUnlink = %v, want ENOTDIR", err)
+	}
+	if err := d.nsRename(rt, "real/src.txt", "esc/d_inj.txt", 0); !errors.Is(err, syscall.ENOTDIR) {
+		t.Fatalf("unclean nsRename = %v, want ENOTDIR", err)
+	}
+	if err := d.nsMkdir(rt, "esc/d_dir", 0o755); !errors.Is(err, syscall.ENOTDIR) {
+		t.Fatalf("unclean nsMkdir = %v, want ENOTDIR", err)
+	}
+	assertSnapshotUnchanged(t, "outside with unclean fusePath", outside, before)
+}
+
+// TestSAVE42RegressionH4TrailingSlashOnSymlinkedRootRefused verifies that
+// trailing slashes or "/." on a symlinked root do not defeat O_NOFOLLOW in
+// openPinnedRoot.
+func TestSAVE42RegressionH4TrailingSlashOnSymlinkedRootRefused(t *testing.T) {
+	outside := t.TempDir()
+	populateSentinels(t, outside)
+	before := snapshotDir(t, outside)
+
+	symRoot := filepath.Join(t.TempDir(), "mnt_link")
+	if err := os.Symlink(outside, symRoot); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, variant := range []string{symRoot + "/", symRoot + "///", symRoot + "/.", symRoot} {
+		if err := pinnedRemove(variant, "victim.txt"); !errors.Is(err, syscall.ENOTDIR) {
+			t.Fatalf("pinnedRemove(%q) = %v, want ENOTDIR", variant, err)
+		}
+		if err := pinnedRename(variant, "victim.txt", "stolen.txt", false); !errors.Is(err, syscall.ENOTDIR) {
+			t.Fatalf("pinnedRename(%q) = %v, want ENOTDIR", variant, err)
+		}
+		if err := pinnedRename(variant, "victim.txt", "stolen_nr.txt", true); !errors.Is(err, syscall.ENOTDIR) {
+			t.Fatalf("pinnedRename noreplace(%q) = %v, want ENOTDIR", variant, err)
+		}
+		if err := pinnedMkdir(variant, "injected_dir", 0o755); !errors.Is(err, syscall.ENOTDIR) {
+			t.Fatalf("pinnedMkdir(%q) = %v, want ENOTDIR", variant, err)
+		}
+		if err := pinnedMkdirAll(variant, "injected_all/sub", 0o755); !errors.Is(err, syscall.ENOTDIR) {
+			t.Fatalf("pinnedMkdirAll(%q) = %v, want ENOTDIR", variant, err)
+		}
+		if err := pinnedSymlink(variant, "evil", "injected_sym"); !errors.Is(err, syscall.ENOTDIR) {
+			t.Fatalf("pinnedSymlink(%q) = %v, want ENOTDIR", variant, err)
+		}
+		if err := pinnedLink(variant, "victim.txt", "injected_hl"); !errors.Is(err, syscall.ENOTDIR) {
+			t.Fatalf("pinnedLink(%q) = %v, want ENOTDIR", variant, err)
+		}
+		if fd, _, _, err := openPinnedDir(variant, ""); !errors.Is(err, syscall.ENOTDIR) {
+			if fd >= 0 {
+				_ = unix.Close(fd)
+			}
+			t.Fatalf("openPinnedDir(%q) = %v, want ENOTDIR", variant, err)
+		}
+	}
+	assertSnapshotUnchanged(t, "outside under symlinked root with trailing slash", outside, before)
+}
+
+// TestSAVE42RegressionH5HiddenNamesMountLinkPinned verifies that linkHiddenOnce
+// and mountLink refuse parent-symlink traversal (both intra-volume and external)
+// while preserving mountLink test-hook interception and legitimate hardlinks.
+func TestSAVE42RegressionH5HiddenNamesMountLinkPinned(t *testing.T) {
+	f := newPinnedFUSEFixture(t)
+	protected := filepath.Join(f.root, "protected")
+	if err := os.Mkdir(protected, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	populateSentinels(t, protected)
+	populateSentinels(t, f.outside)
+	protBefore := snapshotDir(t, protected)
+	outBefore := snapshotDir(t, f.outside)
+
+	if err := os.Symlink(protected, filepath.Join(f.root, "esc_intra")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(f.outside, filepath.Join(f.root, "esc_ext")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(filepath.Join(f.root, "real"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	realFile := filepath.Join(f.root, "real", "ok.txt")
+	if err := os.WriteFile(realFile, []byte("ok"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Intra-volume symlink escape via linkHiddenOnce (matching target inode!).
+	var protSt unix.Stat_t
+	if err := unix.Lstat(filepath.Join(protected, "victim.txt"), &protSt); err != nil {
+		t.Fatal(err)
+	}
+	kIntra := &hiddenHold{
+		file:   uint64(protSt.Ino), //nolint:unconvert // int types differ on Darwin
+		name:   "esc_intra/victim.txt",
+		hidden: "esc_intra/.jm-hidden-probe",
+	}
+	if err := f.h.linkHiddenOnce(kIntra); !errors.Is(err, syscall.ENOTDIR) {
+		t.Fatalf("linkHiddenOnce intra-volume symlink = %v, want ENOTDIR", err)
+	}
+
+	// 2. External symlink escape via linkHiddenOnce (matching target inode!).
+	var extSt unix.Stat_t
+	if err := unix.Lstat(filepath.Join(f.outside, "victim.txt"), &extSt); err != nil {
+		t.Fatal(err)
+	}
+	kExt := &hiddenHold{
+		file:   uint64(extSt.Ino), //nolint:unconvert // int types differ on Darwin
+		name:   "esc_ext/victim.txt",
+		hidden: "esc_ext/.jm-hidden-probe",
+	}
+	if err := f.h.linkHiddenOnce(kExt); !errors.Is(err, syscall.ENOTDIR) {
+		t.Fatalf("linkHiddenOnce external symlink = %v, want ENOTDIR", err)
+	}
+
+	// 3. Valid source, symlinked destination hidden parent!
+	var realSt unix.Stat_t
+	if err := unix.Lstat(realFile, &realSt); err != nil {
+		t.Fatal(err)
+	}
+	kDstEsc := &hiddenHold{
+		file:   uint64(realSt.Ino), //nolint:unconvert // int types differ on Darwin
+		name:   "real/ok.txt",
+		hidden: "esc_intra/.jm-hidden-dst",
+	}
+	if err := f.h.linkHiddenOnce(kDstEsc); !errors.Is(err, syscall.ENOTDIR) {
+		t.Fatalf("linkHiddenOnce symlinked dst parent = %v, want ENOTDIR", err)
+	}
+	kDstExt := &hiddenHold{
+		file:   uint64(realSt.Ino), //nolint:unconvert // int types differ on Darwin
+		name:   "real/ok.txt",
+		hidden: "esc_ext/.jm-hidden-dst",
+	}
+	if err := f.h.linkHiddenOnce(kDstExt); !errors.Is(err, syscall.ENOTDIR) {
+		t.Fatalf("linkHiddenOnce external symlinked dst parent = %v, want ENOTDIR", err)
+	}
+
+	assertSnapshotUnchanged(t, "protected after linkHiddenOnce attacks", protected, protBefore)
+	assertSnapshotUnchanged(t, "outside after linkHiddenOnce attacks", f.outside, outBefore)
+
+	// 4. Positive case + mountLink test-hook interception works cleanly.
+	var intercepted bool
+	origLink := mountLink
+	t.Cleanup(func() { mountLink = origLink })
+	mountLink = func(oldname, newname string) error {
+		intercepted = true
+		return origLink(oldname, newname)
+	}
+	kLegit := &hiddenHold{
+		file:   uint64(realSt.Ino), //nolint:unconvert // int types differ on Darwin
+		name:   "real/ok.txt",
+		hidden: "real/.jm-hidden-legit",
+	}
+	if err := f.h.linkHiddenOnce(kLegit); err != nil {
+		t.Fatalf("legit linkHiddenOnce: %v", err)
+	}
+	if !intercepted {
+		t.Fatal("mountLink test seam was not invoked")
+	}
+	var linkedSt unix.Stat_t
+	if err := unix.Lstat(filepath.Join(f.root, "real", ".jm-hidden-legit"), &linkedSt); err != nil {
+		t.Fatalf("stat hidden hardlink: %v", err)
+	}
+	if linkedSt.Ino != realSt.Ino {
+		t.Fatalf("hardlink inode = %d, want %d", linkedSt.Ino, realSt.Ino)
+	}
 }
