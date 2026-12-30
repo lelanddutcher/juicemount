@@ -38,7 +38,7 @@ type shownFile struct {
 // to. errTheirs: another one is there, and nothing was renamed.
 func (h *JuiceMountHandler) renameKnown(from, to string, dest shownFile, guess renameGuess) error {
 	ends, d := h.renameEnds(from, to, guess), h.drainer.Load()
-	if d == nil || h.redisClient.Load() == nil || pin.IsOffline() {
+	if d == nil || (h.redisClient.Load() == nil && !dest.save.waits) || pin.IsOffline() {
 		return ends.rename(0) // a folder that stands for the volume (tests), or a refusal
 	}
 	if spool := h.spool.Load(); spool != nil && !dest.save.waits && spool.conflicts.unseen(to, h) != nil {
@@ -112,7 +112,12 @@ func fileOfBase(b metadata.SpoolBase) (over metadata.FileNow, known bool) {
 	case metadata.SpoolBaseAbsent:
 		return over, true
 	case metadata.SpoolBasePresent, metadata.SpoolBaseMoved, metadata.SpoolBaseReplace:
-		return metadata.FileNow{Inode: b.Ino, Size: b.Len, MtimeNs: b.MtimeNs, CtimeNs: max(b.CtimeNs, 0)}, b.Ino != 0
+		if b.CtimeNs < 0 {
+			// Negative CtimeNs is an upper bound, not an exact ctime: look at the server
+			// before replacing so a teammate's same-length/same-mtime edit is detected.
+			return metadata.FileNow{Inode: b.Ino, Size: b.Len, MtimeNs: b.MtimeNs}, false
+		}
+		return metadata.FileNow{Inode: b.Ino, Size: b.Len, MtimeNs: b.MtimeNs, CtimeNs: b.CtimeNs}, b.Ino != 0
 	}
 	return over, false
 }
@@ -198,6 +203,12 @@ func (d *Drainer) saveIsAbout(rt drainRoute, save localSave, dest string, now *u
 				return true
 			}
 		}
+	}
+	if b.CtimeNs < 0 && b.Ino != 0 && (b.Kind == metadata.SpoolBasePresent || b.Kind == metadata.SpoolBaseMoved || b.Kind == metadata.SpoolBaseReplace) {
+		if renamed {
+			return sameButForCtime(metadata.FileNow{Inode: b.Ino, Size: b.Len, MtimeNs: b.MtimeNs}, there)
+		}
+		return expectOf(b).matches(now)
 	}
 	over, known := fileOfBase(b)
 	return known && sameButForCtime(over, there) && (renamed || over.CtimeNs == 0 || over.CtimeNs == there.CtimeNs)

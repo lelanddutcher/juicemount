@@ -4,6 +4,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"path"
 	"strings"
 	"time"
 )
@@ -20,6 +21,11 @@ type PendingDir struct {
 	// Noted is what the database says about that. It is written before the server is
 	// asked, so it can say so too early. Only a restart reads it.
 	Noted bool
+	// Folder is the number of the folder that it is in, 0 when that is not known
+	// (save_folder.go).
+	Folder uint64
+	// Ancestors holds the known server folder inodes from root down to path.Dir(Path).
+	Ancestors []uint64
 }
 
 // NotePendingDirsTried records for the folders ids whether the server may have them already.
@@ -45,10 +51,12 @@ func (s *SpoolStore) PutPendingDir(dirPath string, inode uint64, tried bool) (in
 	if dirPath == "" || dirPath == "." || strings.HasPrefix(dirPath, "/") || inode == 0 {
 		return 0, fmt.Errorf("put pending folder %q: invalid path or inode", dirPath)
 	}
+	folder := s.FolderNumberOf(dirPath)
+	ancestors := EncodeFolderAncestors(s.FolderAncestorsOf(dirPath))
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
-	res, err := s.db.Exec(`INSERT INTO pending_dirs (dir_path, inode, created_at, tried) VALUES (?, ?, ?, ?)`,
-		dirPath, int64(inode), time.Now().Unix(), tried)
+	res, err := s.db.Exec(`INSERT INTO pending_dirs (dir_path, inode, created_at, tried, folder_ino, folder_path, folder_ancestors) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+		dirPath, int64(inode), time.Now().Unix(), tried, int64(folder), path.Dir(dirPath), ancestors) //nolint:gosec // two's complement in the table
 	if err != nil {
 		return 0, fmt.Errorf("put pending folder %q: %w", dirPath, err)
 	}
@@ -61,7 +69,7 @@ func (s *SpoolStore) PutPendingDir(dirPath string, inode uint64, tried bool) (in
 // (Drainer.materializePendingDirs works in waves of folders whose ancestors
 // are not pending).
 func (s *SpoolStore) ListPendingDirs() ([]PendingDir, error) {
-	rows, err := s.db.Query(`SELECT id, dir_path, inode, created_at, tried FROM pending_dirs ORDER BY id ASC`)
+	rows, err := s.db.Query(`SELECT id, dir_path, inode, created_at, tried, folder_ino, folder_path, folder_ancestors FROM pending_dirs ORDER BY id ASC`)
 	if err != nil {
 		return nil, fmt.Errorf("list pending folders: %w", err)
 	}
@@ -69,9 +77,16 @@ func (s *SpoolStore) ListPendingDirs() ([]PendingDir, error) {
 	var out []PendingDir
 	for rows.Next() {
 		var p PendingDir
-		var ino, created int64
-		if err := rows.Scan(&p.ID, &p.Path, &ino, &created, &p.Tried); err != nil {
+		var ino, created, folder int64
+		var in, rawAnc string
+		if err := rows.Scan(&p.ID, &p.Path, &ino, &created, &p.Tried, &folder, &in, &rawAnc); err != nil {
 			return nil, err
+		}
+		if in == path.Dir(p.Path) {
+			p.Folder = uint64(folder) //nolint:gosec // two's complement in the table
+			if anc := DecodeFolderAncestors(rawAnc); len(anc) == pathDepth(in) {
+				p.Ancestors = anc
+			}
 		}
 		p.Inode, p.CreatedAt, p.Noted = uint64(ino), time.Unix(created, 0), p.Tried
 		out = append(out, p)
@@ -120,6 +135,8 @@ func (s *SpoolStore) MovePendingDirs(oldPath, newPath string) (int, error) {
 	if oldPath == newPath {
 		return 0, nil
 	}
+	folder := s.FolderNumberOf(newPath)
+	ancestors := s.FolderAncestorsOf(newPath)
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
 	tx, err := s.db.Begin()
@@ -127,7 +144,7 @@ func (s *SpoolStore) MovePendingDirs(oldPath, newPath string) (int, error) {
 		return 0, err
 	}
 	defer func() { _ = tx.Rollback() }()
-	n, err := movePendingDirsTx(tx, oldPath, newPath)
+	n, err := movePendingDirsTx(tx, oldPath, newPath, folder, ancestors)
 	if err != nil {
 		return 0, err
 	}
@@ -137,24 +154,27 @@ func (s *SpoolStore) MovePendingDirs(oldPath, newPath string) (int, error) {
 	return n, nil
 }
 
-// movePendingDirsTx is MovePendingDirs inside the caller's transaction.
-func movePendingDirsTx(tx *sql.Tx, oldPath, newPath string) (int, error) {
+// movePendingDirsTx is MovePendingDirs inside the caller's transaction. newFolder is the
+// number of the folder that newPath is in; what is below moves along with its own folder.
+func movePendingDirsTx(tx *sql.Tx, oldPath, newPath string, newFolder uint64, newAncestors []uint64) (int, error) {
 	if oldPath == newPath {
 		return 0, nil
 	}
-	rows, err := tx.Query(`SELECT id, dir_path FROM pending_dirs`)
+	rows, err := tx.Query(`SELECT id, dir_path, folder_path, folder_ancestors FROM pending_dirs`)
 	if err != nil {
 		return 0, err
 	}
 	type move struct {
 		id   int64
 		path string
+		fdir string
+		anc  string
 	}
 	var moves []move
 	conflict := false
 	for rows.Next() {
 		var m move
-		if err := rows.Scan(&m.id, &m.path); err != nil {
+		if err := rows.Scan(&m.id, &m.path, &m.fdir, &m.anc); err != nil {
 			rows.Close()
 			return 0, err
 		}
@@ -176,8 +196,30 @@ func movePendingDirsTx(tx *sql.Tx, oldPath, newPath string) (int, error) {
 		return 0, ErrPendingDirConflict
 	}
 	for _, m := range moves {
-		if _, err := tx.Exec(`UPDATE pending_dirs SET dir_path=? WHERE id=?`,
-			newPath+m.path[len(oldPath):], m.id); err != nil {
+		to := newPath + m.path[len(oldPath):]
+		var anc []uint64
+		if m.fdir == path.Dir(m.path) {
+			if oldAnc := DecodeFolderAncestors(m.anc); len(oldAnc) == pathDepth(m.fdir) {
+				if m.path == oldPath && path.Dir(oldPath) == path.Dir(newPath) {
+					anc = oldAnc
+				} else if m.path != oldPath {
+					anc = replaceAncestorPrefix(oldPath, newPath, oldAnc, newAncestors)
+				}
+			}
+		}
+		if m.path == oldPath && path.Dir(oldPath) != path.Dir(newPath) {
+			anc = newAncestors
+		}
+		encAnc := ""
+		if len(anc) == pathDepth(path.Dir(to)) {
+			encAnc = EncodeFolderAncestors(anc)
+		}
+		_, err := tx.Exec(`UPDATE pending_dirs SET folder_path=CASE WHEN folder_path=? THEN ? ELSE '' END, folder_ancestors=CASE WHEN folder_path=? THEN ? ELSE '' END, dir_path=? WHERE id=?`,
+			path.Dir(m.path), path.Dir(to), path.Dir(m.path), encAnc, to, m.id)
+		if err == nil && m.path == oldPath && path.Dir(oldPath) != path.Dir(newPath) {
+			_, err = tx.Exec(`UPDATE pending_dirs SET folder_ino=?, folder_path=?, folder_ancestors=? WHERE id=?`, int64(newFolder), path.Dir(to), encAnc, m.id) //nolint:gosec // two's complement in the table
+		}
+		if err != nil {
 			return 0, fmt.Errorf("move pending folder %q -> %q: %w", oldPath, newPath, err)
 		}
 	}

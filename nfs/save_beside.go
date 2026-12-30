@@ -50,6 +50,9 @@ var besideHook func(row *metadata.SpoolRow, copied string)
 // conflict name. stage is its complete upload, or nil. The caller holds no lease of
 // the name, and the row is in other hands when this returns.
 func (d *Drainer) saveBeside(rt drainRoute, row *metadata.SpoolRow, stage *drainStage, dest, why string) {
+	if gone, _ := d.uploadFollows(rt, row, stage); gone {
+		return // the other file is in another folder, which has the old name of ours
+	}
 	moved := d.moveSaveBeside(rt, row, stage, dest, why)
 	if moved == 0 {
 		return
@@ -327,7 +330,11 @@ func (h *JuiceMountHandler) showBeside(d *Drainer, rt drainRoute, name, copied, 
 
 // moveRow renames a file in the file list only. The feed can change one of the rows
 // at the same time, so it tries again a few times.
-func (h *JuiceMountHandler) moveRow(from, to string) (err error) {
+func (h *JuiceMountHandler) moveRow(from, to string) error { return h.moveRowOver(from, to, true) }
+
+// moveRowOver is moveRow. ends: the file that to shows is replaced, and handles of it
+// lead nowhere any more.
+func (h *JuiceMountHandler) moveRowOver(from, to string, ends bool) (err error) {
 	for try := 0; try < 20; try++ {
 		if try > 0 {
 			time.Sleep(10 * time.Millisecond)
@@ -338,7 +345,9 @@ func (h *JuiceMountHandler) moveRow(from, to string) (err error) {
 			_, err = h.store.RenameExpected(src, dst)
 		}
 		if err == nil {
-			h.noteEnded(before) // the file that this one replaces
+			if ends {
+				h.noteEnded(before) // the file that this one replaces
+			}
 			h.moveWriteSize(from, to, false)
 		}
 		if !errors.Is(err, metadata.ErrMirrorConflict) {
