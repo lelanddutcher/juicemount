@@ -710,6 +710,8 @@ func (rc *RedisClient) runKeyspaceSubscribe() (established bool) {
 
 	subCtx, subCancel := context.WithTimeout(ctx, feedStepTimeout)
 	sub := rc.redisDB().PSubscribe(subCtx, patterns...)
+	stopSub := context.AfterFunc(ctx, func() { _ = sub.Close() })
+	defer stopSub()
 	defer sub.Close()
 	defer rc.noAttrFeed.Store(false)
 

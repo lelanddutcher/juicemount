@@ -1843,6 +1843,8 @@ func (rc *RedisClient) runSubscribe() {
 
 	subCtx, subCancel := context.WithTimeout(ctx, feedStepTimeout)
 	sub := rc.redisDB().Subscribe(subCtx, SubscribeChannel)
+	stopSub := context.AfterFunc(ctx, func() { _ = sub.Close() })
+	defer stopSub()
 	defer sub.Close()
 	_, subErr := sub.ReceiveTimeout(subCtx, feedStepTimeout)
 	subCancel()

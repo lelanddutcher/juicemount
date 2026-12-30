@@ -432,15 +432,36 @@ func (fm *FUSEManager) StopWithin(budget time.Duration) FUSEStopResult {
 			lockWait = budget
 		}
 	}
-	return fm.stopWithBounds(joinWait, lockWait)
+	return fm.stopWithBudget(joinWait, lockWait, budget)
 }
 
 // stopWithBounds is the deterministic test seam. The production Stop budgets
 // monitor/callback/helper settlement and lifecycle lock acquisition; no timeout
 // invokes a destructive fallback.
 func (fm *FUSEManager) stopWithBounds(joinWait, lockWait time.Duration) FUSEStopResult {
+	return fm.stopWithBudget(joinWait, lockWait, 0)
+}
+
+func (fm *FUSEManager) stopWithBudget(joinWait, lockWait, totalBudget time.Duration) FUSEStopResult {
 	if fm == nil {
 		return FUSEStopResult{State: FUSEStopped}
+	}
+	var deadline time.Time
+	if totalBudget > 0 {
+		deadline = time.Now().Add(totalBudget)
+	}
+	stepWait := func(capWait time.Duration) time.Duration {
+		if deadline.IsZero() {
+			return capWait
+		}
+		rem := time.Until(deadline)
+		if rem < 0 {
+			rem = 0
+		}
+		if rem < capWait {
+			return rem
+		}
+		return capWait
 	}
 	fm.stopping.Store(true)
 	fm.stopOnce.Do(func() { close(fm.stopCh) })
@@ -449,16 +470,16 @@ func (fm *FUSEManager) stopWithBounds(joinWait, lockWait time.Duration) FUSEStop
 		fm.cfg.EngineDoor.Close()
 	}
 	fm.monitorState.CompareAndSwap(0, 2)
-	if !fm.QuiesceRemountCallbacks(joinWait) {
+	if !fm.QuiesceRemountCallbacks(stepWait(joinWait)) {
 		return FUSEStopResult{FUSEInFlight, "remount callback still active"}
 	}
-	if fm.monitorState.Load() == 1 && !waitFUSEChannel(fm.done, joinWait) {
+	if fm.monitorState.Load() == 1 && !waitFUSEChannel(fm.done, stepWait(joinWait)) {
 		return FUSEStopResult{FUSEInFlight, "monitor or mount creation still active"}
 	}
-	if !fm.quiesceSpotlight(joinWait) {
+	if !fm.quiesceSpotlight(stepWait(joinWait)) {
 		return FUSEStopResult{FUSEInFlight, "FUSE path helper still active"}
 	}
-	if !fm.tryLockWithin(lockWait) {
+	if !fm.tryLockWithin(stepWait(lockWait)) {
 		return FUSEStopResult{FUSEInFlight, "FUSE lifecycle mutex held"}
 	}
 	defer fm.mu.Unlock()
@@ -499,17 +520,17 @@ func (fm *FUSEManager) stopWithBounds(joinWait, lockWait time.Duration) FUSEStop
 			return FUSEStopResult{FUSEPresent, "FUSE path occupied after helper retirement"}
 		}
 		if r.custody == nil {
-			if err := fm.retireViaHelper(r, client.RetireRequest{Liveness: childLiveness(r)}, joinWait); err != nil {
+			if err := fm.retireViaHelper(r, client.RetireRequest{Liveness: childLiveness(r)}, stepWait(joinWait)); err != nil {
 				return FUSEStopResult{FUSEInFlight, "early FUSE helper retirement incomplete: " + err.Error()}
 			}
-		} else if err := fm.finishCustodyAdmission(r, joinWait); err != nil {
+		} else if err := fm.finishCustodyAdmission(r, stepWait(joinWait)); err != nil {
 			if errors.Is(err, fusecustody.ErrAdmissionPermissionDenied) {
 				// One fresh exact-handle attempt per Stop: if the user has
 				// since granted access, this Stop can finish now. After a
 				// renewal admission can take ~2x joinWait (~20 s), still
 				// inside the 90 s owner stop RPC.
 				if renewErr := fm.renewDeniedCustodyLocked(r); renewErr == nil {
-					err = fm.finishCustodyAdmission(r, joinWait)
+					err = fm.finishCustodyAdmission(r, stepWait(joinWait))
 				}
 			}
 			if err != nil {
@@ -522,20 +543,20 @@ func (fm *FUSEManager) stopWithBounds(joinWait, lockWait time.Duration) FUSEStop
 				if result.State == FUSEAdmissionPending && !pendingBeyondHandoff(r) {
 					return result
 				}
-				if herr := fm.retireViaHelper(r, client.RetireRequest{Liveness: childLiveness(r)}, joinWait); herr != nil {
+				if herr := fm.retireViaHelper(r, client.RetireRequest{Liveness: childLiveness(r)}, stepWait(joinWait)); herr != nil {
 					result.Detail += "; unmount helper: " + herr.Error()
 					return result
 				}
 			}
 		}
 		if r.custody != nil && !r.helper.proven() {
-			detachWait := joinWait
+			detachWait := stepWait(joinWait)
 			if fm.briefStop() && detachWait > FUSEDetachWaitOffline {
 				detachWait = FUSEDetachWaitOffline
 			}
 			if err := r.custody.Detach(detachWait); err != nil {
 				// Descriptor detach retained (busy or lost): retire by fsid.
-				if herr := fm.retireViaHelper(r, client.RetireRequest{Liveness: childLiveness(r)}, joinWait); herr != nil {
+				if herr := fm.retireViaHelper(r, client.RetireRequest{Liveness: childLiveness(r)}, stepWait(joinWait)); herr != nil {
 					return FUSEStopResult{FUSEInFlight, "retained FUSE detach pending: " + err.Error() + "; unmount helper: " + herr.Error()}
 				}
 			}
@@ -554,11 +575,11 @@ func (fm *FUSEManager) stopWithBounds(joinWait, lockWait time.Duration) FUSEStop
 		r.helper.markAbsent()
 	} else if r != nil && r.custody != nil && !r.custody.Detached() {
 		if r.custody.PendingDetach() {
-			if err := r.custody.ReconcileDetach(joinWait); err != nil {
+			if err := r.custody.ReconcileDetach(stepWait(joinWait)); err != nil {
 				return FUSEStopResult{FUSEInFlight, "pending FD detach result: " + err.Error()}
 			}
 		} else {
-			_ = r.custody.WaitReady(joinWait)
+			_ = r.custody.WaitReady(stepWait(joinWait))
 			if !r.custody.NeverAdmittedSettled() {
 				return FUSEStopResult{FUSEUnknown, "mount absent without proven retained-FD detach"}
 			}
@@ -573,10 +594,10 @@ func (fm *FUSEManager) stopWithBounds(joinWait, lockWait time.Duration) FUSEStop
 			if fm.briefStop() && FUSEChildKillAfterRetireOffline < grace {
 				grace = FUSEChildKillAfterRetireOffline
 			}
-			if err := awaitChildAfterRetireGrace(r, joinWait, grace); err != nil {
+			if err := awaitChildAfterRetireGrace(r, stepWait(joinWait), grace); err != nil {
 				return FUSEStopResult{FUSEInFlight, err.Error()}
 			}
-		} else if !waitFUSEChannel(r.waitDone, joinWait) {
+		} else if !waitFUSEChannel(r.waitDone, stepWait(joinWait)) {
 			// JuiceFS handles TERM by force-unmounting its configured pathname.
 			// Even an exact child PID cannot authorize that indirect effect after
 			// the observed mount has been replaced. Retain it until independently
@@ -584,10 +605,10 @@ func (fm *FUSEManager) stopWithBounds(joinWait, lockWait time.Duration) FUSEStop
 			return FUSEStopResult{FUSEInFlight, "exact JuiceFS child remains live; identity-safe stop unavailable"}
 		}
 		r.stopTail()
-		if r.tailDone != nil && !waitFUSEChannel(r.tailDone, joinWait) {
+		if r.tailDone != nil && !waitFUSEChannel(r.tailDone, stepWait(joinWait)) {
 			return FUSEStopResult{FUSEInFlight, "JuiceFS log helper still active"}
 		}
-		if r.observerDone != nil && !waitFUSEChannel(r.observerDone, joinWait) {
+		if r.observerDone != nil && !waitFUSEChannel(r.observerDone, stepWait(joinWait)) {
 			return FUSEStopResult{FUSEInFlight, "JuiceFS exit observer still active"}
 		}
 	}
@@ -605,10 +626,10 @@ func (fm *FUSEManager) stopWithBounds(joinWait, lockWait time.Duration) FUSEStop
 	}
 	if r != nil && r.custody != nil && !r.custody.NeverAdmittedSettled() {
 		if r.helper.proven() && !r.custody.Detached() {
-			if err := settleCustodianAfterRetire(r.custody, joinWait); err != nil {
+			if err := settleCustodianAfterRetire(r.custody, stepWait(joinWait)); err != nil {
 				return FUSEStopResult{FUSEInFlight, err.Error()}
 			}
-		} else if err := r.custody.Release(joinWait); err != nil {
+		} else if err := r.custody.Release(stepWait(joinWait)); err != nil {
 			return FUSEStopResult{FUSEInFlight, "FUSE custodian release or join pending: " + err.Error()}
 		}
 	}
@@ -805,7 +826,11 @@ func (fm *FUSEManager) retireViaHelper(r *MountReceipt, rr client.RetireRequest,
 		return errors.New("FUSE mount has no registered helper receipt")
 	}
 	h.set(FUSEHelperRetiring, "")
-	ctx, cancel := context.WithTimeout(context.Background(), wait+5*time.Second)
+	extra := 5 * time.Second
+	if fm.briefStop() && extra > wait {
+		extra = wait
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), wait+extra)
 	out, err := helper.Retire(ctx, op, rr, wait)
 	cancel()
 	if err == nil && (out.OpID != op || out.State != "RETIRED") {
@@ -872,12 +897,22 @@ func awaitChildAfterRetire(r *MountReceipt, joinWait time.Duration) error {
 }
 
 func awaitChildAfterRetireGrace(r *MountReceipt, joinWait, grace time.Duration) error {
-	if waitFUSEChannel(r.waitDone, joinWait) {
-		return nil
-	}
 	r.helper.mu.Lock()
 	absentAt := r.helper.absentAt
 	r.helper.mu.Unlock()
+	wait := joinWait
+	if !absentAt.IsZero() {
+		graceLeft := grace - fuseNow().Sub(absentAt)
+		if graceLeft < 0 {
+			graceLeft = 0
+		}
+		if graceLeft < wait {
+			wait = graceLeft
+		}
+	}
+	if waitFUSEChannel(r.waitDone, wait) {
+		return nil
+	}
 	if absentAt.IsZero() || fuseNow().Sub(absentAt) < grace {
 		return errors.New("waiting for the exact JuiceFS child to exit after helper retirement")
 	}
@@ -895,7 +930,11 @@ func awaitChildAfterRetireGrace(r *MountReceipt, joinWait, grace time.Duration) 
 		return fmt.Errorf("SIGKILL exact JuiceFS child: %w", err)
 	}
 	log.Printf("[fuse] exact JuiceFS child %d still alive %v after helper retirement; sent SIGKILL", r.process.Pid, grace)
-	if !waitFUSEChannel(r.waitDone, joinWait) {
+	reapWait := joinWait
+	if reapWait < 250*time.Millisecond {
+		reapWait = 250 * time.Millisecond
+	}
+	if !waitFUSEChannel(r.waitDone, reapWait) {
 		return errors.New("exact JuiceFS child not joined after SIGKILL")
 	}
 	return nil
@@ -913,6 +952,37 @@ func settleCustodianAfterRetire(c fuseCustodian, joinWait time.Duration) error {
 	if c == nil {
 		return nil
 	}
+	if c.Settled() || c.NeverAdmittedSettled() {
+		return nil
+	}
+	if a, ok := c.(custodianAbandoner); ok {
+		// An already-admitted custodian holds a descriptor on the retired
+		// mount and blocks on stdin waiting for detach/release; abandon it
+		// immediately instead of sleeping through joinWait. A non-admitted
+		// custodian gets a brief yield to exit on its own before Abandon.
+		_, _, _, ready := c.Identity()
+		if !ready {
+			wait := joinWait
+			if wait > 100*time.Millisecond {
+				wait = 100 * time.Millisecond
+			}
+			deadline := time.Now().Add(wait)
+			for time.Now().Before(deadline) {
+				if c.Settled() || c.NeverAdmittedSettled() {
+					return nil
+				}
+				time.Sleep(20 * time.Millisecond)
+			}
+		}
+		if c.Settled() || c.NeverAdmittedSettled() {
+			return nil
+		}
+		reapWait := joinWait
+		if reapWait < 250*time.Millisecond {
+			reapWait = 250 * time.Millisecond
+		}
+		return a.Abandon(reapWait)
+	}
 	deadline := time.Now().Add(joinWait)
 	for {
 		if c.Settled() || c.NeverAdmittedSettled() {
@@ -922,9 +992,6 @@ func settleCustodianAfterRetire(c fuseCustodian, joinWait time.Duration) error {
 			break
 		}
 		time.Sleep(20 * time.Millisecond)
-	}
-	if a, ok := c.(custodianAbandoner); ok {
-		return a.Abandon(joinWait)
 	}
 	return errors.New("FUSE custodian retained after helper retirement (fusecustody has no Abandon)")
 }

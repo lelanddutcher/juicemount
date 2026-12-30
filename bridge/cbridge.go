@@ -3944,9 +3944,9 @@ func unmountAndClearNFS(mountPath string, unmount func(string) bool) bool {
 	return true
 }
 
-// Test seam for lifecycle outcomes; production always uses the manager's
-// complete observation and exact-child settlement, never a pathname unmount.
-var stopManagedFUSE = (*health.FUSEManager).Stop
+// Test seam for lifecycle outcomes; when nil (production), shutdown calls
+// (*health.FUSEManager).StopWithin with the remaining shutdown budget.
+var stopManagedFUSE func(*health.FUSEManager) health.FUSEStopResult
 var recoverShutdownOwner = recoverServingShutdownOwner
 var stopSelectedOwner = (*ownerFacade).stop
 
@@ -4231,10 +4231,26 @@ func shutdownServer(allowPending bool) C.int {
 			return true
 		}
 		if fuse != nil {
-			if fast {
-				fuse.SetEndNow(true)
+			// Always set EndNow explicitly (never leave fast=true sticky
+			// across a failed offline stop into a later online retry).
+			fuse.SetEndNow(fast)
+			var result health.FUSEStopResult
+			if stopManagedFUSE != nil {
+				result = stopManagedFUSE(fuse)
+			} else {
+				fuseBudget := left()
+				if fast {
+					if fuseBudget > shutdownOfflineBudget {
+						fuseBudget = shutdownOfflineBudget
+					}
+					if fuseBudget < time.Second {
+						fuseBudget = time.Second
+					}
+				} else if fuseBudget < 2*time.Second {
+					fuseBudget = 2 * time.Second
+				}
+				result = fuse.StopWithin(fuseBudget)
 			}
-			result := stopManagedFUSE(fuse)
 			if !result.Complete() {
 				outcome := fuseRetainedOutcome(result.String(), "")
 				recorded := recordIncompleteShutdown(outcome.Reason, outcome.Detail)
@@ -4262,9 +4278,9 @@ func shutdownServer(allowPending bool) C.int {
 			id := globalOwnerStopID
 			globalMu.Unlock()
 			if fast {
-				owner.setStopTimeout(minDuration(shutdownOwnerStopOffline, maxDuration(left(), time.Second)))
+				owner.setStopOptions(true, minDuration(shutdownOwnerStopOffline, maxDuration(left(), time.Second)))
 			} else {
-				owner.setStopTimeout(0)
+				owner.setStopOptions(false, 0)
 			}
 			var result volumeOwnerReceipt
 			var err error
@@ -4352,12 +4368,13 @@ func shutdownServer(allowPending bool) C.int {
 		spool := globalSpool
 		store := globalStore
 		globalMu.Unlock()
-		if !spoolClearAfterUnmount(spool) || !pendingSymlinksClearAfterUnmount(store) {
-			// A save arrived in the brief window between the pre-unmount check
-			// and NFS unmount. NFS is already unmounted and its listener is
-			// closed; finish teardown so finalizeQuiescent preserves the save
-			// on disk for the next launch rather than leaving FUSE orphaned.
-			jmlog.Warn("changes arrived during shutdown; they stay queued and upload after the next Start")
+		if clear, detail := inspectSpoolClear(spool); !clear {
+			recordIncompleteShutdown(shutdownReasonUploadsPending, detail)
+			return 0
+		}
+		if clear, detail := inspectPendingSymlinksClear(store); !clear {
+			recordIncompleteShutdown(shutdownReasonUploadsPending, detail)
+			return 0
 		}
 	}
 
@@ -4391,16 +4408,18 @@ func shutdownServer(allowPending bool) C.int {
 	if !stopFUSEOrOwner(offline) {
 		return 0
 	}
+	// Final invariant: check BEFORE releasing stores, Link, or any retained
+	// globals so shutdown can never close dependencies or report complete (1)
+	// while any owned NFS or FUSE mount remains.
+	if rem := remainingOwnedMounts(); len(rem) > 0 {
+		jmlog.Error("shutdown refused to report complete while mounts remain", "remaining_mounts", rem)
+		recordIncompleteShutdown(shutdownReasonIncomplete, "owned mounts remain after teardown")
+		return 0
+	}
 	closeServerResourcesSerialized()
 	globalMu.Lock()
-	globalFUSE = nil
 	door := globalEngineDoor
 	globalEngineDoor = nil
-	globalOwner = nil
-	globalOwnerStopID = ""
-	globalFUSEBinary = ""
-	globalFUSEConfig = nil
-	globalFUSEPath = ""
 	globalMu.Unlock()
 	pin.SetFUSEIdentityPath("")
 	pin.SetBlockCacheMetricsAddr("")
@@ -4416,7 +4435,6 @@ func shutdownServer(allowPending bool) C.int {
 		node.Stop()
 	}
 
-	// Final invariant: never report complete (1) if any owned mount remains.
 	if rem := remainingOwnedMounts(); len(rem) > 0 {
 		jmlog.Error("shutdown refused to report complete while mounts remain", "remaining_mounts", rem)
 		recordIncompleteShutdown(shutdownReasonIncomplete, "owned mounts remain after teardown")

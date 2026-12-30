@@ -672,3 +672,264 @@ func TestLIFE30ShutdownNeverSilentlyReportsCompleteWithRemainingMounts(t *testin
 		releaseOnce.Do(func() { close(release) })
 	})
 }
+
+// TestLIFE30StickyEndNowResetOnOnlineRetry verifies that a failed offline
+// shutdown never leaves FUSEManager.EndNow sticky when a later healthy online
+// shutdown retries on the same retained FUSEManager.
+func TestLIFE30StickyEndNowResetOnOnlineRetry(t *testing.T) {
+	_ = newLife30BridgeEnv(t, true)
+	var (
+		mu         sync.Mutex
+		seenEndNow []bool
+	)
+	stopManagedFUSE = func(got *health.FUSEManager) health.FUSEStopResult {
+		mu.Lock()
+		seenEndNow = append(seenEndNow, got.EndNow())
+		attempt := len(seenEndNow)
+		mu.Unlock()
+		if attempt == 1 {
+			return health.FUSEStopResult{State: health.FUSEPresent, Detail: "busy offline"}
+		}
+		return health.FUSEStopResult{State: health.FUSEStopped}
+	}
+
+	// Attempt 1: offline stop fails to stop FUSE with EndNow=true.
+	pin.SetOffline(true)
+	if got := shutdownServer(true); got != 0 {
+		t.Fatalf("first offline stop = %d, want 0", got)
+	}
+
+	// Attempt 2: back online; retry must reset EndNow=false before stopping FUSE.
+	pin.SetOffline(false)
+	if got := shutdownServer(true); got != 1 {
+		t.Fatalf("online retry = %d (outcome=%+v), want 1", got, lastShutdownOutcome())
+	}
+
+	mu.Lock()
+	gotFlags := append([]bool(nil), seenEndNow...)
+	mu.Unlock()
+	wantFlags := []bool{true, false}
+	if !reflect.DeepEqual(gotFlags, wantFlags) {
+		t.Fatalf("FUSEManager.EndNow across offline fail -> online retry = %v, want %v", gotFlags, wantFlags)
+	}
+}
+
+// TestLIFE30TOCTOUSaveDuringUnmountRefusesOrdinaryShutdown verifies that a
+// write or SQLite verification error occurring between the pre-unmount check
+// and NFS unmount never silently returns complete=1 on allowPending=false.
+func TestLIFE30TOCTOUSaveDuringUnmountRefusesOrdinaryShutdown(t *testing.T) {
+	t.Run("late_save_during_unmount", func(t *testing.T) {
+		env := newLife30BridgeEnv(t, true)
+		payload := []byte("arrived mid-unmount")
+		const relPath = "/toctou-late-save.txt"
+
+		env.nfsCtrl.onStop = func(context.Context, time.Duration) error {
+			entry, err := env.spool.OpenWrite(relPath)
+			if err != nil {
+				return err
+			}
+			if _, err := entry.WriteAt(payload, 0); err != nil {
+				_ = entry.Close()
+				return err
+			}
+			return entry.Close()
+		}
+
+		// Ordinary shutdown must refuse with uploads_pending and report the
+		// still-mounted FUSE path (NFS is already unmounted).
+		if got := shutdownServer(false); got != 0 {
+			t.Fatalf("ordinary shutdown with TOCTOU save = %d, want 0", got)
+		}
+		out := lastShutdownOutcome()
+		if out.Complete || out.Reason != shutdownReasonUploadsPending ||
+			!reflect.DeepEqual(out.RemainingMounts, []string{env.fuseDir}) {
+			t.Fatalf("TOCTOU shutdown outcome = %+v, want reason=%q mounts=[%s]",
+				out, shutdownReasonUploadsPending, env.fuseDir)
+		}
+
+		// Forced retry completes cleanly and preserves the late save on disk.
+		if got := shutdownServer(true); got != 1 {
+			t.Fatalf("forced retry after TOCTOU = %d (outcome=%+v), want 1", got, lastShutdownOutcome())
+		}
+		reopened, err := metadata.Open(env.dbPath)
+		if err != nil {
+			t.Fatalf("reopen metadata DB: %v", err)
+		}
+		defer func() { _ = reopened.Close() }()
+		rows, err := metadata.NewSpoolStore(reopened.DB()).ListForStatus(time.Now())
+		if err != nil || len(rows) != 1 || rows[0].NFSPath != relPath {
+			t.Fatalf("TOCTOU save lost: rows=%+v err=%v", rows, err)
+		}
+		gotBytes, err := os.ReadFile(rows[0].SpoolFile)
+		if err != nil || string(gotBytes) != string(payload) {
+			t.Fatalf("TOCTOU bytes = %q (%v), want %q", gotBytes, err, payload)
+		}
+	})
+
+	t.Run("sqlite_error_during_unmount", func(t *testing.T) {
+		env := newLife30BridgeEnv(t, true)
+		env.nfsCtrl.onStop = func(context.Context, time.Duration) error {
+			_, err := env.store.DB().Exec(`DROP TABLE spool_entries`)
+			return err
+		}
+		if got := shutdownServer(false); got != 0 {
+			t.Fatalf("ordinary shutdown with post-unmount SQLite error = %d, want 0", got)
+		}
+		out := lastShutdownOutcome()
+		if out.Complete || out.Reason != shutdownReasonUploadsPending {
+			t.Fatalf("outcome = %+v, want uploads_pending refusal", out)
+		}
+	})
+}
+
+type boundedOwnerManager struct {
+	mu          sync.Mutex
+	endNowCalls []bool
+	budgets     []time.Duration
+	failFirst   bool
+	stops       int
+}
+
+func (m *boundedOwnerManager) OwnerSnapshot() health.FUSEOwnerSnapshot {
+	return health.FUSEOwnerSnapshot{}
+}
+func (m *boundedOwnerManager) Mount() error  { return errors.New("not used") }
+func (m *boundedOwnerManager) StartMonitor() {}
+func (m *boundedOwnerManager) SetEndNow(on bool) {
+	m.mu.Lock()
+	m.endNowCalls = append(m.endNowCalls, on)
+	m.mu.Unlock()
+}
+func (m *boundedOwnerManager) StopWithin(budget time.Duration) health.FUSEStopResult {
+	m.mu.Lock()
+	m.budgets = append(m.budgets, budget)
+	m.stops++
+	fail := m.failFirst && m.stops == 1
+	m.mu.Unlock()
+	if fail {
+		return health.FUSEStopResult{State: health.FUSEPresent, Detail: "fixture busy"}
+	}
+	return health.FUSEStopResult{State: health.FUSEStopped}
+}
+func (m *boundedOwnerManager) Stop() health.FUSEStopResult {
+	return m.StopWithin(0)
+}
+
+// TestLIFE30VolumeOwnerStopPropagatesFastAndBudget verifies that ownerFacade.stop
+// forwards the offline fast flag and remaining budget to --volume-owner's
+// "stop" RPC, and resets SetEndNow(false) on a subsequent online retry.
+func TestLIFE30VolumeOwnerStopPropagatesFastAndBudget(t *testing.T) {
+	pin.SetOffline(false)
+	pin.SetAutoOffline(false, "")
+	t.Cleanup(func() {
+		pin.SetOffline(false)
+		pin.SetAutoOffline(false, "")
+	})
+
+	o, err := newVolumeOwner(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	o.config = "selected-config"
+	mgr := &boundedOwnerManager{failFirst: true}
+	o.manager, o.status = mgr, mgr
+
+	sockDir, err := os.MkdirTemp(os.TempDir(), "vo-life30-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
+	sockPath := filepath.Join(sockDir, "o.sock")
+	srv, err := servicecontrol.Listen(sockPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	served := make(chan error, 1)
+	go func() { served <- srv.Serve(o.dispatch) }()
+	t.Cleanup(func() {
+		_ = srv.Close()
+		select {
+		case <-served:
+		case <-time.After(time.Second):
+			t.Error("owner listener not joined")
+		}
+	})
+
+	intent := volumeOwnerIntent{Instance: o.instance, Root: o.root, ConfigDigest: o.config}
+	facade := &ownerFacade{
+		intent: intent,
+		client: &volumeOwnerClient{path: sockPath, instance: o.instance, digest: o.config, root: o.root},
+	}
+
+	// 1. Offline fast stop with 4 s timeout fails once: verify fast=true and
+	// budget passed inside the 4 s timeout.
+	facade.setStopOptions(true, 4*time.Second)
+	if _, err := facade.stop("00112233445566778899aabbccddeef1"); err == nil {
+		t.Fatal("first offline owner stop unexpectedly succeeded")
+	}
+
+	// 2. Subsequent online retry with a fresh stop ID resets SetEndNow(false).
+	facade.setStopOptions(false, 0)
+	if _, err := facade.stop("00112233445566778899aabbccddeef2"); err != nil {
+		t.Fatalf("second online owner stop failed: %v", err)
+	}
+
+	mgr.mu.Lock()
+	endNow := append([]bool(nil), mgr.endNowCalls...)
+	budgets := append([]time.Duration(nil), mgr.budgets...)
+	mgr.mu.Unlock()
+	if !reflect.DeepEqual(endNow, []bool{true, false}) {
+		t.Fatalf("volumeOwner SetEndNow sequence = %v, want [true false]", endNow)
+	}
+	if len(budgets) != 2 || budgets[0] <= 0 || budgets[0] >= 4*time.Second || budgets[1] != 0 {
+		t.Fatalf("volumeOwner StopWithin budgets = %v, want [(0, 4s), 0]", budgets)
+	}
+}
+
+// TestLIFE30FinalInvariantCatchesRetainedMountBeforeClosingStores verifies that
+// the final retained-mount invariant runs before stores are closed or mount
+// globals are cleared, refusing complete=1 if any mount path remains.
+func TestLIFE30FinalInvariantCatchesRetainedMountBeforeClosingStores(t *testing.T) {
+	store, err := metadata.Open(filepath.Join(t.TempDir(), "metadata.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	if err := metadata.InitSpoolSchema(store.DB()); err != nil {
+		t.Fatal(err)
+	}
+
+	oldServing := servingProcessMode.Load()
+	oldOutcome := lastShutdownOutcome()
+	globalMu.Lock()
+	if globalStore != nil || globalFUSE != nil || globalOwner != nil || globalServer != nil ||
+		globalNFSController != nil || globalMountPath != "" || globalStopPending {
+		globalMu.Unlock()
+		t.Fatal("fixture requires idle bridge globals")
+	}
+	oldFUSEPath := globalFUSEPath
+	globalStore = store
+	globalFUSEPath = "/stale/unowned-fuse-mount"
+	globalMu.Unlock()
+	servingProcessMode.Store(false)
+	t.Cleanup(func() {
+		servingProcessMode.Store(oldServing)
+		recordShutdownOutcome(oldOutcome)
+		globalMu.Lock()
+		globalStore = nil
+		globalFUSEPath = oldFUSEPath
+		globalStopPending = false
+		globalMu.Unlock()
+	})
+
+	if got := shutdownServer(true); got != 0 {
+		t.Fatalf("shutdown with lingering globalFUSEPath = %d, want 0", got)
+	}
+	out := lastShutdownOutcome()
+	if out.Complete || !reflect.DeepEqual(out.RemainingMounts, []string{"/stale/unowned-fuse-mount"}) {
+		t.Fatalf("outcome = %+v, want RemainingMounts=[/stale/unowned-fuse-mount]", out)
+	}
+	if err := store.DB().Ping(); err != nil {
+		t.Fatalf("store was closed despite lingering mount invariant failure: %v", err)
+	}
+}

@@ -408,12 +408,14 @@ func (s *Session) Abandon(timeout time.Duration) error {
 	if err := s.cmd.Process.Kill(); err != nil && !errors.Is(err, os.ErrProcessDone) {
 		return err
 	}
+	// Mark abandoned once Kill succeeds so Settled() becomes true as soon as
+	// waitDone closes, even if this join times out briefly before the reap.
+	s.mu.Lock()
+	s.abandoned = true
+	s.mu.Unlock()
 	if timeout <= 0 {
 		select {
 		case <-s.waitDone:
-			s.mu.Lock()
-			s.abandoned = true
-			s.mu.Unlock()
 			return nil
 		default:
 			return errors.New("FUSE custodian not joined after helper retirement")
@@ -423,9 +425,6 @@ func (s *Session) Abandon(timeout time.Duration) error {
 	defer timer.Stop()
 	select {
 	case <-s.waitDone:
-		s.mu.Lock()
-		s.abandoned = true
-		s.mu.Unlock()
 		return nil
 	case <-timer.C:
 		return errors.New("FUSE custodian not joined after helper retirement")

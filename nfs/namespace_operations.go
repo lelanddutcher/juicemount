@@ -482,6 +482,9 @@ func (c *namespaceCoordinator) reclaim(name string) *namespaceOperation {
 	name = cleanNamespaceName(name)
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if c.stopping {
+		return nil
+	}
 	for op, names := range c.active {
 		if op.failed && !op.settling && op.settles && len(names) == 1 && names[0] == name {
 			op.failed, op.poison, op.mutated = false, false, false

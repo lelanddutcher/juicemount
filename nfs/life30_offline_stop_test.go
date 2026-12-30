@@ -239,3 +239,79 @@ func TestLIFE30DrainerStopOfflineAndZeroDeadlineNonBlocking(t *testing.T) {
 		_ = filepath.Clean(drainer.fuseRoot)
 	})
 }
+
+// TestLIFE30SettleLoopSuccessDuringStopDeletesActiveOp verifies that when
+// settle() starts before stop() and succeeds concurrently with c.stopping
+// turning true, the settled op is removed from c.active and stop() succeeds.
+func TestLIFE30SettleLoopSuccessDuringStopDeletesActiveOp(t *testing.T) {
+	var c namespaceCoordinator
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	var enterOnce sync.Once
+	c.settle = func([]string) error {
+		enterOnce.Do(func() { close(entered) })
+		<-release
+		return nil
+	}
+
+	op := c.begin([]string{"rename.mov"})
+	op.mutated = true
+	doneFinish := make(chan struct{})
+	go func() {
+		op.finish(syscall.EIO)
+		close(doneFinish)
+	}()
+
+	select {
+	case <-entered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("settleLoop did not invoke settle")
+	}
+
+	stopped := make(chan bool, 1)
+	go func() { stopped <- c.stop(2 * time.Second) }()
+
+	untilTrue(t, "coordinator stopping", func() bool {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		return c.stopping
+	})
+	close(release)
+
+	select {
+	case ok := <-stopped:
+		if !ok {
+			t.Fatal("stop() returned false even though in-flight settle() succeeded")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("stop() timed out")
+	}
+	<-doneFinish
+
+	c.mu.Lock()
+	remaining := len(c.active)
+	c.mu.Unlock()
+	if remaining != 0 {
+		t.Fatalf("settled op remained in c.active: count=%d", remaining)
+	}
+}
+
+// TestLIFE30ReclaimRefusedAfterNamespaceStop verifies that reclaim() refuses
+// to hand out an op.settles=true entry once stop() has marked c.stopping=true,
+// preventing drainer.settleOnlineWrites from racing after namespace stop.
+func TestLIFE30ReclaimRefusedAfterNamespaceStop(t *testing.T) {
+	var c namespaceCoordinator
+	c.settle = func([]string) error { return errHeldByJournal }
+
+	op := c.begin([]string{"w7.bin"})
+	op.setSettles()
+	op.mutated = true
+	op.finish(syscall.EIO)
+
+	if !c.stop(time.Second) {
+		t.Fatal("stop() returned false for durable op.settles entry")
+	}
+	if got := c.reclaim("w7.bin"); got != nil {
+		t.Fatalf("reclaim() returned %p after stop(), want nil", got)
+	}
+}

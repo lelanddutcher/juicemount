@@ -297,6 +297,11 @@ type ownerSteadyFUSE interface {
 	SteadyEvidence() health.FUSESteadyEvidence
 }
 
+type ownerBoundedFUSE interface {
+	SetEndNow(bool)
+	StopWithin(time.Duration) health.FUSEStopResult
+}
+
 type volumeOwner struct {
 	mu                   sync.Mutex
 	mutationMu           sync.Mutex
@@ -778,6 +783,10 @@ func (o *volumeOwner) mountWithMode(inline bool) (volumeOwnerReceipt, error) {
 }
 
 func (o *volumeOwner) stop() (volumeOwnerReceipt, error) {
+	return o.stopWithOptions(false, 0)
+}
+
+func (o *volumeOwner) stopWithOptions(fast bool, budget time.Duration) (volumeOwnerReceipt, error) {
 	o.mu.Lock()
 	o.stopRequested = true // admission fence before any physical Stop work
 	fm := o.manager
@@ -804,7 +813,17 @@ func (o *volumeOwner) stop() (volumeOwnerReceipt, error) {
 		r.StopResult = (health.FUSEStopResult{State: health.FUSEStopped}).String()
 		return r, nil
 	}
-	result := fm.Stop()
+	var result health.FUSEStopResult
+	if bounded, ok := fm.(ownerBoundedFUSE); ok {
+		bounded.SetEndNow(fast)
+		if budget > 0 {
+			result = bounded.StopWithin(budget)
+		} else {
+			result = fm.Stop()
+		}
+	} else {
+		result = fm.Stop()
+	}
 	o.mu.Lock()
 	r := o.receiptLocked()
 	r.StopResult = result.String()
@@ -1001,7 +1020,9 @@ func (o *volumeOwner) dispatch(req servicecontrol.Request) servicecontrol.Respon
 			return o.claim(string(canonical), int64(req.Ints[0]), policy)
 		})
 	case "mount", "stop":
-		if len(req.Strings) != 3 || (req.Method == "stop" && len(req.Ints) != 0) ||
+		validStopInts := len(req.Ints) == 0 ||
+			(len(req.Ints) == 2 && (req.Ints[0] == 0 || req.Ints[0] == 1) && req.Ints[1] >= 0 && req.Ints[1] <= 600000)
+		if len(req.Strings) != 3 || (req.Method == "stop" && !validStopInts) ||
 			(req.Method == "mount" && (len(req.Ints) > 1 || (len(req.Ints) == 1 && req.Ints[0] != 0 && req.Ints[0] != 1))) {
 			err = errors.New("invalid mutation shape")
 			break
@@ -1020,17 +1041,22 @@ func (o *volumeOwner) dispatch(req servicecontrol.Request) servicecontrol.Respon
 		method := req.Method
 		payload := req.Strings[2]
 		inline := true
+		stopFast := false
+		var stopBudget time.Duration
 		if method == "mount" {
 			if len(req.Ints) == 1 {
 				inline = req.Ints[0] == 1
 			}
 			payload += "\x00" + strconv.FormatBool(inline)
+		} else if len(req.Ints) == 2 {
+			stopFast = req.Ints[0] == 1
+			stopBudget = time.Duration(req.Ints[1]) * time.Millisecond
 		}
 		r, err = o.begin(method, req.Strings[1], payload, func() (volumeOwnerReceipt, error) {
 			if method == "mount" {
 				return o.mountWithMode(inline)
 			}
-			return o.stop()
+			return o.stopWithOptions(stopFast, stopBudget)
 		})
 	case "shutdown":
 		if len(req.Strings) != 3 || len(req.Ints) != 0 || req.Strings[0] == "" {

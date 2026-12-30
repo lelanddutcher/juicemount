@@ -36,6 +36,7 @@ type ownerFacade struct {
 	// logicalRedisURL is the Redis endpoint this owner was claimed for
 	// (before any Link rewrite); "" for a facade rebuilt for recovery.
 	logicalRedisURL string
+	stopFast        bool
 	stopTimeout     time.Duration
 }
 
@@ -48,11 +49,12 @@ func (f *ownerFacade) mountPath() string {
 	return f.claimed.MountPath
 }
 
-func (f *ownerFacade) setStopTimeout(d time.Duration) {
+func (f *ownerFacade) setStopOptions(fast bool, d time.Duration) {
 	if f == nil {
 		return
 	}
 	f.mu.Lock()
+	f.stopFast = fast
 	f.stopTimeout = d
 	f.mu.Unlock()
 }
@@ -560,20 +562,43 @@ func (f *ownerFacade) transportStatus() (string, uint64, uint64) {
 }
 
 func (f *ownerFacade) stop(id string) (volumeOwnerReceipt, error) {
+	fast := pin.IsOffline()
 	timeout := shutdownOwnerStopOnline
-	if pin.IsOffline() {
+	if fast {
 		timeout = shutdownOwnerStopOffline
 	}
 	if f != nil {
 		f.mu.Lock()
+		if f.stopFast {
+			fast = true
+			if shutdownOwnerStopOffline < timeout {
+				timeout = shutdownOwnerStopOffline
+			}
+		}
 		if f.stopTimeout > 0 && f.stopTimeout < timeout {
 			timeout = f.stopTimeout
 		}
 		f.mu.Unlock()
 	}
+	var ints []int
+	if fast || timeout < shutdownOwnerStopOnline {
+		fastInt := 0
+		if fast {
+			fastInt = 1
+		}
+		// Leave a small RPC margin inside timeout so --volume-owner returns a
+		// typed FUSEStopResult before the caller's context deadline expires.
+		budget := timeout
+		if budget > 2*time.Second {
+			budget -= time.Second
+		} else if budget > 200*time.Millisecond {
+			budget -= 100 * time.Millisecond
+		}
+		ints = []int{fastInt, int(budget.Milliseconds())}
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
-	return selectedOwnerOperation(ctx, f.client.path, f.intent, "stop", id, nil, nil)
+	return selectedOwnerOperation(ctx, f.client.path, f.intent, "stop", id, nil, ints)
 }
 
 func cachePolicyFromOwner(r volumeOwnerReceipt) {
