@@ -286,18 +286,42 @@ func TestPreAuthDefaultPerIPCapStrictlyBelowTotal(t *testing.T) {
 			def.cfg.MaxPreAuthQueuePerIP, def.cfg.MaxPreAuthPerIP)
 	}
 
-	// Cross-IP isolation: IP A (127.0.0.1) saturating MaxPreAuthQueuePerIP must
-	// NOT block IP B (127.0.0.2) from connecting and authenticating.
-	tp := startProxy(t, addr, ModeEnforce, func(c *Config) {
-		c.MaxPreAuthPerIP = 2
-		c.MaxPreAuthQueuePerIP = 4
-		c.MaxPreAuthTotal = 8
-		c.PreAuthTimeout = 5 * time.Second
+	// Cross-IP isolation: IP A saturating MaxPreAuthQueuePerIP must NOT block
+	// IP B from connecting and authenticating. Use pipeListener with distinct
+	// remote IPs so the test works on macOS (where 127.0.0.2 is not bound on lo0).
+	ps := principalsForTest(t)
+	p, err := New(Config{
+		Upstream:             addr,
+		Principals:           ps,
+		Mode:                 ModeEnforce,
+		VolumeDB:             testDB,
+		AllowedDBs:           []int{testDB},
+		MaxPreAuthPerIP:      2,
+		MaxPreAuthQueuePerIP: 4,
+		MaxPreAuthTotal:      8,
+		PreAuthTimeout:       5 * time.Second,
+		Logf:                 func(string, ...any) {},
 	})
-	dialFrom := func(localIP net.IP) (net.Conn, error) {
-		d := net.Dialer{LocalAddr: &net.TCPAddr{IP: localIP}, Timeout: 2 * time.Second}
-		return d.Dial("tcp", tp.addr)
+	if err != nil {
+		t.Fatal(err)
 	}
+	ln := newPipeListener()
+	serveDone := make(chan struct{})
+	go func() {
+		defer close(serveDone)
+		_ = p.Serve(ln)
+	}()
+	t.Cleanup(func() {
+		p.Close()
+		<-serveDone
+	})
+	dialFrom := func(ip net.IP, port int) net.Conn {
+		srv, cli := net.Pipe()
+		ln.ch <- &addrPipeConn{Conn: srv, remote: &net.TCPAddr{IP: ip, Port: port}}
+		return cli
+	}
+	ipAAddr := net.IPv4(198, 51, 100, 1)
+	ipBAddr := net.IPv4(198, 51, 100, 2)
 	var ipA []net.Conn
 	defer func() {
 		for _, c := range ipA {
@@ -305,34 +329,24 @@ func TestPreAuthDefaultPerIPCapStrictlyBelowTotal(t *testing.T) {
 		}
 	}()
 	for i := 0; i < 4; i++ {
-		c, err := dialFrom(net.IPv4(127, 0, 0, 1))
-		if err != nil {
-			t.Fatalf("dial IP A %d: %v", i, err)
-		}
-		ipA = append(ipA, c)
+		ipA = append(ipA, dialFrom(ipAAddr, 41000+i))
 	}
-	for end := time.Now().Add(3 * time.Second); tp.Stats.conns.Load() < 4; time.Sleep(5 * time.Millisecond) {
+	for end := time.Now().Add(3 * time.Second); p.Stats.conns.Load() < 4; time.Sleep(5 * time.Millisecond) {
 		if time.Now().After(end) {
-			t.Fatalf("proxy accepted only %d/4 IP A sockets", tp.Stats.conns.Load())
+			t.Fatalf("proxy accepted only %d/4 IP A sockets", p.Stats.conns.Load())
 		}
 	}
 	// 5th socket from IP A must be refused by MaxPreAuthQueuePerIP.
-	extraA, err := dialFrom(net.IPv4(127, 0, 0, 1))
-	if err != nil {
-		t.Fatalf("dial extra IP A: %v", err)
-	}
+	extraA := dialFrom(ipAAddr, 41004)
 	defer extraA.Close()
 	extraA.SetReadDeadline(time.Now().Add(500 * time.Millisecond))
 	if _, err := extraA.Read(make([]byte, 1)); err != io.EOF {
 		t.Fatalf("5th connection from IP A beyond MaxPreAuthQueuePerIP not refused: err=%v", err)
 	}
 
-	// IP B (127.0.0.2) connects and authenticates cleanly because IP A cannot
-	// consume MaxPreAuthTotal.
-	cB, err := dialFrom(net.IPv4(127, 0, 0, 2))
-	if err != nil {
-		t.Fatalf("dial IP B: %v", err)
-	}
+	// IP B connects and authenticates cleanly because IP A cannot consume
+	// MaxPreAuthTotal.
+	cB := dialFrom(ipBAddr, 42001)
 	rcB := &rawConn{t: t, c: cB, r: bufio.NewReader(cB), w: bufio.NewWriter(cB)}
 	if v := rcB.do("AUTH", "mac1", passOf("mac1")); string(v.Str) != "OK" {
 		t.Fatalf("IP B AUTH while IP A saturated per-IP queue: %s", show(v))
@@ -345,7 +359,7 @@ func TestPreAuthDefaultPerIPCapStrictlyBelowTotal(t *testing.T) {
 		c.Close()
 	}
 	ipA = nil
-	waitPreAuthZero(t, tp.Proxy)
+	waitPreAuthZero(t, p)
 }
 
 type pipeListener struct {
