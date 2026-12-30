@@ -98,6 +98,11 @@ func writeRESP(w *bufio.Writer, v any) {
 		for _, item := range v {
 			writeRESP(w, item)
 		}
+	case []any:
+		fmt.Fprintf(w, "*%d\r\n", len(v))
+		for _, item := range v {
+			writeRESP(w, item)
+		}
 	}
 }
 
@@ -156,6 +161,18 @@ func (s *standInRedis) do(a []string) any {
 	case "HDEL":
 		delete(s.hash[a[1]], a[2])
 		return 1
+	case "HGETALL":
+		var out []string
+		for k, v := range s.hash[a[1]] {
+			out = append(out, k, v)
+		}
+		return out
+	case "HSCAN":
+		var out []string
+		for k, v := range s.hash[a[1]] {
+			out = append(out, k, v)
+		}
+		return []any{"0", out}
 	case "RPUSH":
 		s.list[a[1]] = append(s.list[a[1]], a[2:]...)
 		return len(s.list[a[1]])

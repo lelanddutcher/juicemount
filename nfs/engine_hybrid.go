@@ -281,8 +281,9 @@ func (e *HybridEngine) Control(ctx context.Context, class ControlClass, msg []by
 		if cmd == jfsMsgCreateFiles {
 			send, limit = hybridClient.ControlBulk, wire.MaxBulkControlBody-wire.ControlHeaderLen
 		}
-		// 1109 goes where the rename goes that it is about, and 1112 where the unlink goes.
-		if (cmd >= jfsMsgReserveInodes && cmd <= jfsMsgCreateFiles || cmd == jfsMsgRenameExpect || cmd == jfsMsgUnlinkExpect) && int(binary.BigEndian.Uint32(msg[4:8])) == len(payload) && len(payload) <= limit {
+		// 1109 goes where the rename goes that it is about, 1112 where the unlink goes,
+		// and 1113 where trash rescue runs.
+		if (cmd >= jfsMsgReserveInodes && cmd <= jfsMsgCreateFiles || cmd == jfsMsgRenameExpect || cmd == jfsMsgUnlinkExpect || cmd == jfsMsgRescueTrash) && int(binary.BigEndian.Uint32(msg[4:8])) == len(payload) && len(payload) <= limit {
 			if cl := e.door.Client(); cl != nil && cl.SupportsControl() && cl.SupportsWrites() {
 				reply, err := send(cl, ctx, cmd, payload)
 				if err == nil {

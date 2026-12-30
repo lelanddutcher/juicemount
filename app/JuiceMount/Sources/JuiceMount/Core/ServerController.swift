@@ -406,15 +406,21 @@ public final class ServerController {
         pollTask = nil
         workQueue.async { [weak self] in
             let stopped = NFSBridge.stopMount()
+            let outcome: ShutdownOutcome = stopped
+                ? .completed
+                : ShutdownOutcome.resolve(cResult: 0, fetchedJSON: NFSBridge.lastShutdownOutcomeJSON())
             Task { @MainActor in
                 guard self?.lifecycleGeneration == generation else { return }
                 self?.lifecycleOperationInFlight = false
-                guard stopped else {
-                    let message = "Shutdown is incomplete. Retry Stop before starting again."
+                guard outcome.complete else {
+                    let message = ShutdownMessage.statusLine(outcome)
+                    NFSBridge.appLog("stopMount incomplete: reason=\(outcome.reason) detail=\(outcome.detail)")
+                    self?.lastShutdownOutcome = outcome
                     self?.state = .error(message)
                     self?.lastError = message
                     return
                 }
+                self?.lastShutdownOutcome = nil
                 self?.state = .idle
                 self?.stats = .zero
                 self?.awaitingFirstHealth = false

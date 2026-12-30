@@ -456,8 +456,58 @@ func (p *Prefetcher) PinGuardLoop(ctx context.Context, interval time.Duration) {
 	if interval <= 0 {
 		interval = time.Minute
 	}
+	var retryTimer *time.Timer
+	var retryC <-chan time.Time
+	retryAttempt := 0
+	stopRetry := func() {
+		if retryTimer != nil {
+			if !retryTimer.Stop() {
+				select {
+				case <-retryTimer.C:
+				default:
+				}
+			}
+		}
+		retryC = nil
+	}
+	defer stopRetry()
+	scheduleRetry := func(out pathProofOutcome) {
+		if !out.retryNeeded || IsOffline() || ctx.Err() != nil {
+			stopRetry()
+			retryAttempt = 0
+			return
+		}
+		retryAttempt++
+		delay := pathProofRetryDelay(retryAttempt, interval)
+		if delay <= 0 {
+			stopRetry()
+			return
+		}
+		if retryTimer == nil {
+			retryTimer = time.NewTimer(delay)
+		} else {
+			stopRetry()
+			retryTimer.Reset(delay)
+		}
+		retryC = retryTimer.C
+	}
+
+	var moveCh <-chan struct{}
+	if notifier, ok := p.provider.(pinMoveNotifier); ok {
+		moveCh = notifier.MoveEvents()
+	}
+
+	runProve := func() {
+		out := p.provePathsWithOutcome(ctx)
+		if out.refused > 0 {
+			p.reconcileRenamedPins(ctx)
+		}
+		scheduleRetry(out)
+	}
+
+	p.reconcileRenamedPins(ctx)
 	p.GuardPins(ctx)
-	p.provePaths(ctx)
+	runProve()
 	tick := time.NewTicker(interval)
 	defer tick.Stop()
 	for {
@@ -466,9 +516,16 @@ func (p *Prefetcher) PinGuardLoop(ctx context.Context, interval time.Duration) {
 			return
 		case <-p.stopCh:
 			return
+		case <-moveCh:
+			p.drainMovedPins(ctx)
+		case <-retryC:
+			retryC = nil
+			runProve()
 		case <-tick.C:
+			stopRetry()
+			p.reconcileRenamedPins(ctx)
 			p.GuardPins(ctx)
-			p.provePaths(ctx)
+			runProve()
 		}
 	}
 }

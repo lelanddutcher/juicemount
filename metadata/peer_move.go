@@ -830,6 +830,10 @@ func (rc *RedisClient) requeueFolderOf(p string) bool {
 	return e != nil && e.IsDir && rc.requeueDir(e.Inode)
 }
 
+// OwnerOf returns the live row that holds inode, or nil. Displaced inodes in
+// the inode index point to their successor's row and do not match here.
+func (s *Store) OwnerOf(inode uint64) *Entry { return s.ownerOf(inode) }
+
 // ownerOf returns the live row that holds inode, or nil. The inode index also
 // maps displaced inodes to their successor's row; those do not hold it.
 func (s *Store) ownerOf(inode uint64) *Entry {
@@ -926,6 +930,10 @@ func (s *Store) rowsBelow(dir string) bool {
 	var one int
 	return s.db.QueryRow(`SELECT 1 FROM entries WHERE path>? AND path<? LIMIT 1`, dir+"/", dir+"0").Scan(&one) == nil
 }
+
+// IsSyntheticInode reports whether inode is a local temporary inode that has
+// not been assigned by the backend volume.
+func IsSyntheticInode(inode uint64) bool { return syntheticInode(inode) }
 
 // syntheticInode reports a temporary inode: one this or another client gave a
 // name whose JuiceFS inode it did not know yet.
