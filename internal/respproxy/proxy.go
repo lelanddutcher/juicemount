@@ -10,6 +10,7 @@ import (
 	"log"
 	"net"
 	"os"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -21,14 +22,16 @@ import (
 
 // Proxy-owned keys in the volume DB (plan §1.2).
 const (
-	SingletonKey = "jmlease:v1:proxy" // SET NX PX 10000, renewed every 3 s
+	SingletonKey = "jmlease:v1:proxy" // SET NX PX 30000, renewed every 3 s
 	ConfigKey    = "jmlease:v1:cfg"   // HASH; field "mode" overrides Config.Mode
 )
 
 const (
-	singletonTTL   = 10 * time.Second
-	singletonRenew = 3 * time.Second
-	sideTimeout    = 5 * time.Second
+	singletonTTL          = 30 * time.Second
+	singletonRenew        = 3 * time.Second
+	sideTimeout           = 5 * time.Second
+	minRenewRetry         = 250 * time.Millisecond
+	defaultPanicExitGrace = 2 * time.Second
 )
 
 // Config configures a Proxy.
@@ -51,7 +54,7 @@ type Config struct {
 	// StageBirth explicitly enables custody receipts for recoverable stages.
 	// It requires enforcing mode and singleton ownership; default false.
 	StageBirth bool
-	// SingletonTTL / SingletonRenew default to 10 s / 3 s (plan §1.2).
+	// SingletonTTL / SingletonRenew default to 30 s / 3 s.
 	SingletonTTL   time.Duration
 	SingletonRenew time.Duration
 	// PreAuthTimeout bounds how long a connection may stay
@@ -85,7 +88,25 @@ type Config struct {
 	// a proxy-made reply; forwarded replies wait in Redis's output buffer.
 	MaxPendingBytes   int64
 	MaxPendingReplies int
-	Policy            Policy // nil = AllowProjectWrites (L1)
+	// MaxTxnBytes / MaxTxnPerPrincipal / MaxTxnTotal bound held transaction
+	// memory: one transaction (default 128 MiB; read-only capped at 32 KiB),
+	// one login across all its connections (default MaxTxnBytes), and all
+	// logins together (default 256 MiB). The first 32 KiB of each transaction
+	// are uncharged so small metadata writes go on when the budgets are full.
+	MaxTxnBytes        int64
+	MaxTxnPerPrincipal int64
+	MaxTxnTotal        int64
+	// MaxTxnReads / MaxTxnHeavyReads bound reads inside one non-admin MULTI
+	// (defaults 64 / 4). Scans are always refused inside MULTI for non-admin.
+	MaxTxnReads      int
+	MaxTxnHeavyReads int
+	// MaxHeavyReadsPerPrincipal bounds concurrent O(N)/scan reads in flight
+	// to Redis per non-admin login (default 4; negative disables).
+	// HeavyReadWaitTimeout (default 10 s) disconnects a wedged connection
+	// that cannot acquire a heavy-read slot in time.
+	MaxHeavyReadsPerPrincipal int
+	HeavyReadWaitTimeout      time.Duration
+	Policy                    Policy // nil = AllowProjectWrites (L1)
 	// BeforeSideClose retires caller-owned dependencies after all admitted
 	// clients/background work join, while the side pool is still usable.
 	// It runs once and must not wait for this proxy's Close or Done.
@@ -101,6 +122,11 @@ type Config struct {
 	// while grants are in force (audit.go); the unit is refused after it.
 	// Default 2 s.
 	AuditSyncTimeout time.Duration
+
+	// Test hooks (unexported).
+	exit           func()        // fatal panic exit; defaults to os.Exit(2)
+	panicExitGrace time.Duration // grace for logging before forced exit; defaults to 2 s
+	onClassify     func(name string)
 }
 
 // Proxy is the enforcing RESP proxy. One upstream connection per client.
@@ -143,8 +169,16 @@ type Proxy struct {
 	incarnation   string
 	lastRenew     atomic.Pointer[time.Time] // request start, retaining its monotonic clock
 	singletonLost atomic.Bool               // irreversible for this proxy instance
+	broken        atomic.Bool               // shared-state panic occurred: fence every write/lease
 	started       atomic.Bool
 	bgwg          sync.WaitGroup
+
+	heavyMu    sync.Mutex
+	heavyReads map[string]*heavyGate
+
+	txnBudgetMu        sync.Mutex
+	txnHeld            int64
+	txnHeldByPrincipal map[string]int64
 }
 
 // New builds a proxy. Call Start (singleton + mode poll), then Serve.
@@ -197,24 +231,55 @@ func New(cfg Config) (*Proxy, error) {
 	if cfg.MaxPendingReplies == 0 {
 		cfg.MaxPendingReplies = 1_000_000
 	}
+	if cfg.MaxTxnBytes == 0 {
+		cfg.MaxTxnBytes = defaultMaxTxnBytes
+	}
+	if cfg.MaxTxnPerPrincipal == 0 {
+		cfg.MaxTxnPerPrincipal = cfg.MaxTxnBytes
+	}
+	if cfg.MaxTxnTotal == 0 {
+		cfg.MaxTxnTotal = defaultMaxTxnTotal
+	}
+	if cfg.MaxTxnReads == 0 {
+		cfg.MaxTxnReads = defaultMaxTxnReads
+	}
+	if cfg.MaxTxnHeavyReads == 0 {
+		cfg.MaxTxnHeavyReads = defaultMaxTxnHeavyReads
+	}
+	if cfg.MaxHeavyReadsPerPrincipal == 0 {
+		cfg.MaxHeavyReadsPerPrincipal = defaultMaxHeavyReadsPerPrincipal
+	}
+	if cfg.HeavyReadWaitTimeout == 0 {
+		cfg.HeavyReadWaitTimeout = defaultHeavyReadWaitTimeout
+	}
+	if cfg.exit == nil {
+		cfg.exit = func() { os.Exit(2) }
+	}
+	if cfg.panicExitGrace <= 0 {
+		cfg.panicExitGrace = defaultPanicExitGrace
+	}
 	if len(cfg.AllowedDBs) == 0 {
 		cfg.AllowedDBs = []int{cfg.VolumeDB}
 	}
 	st := NewStats()
 	st.Logf = cfg.Logf
 	p := &Proxy{
-		cfg:       cfg,
-		Logf:      cfg.Logf,
-		Stats:     st,
-		Auth:      NewAuthenticator(cfg.Principals),
-		policy:    cfg.Policy,
-		conns:     map[net.Conn]struct{}{},
-		preAuth:   map[string]*ipGate{},
-		stop:      make(chan struct{}),
-		closeDone: make(chan struct{}),
+		cfg:                cfg,
+		Logf:               cfg.Logf,
+		Stats:              st,
+		Auth:               NewAuthenticator(cfg.Principals),
+		policy:             cfg.Policy,
+		conns:              map[net.Conn]struct{}{},
+		preAuth:            map[string]*ipGate{},
+		stop:               make(chan struct{}),
+		closeDone:          make(chan struct{}),
+		heavyReads:         map[string]*heavyGate{},
+		txnHeldByPrincipal: map[string]int64{},
 	}
-	p.side = &SidePool{dial: p.dialUpstream, max: sideIdle, onTransportErr: p.markCrashFenceDirty}
+	p.side = &SidePool{dialWithTimeout: p.dialUpstreamTimeout, max: sideIdle, onTransportErr: p.markCrashFenceDirty}
 	p.Guard = NewGuard(&redisSessions{p: p, cache: map[uint64]string{}}, sideChunks{p})
+	p.Guard.maxTxnReads = cfg.MaxTxnReads
+	p.Guard.maxTxnHeavyReads = cfg.MaxTxnHeavyReads
 	p.Guard.slices = &redisSlices{redisRanges: redisRanges{p: p, key: SliceOwnersKey}}
 	p.inodeOwners = &redisRanges{p: p, key: InodeOwnersKey}
 	p.Guard.inodes = p.inodeOwners
@@ -266,7 +331,8 @@ func (p *Proxy) Start() error {
 		rand.Read(nonce[:])
 		p.incarnation = fmt.Sprintf("%s:%d:%x:%d", host, os.Getpid(), nonce, time.Now().UnixMilli())
 		start := time.Now()
-		v, err := p.side.Do(p.cfg.VolumeDB, strArgs("SET", SingletonKey, p.incarnation, "NX", "PX", strconv.FormatInt(p.cfg.SingletonTTL.Milliseconds(), 10))...)
+		acqTimeout := max(sideTimeout, p.cfg.SingletonTTL/2)
+		v, err := p.side.DoTimeout(p.cfg.VolumeDB, acqTimeout, strArgs("SET", SingletonKey, p.incarnation, "NX", "PX", strconv.FormatInt(p.cfg.SingletonTTL.Milliseconds(), 10))...)
 		if err != nil {
 			return fmt.Errorf("respproxy: singleton: %w", err)
 		}
@@ -355,6 +421,9 @@ return 0`
 // acquire a new identity and reload coherent persisted state.
 // This admission check does not revoke work already forwarded to Redis.
 func (p *Proxy) fenced() bool {
+	if p.broken.Load() {
+		return true
+	}
 	if !p.cfg.Singleton {
 		return false
 	}
@@ -375,7 +444,12 @@ func (p *Proxy) fenced() bool {
 
 func (p *Proxy) renewLoop() {
 	defer p.bgwg.Done()
-	t := time.NewTicker(p.cfg.SingletonRenew)
+	proofWindow := p.cfg.SingletonTTL - p.cfg.SingletonTTL/5
+	retryDelay := min(p.cfg.SingletonRenew, minRenewRetry)
+	if retryDelay <= 0 {
+		retryDelay = p.cfg.SingletonRenew
+	}
+	t := time.NewTimer(p.cfg.SingletonRenew)
 	defer t.Stop()
 	ttl := strconv.FormatInt(p.cfg.SingletonTTL.Milliseconds(), 10)
 	for {
@@ -387,8 +461,23 @@ func (p *Proxy) renewLoop() {
 		if p.fenced() {
 			break
 		}
+		last := p.lastRenew.Load()
+		remaining := proofWindow - time.Since(*last)
+		if remaining <= 0 {
+			p.singletonLost.Store(true)
+			break
+		}
+		// Size the renewal deadline to the remaining proof window (at least
+		// sideTimeout) so a ~10 s slow Redis turn is not aborted at 5 s while
+		// still leaving room for a fresh-dial retry if a pooled socket died.
+		attemptTimeout := max(sideTimeout, remaining*2/3)
 		start := time.Now()
-		v, err := p.side.Do(p.cfg.VolumeDB, strArgs("EVAL", renewLua, "1", SingletonKey, p.incarnation, ttl)...)
+		v, err := p.side.DoTimeoutCancel(p.cfg.VolumeDB, attemptTimeout, p.stop, strArgs("EVAL", renewLua, "1", SingletonKey, p.incarnation, ttl)...)
+		select {
+		case <-p.stop:
+			return
+		default:
+		}
 		// Check the OLD proof before publishing a renewal. A delayed reply
 		// cannot bridge an interval in which ownership was unproven.
 		if p.fenced() {
@@ -396,6 +485,7 @@ func (p *Proxy) renewLoop() {
 		}
 		if err != nil || v.Err() != nil {
 			p.Logf("respproxy: singleton renew failed: %v %v", err, v.Err())
+			t.Reset(retryDelay)
 			continue
 		}
 		if v.Type != ':' || v.Int != 1 {
@@ -405,6 +495,11 @@ func (p *Proxy) renewLoop() {
 			break
 		}
 		p.lastRenew.Store(&start)
+		next := p.cfg.SingletonRenew - time.Since(start)
+		if next < retryDelay {
+			next = retryDelay
+		}
+		t.Reset(next)
 	}
 	p.Logf("respproxy: singleton %s ownership proof lost; shutting down (fresh instance required)", SingletonKey)
 	// Publish the fence before asynchronous Close retires the transports.
@@ -521,9 +616,17 @@ func (p *Proxy) track(c net.Conn, add bool) {
 	}
 }
 
-// dialUpstream opens an authenticated upstream connection.
+// dialUpstream opens an authenticated upstream connection with sideTimeout.
 func (p *Proxy) dialUpstream() (net.Conn, *bufio.Reader, error) {
-	up, err := net.DialTimeout("tcp", p.cfg.Upstream, sideTimeout)
+	return p.dialUpstreamTimeout(sideTimeout)
+}
+
+func (p *Proxy) dialUpstreamTimeout(timeout time.Duration) (net.Conn, *bufio.Reader, error) {
+	if timeout <= 0 {
+		timeout = sideTimeout
+	}
+	deadline := time.Now().Add(timeout)
+	up, err := net.DialTimeout("tcp", p.cfg.Upstream, timeout)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -536,7 +639,7 @@ func (p *Proxy) dialUpstream() (net.Conn, *bufio.Reader, error) {
 		if p.cfg.UpstreamUser != "" {
 			args = strArgs("AUTH", p.cfg.UpstreamUser, p.cfg.UpstreamPassword)
 		}
-		up.SetDeadline(time.Now().Add(sideTimeout))
+		up.SetDeadline(deadline)
 		w := bufio.NewWriter(up)
 		WriteCommand(w, args)
 		if err := w.Flush(); err != nil {
@@ -571,22 +674,31 @@ func (p *Proxy) dialUpstream() (net.Conn, *bufio.Reader, error) {
 
 // slot is one pending reply position on a connection.
 type slot struct {
-	synth     []byte        // a proxy-made reply (refusal, AUTH result, ...); nil otherwise
-	drop      bool          // proxy-issued command: read and discard its reply
-	exec      bool          // the reply is an EXEC reply
-	execCount int           // protected EXEC: exact expected results, all must succeed
-	strip     int           // EXEC: drop this many trailing results (proxy-appended commands)
-	onExec    func(Value)   // EXEC: sees the parsed results (before stripping)
-	toRaw     bool          // RESP2 SUBSCRIBE: the stream becomes pub/sub
-	sub       string        // RESP3 subscribe family: confirmation kind
-	subN      int           // confirmations still expected; -1 = every channel of the kind
-	hook      func(Value)   // sees the parsed reply before the client does
-	done      func(Outcome) // Verdict.Done
+	synth         []byte        // a proxy-made reply (refusal, AUTH result, ...); nil otherwise
+	drop          bool          // proxy-issued command: read and discard its reply
+	exec          bool          // the reply is an EXEC reply
+	execCount     int           // protected EXEC: exact expected results, all must succeed
+	strip         int           // EXEC: drop this many trailing results (proxy-appended commands)
+	onExec        func(Value)   // EXEC: sees the parsed results (before stripping)
+	toRaw         bool          // RESP2 SUBSCRIBE: the stream becomes pub/sub
+	sub           string        // RESP3 subscribe family: confirmation kind
+	subN          int           // confirmations still expected; -1 = every channel of the kind
+	hook          func(Value)   // sees the parsed reply before the client does
+	done          func(Outcome) // Verdict.Done
+	held          int64         // EXEC: bytes charged to Proxy txn budget
+	heldPrincipal string        // EXEC: principal charged for held
+	heavyGate     *heavyGate    // paced heavy read: gate to release when reply completes
 }
 
 type txnState struct {
-	cmds   []Cmd
-	poison string // why the proxy cannot honour this transaction
+	cmds             []Cmd
+	poison           string // why the proxy cannot honour this transaction
+	poisonReason     Reason // refusal reason when poisoned (defaults to ReasonUnknownKey)
+	bytes            int64  // estimated held memory (heldCost)
+	charged          int64  // bytes charged against per-principal and global budgets
+	chargedPrincipal string // principal charged for charged
+	reads            int    // ClassRead commands queued in this txn
+	heavyReads       int    // heavy ClassRead commands queued in this txn
 }
 
 type conn struct {
@@ -625,16 +737,19 @@ type conn struct {
 	overflow bool  // q exceeded its caps (guarded by mu)
 
 	// command goroutine only
-	preAuthIP   string
-	preAuthSlot bool
-	principal   *Principal
-	authOwner   *Authenticator // fixed at first successful AUTH; handle defer unbinds
-	resp3       bool
-	subscribed  bool // RESP2 pub/sub: only (P|S)(UN)SUBSCRIBE, PING, QUIT
-	db          int
-	txn         *txnState
-	watched     []string
-	watchAck    chan struct{} // closed when the last WATCH's reply was read
+	preAuthIP    string
+	preAuthSlot  bool
+	principal    *Principal
+	authOwner    *Authenticator // fixed at first successful AUTH; handle defer unbinds
+	resp3        bool
+	subscribed   bool // RESP2 pub/sub: only (P|S)(UN)SUBSCRIBE, PING, QUIT
+	db           int
+	txn          *txnState
+	watched      []string
+	watchedBytes int
+	watchAck     chan struct{} // closed when the last WATCH's reply was read
+	shared       bool          // true unless strictly parsing/classifying; panic with shared=true exits
+	heavySem     chan struct{} // per-connection heavy-read concurrency cap
 
 	// upID: the CLIENT ID of the upstream connection, stored by the reply
 	// goroutine (Unit.upstreamID).
@@ -714,6 +829,10 @@ func (p *Proxy) handle(client net.Conn, ip string) {
 	if tc, ok := client.(*net.TCPConn); ok {
 		tc.SetNoDelay(true)
 	}
+	perConnHeavy := 1
+	if p.cfg.MaxHeavyReadsPerPrincipal > 1 {
+		perConnHeavy = p.cfg.MaxHeavyReadsPerPrincipal / 2
+	}
 	c := &conn{
 		p: p, id: p.connID.Add(1), remote: client.RemoteAddr().String(),
 		client:    client,
@@ -724,10 +843,13 @@ func (p *Proxy) handle(client net.Conn, ip string) {
 		subs:      map[string]map[string]bool{},
 		db:        0,
 		preAuthIP: ip,
+		shared:    true,
+		heavySem:  make(chan struct{}, perConnHeavy),
 	}
 	p.track(client, true)
 	c.cs = p.Stats.newConnStats()
 	defer func() {
+		p.recovered(c, recover(), c.shared)
 		c.leavePreAuth()
 		c.shutdown() // close first; Swap must not miss an unclosed retired socket
 		if c.authOwner != nil {
@@ -742,14 +864,21 @@ func (p *Proxy) handle(client net.Conn, ip string) {
 		}
 		p.Stats.closeConnStats(c.cs)
 		p.Stats.conns.Add(-1)
-		// Any unit still waiting for a reply is lost: report it.
+		c.dropHeld()
+		// Any unit still waiting for a reply is lost: report it and release
+		// its held transaction budget and heavy-read token.
 		c.mu.Lock()
 		q := c.q
 		c.q = nil
 		c.mu.Unlock()
 		for _, s := range q {
+			c.releaseHeavy(s.heavyGate)
+			c.p.releaseTxnBudget(s.heldPrincipal, s.held)
 			if s.done != nil {
-				s.done(Outcome{Forwarded: true, Lost: true, ConnID: c.id})
+				func(done func(Outcome)) {
+					defer func() { p.recovered(c, recover(), true) }()
+					done(Outcome{Forwarded: true, Lost: true, ConnID: c.id})
+				}(s.done)
 			}
 		}
 	}()
@@ -761,6 +890,53 @@ func (p *Proxy) handle(client net.Conn, ip string) {
 	}
 	c.commandLoop()
 	c.flushUpstream()
+}
+
+// recovered handles a panic on one of a connection's goroutines. While a
+// goroutine is only reading/classifying (shared is false), only this
+// connection closes and all others continue. Anywhere else a panic may have
+// left a guard, lease, or stats lock held; the proxy immediately fences
+// writes/leases, arms the fatal exit BEFORE logging so a stalled container
+// log pipe cannot leave a fenced proxy hanging, logs a sanitized stack trace,
+// and exits so the supervisor restarts a clean process.
+func (p *Proxy) recovered(c *conn, r any, shared bool) {
+	if r == nil {
+		return
+	}
+	p.Stats.panics.Add(1)
+	kind := fmt.Sprintf("%T", r)
+	if e, ok := r.(runtime.Error); ok {
+		kind = sanitizeToken(e.Error())
+	}
+	pcs := make([]uintptr, 24)
+	frames := runtime.CallersFrames(pcs[:runtime.Callers(3, pcs)])
+	var at []string
+	for {
+		f, more := frames.Next()
+		if f.Function != "" && !strings.HasPrefix(f.Function, "runtime.") {
+			at = append(at, f.Function[strings.LastIndexByte(f.Function, '/')+1:]+":"+strconv.Itoa(f.Line))
+		}
+		if !more || len(at) == 8 {
+			break
+		}
+	}
+	where := kind + " at " + strings.Join(at, " < ")
+	if !shared {
+		p.Logf("respproxy: conn %d: internal error, closing this connection: %s", c.id, where)
+		return
+	}
+	p.broken.Store(true)
+	p.singletonLost.Store(true)
+	// Arm the fatal exit BEFORE logging (D-M8 form D): if the log pipe stalls,
+	// the timer still terminates the process instead of hanging forever.
+	exit := p.cfg.exit
+	var exitOnce sync.Once
+	doExit := func() { exitOnce.Do(exit) }
+	t := time.AfterFunc(p.cfg.panicExitGrace, doExit)
+	defer t.Stop()
+	p.Logf("respproxy: conn %d: internal error with shared state in use, exiting: %s", c.id, where)
+	t.Stop()
+	doExit()
 }
 
 func (c *conn) shutdown() {
@@ -786,7 +962,9 @@ func (c *conn) revokeTransport() { c.shutdown() }
 func (c *conn) preAuth() bool {
 	c.client.SetReadDeadline(time.Now().Add(c.p.cfg.PreAuthTimeout))
 	for c.principal == nil {
+		c.shared = false
 		args, err := ReadCommandLimits(c.cr, PreAuthLimits)
+		c.shared = true
 		if err != nil {
 			if errors.Is(err, errProtocol) {
 				c.p.Stats.protoErrors.Add(1)
@@ -798,7 +976,7 @@ func (c *conn) preAuth() bool {
 		if len(args) == 0 {
 			continue
 		}
-		info := Classify(args)
+		info := c.classify(args)
 		c.cs.command(info, "preauth")
 		var ok bool
 		switch info.Name {
@@ -852,6 +1030,7 @@ func (c *conn) startUpstream() error {
 	go func() {
 		defer close(c.replyEnd)
 		defer c.shutdown()
+		defer func() { c.p.recovered(c, recover(), true) }()
 		c.replyLoop()
 	}()
 	return nil
@@ -890,6 +1069,8 @@ var pingArgs = strArgs("PING")
 // forward queues a reply slot and writes args upstream (buffered).
 func (c *conn) forward(args [][]byte, s slot) error {
 	if c.revoked.Load() {
+		c.releaseHeavy(s.heavyGate)
+		c.p.releaseTxnBudget(s.heldPrincipal, s.held)
 		if s.done != nil {
 			s.done(Outcome{ConnID: c.id})
 		}
@@ -1092,11 +1273,15 @@ func (c *conn) frame() error {
 		info, err = CopyFrame(c.ur, dst)
 	}
 	if err != nil {
+		c.releaseHeavy(s.heavyGate)
+		c.p.releaseTxnBudget(s.heldPrincipal, s.held)
 		if s.done != nil {
 			s.done(Outcome{Forwarded: true, Lost: true, ConnID: c.id})
 		}
 		return err
 	}
+	c.releaseHeavy(s.heavyGate)
+	c.p.releaseTxnBudget(s.heldPrincipal, s.held)
 	c.p.Stats.replies.Add(1)
 	if s.done != nil {
 		committed := !info.IsError()
@@ -1162,7 +1347,9 @@ const wrongPass = "WRONGPASS invalid username-password pair or user is disabled.
 
 func (c *conn) commandLoop() {
 	for {
+		c.shared = false
 		args, err := ReadCommand(c.cr)
+		c.shared = true
 		if err != nil {
 			if !isClosed(err) {
 				c.p.Stats.protoErrors.Add(1)
@@ -1212,12 +1399,24 @@ func roArgs(args [][]byte) [][]byte {
 	return out
 }
 
+// classify runs Classify with shared=false so a parser-only panic closes
+// only this connection rather than the whole proxy.
+func (c *conn) classify(args [][]byte) Command {
+	c.shared = false
+	info := Classify(args)
+	if f := c.p.cfg.onClassify; f != nil {
+		f(info.Name)
+	}
+	c.shared = true
+	return info
+}
+
 func (c *conn) command(args [][]byte) error {
 	if c.revoked.Load() {
 		return errClose
 	}
 	p := c.p
-	info := Classify(args)
+	info := c.classify(args)
 	ctx := "bare"
 	if c.txn != nil {
 		ctx = "txn"
@@ -1257,19 +1456,20 @@ func (c *conn) command(args [][]byte) error {
 		c.txn = &txnState{}
 		return c.forward(args, slot{})
 	case "EXEC", "DISCARD": // without MULTI: Redis answers the error
-		c.watched = nil
+		c.watched, c.watchedBytes = nil, 0
 		return c.forward(args, slot{})
 	case "WATCH":
 		for _, a := range args[1:] {
-			if len(c.watched) < 8192 {
+			if len(c.watched) < 8192 && c.watchedBytes+len(a) <= maxWatchedBytes {
 				c.watched = append(c.watched, string(a))
+				c.watchedBytes += len(a)
 			}
 		}
 		ack := make(chan struct{})
 		c.watchAck = ack
 		return c.forward(args, slot{hook: func(Value) { close(ack) }})
 	case "UNWATCH":
-		c.watched = nil
+		c.watched, c.watchedBytes = nil, 0
 		return c.forward(args, slot{})
 	case "CLIENT":
 		if len(args) >= 3 && strings.EqualFold(string(args[1]), "SETNAME") {
@@ -1294,6 +1494,13 @@ func (c *conn) command(args [][]byte) error {
 	if !needsGate(info) {
 		if info.Class == ClassRead {
 			p.Stats.seen(info.Keys)
+			if c.principal.Kind != KindAdmin && isHeavyRead(info.Name, info.Script) {
+				gate, err := c.acquireHeavyRead()
+				if err != nil {
+					return err
+				}
+				return c.forward(args, slot{heavyGate: gate})
+			}
 		}
 		return c.forward(args, slot{})
 	}
@@ -1352,14 +1559,17 @@ func (p *Proxy) dbAllowed(n int) bool {
 	return false
 }
 
+var queuedReply = []byte("+QUEUED\r\n")
+
 func (c *conn) inTxn(args [][]byte, info Command) error {
 	name := info.Name
 	switch name {
 	case "EXEC":
 		return c.exec()
 	case "DISCARD":
+		c.dropHeld()
 		c.txn = nil
-		c.watched = nil
+		c.watched, c.watchedBytes = nil, 0
 		return c.forward(args, slot{})
 	case "MULTI", "WATCH": // Redis answers the error itself
 		return c.forward(args, slot{})
@@ -1370,13 +1580,49 @@ func (c *conn) inTxn(args [][]byte, info Command) error {
 		// These change connection state the proxy tracks, or are served
 		// by the proxy; Redis would apply them at EXEC time, out of order
 		// with the proxy's view. The transaction is refused at EXEC.
-		if c.txn.poison == "" {
-			c.txn.poison = name + " inside MULTI"
-		}
+		c.refuseTxn(name+" inside MULTI", ReasonUnknownKey)
 		c.reply(errReply("ERR proxy: " + name + " is not allowed inside MULTI"))
 		return nil
 	}
-	c.txn.cmds = append(c.txn.cmds, Cmd{Args: args, Info: info})
+	if c.txn.poison != "" {
+		c.reply(queuedReply)
+		return nil
+	}
+	if c.principal.Kind != KindAdmin {
+		if why := txnReadDisallowed(name, info.Script); why != "" {
+			c.refuseTxn(why, ReasonAdminOnly)
+			c.reply(errReply("ERR proxy: " + why))
+			return nil
+		}
+		if info.Costly != "" {
+			c.refuseTxn(info.Costly, ReasonAdminOnly)
+			c.reply(errReply("ERR proxy: " + info.Costly))
+			return nil
+		}
+		if info.Class == ClassRead {
+			c.txn.reads++
+			if isHeavyRead(name, info.Script) {
+				c.txn.heavyReads++
+				if c.txn.heavyReads > c.p.cfg.MaxTxnHeavyReads {
+					why := "too many heavy reads inside MULTI"
+					c.refuseTxn(why, ReasonAdminOnly)
+					c.reply(errReply("ERR proxy: " + why))
+					return nil
+				}
+			}
+			if c.txn.reads > c.p.cfg.MaxTxnReads {
+				why := "too many reads inside MULTI"
+				c.refuseTxn(why, ReasonAdminOnly)
+				c.reply(errReply("ERR proxy: " + why))
+				return nil
+			}
+		}
+	}
+	if why := c.hold(Cmd{Args: args, Info: info}); why != "" {
+		c.refuseTxn(why, ReasonUnknownKey)
+		c.reply(errReply("ERR proxy: " + why))
+		return nil
+	}
 	return c.forward(args, slot{})
 }
 
@@ -1610,6 +1856,15 @@ func (p *Proxy) sessionHook(owner string, n int64) func(Value) {
 	}
 }
 
+func atLeast(a *atomic.Int64, v int64) {
+	for {
+		cur := a.Load()
+		if v <= cur || a.CompareAndSwap(cur, v) {
+			return
+		}
+	}
+}
+
 // exec decides a whole MULTI body. EXEC was held back; on refusal the proxy
 // sends DISCARD upstream (its +OK is dropped) and puts the refusal in the
 // EXEC slot, so the WATCHed keys and every queued write stay untouched.
@@ -1617,7 +1872,9 @@ func (c *conn) exec() error {
 	t := c.txn
 	c.txn = nil
 	watched := c.watched
-	c.watched = nil
+	c.watched, c.watchedBytes = nil, 0
+	atLeast(&c.p.Stats.txnMaxCmds, int64(len(t.cmds)))
+	atLeast(&c.p.Stats.txnMaxBytes, t.bytes)
 	c.p.Stats.analyse("txn", writesOf(t.cmds))
 	u := c.newUnit(UnitTxn, t.cmds)
 	u.Watched = watched
@@ -1629,7 +1886,11 @@ func (c *conn) exec() error {
 	var v Verdict
 	var effects []guardEffect
 	if t.poison != "" {
-		d = &Denial{Reason: ReasonUnknownKey, Detail: t.poison}
+		reason := t.poisonReason
+		if reason == "" {
+			reason = ReasonUnknownKey
+		}
+		d = &Denial{Reason: reason, Detail: t.poison}
 		c.p.Stats.recordDecision(DecDeny, d, *c.principal, u)
 	} else {
 		d, v, effects = c.decide(u)
@@ -1651,12 +1912,20 @@ func (c *conn) exec() error {
 			v.Done(Outcome{ConnID: c.id})
 		}
 		c.auditRefused(u, d)
+		c.p.releaseTxnBudget(t.chargedPrincipal, t.charged)
 		c.p.Stats.discards.Add(1)
 		if err := c.forward(strArgs("DISCARD"), slot{drop: true}); err != nil {
 			return err
 		}
 		c.reply(d.Reply())
 		return nil
+	}
+	held, heldPrincipal := t.charged, t.chargedPrincipal
+	releaseHeld := func() {
+		if held > 0 {
+			c.p.releaseTxnBudget(heldPrincipal, held)
+			held = 0
+		}
 	}
 	// First links of self-allocated slices: set their used bits in the SAME
 	// MULTI, so the bit is set exactly when the link commits. The appended
@@ -1665,6 +1934,7 @@ func (c *conn) exec() error {
 	for _, e := range effects {
 		for _, id := range e.sliceUsed {
 			if err := c.forward(strArgs("SETBIT", UsedBitKey(id), strconv.FormatUint(UsedBitOffset(id), 10), "1"), slot{drop: true}); err != nil {
+				releaseHeld()
 				return err
 			}
 			extra++
@@ -1672,6 +1942,7 @@ func (c *conn) exec() error {
 	}
 	if u.replacementReceipt != nil {
 		if err := c.forward(u.replacementReceipt, slot{drop: true}); err != nil {
+			releaseHeld()
 			if done != nil {
 				done(Outcome{Forwarded: true, Lost: true, ConnID: c.id})
 			}
@@ -1679,7 +1950,7 @@ func (c *conn) exec() error {
 		}
 		extra++
 	}
-	es := slot{exec: true, strip: extra, done: c.p.commitOnSuccess(effects, done)}
+	es := slot{exec: true, strip: extra, done: c.p.commitOnSuccess(effects, done), held: held, heldPrincipal: heldPrincipal}
 	if u.replacementReceipt != nil {
 		es.execCount = len(u.Cmds) + extra
 	}
@@ -2222,9 +2493,10 @@ func (s sideChunks) ChunkElems(db int, key string) ([][]byte, error) {
 // connections for side reads and proxy bookkeeping. It never shares a
 // connection with a client.
 type SidePool struct {
-	dial           func() (net.Conn, *bufio.Reader, error)
-	max            int
-	onTransportErr func()
+	dial            func() (net.Conn, *bufio.Reader, error)
+	dialWithTimeout func(time.Duration) (net.Conn, *bufio.Reader, error)
+	max             int
+	onTransportErr  func()
 
 	mu     sync.Mutex
 	idle   []*sideConn
@@ -2239,6 +2511,10 @@ type sideConn struct {
 }
 
 func (sp *SidePool) get() (*sideConn, bool, error) {
+	return sp.getDeadline(time.Now().Add(sideTimeout))
+}
+
+func (sp *SidePool) getDeadline(deadline time.Time) (*sideConn, bool, error) {
 	sp.mu.Lock()
 	if sp.closed {
 		sp.mu.Unlock()
@@ -2251,23 +2527,36 @@ func (sp *SidePool) get() (*sideConn, bool, error) {
 		return sc, true, nil
 	}
 	sp.mu.Unlock()
-	sc, err := sp.dialFresh()
+	sc, err := sp.dialFreshDeadline(deadline)
 	return sc, false, err
 }
 
-func (sp *SidePool) dialFresh() (*sideConn, error) {
+func (sp *SidePool) dialFreshDeadline(deadline time.Time) (*sideConn, error) {
 	sp.mu.Lock()
 	closed := sp.closed
 	sp.mu.Unlock()
 	if closed {
 		return nil, errors.New("respproxy: side pool closed")
 	}
-	c, r, err := sp.dial()
+	var (
+		c   net.Conn
+		r   *bufio.Reader
+		err error
+	)
+	if sp.dial != nil {
+		c, r, err = sp.dial()
+	} else {
+		timeout := time.Until(deadline)
+		if timeout <= 0 {
+			timeout = time.Millisecond
+		}
+		c, r, err = sp.dialWithTimeout(timeout)
+	}
 	if err != nil {
 		return nil, err
 	}
 	sc := &sideConn{c: c, r: r, w: bufio.NewWriter(c)}
-	if err := sc.roundTrip(strArgs("CLIENT", "SETNAME", "p:-proxy-side"), nil); err != nil {
+	if err := sc.roundTripDeadline(strArgs("CLIENT", "SETNAME", "p:-proxy-side"), nil, deadline); err != nil {
 		c.Close()
 		return nil, err
 	}
@@ -2294,8 +2583,8 @@ func (sp *SidePool) put(sc *sideConn) {
 	sp.idle = append(sp.idle, sc)
 }
 
-func (sc *sideConn) roundTrip(args [][]byte, out *Value) error {
-	sc.c.SetDeadline(time.Now().Add(sideTimeout))
+func (sc *sideConn) roundTripDeadline(args [][]byte, out *Value, deadline time.Time) error {
+	sc.c.SetDeadline(deadline)
 	if err := WriteCommand(sc.w, args); err != nil {
 		return err
 	}
@@ -2313,9 +2602,13 @@ func (sc *sideConn) roundTrip(args [][]byte, out *Value) error {
 }
 
 func (sp *SidePool) doOn(sc *sideConn, db int, args [][]byte) (Value, bool, error) {
+	return sp.doOnDeadline(sc, db, args, time.Now().Add(sideTimeout))
+}
+
+func (sp *SidePool) doOnDeadline(sc *sideConn, db int, args [][]byte, deadline time.Time) (Value, bool, error) {
 	if sc.db != db {
 		var v Value
-		if err := sc.roundTrip(strArgs("SELECT", strconv.Itoa(db)), &v); err != nil {
+		if err := sc.roundTripDeadline(strArgs("SELECT", strconv.Itoa(db)), &v, deadline); err != nil {
 			return Value{}, true, err
 		}
 		if rerr := v.Err(); rerr != nil {
@@ -2324,24 +2617,68 @@ func (sp *SidePool) doOn(sc *sideConn, db int, args [][]byte) (Value, bool, erro
 		sc.db = db
 	}
 	var v Value
-	if err := sc.roundTrip(args, &v); err != nil {
+	if err := sc.roundTripDeadline(args, &v, deadline); err != nil {
 		return Value{}, true, err
 	}
 	return v, false, nil
 }
 
-// Do runs one command on DB db and returns its reply. A Redis error reply is
-// returned as a Value (check Value.Err); err is a transport failure. If an
-// idle pooled socket fails with a transport error (e.g. after Redis restarts),
-// stale idle sockets are discarded and the command is retried once on a fresh
-// dial.
+// Do runs one command on DB db with sideTimeout.
 func (sp *SidePool) Do(db int, args ...[]byte) (Value, error) {
-	sc, fromIdle, err := sp.get()
+	return sp.DoTimeout(db, sideTimeout, args...)
+}
+
+// DoTimeout runs one command on DB db bounded by timeout and returns its reply.
+// A Redis error reply is returned as a Value (check Value.Err); err is a
+// transport failure. If an idle pooled socket fails with a transport error
+// while time remains before the deadline (e.g. EOF/RST after Redis restarts),
+// stale idle sockets are discarded and the command is retried once on a fresh
+// dial within the same deadline.
+func (sp *SidePool) DoTimeout(db int, timeout time.Duration, args ...[]byte) (Value, error) {
+	return sp.DoTimeoutCancel(db, timeout, nil, args...)
+}
+
+// DoTimeoutCancel is DoTimeout with an optional cancellation channel: if cancel
+// closes while an RPC is in flight, the active socket is closed immediately so
+// shutdown does not wait for a slow-Redis renewal deadline.
+func (sp *SidePool) DoTimeoutCancel(db int, timeout time.Duration, cancel <-chan struct{}, args ...[]byte) (Value, error) {
+	if timeout <= 0 {
+		timeout = sideTimeout
+	}
+	deadline := time.Now().Add(timeout)
+	run := func(sc *sideConn) (Value, bool, error) {
+		if cancel == nil {
+			return sp.doOnDeadline(sc, db, args, deadline)
+		}
+		done := make(chan struct{})
+		exited := make(chan struct{})
+		go func() {
+			defer close(exited)
+			select {
+			case <-done:
+			case <-cancel:
+				sc.c.Close()
+			}
+		}()
+		v, transportErr, err := sp.doOnDeadline(sc, db, args, deadline)
+		close(done)
+		<-exited
+		return v, transportErr, err
+	}
+	sc, fromIdle, err := sp.getDeadline(deadline)
 	if err != nil {
 		return Value{}, err
 	}
-	v, transportErr, err := sp.doOn(sc, db, args)
+	v, transportErr, err := run(sc)
 	if err == nil {
+		if cancel != nil {
+			select {
+			case <-cancel:
+				sc.c.Close()
+				return v, nil
+			default:
+			}
+		}
 		sp.put(sc)
 		return v, nil
 	}
@@ -2349,15 +2686,22 @@ func (sp *SidePool) Do(db int, args ...[]byte) (Value, error) {
 	if transportErr && sp.onTransportErr != nil {
 		sp.onTransportErr()
 	}
-	if !transportErr || !fromIdle {
+	if cancel != nil {
+		select {
+		case <-cancel:
+			return Value{}, err
+		default:
+		}
+	}
+	if !transportErr || !fromIdle || time.Until(deadline) <= 0 {
 		return Value{}, err
 	}
 	sp.drainIdle()
-	sc, err = sp.dialFresh()
+	sc, err = sp.dialFreshDeadline(deadline)
 	if err != nil {
 		return Value{}, err
 	}
-	v, transportErr, err = sp.doOn(sc, db, args)
+	v, transportErr, err = run(sc)
 	if err != nil {
 		sc.c.Close()
 		if transportErr && sp.onTransportErr != nil {

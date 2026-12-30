@@ -264,6 +264,9 @@ type Guard struct {
 	afterSideRead func()
 	// logf, when set, reports writes admitted on a fallback.
 	logf func(format string, args ...any)
+
+	maxTxnReads      int
+	maxTxnHeavyReads int
 }
 
 // NewGuard returns a guard. chunks may be nil (then compaction-style
@@ -342,6 +345,9 @@ func (g *Guard) Commit(effects []guardEffect) {
 // Reads, transaction control, pub/sub and connection commands do not
 // (step 0); CONFIG GET does, because it can reveal secrets.
 func needsGate(c Command) bool {
+	if c.Costly != "" {
+		return true
+	}
 	switch c.Class {
 	case ClassRead, ClassTxn, ClassPubSub, ClassConn:
 		return false
@@ -584,8 +590,39 @@ func (g *Guard) Check(p Principal, u *Unit) (*Denial, []guardEffect) {
 	u.RefInodes = u.RefInodes[:0]
 
 	// Step 1: the command gate.
+	maxReads := g.maxTxnReads
+	if maxReads <= 0 {
+		maxReads = defaultMaxTxnReads
+	}
+	maxHeavy := g.maxTxnHeavyReads
+	if maxHeavy <= 0 {
+		maxHeavy = defaultMaxTxnHeavyReads
+	}
+	var txnReads, txnHeavyReads int
 	for i, c := range u.Cmds {
 		name := c.Info.Name
+		if !admin {
+			if c.Info.Costly != "" {
+				return deny(ReasonAdminOnly, c.Info.Costly), nil
+			}
+			if u.Kind == UnitTxn {
+				if why := txnReadDisallowed(name, c.Info.Script); why != "" {
+					return deny(ReasonAdminOnly, why), nil
+				}
+				if c.Info.Class == ClassRead {
+					txnReads++
+					if isHeavyRead(name, c.Info.Script) {
+						txnHeavyReads++
+						if txnHeavyReads > maxHeavy {
+							return deny(ReasonAdminOnly, "too many heavy reads inside MULTI"), nil
+						}
+					}
+					if txnReads > maxReads {
+						return deny(ReasonAdminOnly, "too many reads inside MULTI"), nil
+					}
+				}
+			}
+		}
 		switch c.Info.Class {
 		case ClassRead, ClassTxn, ClassPubSub, ClassConn:
 			continue
