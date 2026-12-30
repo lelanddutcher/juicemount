@@ -3,6 +3,7 @@ package nfs
 import (
 	"os"
 	"strconv"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -44,10 +45,18 @@ import (
 // the mount unnavigable. Worse, the gate is taken per 256 KiB SUBREAD, and the
 // subread deadline is 2s, so a 10s wait blew that budget by 5x.
 //
-// So the wait is deliberately SHORT. If the ceiling is reached we are already
-// at the safe limit; the right move is to shed the request immediately (client
-// retries via JUKEBOX) rather than queue behind it holding a connection slot.
-const fuseDataGateWait = 250 * time.Millisecond
+// So the wait is deliberately SHORT when the mount is not making progress.
+// If zero foreground syscalls complete within fuseDataGateWait (250 ms), the
+// mount is wedged or stalled and we shed immediately (JUKEBOX) so rpcSem stays
+// free for navigation. When foreground syscalls ARE actively completing — e.g.
+// a cold 500-file folder burst draining in FIFO order through the 16-slot
+// macFUSE ceiling while cold backend connections establish — waiters may stay
+// in the FIFO queue up to fuseDataGateProgressWait instead of losing a non-FIFO
+// spin lottery and triggering macOS's 4 s JUKEBOX retry backoff.
+const (
+	fuseDataGateWait         = 250 * time.Millisecond
+	fuseDataGateProgressWait = 1500 * time.Millisecond
+)
 
 // fuseDataGateWidth: how many FUSE data syscalls may be in flight at once.
 //
@@ -73,7 +82,101 @@ func fuseDataGateWidth() int {
 // message advertised protection that did not exist. A variable ceiling needs
 // the occupancy check and the admission to be ONE atomic step, which a channel
 // cannot express; CAS can.
-var fuseDataInFlight atomic.Int64
+var (
+	fuseDataInFlight  atomic.Int64
+	fuseDataCompleted atomic.Int64 // foreground completions, for progress-aware waits
+
+	fuseGateQueueMu sync.Mutex
+	fuseGateQueue   []chan struct{}
+	fuseGateWaiting atomic.Int64
+)
+
+// enqueueFUSEDataWaiter inserts ch into fuseGateQueue and reports whether ch is
+// at the head of the queue. Only the head waiter performs post-enqueue or
+// stall-timer admission checks so tail arrivals never barge ahead of older waiters.
+func enqueueFUSEDataWaiter(ch chan struct{}, front bool) (isHead bool) {
+	select {
+	case <-ch:
+	default:
+	}
+	fuseGateQueueMu.Lock()
+	if front {
+		fuseGateQueue = append(fuseGateQueue, nil)
+		copy(fuseGateQueue[1:], fuseGateQueue)
+		fuseGateQueue[0] = ch
+	} else {
+		fuseGateQueue = append(fuseGateQueue, ch)
+	}
+	isHead = fuseGateQueue[0] == ch
+	fuseGateWaiting.Add(1)
+	fuseGateQueueMu.Unlock()
+	return isHead
+}
+
+func isFUSEDataWaiterHead(ch chan struct{}) bool {
+	fuseGateQueueMu.Lock()
+	head := len(fuseGateQueue) > 0 && fuseGateQueue[0] == ch
+	fuseGateQueueMu.Unlock()
+	return head
+}
+
+// wakeFUSEDataWaiterIfAvailable wakes the next queued waiter if at least one
+// foreground slot is currently open. This preserves cascading FIFO wakeup when
+// multiple slots free concurrently and a head waiter removes itself.
+func wakeFUSEDataWaiterIfAvailable(width, ceiling int64) {
+	if fuseGateWaiting.Load() == 0 {
+		return
+	}
+	cur := fuseDataInFlight.Load()
+	if cur < ceiling && cur-fuseBackgroundInFlight.Load() < width {
+		wakeFUSEDataWaiter()
+	}
+}
+
+// removeFUSEDataWaiter removes ch if it is still queued. It returns true when
+// ch was removed; false means a releaser already popped ch and will deliver a
+// wakeup token to it.
+func removeFUSEDataWaiter(ch chan struct{}) bool {
+	fuseGateQueueMu.Lock()
+	defer fuseGateQueueMu.Unlock()
+	for i, w := range fuseGateQueue {
+		if w == ch {
+			copy(fuseGateQueue[i:], fuseGateQueue[i+1:])
+			fuseGateQueue[len(fuseGateQueue)-1] = nil
+			fuseGateQueue = fuseGateQueue[:len(fuseGateQueue)-1]
+			if len(fuseGateQueue) == 0 {
+				fuseGateQueue = nil
+			}
+			fuseGateWaiting.Add(-1)
+			return true
+		}
+	}
+	return false
+}
+
+func wakeFUSEDataWaiter() {
+	if fuseGateWaiting.Load() == 0 {
+		return
+	}
+	fuseGateQueueMu.Lock()
+	var ch chan struct{}
+	if len(fuseGateQueue) > 0 {
+		ch = fuseGateQueue[0]
+		fuseGateQueue[0] = nil
+		fuseGateQueue = fuseGateQueue[1:]
+		if len(fuseGateQueue) == 0 {
+			fuseGateQueue = nil
+		}
+		fuseGateWaiting.Add(-1)
+	}
+	fuseGateQueueMu.Unlock()
+	if ch != nil {
+		select {
+		case ch <- struct{}{}:
+		default:
+		}
+	}
+}
 
 var fuseDataGateEnabled = fuseDataGateWidth() > 0
 
@@ -143,32 +246,115 @@ func tryAdmitFUSEData(width int64) bool {
 // metered link; they are background, so they never refuse a foreground read. On fast and medium links
 // the class width is the base, and admission is exactly as before.
 func acquireFUSEData() (release func(), ok bool) {
+	return acquireFUSEDataBounded(fuseDataGateProgressWait)
+}
+
+// acquireFUSEDataBounded admits one foreground FUSE data syscall within at most
+// maxWait (clamped to fuseDataGateProgressWait). A wedged mount (zero
+// foreground completions across min(fuseDataGateWait, progressWait)) still sheds
+// immediately at the stall bound.
+func acquireFUSEDataBounded(maxWait time.Duration) (release func(), ok bool) {
 	if !fuseDataGateEnabled {
 		return func() {}, true
 	}
-	// Fast path: read the class only if we cannot admit at base width, so the
-	// uncontended case never touches netprofile's RWMutex (hot-path discipline).
+	// Fast path: when no foreground callers are queued, admit without taking
+	// fuseGateQueueMu or netprofile's RWMutex (hot-path discipline).
 	base := int64(fuseDataGateWidth())
-	if tryAdmitForegroundFUSEData(base, base) {
+	if fuseGateWaiting.Load() == 0 && tryAdmitForegroundFUSEData(base, base) {
 		// Recheck against the narrowed width; if the class says we should not
 		// have been admitted, back out rather than exceed a slow-link ceiling.
 		if w := effectiveFUSEDataWidth(); w < base && foregroundFUSEDataInFlight() > w {
-			fuseDataInFlight.Add(-1)
+			cancelFUSEDataSlot()
 		} else {
 			return releaseFUSEData, true
 		}
 	}
-	width := effectiveFUSEDataWidth()
-	deadline := time.Now().Add(fuseDataGateWait)
-	// Short spin-with-sleep rather than a channel wait: the window is a quarter
-	// second, and a slot normally frees in single-digit milliseconds.
-	for time.Now().Before(deadline) {
+
+	progressWait := fuseDataGateProgressWait
+	if maxWait > 0 && maxWait < progressWait {
+		progressWait = maxWait
+	}
+	if maxWait <= 0 {
+		return func() {}, false
+	}
+	stallWait := min(fuseDataGateWait, progressWait)
+
+	start := time.Now()
+	totalDeadline := start.Add(progressWait)
+	lastCompleted := fuseDataCompleted.Load()
+	ch := make(chan struct{}, 1)
+
+	if enqueueFUSEDataWaiter(ch, false) {
+		width := effectiveFUSEDataWidth()
 		if tryAdmitForegroundFUSEData(width, base) {
+			if !removeFUSEDataWaiter(ch) {
+				wakeFUSEDataWaiter()
+			} else {
+				wakeFUSEDataWaiterIfAvailable(width, base)
+			}
 			return releaseFUSEData, true
 		}
-		time.Sleep(2 * time.Millisecond)
 	}
-	return func() {}, false
+
+	stallTimer := time.NewTimer(stallWait)
+	defer stallTimer.Stop()
+
+	for {
+		select {
+		case <-ch:
+			width := effectiveFUSEDataWidth()
+			if tryAdmitForegroundFUSEData(width, base) {
+				wakeFUSEDataWaiterIfAvailable(width, base)
+				return releaseFUSEData, true
+			}
+			// Re-queue at the front to preserve FIFO order if a concurrent
+			// check took the slot or a background release woke us while
+			// foreground was still at its class width.
+			if enqueueFUSEDataWaiter(ch, true) {
+				width = effectiveFUSEDataWidth()
+				if tryAdmitForegroundFUSEData(width, base) {
+					if !removeFUSEDataWaiter(ch) {
+						wakeFUSEDataWaiter()
+					} else {
+						wakeFUSEDataWaiterIfAvailable(width, base)
+					}
+					return releaseFUSEData, true
+				}
+			}
+
+		case <-stallTimer.C:
+			if isFUSEDataWaiterHead(ch) {
+				width := effectiveFUSEDataWidth()
+				if tryAdmitForegroundFUSEData(width, base) {
+					if !removeFUSEDataWaiter(ch) {
+						wakeFUSEDataWaiter()
+					} else {
+						wakeFUSEDataWaiterIfAvailable(width, base)
+					}
+					return releaseFUSEData, true
+				}
+			}
+			now := time.Now()
+			curCompleted := fuseDataCompleted.Load()
+			// Zero foreground completions across stallWait means the mount is
+			// wedged/stalled — shed immediately. Otherwise keep draining up to
+			// progressWait (bounded by caller maxWait).
+			if curCompleted == lastCompleted || !now.Before(totalDeadline) {
+				if !removeFUSEDataWaiter(ch) {
+					wakeFUSEDataWaiter()
+				} else {
+					wakeFUSEDataWaiterIfAvailable(effectiveFUSEDataWidth(), base)
+				}
+				return func() {}, false
+			}
+			lastCompleted = curCompleted
+			nextWait := stallWait
+			if rem := totalDeadline.Sub(now); rem < nextWait {
+				nextWait = rem
+			}
+			stallTimer.Reset(nextWait)
+		}
+	}
 }
 
 // acquireFUSEDataWithin is acquireFUSEData for a caller that holds no place
@@ -214,7 +400,19 @@ func foregroundFUSEDataInFlight() int64 {
 	return fuseDataInFlight.Load() - fuseBackgroundInFlight.Load()
 }
 
-func releaseFUSEData() { fuseDataInFlight.Add(-1) }
+// cancelFUSEDataSlot returns an admitted foreground slot that never started a
+// syscall (narrowed-width backout or expired caller bound), so it does not
+// advance fuseDataCompleted.
+func cancelFUSEDataSlot() {
+	fuseDataInFlight.Add(-1)
+	wakeFUSEDataWaiter()
+}
+
+func releaseFUSEData() {
+	fuseDataInFlight.Add(-1)
+	fuseDataCompleted.Add(1)
+	wakeFUSEDataWaiter()
+}
 
 // fuseBackgroundInFlight counts the background share of fuseDataInFlight
 // (read-ahead, warmers, the drainer's opportunistic reads), for the read
@@ -234,6 +432,7 @@ func admitBackgroundFUSEData(limit int64) bool {
 func releaseBackgroundFUSEData() {
 	fuseBackgroundInFlight.Add(-1)
 	fuseDataInFlight.Add(-1)
+	wakeFUSEDataWaiter()
 }
 
 // fuseReserveInFlight counts drainer small-lane reserve slots in flight
@@ -277,6 +476,7 @@ func releaseReserveFUSEData() {
 	fuseReserveInFlight.Add(-1)
 	fuseBackgroundInFlight.Add(-1)
 	fuseDataInFlight.Add(-1)
+	wakeFUSEDataWaiter()
 }
 
 // fuseDataGateDepth reports occupancy and the current ceiling, for /metrics and

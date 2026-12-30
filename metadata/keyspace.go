@@ -664,8 +664,7 @@ func (rc *RedisClient) runKeyspaceSubscribe() (established bool) {
 		// that fails (ACL/read-only) just falls through to the 30s SCAN as before.
 		if os.Getenv("JM_KEYSPACE_AUTOCONFIG") != "0" {
 			cfgCtx, cfgCancel := context.WithTimeout(ctx, feedStepTimeout)
-			err := rc.redisDB().ConfigSet(cfgCtx, "notify-keyspace-events", keyspaceNotifyWant).Err()
-			if err != nil {
+			if err := rc.redisDB().ConfigSet(cfgCtx, "notify-keyspace-events", keyspaceNotifyWant).Err(); err != nil {
 				jmlog.Info("metadata keyspace push: auto-enable CONFIG SET failed (staying on SCAN)",
 					"error", err.Error(), "want", keyspaceNotifyWant)
 			} else {
@@ -711,6 +710,8 @@ func (rc *RedisClient) runKeyspaceSubscribe() (established bool) {
 
 	subCtx, subCancel := context.WithTimeout(ctx, feedStepTimeout)
 	sub := rc.redisDB().PSubscribe(subCtx, patterns...)
+	stopSub := context.AfterFunc(ctx, func() { _ = sub.Close() })
+	defer stopSub()
 	defer sub.Close()
 	defer rc.noAttrFeed.Store(false)
 
