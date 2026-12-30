@@ -177,31 +177,110 @@ func fuseMut(ctx context.Context, fn func() error) error {
 	return err
 }
 
-// mutate checks the args, resolves the parent and runs fn on the child's path.
-func (e *FUSEEngine) mutate(ctx context.Context, parent NodeRef, name string, fn func(child string) error) (string, error) {
-	if err := checkWrite(ctx, e.live(ctx), []NodeRef{parent}, false, name); err != nil {
-		return "", err
-	}
-	dir, err := e.dirOf(ctx, parent)
+// openPinnedParent opens parent ref by walking from e.root with O_NOFOLLOW
+// and verifying root identity, st_dev invariance, and ref.Ino (when set).
+// Bounded by ctx and fuseStatTimeout; closes any late-arriving fd on timeout.
+func (e *FUSEEngine) openPinnedParent(ctx context.Context, ref NodeRef) (int, string, EngineMetaAttr, error) {
+	full, err := e.metaTarget(ctx, ref)
 	if err != nil {
-		return "", err
+		return -1, "", EngineMetaAttr{}, err
 	}
-	child := filepath.Join(dir, name)
-	return child, fuseMut(ctx, func() error { return fn(child) })
+	rel, err := filepath.Rel(e.root, full)
+	if err != nil {
+		return -1, "", EngineMetaAttr{}, syscall.EINVAL
+	}
+	if rel == "." {
+		rel = ""
+	}
+	type res struct {
+		fd  int
+		st  unix.Stat_t
+		err error
+	}
+	ch := make(chan res, 1)
+	go func() {
+		fd, st, _, err := openPinnedDir(e.root, filepath.ToSlash(rel))
+		ch <- res{fd: fd, st: st, err: err}
+	}()
+	t := time.NewTimer(fuseStatTimeout())
+	defer t.Stop()
+	var r res
+	select {
+	case r = <-ch:
+	case <-ctx.Done():
+		go func() {
+			if late := <-ch; late.fd >= 0 {
+				_ = unix.Close(late.fd)
+			}
+		}()
+		return -1, "", EngineMetaAttr{}, ctx.Err()
+	case <-t.C:
+		go func() {
+			if late := <-ch; late.fd >= 0 {
+				_ = unix.Close(late.fd)
+			}
+		}()
+		return -1, "", EngineMetaAttr{}, errFUSETimeout
+	}
+	if r.err != nil {
+		return -1, "", EngineMetaAttr{}, r.err
+	}
+	a := statToMeta(&r.st)
+	if ref.Ino != 0 && a.Ino != ref.Ino {
+		_ = unix.Close(r.fd)
+		return -1, "", EngineMetaAttr{}, syscall.ESTALE
+	}
+	return r.fd, full, a, nil
 }
 
-// created is mutate for an op that makes a node: it answers the node's attributes.
-func (e *FUSEEngine) created(ctx context.Context, parent NodeRef, name string, fn func(child string) error) (EngineMetaAttr, error) {
-	child, err := e.mutate(ctx, parent, name, fn)
+// mutatePinned runs fn against a pinned parent directory FD, closing the FD
+// inside the mutation goroutine so a timed-out call never races Close.
+func (e *FUSEEngine) mutatePinned(ctx context.Context, parent NodeRef, name string, fn func(dirFD int) error) error {
+	if err := checkWrite(ctx, e.live(ctx), []NodeRef{parent}, false, name); err != nil {
+		return err
+	}
+	dirFD, _, _, err := e.openPinnedParent(ctx, parent)
+	if err != nil {
+		return err
+	}
+	return fuseMut(ctx, func() error {
+		defer unix.Close(dirFD)
+		return fn(dirFD)
+	})
+}
+
+// createdPinned is mutatePinned for an op that makes a node: it creates and
+// fstatats the child through the same pinned parent directory FD.
+func (e *FUSEEngine) createdPinned(ctx context.Context, parent NodeRef, name string, fn func(dirFD int) error) (EngineMetaAttr, error) {
+	if err := checkWrite(ctx, e.live(ctx), []NodeRef{parent}, false, name); err != nil {
+		return EngineMetaAttr{}, err
+	}
+	dirFD, _, _, err := e.openPinnedParent(ctx, parent)
 	if err != nil {
 		return EngineMetaAttr{}, err
 	}
-	return e.lstatMeta(ctx, child)
+	return fuseCall(ctx, fuseReadTimeout(), func() (EngineMetaAttr, error) {
+		defer unix.Close(dirFD)
+		if err := fn(dirFD); err != nil {
+			return EngineMetaAttr{}, err
+		}
+		var st unix.Stat_t
+		if err := unix.Fstatat(dirFD, name, &st, unix.AT_SYMLINK_NOFOLLOW); err != nil {
+			return EngineMetaAttr{}, err
+		}
+		a := statToMeta(&st)
+		if err := pin.FUSEIdentityCheckDev(a.Dev); err != nil {
+			return EngineMetaAttr{}, err
+		}
+		return a, nil
+	})
 }
 
 // Mkdir: the process umask applies on top of mode.
 func (e *FUSEEngine) Mkdir(ctx context.Context, parent NodeRef, name string, mode uint16) (EngineMetaAttr, error) {
-	return e.created(ctx, parent, name, func(c string) error { return unix.Mkdir(c, uint32(mode&0o7777)) })
+	return e.createdPinned(ctx, parent, name, func(dirFD int) error {
+		return unix.Mkdirat(dirFD, name, uint32(mode&0o7777))
+	})
 }
 
 var fuseUnlink = unix.Unlink // tests inject Darwin's answer
@@ -209,30 +288,51 @@ var fuseUnlink = unix.Unlink // tests inject Darwin's answer
 // Unlink: Darwin answers EPERM for a directory where Linux and NFS say EISDIR.
 func (e *FUSEEngine) Unlink(ctx context.Context, parent NodeRef, name string) error {
 	unlink, lstat := fuseUnlink, fuseLstat // read here: the call may outlive its caller and a test's restore
-	_, err := e.mutate(ctx, parent, name, func(c string) error {
+	if isDefaultHook(unlink, defaultFuseUnlinkPtr) {
+		return e.mutatePinned(ctx, parent, name, func(dirFD int) error {
+			err := unix.Unlinkat(dirFD, name, 0)
+			var st unix.Stat_t
+			if errors.Is(err, syscall.EPERM) && unix.Fstatat(dirFD, name, &st, unix.AT_SYMLINK_NOFOLLOW) == nil && uint32(st.Mode)&unix.S_IFMT == unix.S_IFDIR { //nolint:unconvert // uint16 on Darwin
+				return syscall.EISDIR
+			}
+			return err
+		})
+	}
+	if err := checkWrite(ctx, e.live(ctx), []NodeRef{parent}, false, name); err != nil {
+		return err
+	}
+	dirFD, dir, _, err := e.openPinnedParent(ctx, parent)
+	if err != nil {
+		return err
+	}
+	_ = unix.Close(dirFD)
+	c := filepath.Join(dir, name)
+	return fuseMut(ctx, func() error {
 		err := unlink(c)
 		var st unix.Stat_t
-		if errors.Is(err, syscall.EPERM) && lstat(c, &st) == nil && st.Mode&unix.S_IFMT == unix.S_IFDIR {
+		if errors.Is(err, syscall.EPERM) && lstat(c, &st) == nil && uint32(st.Mode)&unix.S_IFMT == unix.S_IFDIR { //nolint:unconvert // uint16 on Darwin
 			return syscall.EISDIR
 		}
 		return err
 	})
-	return err
 }
 
 func (e *FUSEEngine) Rmdir(ctx context.Context, parent NodeRef, name string) error {
-	_, err := e.mutate(ctx, parent, name, unix.Rmdir)
-	return err
+	return e.mutatePinned(ctx, parent, name, func(dirFD int) error {
+		return unix.Unlinkat(dirFD, name, unix.AT_REMOVEDIR)
+	})
 }
 
 func (e *FUSEEngine) Symlink(ctx context.Context, parent NodeRef, name, target string) (EngineMetaAttr, error) {
 	if err := checkWrite(ctx, e.live(ctx), []NodeRef{parent}, !validTarget(target), name); err != nil {
 		return EngineMetaAttr{}, err
 	}
-	return e.created(ctx, parent, name, func(c string) error { return unix.Symlink(target, c) })
+	return e.createdPinned(ctx, parent, name, func(dirFD int) error {
+		return unix.Symlinkat(target, dirFD, name)
+	})
 }
 
-// Rename: plain rename(2) only; NOREPLACE and EXCHANGE have no portable form.
+// Rename: plain renameat(2) only; NOREPLACE and EXCHANGE have no portable form.
 func (e *FUSEEngine) Rename(ctx context.Context, parent NodeRef, name string, newParent NodeRef, newName string, flags uint32) error {
 	if err := checkWrite(ctx, e.live(ctx), []NodeRef{parent, newParent}, badRenameFlags(flags), name, newName); err != nil {
 		return err
@@ -240,14 +340,25 @@ func (e *FUSEEngine) Rename(ctx context.Context, parent NodeRef, name string, ne
 	if flags != 0 {
 		return syscall.ENOTSUP
 	}
-	var dirs [2]string
-	for i, r := range []NodeRef{parent, newParent} {
-		var err error
-		if dirs[i], err = e.dirOf(ctx, r); err != nil {
-			return err
-		}
+	oldFD, _, oldAttr, err := e.openPinnedParent(ctx, parent)
+	if err != nil {
+		return err
 	}
-	return fuseMut(ctx, func() error { return unix.Rename(filepath.Join(dirs[0], name), filepath.Join(dirs[1], newName)) })
+	newFD, _, newAttr, err := e.openPinnedParent(ctx, newParent)
+	if err != nil {
+		_ = unix.Close(oldFD)
+		return err
+	}
+	if oldAttr.Dev != newAttr.Dev {
+		_ = unix.Close(oldFD)
+		_ = unix.Close(newFD)
+		return syscall.EXDEV
+	}
+	return fuseMut(ctx, func() error {
+		defer unix.Close(oldFD)
+		defer unix.Close(newFD)
+		return unix.Renameat(oldFD, name, newFD, newName)
+	})
 }
 
 // Link makes a hard link to ref (never to a directory); linkat with no flags
@@ -256,15 +367,65 @@ func (e *FUSEEngine) Link(ctx context.Context, ref NodeRef, newParent NodeRef, n
 	if err := checkWrite(ctx, e.live(ctx), []NodeRef{ref, newParent}, false, newName); err != nil {
 		return EngineMetaAttr{}, err
 	}
-	a, src, err := e.statWrite(ctx, ref)
+	full, err := e.metaTarget(ctx, ref)
 	if err != nil {
 		return EngineMetaAttr{}, err
 	}
-	if a.Mode.IsDir() {
+	rel, err := filepath.Rel(e.root, full)
+	if err != nil || rel == "." || rel == "" {
 		return EngineMetaAttr{}, syscall.EPERM
 	}
-	return e.created(ctx, newParent, newName, func(c string) error {
-		return unix.Linkat(unix.AT_FDCWD, src, unix.AT_FDCWD, c, 0)
+	srcDirRel, srcBase := filepath.Dir(rel), filepath.Base(rel)
+	if srcDirRel == "." {
+		srcDirRel = ""
+	}
+	srcParentFD, _, srcParentAttr, err := e.openPinnedParent(ctx, NodeRef{RelPath: filepath.ToSlash(srcDirRel)})
+	if err != nil {
+		return EngineMetaAttr{}, err
+	}
+	var srcSt unix.Stat_t
+	if err := unix.Fstatat(srcParentFD, srcBase, &srcSt, unix.AT_SYMLINK_NOFOLLOW); err != nil {
+		_ = unix.Close(srcParentFD)
+		return EngineMetaAttr{}, err
+	}
+	srcAttr := statToMeta(&srcSt)
+	if ref.Ino != 0 && srcAttr.Ino != ref.Ino {
+		_ = unix.Close(srcParentFD)
+		return EngineMetaAttr{}, syscall.ESTALE
+	}
+	if srcAttr.Dev != srcParentAttr.Dev {
+		_ = unix.Close(srcParentFD)
+		return EngineMetaAttr{}, syscall.EXDEV
+	}
+	if srcAttr.Mode.IsDir() {
+		_ = unix.Close(srcParentFD)
+		return EngineMetaAttr{}, syscall.EPERM
+	}
+	dstParentFD, _, dstParentAttr, err := e.openPinnedParent(ctx, newParent)
+	if err != nil {
+		_ = unix.Close(srcParentFD)
+		return EngineMetaAttr{}, err
+	}
+	if srcParentAttr.Dev != dstParentAttr.Dev {
+		_ = unix.Close(srcParentFD)
+		_ = unix.Close(dstParentFD)
+		return EngineMetaAttr{}, syscall.EXDEV
+	}
+	return fuseCall(ctx, fuseReadTimeout(), func() (EngineMetaAttr, error) {
+		defer unix.Close(srcParentFD)
+		defer unix.Close(dstParentFD)
+		if err := unix.Linkat(srcParentFD, srcBase, dstParentFD, newName, 0); err != nil {
+			return EngineMetaAttr{}, err
+		}
+		var st unix.Stat_t
+		if err := unix.Fstatat(dstParentFD, newName, &st, unix.AT_SYMLINK_NOFOLLOW); err != nil {
+			return EngineMetaAttr{}, err
+		}
+		a := statToMeta(&st)
+		if err := pin.FUSEIdentityCheckDev(a.Dev); err != nil {
+			return EngineMetaAttr{}, err
+		}
+		return a, nil
 	})
 }
 

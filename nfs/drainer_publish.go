@@ -418,11 +418,11 @@ func (t *drainTarget) abandon() {
 	}
 }
 
-// Test seams. Production uses the platform no-replace rename.
+// Test seams. Production uses the platform root-pinned rename.
 var (
-	drainRenameNoReplace = renameStreamNoReplace
+	drainRenameNoReplace = defaultDrainRenameNoReplace
 	// drainRenameReplace is the replacing install of a "replace" row.
-	drainRenameReplace = os.Rename
+	drainRenameReplace = defaultMountRename
 	// drainPreReplaceHook runs inside the install lease, after the claim
 	// recheck and before the destination identity check. Test-only.
 	drainPreReplaceHook func(dest string)

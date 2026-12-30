@@ -56,7 +56,6 @@ import (
 	"fmt"
 	"os"
 	"path"
-	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
@@ -1366,8 +1365,7 @@ func (d *Drainer) nsMkdirInFolder(rt drainRoute, rel string, wantParent uint64, 
 		return mkdirInFolderResult{ino: created.Ino, mode: created.Mode}, nil
 	}
 
-	parentPath := filepath.Join(d.fuseRoot, dir)
-	dirfd, err := unix.Open(parentPath, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+	dirfd, pst, _, err := openPinnedDir(d.fuseRoot, dir)
 	if err != nil {
 		if missing(err) || errors.Is(err, syscall.ENOTDIR) {
 			return mkdirInFolderResult{parentMismatch: true}, nil
@@ -1375,10 +1373,6 @@ func (d *Drainer) nsMkdirInFolder(rt drainRoute, rel string, wantParent uint64, 
 		return mkdirInFolderResult{}, err
 	}
 	defer unix.Close(dirfd)
-	var pst unix.Stat_t
-	if err := unix.Fstat(dirfd, &pst); err != nil {
-		return mkdirInFolderResult{}, err
-	}
 	if uint64(pst.Ino) != wantParent { //nolint:unconvert // int types differ on Darwin
 		return mkdirInFolderResult{parentMismatch: true}, nil
 	}
@@ -1394,7 +1388,7 @@ func (d *Drainer) nsMkdirInFolder(rt drainRoute, rel string, wantParent uint64, 
 		}
 	}
 	if mkErr != nil {
-		if fi, serr := os.Stat(parentPath); serr != nil || !fi.IsDir() || statInode(fi) != wantParent {
+		if !pinnedDirHasInode(d.fuseRoot, dir, wantParent) {
 			return mkdirInFolderResult{parentMismatch: true}, nil
 		}
 		return mkdirInFolderResult{}, mkErr
@@ -1407,7 +1401,7 @@ func (d *Drainer) nsMkdirInFolder(rt drainRoute, rel string, wantParent uint64, 
 	}()
 	childfd, oerr := unix.Openat(dirfd, tmpName, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
 	if oerr != nil {
-		if fi, serr := os.Stat(parentPath); serr != nil || !fi.IsDir() || statInode(fi) != wantParent {
+		if !pinnedDirHasInode(d.fuseRoot, dir, wantParent) {
 			return mkdirInFolderResult{parentMismatch: true}, nil
 		}
 		return mkdirInFolderResult{}, oerr
@@ -1430,12 +1424,12 @@ func (d *Drainer) nsMkdirInFolder(rt drainRoute, rel string, wantParent uint64, 
 	}
 	targetMode := uint32(perm.Perm()) | (uint32(cst.Mode) & unix.S_ISGID) //nolint:unconvert // mode_t width differs on Darwin
 	if cerr := unix.Fchmod(childfd, targetMode); cerr != nil {
-		if fi, serr := os.Stat(parentPath); serr != nil || !fi.IsDir() || statInode(fi) != wantParent {
+		if !pinnedDirHasInode(d.fuseRoot, dir, wantParent) {
 			return mkdirInFolderResult{parentMismatch: true}, nil
 		}
 		return mkdirInFolderResult{}, cerr
 	}
-	if fi, serr := os.Stat(parentPath); serr != nil || !fi.IsDir() || statInode(fi) != wantParent {
+	if !pinnedDirHasInode(d.fuseRoot, dir, wantParent) {
 		return mkdirInFolderResult{parentMismatch: true}, nil
 	}
 	if rerr := renameatNoReplace(dirfd, tmpName, base); rerr != nil {
@@ -1445,9 +1439,9 @@ func (d *Drainer) nsMkdirInFolder(rt drainRoute, rel string, wantParent uint64, 
 			_ = unix.Unlinkat(dirfd, tmpName, unix.AT_REMOVEDIR)
 			published = true
 			followStep("after-mkdir-eexist", rel, "")
-			return d.inspectExistingDirMount(dirfd, &pst, parentPath, base, rel, wantParent, perm, canChmodExisting)
+			return d.inspectExistingDirMount(dirfd, &pst, dir, base, rel, wantParent, perm, canChmodExisting)
 		}
-		if fi, serr := os.Stat(parentPath); serr != nil || !fi.IsDir() || statInode(fi) != wantParent {
+		if !pinnedDirHasInode(d.fuseRoot, dir, wantParent) {
 			return mkdirInFolderResult{parentMismatch: true}, nil
 		}
 		return mkdirInFolderResult{}, rerr
@@ -1456,13 +1450,13 @@ func (d *Drainer) nsMkdirInFolder(rt drainRoute, rel string, wantParent uint64, 
 	if chmod {
 		followStep("before-mkdir-chmod", rel, "")
 		if cerr := unix.Fchmod(childfd, targetMode); cerr != nil {
-			if fi, serr := os.Stat(parentPath); serr != nil || !fi.IsDir() || statInode(fi) != wantParent {
+			if !pinnedDirHasInode(d.fuseRoot, dir, wantParent) {
 				return mkdirInFolderResult{parentMismatch: true}, nil
 			}
 			return mkdirInFolderResult{}, cerr
 		}
 	}
-	if fi, serr := os.Stat(parentPath); serr != nil || !fi.IsDir() || statInode(fi) != wantParent {
+	if !pinnedDirHasInode(d.fuseRoot, dir, wantParent) {
 		return mkdirInFolderResult{parentMismatch: true}, nil
 	}
 	gotMode := os.ModeDir | perm.Perm()
@@ -1494,8 +1488,7 @@ func (d *Drainer) nsInspectExistingDirInFolder(rt drainRoute, rel string, wantPa
 		}
 		return d.inspectExistingDirDirect(ctx, rt, pref, dir, base, rel, wantParent, perm, canChmodExisting)
 	}
-	parentPath := filepath.Join(d.fuseRoot, dir)
-	dirfd, err := unix.Open(parentPath, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+	dirfd, pst, _, err := openPinnedDir(d.fuseRoot, dir)
 	if err != nil {
 		if missing(err) || errors.Is(err, syscall.ENOTDIR) {
 			return mkdirInFolderResult{parentMismatch: true}, nil
@@ -1503,14 +1496,10 @@ func (d *Drainer) nsInspectExistingDirInFolder(rt drainRoute, rel string, wantPa
 		return mkdirInFolderResult{}, err
 	}
 	defer unix.Close(dirfd)
-	var pst unix.Stat_t
-	if err := unix.Fstat(dirfd, &pst); err != nil {
-		return mkdirInFolderResult{}, err
-	}
 	if uint64(pst.Ino) != wantParent { //nolint:unconvert // int types differ on Darwin
 		return mkdirInFolderResult{parentMismatch: true}, nil
 	}
-	return d.inspectExistingDirMount(dirfd, &pst, parentPath, base, rel, wantParent, perm, canChmodExisting)
+	return d.inspectExistingDirMount(dirfd, &pst, dir, base, rel, wantParent, perm, canChmodExisting)
 }
 
 func (d *Drainer) inspectExistingDirDirect(ctx context.Context, rt drainRoute, pref NodeRef, dir, base, rel string, wantParent uint64, perm os.FileMode, canChmodExisting bool) (mkdirInFolderResult, error) {
@@ -1547,10 +1536,10 @@ func (d *Drainer) inspectExistingDirDirect(ctx context.Context, rt drainRoute, p
 	return mkdirInFolderResult{existed: true, ino: childAttr.Ino, mode: childAttr.Mode}, nil
 }
 
-func (d *Drainer) inspectExistingDirMount(dirfd int, pst *unix.Stat_t, parentPath, base, rel string, wantParent uint64, perm os.FileMode, canChmodExisting bool) (mkdirInFolderResult, error) {
+func (d *Drainer) inspectExistingDirMount(dirfd int, pst *unix.Stat_t, dir, base, rel string, wantParent uint64, perm os.FileMode, canChmodExisting bool) (mkdirInFolderResult, error) {
 	var cst unix.Stat_t
 	lerr := unix.Fstatat(dirfd, base, &cst, unix.AT_SYMLINK_NOFOLLOW)
-	if fi, serr := os.Stat(parentPath); serr != nil || !fi.IsDir() || statInode(fi) != wantParent {
+	if !pinnedDirHasInode(d.fuseRoot, dir, wantParent) {
 		return mkdirInFolderResult{parentMismatch: true}, nil
 	}
 	if lerr != nil {
@@ -1567,7 +1556,7 @@ func (d *Drainer) inspectExistingDirMount(dirfd int, pst *unix.Stat_t, parentPat
 		followStep("before-mkdir-chmod", rel, "")
 		childfd, oerr := unix.Openat(dirfd, base, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
 		if oerr != nil {
-			if fi, serr := os.Stat(parentPath); serr != nil || !fi.IsDir() || statInode(fi) != wantParent {
+			if !pinnedDirHasInode(d.fuseRoot, dir, wantParent) {
 				return mkdirInFolderResult{parentMismatch: true}, nil
 			}
 			return mkdirInFolderResult{}, oerr
@@ -1582,13 +1571,13 @@ func (d *Drainer) inspectExistingDirMount(dirfd int, pst *unix.Stat_t, parentPat
 		}
 		_ = unix.Close(childfd)
 		if ferr != nil {
-			if fi, serr := os.Stat(parentPath); serr != nil || !fi.IsDir() || statInode(fi) != wantParent {
+			if !pinnedDirHasInode(d.fuseRoot, dir, wantParent) {
 				return mkdirInFolderResult{parentMismatch: true}, nil
 			}
 			return mkdirInFolderResult{}, ferr
 		}
 		cmode = (cmode &^ os.ModePerm) | perm.Perm()
-		if fi, serr := os.Stat(parentPath); serr != nil || !fi.IsDir() || statInode(fi) != wantParent {
+		if !pinnedDirHasInode(d.fuseRoot, dir, wantParent) {
 			return mkdirInFolderResult{parentMismatch: true}, nil
 		}
 	}
