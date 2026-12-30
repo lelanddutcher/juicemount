@@ -9,6 +9,38 @@
   copy when two Macs save at the same moment, instead of letting the second save
   overwrite the first. When nobody else changed the file, the original owner is still
   preserved. Read-only files are still refused at once.
+- A folder of hundreds of small files that this Mac does not have yet opens several
+  times faster over a far link (for example from abroad). Each such file costs two
+  trips to the server, one after the other. Only four files were on their way at once,
+  whatever the link could carry, so 500 small files took 45 seconds and more on a link
+  that carries them in four. The files that waited were told "come again later", and
+  macOS then sleeps 4, 8 and 16 seconds. Files that ARE on the Mac waited behind them:
+  up to half a minute for a file on the local disk. Now the number of files on their
+  way follows the link: the app makes it larger while a file still takes only a few
+  times as long as one file alone, and smaller when files get much slower. A read
+  that waits for the server no longer keeps one of the 128 places for reads, not
+  during the first trip either (the question for the true size of the file), so
+  files on the Mac are answered at once. A read that must be told "come again"
+  (after 9 seconds without an answer) keeps its turn, and finds its bytes when it
+  comes again. Without macFUSE up to 64 small files are on their way at once. With
+  macFUSE the limit that protects it stays at 8, so there the folder itself gains
+  little; files on the Mac no longer wait, and a film beside it stops for 2 s, not 20.
+- A Mac that leaves the office while a pinned folder is still coming no longer says
+  "offline" on a thin link. The fetch in the background kept the eight downloads at once
+  of the fast link. On 10 Mbit/s they filled the link so much that the app's own
+  questions to the server got no answer. After some seconds it said "offline", and
+  every file that was not pinned ended in an error. Now the fetch notices within a
+  second or two that the link is slow, and goes on with one download at a time.
+- Files that you wait for go before the pinned files that the app fetches. While a
+  program waits for the server on a far link, the fetch stands aside, also in the middle
+  of a block, and goes on half a second later. It does not stand still for ever: beside a
+  program that always reads it takes at most half as long again and 20 seconds. Uploads
+  and the app's own read-ahead do not stop it. On a fast link nothing changes.
+  `JM_PIN_GIVE_WAY=0` brings the old rules back. (JuiceFS patch 0059, `-jm43`.)
+- Without macFUSE, a small file that was read over a full link could end in
+  "input/output error": the app asked its helper for the size of the file, and an
+  answer that took longer than two seconds counted as an error. Now the program is
+  told to come again.
 - A program saved a file by rename while another program had the old version open,
   for example a preview. For 6 to 30 seconds the server then had no file under that
   name: a teammate got "no such file", and when the program closed the old version, the
@@ -30,6 +62,22 @@
   worked on it, your save goes to a file of its own beside it, and the open window still
   showed the old name. Now the menu-bar icon gets an orange mark, and the menu names the
   file and shows both versions in Finder. This goes away when you open the other version.
+- A file that a teammate has just saved opens at once on another Mac. Before, a
+  new file was "no such file" there for about two seconds after it had reached
+  the server, and a file that was saved the way TextEdit does it for about one
+  second. With a slow connection it took three to seven seconds. The cause: the
+  server says only that a folder changed, and the app read that folder a moment
+  later (after 0.2 to 1.5 seconds, so that many changes cost one read). A program
+  that asked in between got the old list, and macOS keeps the answer "no such
+  file" for one to two seconds more. Now a question about a folder that is known
+  to have changed has that folder read at once. A question for a name that the
+  list lacks, for the folder itself and for its list waits for that read, for at
+  most 1.5 seconds. While a teammate copies into a folder, programs stand still for
+  at most 1.5 seconds in 20 for that folder, and for at most 4 seconds in 20 for
+  all folders together. Nobody waits for a folder that takes longer than that to
+  read, or when the server does not answer. Nothing more is asked of the server for a
+  folder that nobody changed. Nothing waits while this Mac saves or uploads itself, and nothing
+  changes offline.
 - A save that you make without a link, over a file that this Mac had read before,
   now goes to the server when the link is back. Versions 0.5.0 to 0.5.2 kept it on
   this Mac without an end, and the next save over the same file failed. Saves that
@@ -56,6 +104,7 @@
   the list of files again, and what teammates had changed while the app was not running
   could stay unseen for up to a day. Now each start reads the list, beside your work. On a
   slow link it may wait with that until somebody changes something.
+
 - A program that opens a project gets hundreds of cached files at once. Before the
   first read of a cached file the app asks the server whether the path still leads to
   it. Four such questions ran at the same moment, the others were refused, and each
@@ -245,6 +294,15 @@
 - Some apps save by moving the old file away, putting the new one in its place and
   deleting the old one. When a teammate had saved a moment before, that deleted
   the teammate's version. Now it stays as "NAME (conflict teammate DATE)".
+- A save that waits for a slow link no longer replaces what a teammate saved meanwhile.
+  TextEdit and others write a new file and then give it the document's name. While the
+  new file goes up, macOS asks for that second step again and again, for minutes on a
+  slow link. A teammate's version that came in that time was replaced without a word.
+  Now it keeps the name, and your save goes to a conflict copy beside it. That also holds
+  when the teammate's version has the length of the old one, and when a program on your
+  Mac has changed its date or cut it since. What your Mac itself did to the file in that
+  time gives no conflict copy. Two limits stay: when the app starts again in that time,
+  or when you rename the folder in that time, the teammate's version is still replaced.
 - A save that became a conflict copy is no longer in the list of failed uploads.
   `/spool` lists these files as `file_conflicts`. Conflicts from earlier versions
   leave the failed list at the next start, and their names show the server's file.

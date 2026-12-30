@@ -2,6 +2,9 @@ name: ci
 
 on:
   pull_request:
+    # Explicitly exclude `edited` so PR title/body edits never re-trigger heavy
+    # -race or macOS suites, while still running when a draft PR becomes ready.
+    types: [opened, synchronize, reopened, ready_for_review]
   push:
     branches:
       - main
@@ -19,7 +22,79 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # Fast blocking public-repo hygiene, wiring, and path-gating job.
+  # Pure docs/README/markdown PRs run only `hygiene` and `ci-gate`, skipping
+  # the heavy Linux/macOS Go suites while keeping required checks satisfied.
+  hygiene:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      run_code: ${{ steps.paths.outputs.run_code }}
+      run_go_vet: ${{ steps.paths.outputs.run_go_vet }}
+      run_nfs_and_race: ${{ steps.paths.outputs.run_nfs_and_race }}
+      run_setup_e2e: ${{ steps.paths.outputs.run_setup_e2e }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # Pull requests need base..head ancestry for path filtering and commit-message hygiene.
+          fetch-depth: 0
+      - name: Classify changed paths
+        id: paths
+        env:
+          GITHUB_EVENT_NAME: ${{ github.event_name }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: python3 scripts/ci-path-filter.py --github-output "$GITHUB_OUTPUT"
+      - name: Public-repo hygiene and static checks
+        env:
+          GITHUB_EVENT_NAME: ${{ github.event_name }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          commit_args=()
+          if [ "$GITHUB_EVENT_NAME" = "pull_request" ] && [ -n "$PR_BASE_SHA" ] && [ -n "$PR_HEAD_SHA" ]; then
+            commit_args=(--commit-range "${PR_BASE_SHA}..${PR_HEAD_SHA}")
+          fi
+          python3 scripts/check-repo-hygiene.py "${commit_args[@]}"
+          python3 scripts/test_check_repo_hygiene.py
+          python3 scripts/test_ci_path_filter.py
+      - name: Verify all local JuiceFS fork tests are wired in CI
+        run: |
+          python3 scripts/check-fork-tests-wired.py
+          python3 scripts/test_check_fork_tests_wired.py
+      - name: No test waits behind a build tag that no job sets
+        run: |
+          python3 scripts/tagged-tests.py check
+          python3 scripts/test_tagged_tests.py
+      - name: Verify vendored JuiceFS SDK manifest hashes
+        run: python3 scripts/verify-juicefs-sdk.py
+      - name: Shell and JavaScript syntax checks
+        run: |
+          bash -n .githooks/commit-msg .githooks/pre-commit build-lib.sh
+          find scripts server test -type f -name '*.sh' -print0 | xargs -0 -n1 bash -n
+          node --check internal/manager/static/app.js
+      - name: Set up Go for fast static lint
+        if: steps.paths.outputs.run_go_vet == 'true'
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Go static lint (go vet + PR diff gofmt)
+        if: steps.paths.outputs.run_go_vet == 'true'
+        env:
+          GITHUB_EVENT_NAME: ${{ github.event_name }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          TAGS: nosqlite,nomysql,nopg,notikv,nobadger,noetcd
+        run: |
+          go vet -tags "$TAGS" ./...
+          if [ "$GITHUB_EVENT_NAME" = "pull_request" ] && [ -n "$PR_BASE_SHA" ] && [ -n "$PR_HEAD_SHA" ]; then
+            python3 scripts/check-repo-hygiene.py --gofmt-range "${PR_BASE_SHA}...${PR_HEAD_SHA}" --only-gofmt
+          fi
+
   linux:
+    needs: [hygiene]
+    if: needs.hygiene.outputs.run_code == 'true'
     runs-on: ubuntu-latest
     services:
       redis:
@@ -44,20 +119,6 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0 # server/respproxy gate test reads entrypoint.sh history
-      - name: Every action pinned to a commit SHA
-        run: |
-          if grep -rnE '^\s*-?\s*uses:\s*[^.#[:space:]][^@[:space:]]*@' .github/workflows .github/actions 2>/dev/null \
-             | grep -vE "@[0-9a-f]{40}['\"]?([[:space:]]|$)" | grep -v 'docker://'; then
-            echo "::error::pin the actions above to a full commit SHA"; exit 1
-          fi
-      - name: Verify all local JuiceFS fork tests are wired in CI
-        run: |
-          python3 scripts/check-fork-tests-wired.py
-          python3 scripts/test_check_fork_tests_wired.py
-      - name: No test waits behind a build tag that no job sets
-        run: |
-          python3 scripts/tagged-tests.py check
-          python3 scripts/test_tagged_tests.py
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
@@ -236,6 +297,8 @@ jobs:
   # juicefs mounts, or measure how long an answer takes. scripts/tagged-tests.py
   # finds them, and fails when one is run by no job.
   linux-tagged:
+    needs: [hygiene]
+    if: needs.hygiene.outputs.run_nfs_and_race == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 35
     services:
@@ -310,6 +373,8 @@ jobs:
   # ./nfs is split: with -race the whole package needs more than 25 minutes.
   linux-race:
     name: linux-race (${{ matrix.part }})
+    needs: [hygiene]
+    if: needs.hygiene.outputs.run_nfs_and_race == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 35
     strategy:
@@ -359,6 +424,8 @@ jobs:
   # take only some of them.
   linux-nfs:
     name: linux-nfs (${{ matrix.part }})
+    needs: [hygiene]
+    if: needs.hygiene.outputs.run_nfs_and_race == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 35
     strategy:
@@ -377,6 +444,8 @@ jobs:
   # The file server's tests on a Mac, in parts (mac-app runs every other package).
   mac-nfs:
     name: mac-nfs (${{ matrix.part }})
+    needs: [hygiene]
+    if: needs.hygiene.outputs.run_nfs_and_race == 'true'
     runs-on: macos-26
     timeout-minutes: 45
     strategy:
@@ -393,6 +462,8 @@ jobs:
         run: scripts/go-test-shard.sh ./nfs ${{ matrix.part }} -timeout=30m
 
   mac-app:
+    needs: [hygiene]
+    if: needs.hygiene.outputs.run_code == 'true'
     runs-on: macos-26
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -534,6 +605,8 @@ jobs:
   # checkout's server/ with the latest release's image digests, wait until the
   # Manager answers, then run it again and prove nothing changed.
   setup-e2e:
+    needs: [hygiene]
+    if: needs.hygiene.outputs.run_setup_e2e == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
@@ -647,3 +720,68 @@ jobs:
           sed -n 's/^[A-Z_][A-Z0-9_]*=\(.\{8,\}\)$/::add-mask::\1/p' "$d/.env"
           "$d/jm-compose" ps -a
           "$d/jm-compose" logs --no-color --tail 60
+
+  # Stable single check name for branch protection.
+  # Branch protection note: non-matrix jobs skipped via `if:` count as passing
+  # in GitHub, whereas individual matrix shard names (e.g. `linux-race (nfs 1/6)`)
+  # are not emitted when their parent matrix job is skipped. Requiring `hygiene`
+  # and `ci-gate` enforces every active job while allowing docs-only PRs to pass
+  # without running heavy Linux/macOS suites.
+  # Both the job and step use `if: always()` so a cancelled workflow run fails
+  # `ci-gate` explicitly rather than reporting `skipped` (which GitHub treats as
+  # satisfied for required checks).
+  ci-gate:
+    needs: [hygiene, linux, linux-tagged, linux-race, linux-nfs, mac-nfs, mac-app, setup-e2e]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Fail if workflow run was cancelled
+        if: cancelled()
+        run: |
+          echo "::error::workflow run was cancelled"
+          exit 1
+      - name: Verify all required CI jobs passed or were intentionally skipped
+        if: ${{ !cancelled() }}
+        env:
+          HYGIENE_RESULT: ${{ needs.hygiene.result }}
+          LINUX_RESULT: ${{ needs.linux.result }}
+          LINUX_TAGGED_RESULT: ${{ needs.linux-tagged.result }}
+          LINUX_RACE_RESULT: ${{ needs.linux-race.result }}
+          LINUX_NFS_RESULT: ${{ needs.linux-nfs.result }}
+          MAC_NFS_RESULT: ${{ needs.mac-nfs.result }}
+          MAC_APP_RESULT: ${{ needs.mac-app.result }}
+          SETUP_E2E_RESULT: ${{ needs.setup-e2e.result }}
+          RUN_CODE: ${{ needs.hygiene.outputs.run_code }}
+          RUN_NFS_AND_RACE: ${{ needs.hygiene.outputs.run_nfs_and_race }}
+          RUN_SETUP_E2E: ${{ needs.hygiene.outputs.run_setup_e2e }}
+        run: |
+          if [ "$HYGIENE_RESULT" != "success" ]; then
+            echo "::error::hygiene did not succeed (result=$HYGIENE_RESULT)"
+            exit 1
+          fi
+          check_job() {
+            local name="$1" result="$2" expected="$3"
+            if [ "$expected" = "true" ]; then
+              if [ "$result" != "success" ]; then
+                echo "::error::$name was required to run but ended with result=$result"
+                exit 1
+              fi
+            elif [ "$expected" = "false" ]; then
+              if [ "$result" != "skipped" ] && [ "$result" != "success" ]; then
+                echo "::error::$name ended with unexpected result=$result"
+                exit 1
+              fi
+            else
+              echo "::error::invalid gate flag for $name: expected='$expected'"
+              exit 1
+            fi
+          }
+          check_job linux "$LINUX_RESULT" "$RUN_CODE"
+          check_job linux-tagged "$LINUX_TAGGED_RESULT" "$RUN_NFS_AND_RACE"
+          check_job linux-race "$LINUX_RACE_RESULT" "$RUN_NFS_AND_RACE"
+          check_job linux-nfs "$LINUX_NFS_RESULT" "$RUN_NFS_AND_RACE"
+          check_job mac-nfs "$MAC_NFS_RESULT" "$RUN_NFS_AND_RACE"
+          check_job mac-app "$MAC_APP_RESULT" "$RUN_CODE"
+          check_job setup-e2e "$SETUP_E2E_RESULT" "$RUN_SETUP_E2E"
+          echo "CI gate passed (run_code=$RUN_CODE run_nfs_and_race=$RUN_NFS_AND_RACE run_setup_e2e=$RUN_SETUP_E2E)"

@@ -53,6 +53,9 @@ type JuiceMountHandler struct {
 	demandDone     chan struct{}
 	fdPool         *FDPool                    // write handles (and the legacy path-keyed pool)
 	reads          *readHandlePool            // read handles by inode, over engine (nil: no engine)
+	farLine        *farLine                   // the small READs that wait for the far server (far_line.go)
+	farStop        chan struct{}              // closed when the handler stops: nobody waits for the far server any more
+	farStopOnce    sync.Once                  // for farStop
 	engine         Engine                     // engine.go: WithEngine's, or a FUSEEngine on fusePath
 	fsStat         atomic.Pointer[fsStatSnap] // engine_metapath.go: StatFS of the engine, a few seconds old
 	// staleClosed/staleMarked total what flushStaleReads dropped, so
@@ -139,10 +142,12 @@ type JuiceMountHandler struct {
 	namespace              namespaceCoordinator
 	volumeDev              atomic.Uint64 // see onVolume
 	completedMutations     completedMutations
+	firstTries             firstTries      // late_rename.go
 	existingCreates        existingCreates // create_existing.go
 	heldUploads            heldUploads     // namespace_settle.go
 	continuations          continuationGate
 	writeTurns             continuationGate // write_turn.go
+	own                    ownWork          // this Mac's own name changes and uploads (fresh_folder.go)
 	gatherPace             gatherPace       // write_gather.go
 	mountIDs               mountIDs         // write_binding.go
 	refusedWrites          refusedWrites
@@ -1071,6 +1076,10 @@ func NewHandler(store *metadata.Store, fusePath string, opts ...HandlerOption) *
 		// The pool must not register its own epoch listener: the handler's
 		// listener below also tallies what it flushes for FlushStaleFDs.
 		h.reads = newReadHandlePool(noEpochEngine{h.engine}, 0, 0)
+		h.farLine, h.farStop = newFarLine(h.farLineWidth), make(chan struct{})
+		farLineStats.Lock()
+		farLineStats.line = h.farLine
+		farLineStats.Unlock()
 		h.engine.OnEpochChange(func(newEpoch uint64) {
 			h.fsStat.Store(nil) // the helper may be another volume state
 			h.flushStaleReads(newEpoch)
@@ -1109,6 +1118,7 @@ func NewHandler(store *metadata.Store, fusePath string, opts ...HandlerOption) *
 			h.renameDirListingTree(oldDir, newDir)
 			h.moveWriteSize(oldDir, newDir, true)
 		})
+		store.SetOnDrainUploaded(h.uploadedHere)
 		// R1: REMOTE mutations (a peer, the farm, OpenLoupe — this is an
 		// explicitly multi-writer product) reached the mirror and stopped there,
 		// so a pooled fd survived a delete/rename it never saw and kept serving
@@ -1136,6 +1146,7 @@ func NewHandler(store *metadata.Store, fusePath string, opts ...HandlerOption) *
 		store.SetForegroundOwner(func(name string) bool {
 			return h.namespace.ownsForBackground(name) || h.spool.Load().waitsForServer(cleanNamespaceName(name))
 		})
+		h.namespace.work = &h.own
 		h.namespace.settle = h.settleNames
 		h.namespace.away = h.helperAway
 		h.writeTurns.limit = writeTurnWaiterCap
@@ -1545,7 +1556,7 @@ func (h *JuiceMountHandler) SetSpool(spool *SpoolStore, drainer *Drainer) {
 		// FUSE yet. Without this, Stat reports the Create-time size 0 until
 		// the next Redis reconcile.
 		drainer.SetOnDrainAdmission(func(name string) *namespaceOperation {
-			return h.namespace.begin([]string{name})
+			return h.namespace.beginDrain([]string{name})
 		})
 		drainer.SetOnDirAdmission(func(name string) *namespaceOperation {
 			return h.namespace.beginShallow([]string{name})
@@ -2473,6 +2484,9 @@ func (h *JuiceMountHandler) stopHandlerWithDeadline(deadline time.Duration) bool
 	refreshDone := h.beginDirRefreshStop()
 	h.continuations.beginStop()
 	h.writeTurns.beginStop()
+	if h.farStop != nil {
+		h.farStopOnce.Do(func() { close(h.farStop) })
+	}
 	select {
 	case <-h.edits.stop(): // each edit takes its temporary file away, which is a change of names
 	case <-time.After(deadline):
@@ -3732,6 +3746,7 @@ func (jfs *juiceFS) Lstat(filename string) (os.FileInfo, error) {
 	if err := jfs.handler.namespace.servingError(filename); err != nil {
 		return jfs.beforeTheWrite(filename, err)
 	}
+	jfs.handler.freshAbout(filename) // a teammate's change that is not read (fresh_folder.go)
 	if filename == "" || filename == "." || filename == "/" {
 		return jfs.rootFileInfo(), nil
 	}
@@ -3826,6 +3841,7 @@ func (jfs *juiceFS) ReadDir(dirname string) ([]os.FileInfo, error) {
 	if err := closedToPrograms(cleanNamespaceName(dir)); err != nil {
 		return nil, err
 	}
+	jfs.handler.freshFolder(dir, true) // a teammate's change that is not read (fresh_folder.go)
 	for range 2 {
 		mark := store.MovesEnded()
 		infos, err := jfs.readDir(dirname)
@@ -5636,8 +5652,10 @@ func (jfs *juiceFS) Rename(oldpath, newpath string) error {
 	oldpath = strings.TrimPrefix(oldpath, "/")
 	newpath = strings.TrimPrefix(newpath, "/")
 	jfs.handler.saveComes(oldpath, newpath)
-	return jfs.namespaceMutation([]string{oldpath, newpath}, func(op *namespaceOperation) error {
-		return jfs.renameOnce(oldpath, newpath, op)
+	return jfs.tries(oldpath, newpath, func() error {
+		return jfs.namespaceMutation([]string{oldpath, newpath}, func(op *namespaceOperation) error {
+			return jfs.renameOnce(oldpath, newpath, op)
+		})
 	})
 }
 
@@ -5714,11 +5732,17 @@ func (jfs *juiceFS) rename(oldpath, newpath string, op *namespaceOperation) erro
 	}
 	save, offline := jfs.handler.localSave(oldpath), pin.IsOffline()
 	destSave := jfs.handler.localSave(newpath) // it ends below
+	// late: a teammate's version came to the new name after the program asked (late_rename.go).
+	late := false
 	// alone: files of the server take part, and the server follows later.
 	var alone *serverChange
 	if offline && oldpath != newpath {
 		var err error
-		if alone, err = jfs.handler.renameOffline(oldpath, newpath, save); err != nil {
+		_, late, err = jfs.teammateSince(oldpath, newpath, newpath)
+		if err != nil {
+			return err
+		}
+		if alone, err = jfs.handler.renameOffline(oldpath, newpath, save, late); err != nil {
 			return err
 		}
 	}
@@ -5767,6 +5791,20 @@ func (jfs *juiceFS) rename(oldpath, newpath string, op *namespaceOperation) erro
 		return err
 	}
 	sourceToken, destinationToken, destinationParentToken := tokens.source, tokens.destination, tokens.destinationParent
+	var srcFirst *metadata.Entry
+	srcTheirs := false
+	if alone == nil {
+		_, late, err = jfs.teammateSince(oldpath, newpath, newpath) // settleNames can have brought it
+		if err != nil {
+			return err
+		}
+		if oldEntry != nil && oldEntry.Mode.IsRegular() && destEntry == nil && oldpath != newpath {
+			srcFirst, srcTheirs, err = jfs.teammateSince(oldpath, newpath, oldpath)
+			if err != nil {
+				return err
+			}
+		}
+	}
 
 	if alone == nil && keepAcceptedImages {
 		if handled, err := jfs.acceptOfflineReplacement(oldEntry, destEntry, op); handled {
@@ -5873,6 +5911,9 @@ func (jfs *juiceFS) rename(oldpath, newpath string, op *namespaceOperation) erro
 	var known *knownFile
 	if save.waits && destEntry != nil && destEntry.Mode.IsRegular() {
 		known = jfs.handler.knownFile(newpath, destEntry, offline)
+		if late {
+			known = &knownFile{base: metadata.SpoolBase{Kind: metadata.SpoolBaseAtomicConflict}, epoch: save.epoch, waits: true, offline: offline}
+		}
 	}
 	if alone != nil && save.waits {
 		// The server has no file at the new name, or one that goes away first.
@@ -5893,7 +5934,7 @@ func (jfs *juiceFS) rename(oldpath, newpath string, op *namespaceOperation) erro
 		if save.waits {
 			spool := jfs.handler.spool.Load()
 			unseen := spool != nil && spool.conflicts.unseen(newpath, jfs.handler) != nil
-			if held.base.Kind == metadata.SpoolBaseAtomicConflict || unseen {
+			if late || held.base.Kind == metadata.SpoolBaseAtomicConflict || unseen {
 				known = &knownFile{base: metadata.SpoolBase{Kind: metadata.SpoolBaseAtomicConflict}, epoch: held.epoch, held: true}
 			} else {
 				known = &knownFile{base: held.base, epoch: held.epoch, held: true}
@@ -6042,15 +6083,16 @@ func (jfs *juiceFS) rename(oldpath, newpath string, op *namespaceOperation) erro
 		return jfs.handler.fsRenameGuessed(from, to, guess)
 	}
 	if oldEntry != nil && oldEntry.Mode.IsRegular() && (destEntry == nil || destEntry.Mode.IsRegular()) && oldpath != newpath {
-		shown := shownFile{entry: destEntry, save: destSave}
+		shown := shownFile{entry: destEntry, save: destSave, late: late}
 		if heldFile != nil { // what the server has at the name: the held file, as an upload compares it
 			spool := jfs.handler.spool.Load()
 			unseen := spool != nil && spool.conflicts.unseen(newpath, jfs.handler) != nil
+			heldTheirs := late || heldFile.base.Kind == metadata.SpoolBaseAtomicConflict || unseen
 			base := heldFile.base
-			if unseen {
+			if heldTheirs {
 				base = metadata.SpoolBase{Kind: metadata.SpoolBaseAtomicConflict}
 			}
-			shown, guess.dst = shownFile{save: localSave{waits: true, base: base}}, heldFile.file
+			shown, guess.dst = shownFile{save: localSave{waits: true, base: base}, late: heldTheirs}, heldFile.file
 		}
 		move = func(from, to string) error {
 			asked()
@@ -6122,7 +6164,7 @@ func (jfs *juiceFS) rename(oldpath, newpath string, op *namespaceOperation) erro
 		unseen := spool != nil && spool.conflicts.unseen(oldpath, jfs.handler) != nil
 		over := jfs.handler.knownFile(oldpath, oldEntry, offline).base
 		switch {
-		case unseen:
+		case srcTheirs || unseen:
 			asLink(metadata.SpoolBase{Kind: metadata.SpoolBaseAtomicConflict, Ino: file})
 		case over.Kind == metadata.SpoolBaseReplace && over.Ino == file:
 			asLink(over)
@@ -6133,7 +6175,7 @@ func (jfs *juiceFS) rename(oldpath, newpath string, op *namespaceOperation) erro
 	// moved there now, also when its upload began (sent_files.go).
 	here := save.onlyHere(offline) || (offline && save.waits) || alone != nil
 	// A save that goes beside a version that it did not see: that version keeps the name.
-	beside := save.waits && save.base.Kind == metadata.SpoolBaseAtomicConflict && uploaded == nil && migrated > 0
+	beside := save.waits && (late || save.base.Kind == metadata.SpoolBaseAtomicConflict) && uploaded == nil && migrated > 0
 	skipFUSERename = skipFUSERename || alone != nil || beside
 	if migrated > 0 && uploaded == nil && here {
 		// The save made the name. A file that the server has there is a teammate's: it
@@ -6148,7 +6190,16 @@ func (jfs *juiceFS) rename(oldpath, newpath string, op *namespaceOperation) erro
 			uploaded.beforeMove(oldpath)
 		}
 		if oldEntry != nil && oldEntry.Mode.IsRegular() && destEntry == nil {
-			jfs.handler.noteMovedAway(oldpath, newpath, shownFile{entry: oldEntry, save: save})
+			shown := shownFile{entry: oldEntry, save: save}
+			if srcTheirs {
+				if ino := jfs.handler.numberOnServer(oldEntry); ino != 0 && !syntheticInode(ino) {
+					jfs.handler.noteTheirsMoved(oldpath, newpath, ino)
+				} else {
+					jfs.handler.noteMovedAway(oldpath, newpath, shownFile{entry: srcFirst})
+				}
+			} else {
+				jfs.handler.noteMovedAway(oldpath, newpath, shown)
+			}
 		}
 		var file uint64 // set when the server is asked what became of the rename
 		done := jfs.handler.ownChange(oldpath, newpath)
@@ -6170,7 +6221,7 @@ func (jfs *juiceFS) rename(oldpath, newpath string, op *namespaceOperation) erro
 			if err = jfs.handler.leaveUploaded(oldpath, newpath, save); err != nil {
 				return err
 			}
-			uploaded, skipFUSERename = nil, true
+			uploaded, skipFUSERename, beside = nil, true, true
 		}
 		if migrated > 0 && uploaded == nil && save.doneAlone(gone, err) {
 			here, skipFUSERename, err = true, true, os.ErrNotExist // as when the volume says that it has no such file
@@ -6252,7 +6303,7 @@ func (jfs *juiceFS) rename(oldpath, newpath string, op *namespaceOperation) erro
 			return err
 		}
 	}
-	if oldEntry == nil || (destEntry != nil && !jfs.handler.store.SameFile(oldEntry.Inode, destEntry.Inode)) {
+	if !late && (oldEntry == nil || (destEntry != nil && !jfs.handler.store.SameFile(oldEntry.Inode, destEntry.Inode))) {
 		jfs.handler.noteEnded(destEntry)
 		jfs.handler.dropAttrs(destEntry) // the file that is there now came with its own
 	}
@@ -7269,6 +7320,8 @@ type cachedFile struct {
 	pos                   int64              // Read/Seek position, under fdMu
 	fusePath              string             // unpooled open and the memory buffer
 	reads                 *readHandlePool    // nil: the open is not pooled
+	leavePlace            func()             // gives the place of this READ in the NFS server back (far_read.go); nil: it has none
+	farArrived            time.Time          // when this READ began to wait for the far server (far_read.go)
 	handler               *JuiceMountHandler // for clampWriteSize on Truncate
 	cacheReader           *cache.Reader
 	cacheIdentity         metadata.CachedFileIdentity
@@ -7753,12 +7806,25 @@ func (f *cachedFile) AuthoritativeSize() (int64, error) {
 	f.sourceProof = nil
 	f.sourceProofMu.Unlock()
 	proof := f.handler.beginStrongSidecarRead(f.name)
+	// On a far link the open and the stat are a trip to the server: the READ
+	// gives its place back and waits for one of the few such questions
+	// (far_read.go).
+	far, trip, asked := f.farRoute(0, 1), time.Time{}, func() {}
+	if far {
+		done, err := f.farAsk()
+		if err != nil {
+			return 0, err
+		}
+		defer done()
+		asked, trip = done, time.Now()
+	}
 	l, err := f.ensureLease()
 	if errors.Is(err, syscall.ESTALE) {
 		s, err := f.successorFile(err)
 		if err != nil {
 			return 0, err
 		}
+		asked() // the new file asks for a place of its own: 24 that keep theirs would wait for each other
 		return s.AuthoritativeSize()
 	}
 	if err != nil && offline && !f.pinned {
@@ -7771,6 +7837,9 @@ func (f *cachedFile) AuthoritativeSize() (int64, error) {
 	info, err := leaseStat(metrics.FUSESrcForeground, l, fuseStatTimeout())
 	if err != nil {
 		return 0, err
+	}
+	if far {
+		f.handler.farLine.asked(time.Since(trip)) // what a small question costs now
 	}
 	if sidecarInfoMatches(proof, info) {
 		f.sourceProofMu.Lock()
@@ -8311,10 +8380,16 @@ func (f *cachedFile) readAtRouted(p []byte, off int64, trace *cachedReadTrace) (
 			}
 		}()
 	}
-	if err := f.ensureFuseFDTraced(trace); err != nil {
-		return 0, f.handler.classifyBlipError(err)
+	// On a far link the read waits for the server in a line, without a place
+	// in the NFS server, and opens the file in its turn (far_read.go).
+	far := f.farRoute(off, len(p))
+	releaseQoS := readQoSNoop
+	if !far {
+		if err := f.ensureFuseFDTraced(trace); err != nil {
+			return 0, f.handler.classifyBlipError(err)
+		}
+		releaseQoS = defaultReadQoS.acquire(off, len(p))
 	}
-	releaseQoS := defaultReadQoS.acquire(off, len(p))
 	qosHeld := true
 	defer func() {
 		if qosHeld {
@@ -8327,7 +8402,19 @@ func (f *cachedFile) readAtRouted(p []byte, off int64, trace *cachedReadTrace) (
 	if trace != nil {
 		fuseStart = time.Now()
 	}
-	n, err := f.boundedFUSEReadAt(p, off)
+	var n int
+	var err error
+	if far {
+		var took time.Duration
+		n, took, err = f.farRead(p, off, trace != nil && trace.Reader.Outcome == "block_unavailable")
+		readStart = time.Now().Add(-took) // the link is measured by the read, not by the wait
+		var open *farOpenError
+		if errors.As(err, &open) {
+			return 0, f.handler.classifyBlipError(open.err) // as when the open is not in the turn: nothing to try again on
+		}
+	} else {
+		n, err = f.boundedFUSEReadAt(p, off)
+	}
 	if trace != nil {
 		trace.FUSEReadNS += time.Since(fuseStart).Nanoseconds()
 	}
@@ -8368,6 +8455,13 @@ func (f *cachedFile) readAtRouted(p []byte, off int64, trace *cachedReadTrace) (
 	// timed-out syscall still owns its data-gate slot would amplify one wedge
 	// into five and recreate the cancellation storm this deadline prevents.
 	retryNeeded := shouldRetryColdFUSERead(n, err, off, f.fileSize)
+	if retryNeeded && far {
+		// The failed read may be the one of the READ before (farRead joins it): this
+		// READ has no open file yet, and a try on none is "input/output error".
+		if err := f.ensureFuseFDTraced(trace); err != nil {
+			return 0, f.handler.classifyBlipError(err)
+		}
+	}
 	if retryNeeded && trace != nil {
 		retryStart := time.Now()
 		n, err = retryColdFUSERead(f, p, off, f.fileSize, f.name, n, err)
@@ -8701,7 +8795,7 @@ func (f *writeFile) Unlock() error { return nil }
 // The per-path lock orders its syscall and CAS against writes and closes.
 func (f *writeFile) Truncate(size int64) (err error) {
 	defer func() { f.note(err); f.request().noteWait(err) }()
-	op := f.handler.namespace.begin([]string{f.name})
+	op := f.handler.namespace.beginInPlaceWrite([]string{f.name})
 	if op == nil {
 		return f.handler.namespace.refusal(f.name)
 	}
@@ -8731,7 +8825,7 @@ func (f *writeFile) Close() error {
 	if f.closed {
 		return os.ErrClosed
 	}
-	op := f.handler.namespace.begin([]string{f.name})
+	op := f.handler.namespace.beginInPlaceWrite([]string{f.name})
 	if op == nil {
 		f.release()
 		if f.done.Load() && !f.failed.Load() {

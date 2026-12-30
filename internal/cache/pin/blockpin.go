@@ -34,7 +34,7 @@ type BlockPinner interface {
 	// Start begins filling and pinning the file's blocks with at most
 	// workers parallel downloads. workers 1 also limits juicefs to one pin
 	// download at a time across all fills. A fill already running for inode
-	// is kept when the file did not change.
+	// is kept when the file did not change; workers then holds for it too.
 	Start(inode uint64, workers int) error
 	Status(inode uint64) (BlockFillStatus, error)
 	Cancel(inode uint64) error
@@ -149,8 +149,9 @@ func (p *Prefetcher) SetBlockPinner(b BlockPinner) {
 
 // SetFillWorkers installs the per-fill download width: 1 on a slow or
 // metered link, so pins do not crowd out reads the editor waits for. Every
-// fill passes it to juicefs (the workers' and the guard's), and juicefs
-// treats 1 as one pin download at a time across all fills.
+// fill passes it to juicefs (the workers' and the guard's), at its start and
+// again when it changes, and juicefs treats 1 as one pin download at a time
+// across all fills, which also gives way to the reads of programs.
 func (p *Prefetcher) SetFillWorkers(f func() int) {
 	p.pinMu.Lock()
 	p.fillWorkers = f
@@ -196,7 +197,8 @@ func ClearBlockPins(ctx context.Context, b BlockPinner, every time.Duration, tri
 // cancels the fill (the pin was removed or superseded). Any early return
 // cancels the fill in juicefs.
 func (p *Prefetcher) fillBlocks(ctx context.Context, b BlockPinner, inode uint64, progress func(BlockFillStatus), alive func() bool) (st BlockFillStatus, err error) {
-	if err := b.Start(inode, p.workersForFill()); err != nil {
+	width := p.workersForFill()
+	if err := b.Start(inode, width); err != nil {
 		var refused syscall.Errno
 		if !errors.As(err, &refused) && !errors.Is(err, ErrBlockPinUnsupported) && !errors.Is(err, ErrPinnedShareFull) {
 			_ = b.Cancel(inode) // no answer: the fill may run
@@ -228,6 +230,12 @@ func (p *Prefetcher) fillBlocks(ctx context.Context, b BlockPinner, inode uint64
 				return st, ErrBlockPinUnsupported
 			}
 			return st, fmt.Errorf("juicefs pin fill: %w", st.Errno)
+		}
+		// The laptop left the office, or came back: the fetch that runs gets
+		// the width of the new link. On a far link that also makes it give way
+		// to the reads of programs (juicefs patch 0059).
+		if now := p.workersForFill(); now != width && b.Start(inode, now) == nil {
+			width = now
 		}
 		if alive != nil && time.Since(lastAlive) >= liveCheckEvery {
 			lastAlive = time.Now()

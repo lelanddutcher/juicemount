@@ -272,7 +272,8 @@ func TestAnInodeThatComesBackAsAnotherFile(t *testing.T) {
 }
 
 // A request that waits for a folder has it read at once, and what others add
-// meanwhile does not put that off. It is not read again for each request.
+// meanwhile does not put that off. Those others keep their pause. The folder is
+// not read again for each request.
 func TestAFolderARequestWaitsForIsReadAtOnce(t *testing.T) {
 	batches := make(chan []uint64, 10)
 	r := newPeerRig(t, openTestStore(t))
@@ -289,9 +290,8 @@ func TestAFolderARequestWaitsForIsReadAtOnce(t *testing.T) {
 	}
 	select {
 	case got := <-batches:
-		slices.Sort(got)
-		if !slices.Equal(got, []uint64{1, 2, 3}) {
-			t.Errorf("read %v, want all three", got)
+		if !slices.Equal(got, []uint64{2}) {
+			t.Errorf("read %v, want folder 2", got)
 		}
 	case <-time.After(10 * time.Second):
 		t.Fatal("the folder waits for the debounce")
