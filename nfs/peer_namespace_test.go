@@ -899,8 +899,9 @@ func TestAHandleDoesNotChangeToTheFileThatTookTheName(t *testing.T) {
 		v.mirror("cut.prproj")
 		for _, kind := range []metadata.WaitKind{metadata.WaitName, metadata.WaitWrite} {
 			_, at, err := v.h.fromHandle(handle, kind)
-			if gone && (err != nil || at[0] != "cut.prproj") {
-				t.Errorf("the handle of a file that is gone = %v, %v, want the file with its name", at, err)
+			var status *nfslib.NFSStatusError
+			if gone && (!errors.As(err, &status) || status.NFSStatus != nfslib.NFSStatusStale) {
+				t.Errorf("the handle of a file that is gone = %v, %v, want STALE", at, err)
 			} else if !gone && !errors.Is(err, errBackendBlip) {
 				t.Errorf("the handle of a renamed file = %v, %v, want the retryable status", at, err)
 			}

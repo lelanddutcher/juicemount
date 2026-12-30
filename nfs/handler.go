@@ -3260,8 +3260,9 @@ func splitPath(p string) []string {
 type juiceFS struct {
 	handler *JuiceMountHandler
 	// file is the inode of the handle this value serves, if that is a file's
-	// (FromHandle); 0 for a request by name through a folder's handle. Reads
-	// follow the name. A write must reach that file only.
+	// (FromHandle); 0 for a request by name through a folder's handle. Both
+	// reads and writes through a file handle must reach that file (or its own
+	// same-file/saved-over successor), never a different file that replaced it.
 	file uint64
 	// write is what the request writes, nil when it is not a WRITE.
 	write *byteRange
@@ -4856,11 +4857,14 @@ func (jfs *juiceFS) openFileExpected(op *namespaceOperation, filename string, fl
 	// back to SQLite after RAM eviction) and before the offline cache probe.
 	if !isWrite {
 		if shot := jfs.handler.beginSidecarSnapshotRead(filename); shot != nil {
+			if err := jfs.handler.staleReadError(jfs.file, shot.snapshot.Inode, filename); err != nil {
+				return nil, err
+			}
 			info := shot.fileInfo()
 			info.inode = jfs.number(info.inode)
 			return &cachedFile{
 				snapshotProof: shot, name: filename, handler: jfs.handler,
-				cachedInfo: info, inode: shot.snapshot.Inode,
+				cachedInfo: info, inode: shot.snapshot.Inode, handleIno: jfs.file,
 				entryInode: shot.snapshot.Inode, entryMtimeNs: shot.snapshot.MtimeNS, entryMtimeExact: true,
 				fileSize: shot.snapshot.Size,
 			}, nil
@@ -4939,6 +4943,9 @@ func (jfs *juiceFS) openFileExpected(op *namespaceOperation, filename string, fl
 
 	// For read-only opens, try to use fd pool + cache reader
 	if !isWrite && e != nil {
+		if err := jfs.handler.staleReadError(jfs.file, e.Inode, e.Path); err != nil {
+			return nil, err
+		}
 		fusePath := jfs.fullPath(filename)
 		newCachedFile := func(lease *readHandleLease) *cachedFile {
 			if hook := jfs.handler.testCacheBeforeIdentity; hook != nil {
@@ -4983,6 +4990,7 @@ func (jfs *juiceFS) openFileExpected(op *namespaceOperation, filename string, fl
 				readahead:             jfs.handler.readahead,
 				memBuf:                jfs.handler.memBuf,
 				inode:                 jfs.handler.contentInode(e),
+				handleIno:             jfs.file,
 				entryInode:            e.Inode,
 				entryMtimeNs:          e.Mtime.UnixNano(),
 				entryMtimeExact:       e.MtimeNsecKnown,
@@ -5030,6 +5038,10 @@ func (jfs *juiceFS) openFileExpected(op *namespaceOperation, filename string, fl
 		if errors.Is(err, syscall.ESTALE) {
 			var row *metadata.Entry
 			if row, lease, err = jfs.handler.reopenReplaced(e.Inode, filename, err); err == nil {
+				if serr := jfs.handler.staleReadError(jfs.file, row.Inode, row.Path); serr != nil {
+					lease.Release()
+					return nil, serr
+				}
 				if row.Path != filename {
 					lease.Release()
 					return jfs.OpenFile(row.Path, flag, perm)
@@ -5346,6 +5358,17 @@ func (jfs *juiceFS) openFileExpected(op *namespaceOperation, filename string, fl
 	if err != nil {
 		return nil, err
 	}
+	if jfs.file != 0 && !syntheticInode(jfs.handler.fileOf(jfs.file)) && !isSidecarName(path.Base(filename)) {
+		info, serr := boundedDescriptorStatFromSource(metrics.FUSESrcForeground, f, fuseStatTimeout())
+		if serr != nil {
+			_ = f.Close()
+			return nil, serr
+		}
+		if serr := jfs.handler.staleReadError(jfs.file, statInode(info), filename); serr != nil {
+			_ = f.Close()
+			return nil, serr
+		}
+	}
 	// Carry forward the same pin snapshot we computed at the top of OpenFile.
 	// Writes don't gate (writes are always allowed); reads through this
 	// branch (e == nil, no metadata cache) pick up the same offline policy
@@ -5362,6 +5385,10 @@ func (jfs *juiceFS) openUnmirroredRead(filename, fullPath string, pinned bool) (
 	if err != nil {
 		return nil, err
 	}
+	if err := h.staleReadError(jfs.file, lease.Ino(), filename); err != nil {
+		lease.Release()
+		return nil, err
+	}
 	info, err := leaseStat(metrics.FUSESrcForeground, lease, fuseStatTimeout())
 	if err != nil {
 		lease.Release()
@@ -5369,7 +5396,7 @@ func (jfs *juiceFS) openUnmirroredRead(filename, fullPath string, pinned bool) (
 	}
 	snap := &snapshotFileInfo{name: path.Base(filename), size: info.Size(), mode: info.Mode(), mtime: info.ModTime(), inode: jfs.number(lease.Ino())}
 	return &cachedFile{name: filename, lease: lease, reads: h.reads, fusePath: fullPath, handler: h, inode: lease.Ino(),
-		entryInode: lease.Ino(), entryMtimeNs: info.ModTime().UnixNano(), entryMtimeExact: true,
+		handleIno: jfs.file, entryInode: lease.Ino(), entryMtimeNs: info.ModTime().UnixNano(), entryMtimeExact: true,
 		fileSize: snap.size, pinned: pinned, cachedInfo: snap}, nil
 }
 
@@ -7378,6 +7405,7 @@ type cachedFile struct {
 	readahead             *ReadaheadManager
 	memBuf                *MemoryBuffer
 	inode                 uint64
+	handleIno             uint64 // handle inode from FromHandle (0 when opened by path)
 	entryInode            uint64 // mirror row inode before contentInode masking
 	entryMtimeNs          int64
 	entryMtimeExact       bool
