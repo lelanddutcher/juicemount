@@ -450,6 +450,9 @@ func TestAChangeBetweenTwoTriesIsNoTeammates(t *testing.T) {
 			{"moved away and back", func() { did("moves", a.c.rename("/x", "/y") && a.c.rename("/y", "/x")) }},
 		}
 		for _, s := range append(inPlace, whole...) {
+			// Open the current version (e.g. after the previous iteration's teammate arrival)
+			// so this Mac's own atomic rename replacement is not held aside as an unopened file.
+			a.c.read("/x")
 			asks()
 			s.do()
 			arrived()
@@ -2604,10 +2607,20 @@ func TestHiddenHoldWithLateFlagPreservesBothVersions(t *testing.T) {
 				op := a.own("x.tmp")
 				a.lateRename("x.tmp", "x", func() { op.finish(nil) }, func() {
 					a.arrive("x", peer)
+					// Another program on this Mac reads the teammate's version so SAVE-38
+					// treats it as opened and hiding x produces a normal SpoolBaseReplace hold;
+					// the already-started x.tmp -> x rename still carries late == true (SAVE-92).
+					if _, _, err := a.c.read("/x"); err != nil {
+						t.Errorf("read teammate /x: %v", err)
+					}
 					a.hides("x")
 					k := h.heldName("x")
 					if k == nil || k.base.Kind != metadata.SpoolBaseReplace {
-						t.Errorf("precondition: held x = %+v, want normal SpoolBaseReplace hold", k)
+						var kind metadata.SpoolBaseKind
+						if k != nil {
+							kind = k.base.Kind
+						}
+						t.Errorf("precondition: held x = %v (base kind %v), want normal SpoolBaseReplace hold", k != nil, kind)
 					}
 				})
 				a.uploadsAll()

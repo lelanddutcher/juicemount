@@ -593,6 +593,11 @@ func readOnce(ctx context.Context, w *response, userHandle Handler, obj nfsReadA
 			return readAdmissionStatusError(w, err)
 		}
 	}
+	if cnt == 0 && hitEOF {
+		if obs, ok := fh.(eofReadObserver); ok {
+			obs.NoteReadEOF(int64(obj.Offset))
+		}
+	}
 
 	bodyBytes := writer.Bytes()
 	writeErr := w.Write(bodyBytes)

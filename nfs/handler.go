@@ -271,6 +271,7 @@ type JuiceMountHandler struct {
 	// limitation in docs/ROADMAP/option-2-spool.md).
 	spool            atomic.Pointer[SpoolStore]
 	moves            movedAway   // moved_away.go
+	used             lastUsed    // moved_away.go
 	hidden           hiddenHolds // hidden_names.go
 	drainer          atomic.Pointer[Drainer]
 	spoolLifecycleMu sync.Mutex
@@ -4856,6 +4857,7 @@ func (jfs *juiceFS) openFileExpected(op *namespaceOperation, filename string, fl
 			return &cachedFile{
 				snapshotProof: shot, name: filename, handler: jfs.handler,
 				cachedInfo: info, inode: shot.snapshot.Inode,
+				entryInode: shot.snapshot.Inode, entryMtimeNs: shot.snapshot.MtimeNS, entryMtimeExact: true,
 				fileSize: shot.snapshot.Size,
 			}, nil
 		}
@@ -4977,6 +4979,9 @@ func (jfs *juiceFS) openFileExpected(op *namespaceOperation, filename string, fl
 				readahead:             jfs.handler.readahead,
 				memBuf:                jfs.handler.memBuf,
 				inode:                 jfs.handler.contentInode(e),
+				entryInode:            e.Inode,
+				entryMtimeNs:          e.Mtime.UnixNano(),
+				entryMtimeExact:       e.MtimeNsecKnown,
 				fileSize:              e.Size,
 				pinned:                isPinned,
 				pinGeneration:         pinAdmission.Generation,
@@ -5360,6 +5365,7 @@ func (jfs *juiceFS) openUnmirroredRead(filename, fullPath string, pinned bool) (
 	}
 	snap := &snapshotFileInfo{name: path.Base(filename), size: info.Size(), mode: info.Mode(), mtime: info.ModTime(), inode: jfs.number(lease.Ino())}
 	return &cachedFile{name: filename, lease: lease, reads: h.reads, fusePath: fullPath, handler: h, inode: lease.Ino(),
+		entryInode: lease.Ino(), entryMtimeNs: info.ModTime().UnixNano(), entryMtimeExact: true,
 		fileSize: snap.size, pinned: pinned, cachedInfo: snap}, nil
 }
 
@@ -6134,12 +6140,15 @@ func (jfs *juiceFS) rename(oldpath, newpath string, op *namespaceOperation) erro
 	// An open file gets a hidden name before a save takes its name: on the server it
 	// keeps the name too, for a moment (hidden_names.go).
 	var link, linked *hiddenHold // link: the server was asked for the second name
-	asLink := func(over metadata.SpoolBase) {
+	asLink := func(over, verifyReplace metadata.SpoolBase) {
 		plain := move
 		move = func(from, to string) error {
 			asked()
 			if link == nil {
 				link = jfs.handler.prepareHold(oldpath, newpath, over, 0, true)
+				if link != nil {
+					link.verifyReplace = verifyReplace
+				}
 			}
 			if link == nil {
 				return plain(from, to)
@@ -6156,7 +6165,7 @@ func (jfs *juiceFS) rename(oldpath, newpath string, op *namespaceOperation) erro
 	// The save's own upload put its file at the name already, and the end was not heard
 	// yet: that file keeps the name too, as the server's file of an open file does.
 	if uploaded != nil && migrated > 0 && !skipFUSERename && destEntry == nil && jfs.handler.hides(oldpath, newpath) {
-		asLink(metadata.SpoolBase{Kind: metadata.SpoolBaseReplace, Ino: uploaded.ino, MtimeNs: uploaded.st.Mtim.Nano(), CtimeNs: uploaded.st.Ctim.Nano(), Len: uploaded.st.Size})
+		asLink(metadata.SpoolBase{Kind: metadata.SpoolBaseReplace, Ino: uploaded.ino, MtimeNs: uploaded.st.Mtim.Nano(), CtimeNs: uploaded.st.Ctim.Nano(), Len: uploaded.st.Size}, metadata.SpoolBase{})
 	}
 	if file, ok := jfs.handler.hidesAsLink(oldpath, newpath, oldEntry, destEntry, save); ok && migrated == 0 && uploaded == nil {
 		// What a save that comes to the name replaces.
@@ -6165,9 +6174,11 @@ func (jfs *juiceFS) rename(oldpath, newpath string, op *namespaceOperation) erro
 		over := jfs.handler.knownFile(oldpath, oldEntry, offline).base
 		switch {
 		case srcTheirs || unseen:
-			asLink(metadata.SpoolBase{Kind: metadata.SpoolBaseAtomicConflict, Ino: file})
+			asLink(metadata.SpoolBase{Kind: metadata.SpoolBaseAtomicConflict, Ino: file}, metadata.SpoolBase{})
+		case jfs.handler.unopened(oldEntry):
+			asLink(metadata.SpoolBase{Kind: metadata.SpoolBaseAtomicConflict, Ino: file}, over)
 		case over.Kind == metadata.SpoolBaseReplace && over.Ino == file:
-			asLink(over)
+			asLink(over, metadata.SpoolBase{})
 		}
 	}
 	// A save that was never sent takes the name of another file: the volume has
@@ -6308,6 +6319,9 @@ func (jfs *juiceFS) rename(oldpath, newpath string, op *namespaceOperation) erro
 		jfs.handler.dropAttrs(destEntry) // the file that is there now came with its own
 	}
 	jfs.handler.conflictRenamed(oldpath, newpath, !skipFUSERename)
+	if !skipFUSERename || alone != nil {
+		jfs.handler.used.renamed(oldpath, newpath, oldEntry == nil || oldEntry.IsDir)
+	}
 	// Pending folder rows moved with the spool rows (MigrateForRename, one
 	// SQLite transaction).
 	op.checkpoint("publish", oldpath)
@@ -6665,6 +6679,9 @@ func (jfs *juiceFS) remove(filename string, rmdir bool, op *namespaceOperation) 
 	jfs.handler.inPlaceHoles.forget(filename)
 	if spool := jfs.handler.spool.Load(); spool != nil && !skipBackendRemove {
 		spool.conflicts.over(filename, true)
+	}
+	if !skipBackendRemove {
+		jfs.handler.used.forget(filename, true)
 	}
 
 	// Publish delete event. It goes by the name, and other Macs would drop a teammate's
@@ -7329,6 +7346,9 @@ type cachedFile struct {
 	readahead             *ReadaheadManager
 	memBuf                *MemoryBuffer
 	inode                 uint64
+	entryInode            uint64 // mirror row inode before contentInode masking
+	entryMtimeNs          int64
+	entryMtimeExact       bool
 	fileSize              int64
 	fdMu                  sync.Mutex // guards lazy lease acquisition, pos and Close
 	closed                bool
@@ -8061,7 +8081,7 @@ func (f *cachedFile) readAtTraced(p []byte, off int64, trace *cachedReadTrace) (
 	if r != nil {
 		r.finishBytes(p, &n, &readErr)
 	}
-	f.noteRead(off, n)
+	f.noteRead(off, n, readErr)
 	if trace != nil {
 		trace.finish(start, n, readErr)
 		if trace.logEligible && trace.TotalNS > int64(200*time.Millisecond) {
@@ -8613,10 +8633,14 @@ func (f *cachedFile) Read(p []byte) (int, error) {
 	if err != nil {
 		return 0, err
 	}
+	f.fdMu.Lock()
+	off := f.pos
+	f.fdMu.Unlock()
 	n, readErr := f.readUnprotected(p)
 	if r != nil {
 		r.finishBytes(p, &n, &readErr)
 	}
+	f.noteRead(off, n, readErr)
 	return n, readErr
 }
 
@@ -8885,6 +8909,25 @@ func (f *billyFile) Truncate(size int64) error {
 	return f.File.Truncate(size)
 }
 
+func (f *billyFile) noteRead(n int, readErr error) {
+	if f == nil || f.handler == nil || f.File == nil {
+		return
+	}
+	if n <= 0 && !errors.Is(readErr, io.EOF) {
+		return
+	}
+	info, err := f.File.Stat()
+	if err != nil || !info.Mode().IsRegular() {
+		return
+	}
+	if n == 0 && info.Size() != 0 {
+		return
+	}
+	if ino := statInode(info); ino != 0 && !syntheticInode(ino) {
+		f.handler.used.is(f.name, usedFile{file: ino, size: info.Size(), mtimeNs: info.ModTime().UnixNano(), exact: true})
+	}
+}
+
 // Read overrides *os.File.Read to enforce the read-time offline gate on
 // un-pinned files. Pinned files fall through; ReadAt below is the bounded NFS
 // data path (#43) — Read (no offset) isn't used for NFS READ RPCs.
@@ -8897,6 +8940,7 @@ func (f *billyFile) Read(p []byte) (int, error) {
 	if r != nil {
 		r.finishBytes(p, &n, &readErr)
 	}
+	f.noteRead(n, readErr)
 	return n, readErr
 }
 
@@ -8994,6 +9038,7 @@ func (f *billyFile) ReadAt(p []byte, off int64) (int, error) {
 	if r != nil {
 		r.finishBytes(p, &n, &readErr)
 	}
+	f.noteRead(n, readErr)
 	return n, readErr
 }
 
