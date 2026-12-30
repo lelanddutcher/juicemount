@@ -935,6 +935,9 @@ func (e *SpoolEntry) whoNextLocked(now time.Time, poll time.Duration) (ask whoAs
 		if !e.coveredLocked() {
 			return whoAskLater, whoSoon
 		}
+		if e.fastRenameClosedLocked() && !w.looked.After(w.signed) {
+			return whoAskAll, 0
+		}
 		if since := now.Sub(w.nobody); !w.nobody.IsZero() && since < e.store.who.settleTime() {
 			return whoAskLater, e.store.who.settleTime() - since
 		}
@@ -1299,11 +1302,23 @@ func (s *SpoolStore) whoHeard(saves []*SpoolEntry, look openfiles.Look, took tim
 				w.sure = look.Began
 				s.whoSweepNow()
 			}
+			if e.fastRenameClosedLocked() && w.looked.After(w.signed) {
+				if rem := e.fastRenameRemainingLocked(renameFinalizeIdle); rem <= 0 {
+					s.whoSweepNow()
+				} else {
+					s.scheduleRenameSweep(rem + 5*time.Millisecond)
+				}
+			}
 		case w.looked.IsZero():
 			w.looked = look.Began // nobody had it when it began; a WRITE came since
 		}
 		if wasUnlooked && !w.looked.IsZero() && len(w.holders) == 0 && e.coveredLocked() {
 			s.whoSweepNow()
+			if e.fastRenameLocked() && w.maybe.IsZero() {
+				if rem := e.fastRenameRemainingLocked(renameFinalizeIdle); rem > 0 {
+					s.scheduleRenameSweep(rem + 5*time.Millisecond)
+				}
+			}
 		}
 		e.whoSayLocked()
 		e.mu.Unlock()

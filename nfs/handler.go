@@ -6056,6 +6056,12 @@ func (jfs *juiceFS) rename(oldpath, newpath string, op *namespaceOperation) erro
 			// MigrateForRename's note and JuiceMount task #2.
 			defer spool.SignalReady()
 		}
+		if n > 0 && oldpath != newpath && !isSillyRenameTarget(newpath) && (oldEntry == nil || !oldEntry.IsDir) {
+			defer func() {
+				spool.whoWake()
+				spool.scheduleRenameSweep(renameFinalizeIdle + 5*time.Millisecond)
+			}()
+		}
 	}
 
 	// Execute on FUSE. A purely-spooled file hasn't been drained yet, so it
