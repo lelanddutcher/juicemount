@@ -9,7 +9,8 @@
  *	                 fill and pin the file's blocks in the background, with at
  *	                 most workers parallel downloads (1..4, default 4).
  *	                 workers 1 also limits every fill of the process to one
- *	                 download at a time (a slow or metered link). A fill
+ *	                 download at a time (a slow or metered link), also those
+ *	                 that run already (patch 0059). A fill
  *	                 already running for ino is kept when the file's length
  *	                 and mtime still match; otherwise it is canceled and
  *	                 started again. That check reads metadata, so it runs in
@@ -67,6 +68,7 @@ const (
 
 type jmPinStore interface {
 	JMPinFill(ctx context.Context, owner uint64, slices []chunk.JMPinSlice, attr chunk.JMPinAttr, workers int, prog *chunk.JMPinProgress) error
+	JMPinSetWorkers(workers int)
 	JMPinCheck(owner uint64) (known bool, total, missing int64, attr chunk.JMPinAttr, err error)
 	JMPinVerify(items []chunk.JMPinVerifyItem) ([]chunk.JMPinVerifyResult, error)
 	JMPinDrop(owner uint64) bool
@@ -157,6 +159,9 @@ func jmPinErrno(err error) syscall.Errno {
 }
 
 func (v *VFS) jmPinStart(store jmPinStore, ino Ino, workers int) syscall.Errno {
+	// The latest START says how wide all fills are now, also those that run:
+	// the app sends it again when the link becomes another one (patch 0059).
+	store.JMPinSetWorkers(workers)
 	st := v.jmPin()
 	st.mu.Lock()
 	running := st.jobs[ino]

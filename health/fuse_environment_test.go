@@ -16,8 +16,12 @@ func TestJuiceFSChildEnvironmentDropsParentSecrets(t *testing.T) {
 	t.Setenv("JM_TEST_TOKEN", "must-not-leak")
 	t.Setenv("AWS_SECRET_ACCESS_KEY", "must-not-leak")
 	t.Setenv("UNRELATED_VALUE", "must-not-leak")
+	t.Setenv("JM_PIN_GIVE_WAY", "0")
 
 	env := juiceFSChildEnvironment()
+	if !slices.Contains(env, "JM_PIN_GIVE_WAY=0") {
+		t.Fatalf("the switch for the fetch of pinned files does not reach juicefs: %v", env)
+	}
 	if !slices.Contains(env, "HOME=/tmp/jm-safe-home") {
 		t.Fatalf("safe HOME missing from child environment: %v", env)
 	}
