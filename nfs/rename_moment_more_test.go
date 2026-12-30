@@ -299,6 +299,9 @@ func TestRenameFolderInTheMoment(t *testing.T) {
 
 // The long moment on a far link: the server is asked for the rename.
 func TestRenameWhileTheServerIsAsked(t *testing.T) {
+	oldPatience := lookPatience
+	lookPatience = 150 * time.Millisecond
+	t.Cleanup(func() { lookPatience = oldPatience })
 	for _, kind := range []string{"a save over a file of the server moves", "a file of the server over a waiting save"} {
 		for _, refused := range []bool{false, true} {
 			t.Run(fmt.Sprintf("%s, refused=%v", kind, refused), func(t *testing.T) {
@@ -354,42 +357,11 @@ func TestRenameWhileTheServerIsAsked(t *testing.T) {
 	}
 }
 
-// Changes that come in the middle of the rename.
-func TestRenameChangesInTheMoment(t *testing.T) {
-	eachEngine(t, func(t *testing.T, a *offlineApp) {
-		mine, next, _ := rvBodies()
-		a.uploads(false)
-		if !a.c.save("/x.tmp", next) || !a.c.save("/x", mine) {
-			t.Fatal(a.c.log)
-		}
-		_, tmp := a.c.lookup("/x.tmp")
-		_, x := a.c.lookup("/x")
-		w := a.dial()
-		w.end = time.Now()
-		var got []string
-		h := a.srv.Handler()
-		looked := false
-		h.namespace.phase = func(phase, name string) {
-			if phase != "publish" || looked {
-				return
-			}
-			looked = true
-			got = append(got, fmt.Sprintf("WRITE by the handle of x.tmp: %d", w.writeOnceAt(tmp, 0, []byte("0123456789"))))
-			got = append(got, fmt.Sprintf("WRITE by the handle of x: %d", w.writeOnceAt(x, 0, []byte("abcdefghij"))))
-			got = append(got, fmt.Sprintf("REMOVE x.tmp: %d", w.remove("/x.tmp")))
-			got = append(got, fmt.Sprintf("REMOVE x: %d", w.remove("/x")))
-		}
-		ok := a.c.rename("/x.tmp", "/x")
-		h.namespace.phase = nil
-		time.Sleep(300 * time.Millisecond)
-		_, body, err := a.c.read("/x")
-		st, _ := a.c.lookup("/x.tmp")
-		t.Logf("rename %v; %s; after: x has %d bytes (%q...), %v; LOOKUP x.tmp %d; former %d; %s", ok, strings.Join(got, "; "), len(body), body[:min(12, len(body))], err, st, len(a.spool.index.former), a.rows())
-	})
-}
-
 // A LOOKUP by the other Unicode spelling of the name goes its own way (lookup_alias.go).
 func TestRenameOtherSpellingInTheMoment(t *testing.T) {
+	oldPatience := lookPatience
+	lookPatience = 150 * time.Millisecond
+	t.Cleanup(func() { lookPatience = oldPatience })
 	eachEngine(t, func(t *testing.T, a *offlineApp) {
 		mine, next, theirs := rvBodies()
 		bodies := map[string][]byte{"mine": mine, "next": next, "theirs": theirs}

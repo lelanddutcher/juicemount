@@ -280,10 +280,11 @@ type feedLab struct {
 func newFeedLab(t *testing.T) *feedLab {
 	t.Helper()
 	settleNetprofileLAN(t)
-	oldSilence, oldPing, oldPause, oldStep := testFeedSilence, testFeedPing, feedRetryPause, feedStepTimeout
+	oldSilence, oldPing, oldPause, oldStep, oldSettle := testFeedSilence, testFeedPing, feedRetryPause, feedStepTimeout, catchUpSettle
 	oldSpread := catchUpSpread
 	catchUpSpread = func() time.Duration { return 0 }
 	feedStepTimeout = time.Second
+	catchUpSettle = 600 * time.Millisecond
 	testFeedSilence, testFeedPing, feedRetryPause = 400*time.Millisecond, 60*time.Millisecond, 20*time.Millisecond
 	l := &feedLab{t: t, srv: newFeedServer(t), tree: &feedTree{dirs: map[uint64]map[string]feedChild{}}}
 	l.tree.put(1, "media", feedChild{inode: 10, dir: true})
@@ -308,7 +309,7 @@ func newFeedLab(t *testing.T) *feedLab {
 	bootGapFillEvaluated.Store(true) // not the first session of the process
 	t.Cleanup(func() {
 		rc.Stop()
-		testFeedSilence, testFeedPing, feedRetryPause, feedStepTimeout = oldSilence, oldPing, oldPause, oldStep
+		testFeedSilence, testFeedPing, feedRetryPause, feedStepTimeout, catchUpSettle = oldSilence, oldPing, oldPause, oldStep, oldSettle
 		catchUpSpread = oldSpread
 		bootGapFillEvaluated.Store(false)
 	})
@@ -672,16 +673,24 @@ func TestScanOnABusyVolumeStillClosesTheGap(t *testing.T) {
 // differs or when the session changed under it.
 func TestSettleByFoldersRefuses(t *testing.T) {
 	l := newFeedLab(t)
+	// This test exercises settleByFolders directly rather than 400 ms feed silence
+	// detection; prevent slow disk/CI pauses from spuriously cutting the session.
+	testFeedSilence, testFeedPing = 5*time.Second, 500*time.Millisecond
 	l.start()
-	token := l.rc.scanToken()
-	l.rc.setEngagement(keyspaceDegraded)
-	var many []*Entry
+	dirs := make([]*Entry, 0, lateFolderMax+1)
+	many := make([]*Entry, 0, lateFolderMax+1)
 	for i := 0; i <= lateFolderMax; i++ {
 		dir := fmt.Sprintf("m%d", i)
-		if err := l.rc.store.Insert(MakeEntry(dir, true, 0, time.Unix(1700000000, 0), uint64(5000+i))); err != nil {
-			t.Fatal(err)
-		}
+		dirs = append(dirs, MakeEntry(dir, true, 0, time.Unix(1700000000, 0), uint64(5000+i)))
 		many = append(many, MakeEntry(dir+"/f", false, 1, time.Unix(1700000000, 0), uint64(9000+i)))
+	}
+	if err := l.rc.store.BulkInsert(dirs, 500); err != nil {
+		t.Fatal(err)
+	}
+	l.rc.setEngagement(keyspaceDegraded)
+	token := l.rc.scanToken()
+	if !l.rc.scanOvertaken(token) {
+		t.Fatalf("precondition: feed session inactive or token stale before settleByFolders")
 	}
 	if err := l.rc.settleByFolders(token, many, map[string]struct{}{}); !errors.Is(err, errScanOutdated) {
 		t.Errorf("too many folders: %v", err)

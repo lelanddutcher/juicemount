@@ -141,15 +141,20 @@ func TestProbeOwnReadOnlySidecarRewrite(t *testing.T) {
 	}
 }
 
-// probeDrainLoop runs 40 drain passes. Each pass gets a deadline generous
-// enough for -race on a loaded host: DrainOnceForTest panics when its context
-// expires with a drain still in flight, and these probes check outcomes, not
-// pass latency.
+// probeDrainLoop runs up to 40 drain passes, exiting early once the queue and
+// completion holds are clear. Each pass gets a deadline generous enough for
+// -race on a loaded host: DrainOnceForTest panics when its context expires with
+// a drain still in flight, and these probes check outcomes, not pass latency.
 func probeDrainLoop(d *Drainer) {
 	for i := 0; i < 40; i++ {
 		ctx, cancel := context.WithTimeout(context.Background(), drainPassDeadline)
 		d.DrainOnceForTest(ctx)
 		cancel()
+		pending, _, pErr := d.spool.Meta().PendingStats()
+		held, hErr := d.spool.Meta().HeldCompletions()
+		if pErr == nil && hErr == nil && pending == 0 && len(held) == 0 {
+			return
+		}
 		time.Sleep(20 * time.Millisecond)
 	}
 }

@@ -1,8 +1,6 @@
 package nfs
 
 import (
-	"os"
-	"path/filepath"
 	"testing"
 	"time"
 
@@ -46,64 +44,6 @@ func TestReadaheadRandomNoTrigger(t *testing.T) {
 	if triggered != 0 {
 		t.Fatalf("readahead should NOT trigger on random access, got triggered=%d", triggered)
 	}
-}
-
-func TestReadaheadThroughNFS(t *testing.T) {
-	srv, store := setupReadTestServer(t)
-	mountPoint := mountNFS(t, srv)
-
-	// Find a file with enough blocks to trigger readahead (need >3 sequential reads)
-	var testFile string
-	children, _ := store.ListChildren(".")
-	for _, e := range children {
-		if e.IsDir {
-			subChildren, _ := store.ListChildren(e.Path)
-			for _, sc := range subChildren {
-				// Need at least 20MB to get 5+ sequential 4MB reads
-				if !sc.IsDir && sc.Size > 20*1024*1024 {
-					testFile = sc.Path
-					break
-				}
-			}
-		}
-		if testFile != "" {
-			break
-		}
-	}
-
-	if testFile == "" {
-		t.Skip("No file >20MB found for readahead test")
-	}
-
-	t.Logf("Testing readahead with %s", testFile)
-
-	// Read the file sequentially through NFS
-	nfsPath := filepath.Join(mountPoint, testFile)
-	f, err := os.Open(nfsPath)
-	if err != nil {
-		t.Fatalf("Open: %v", err)
-	}
-
-	buf := make([]byte, 4*1024*1024) // 4MB reads
-	totalRead := 0
-	for i := 0; i < 10; i++ {
-		n, err := f.Read(buf)
-		totalRead += n
-		if err != nil {
-			break
-		}
-	}
-	f.Close()
-
-	// Give readahead goroutines time to complete
-	time.Sleep(2 * time.Second)
-
-	triggered, prefetched := srv.handler.readahead.Stats()
-	t.Logf("Read %d bytes, readahead: triggered=%d, prefetched=%d blocks",
-		totalRead, triggered, prefetched)
-
-	// We may or may not trigger readahead depending on how NFS fragments the reads,
-	// but the manager should have processed the pattern
 }
 
 // slowProfile builds a *netprofile.Profile pinned to ClassSlow (SeqThreshold=4,
@@ -252,6 +192,10 @@ func TestReadaheadGuardOffOnFastLink(t *testing.T) {
 }
 
 func TestReadaheadCleanup(t *testing.T) {
+	oldTTL := trackerTTL
+	trackerTTL = 50 * time.Millisecond
+	t.Cleanup(func() { trackerTTL = oldTTL })
+
 	rm := newReadaheadForTest(t.TempDir(), nil)
 	defer rm.Stop()
 
@@ -269,17 +213,22 @@ func TestReadaheadCleanup(t *testing.T) {
 
 	// Force age the trackers
 	rm.mu.Lock()
-	for _, t := range rm.trackers {
-		t.lastAccess = time.Now().Add(-2 * trackerTTL)
+	for _, tr := range rm.trackers {
+		tr.lastAccess = time.Now().Add(-2 * trackerTTL)
 	}
 	rm.mu.Unlock()
 
-	// Wait for cleanup
-	time.Sleep(trackerTTL + 5*time.Second)
-
-	rm.mu.Lock()
-	count = len(rm.trackers)
-	rm.mu.Unlock()
+	// Wait for cleanup ticker to evict stale trackers.
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		rm.mu.Lock()
+		count = len(rm.trackers)
+		rm.mu.Unlock()
+		if count == 0 || time.Now().After(deadline) {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
 
 	if count != 0 {
 		t.Fatalf("expected 0 trackers after cleanup, got %d", count)

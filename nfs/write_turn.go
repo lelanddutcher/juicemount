@@ -32,7 +32,7 @@ var writeTurnPatience = 30 * time.Second
 
 // lookPatience is the same for a look. A request that runs for 22 s is reported as
 // one that hangs (internal/nfs/inflight.go).
-const lookPatience = 15 * time.Second
+var lookPatience = 15 * time.Second
 
 const (
 	// writeTurnWaiterCap is twice what one macOS client sends. A WRITE that waits

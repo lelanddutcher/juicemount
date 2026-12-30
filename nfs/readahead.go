@@ -36,9 +36,6 @@ const (
 	// Block size for readahead (matches JuiceFS block size).
 	readaheadBlockSize = 4 << 20 // 4MB
 
-	// Stale tracker entries are cleaned up after this duration.
-	trackerTTL = 30 * time.Second
-
 	// wanBulkSignalBytes is the amount of contiguous foreground demand that is
 	// strong enough to distinguish an actual file read from Finder's small
 	// metadata/preview probes. NFS subdivides each 1 MiB READ into 256 KiB
@@ -49,6 +46,9 @@ const (
 	wanBulkSignalBytes = 1 << 20
 	wanBulkSubreadMax  = 256 << 10
 )
+
+// Stale tracker entries are cleaned up after this duration.
+var trackerTTL = 30 * time.Second
 
 // windowIdleStop ends a windowed prefetch (ParallelFetch policies) when its
 // reader has not read for this long. The window already limits how far ahead
@@ -1564,6 +1564,13 @@ func (rm *ReadaheadManager) windowBlocks(inode uint64, tr *readTracker, filePath
 				knownSize = fileSizeSnap
 			}
 			if ok {
+				if claimedTotal >= maxBlocks {
+					// This round has claimed its last block. Release pumping
+					// before starting the worker so the next sequential read
+					// can open the following round without waiting for this
+					// loop to turn around or for deferWindowClaim.
+					stop()
+				}
 				inflight++
 				go rm.windowBlock(rh, off, knownSize, claimedKey, hasGate, gateRelease, mapping, done, rm.windowBlockCancel(inode, tr, off, mapping))
 				continue

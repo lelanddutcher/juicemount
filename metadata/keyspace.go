@@ -663,16 +663,19 @@ func (rc *RedisClient) runKeyspaceSubscribe() (established bool) {
 		// JM_KEYSPACE_AUTOCONFIG=0 restores the passive-fallback behavior; a SET
 		// that fails (ACL/read-only) just falls through to the 30s SCAN as before.
 		if os.Getenv("JM_KEYSPACE_AUTOCONFIG") != "0" {
-			if err := rc.redisDB().ConfigSet(ctx, "notify-keyspace-events", keyspaceNotifyWant).Err(); err != nil {
+			cfgCtx, cfgCancel := context.WithTimeout(ctx, feedStepTimeout)
+			err := rc.redisDB().ConfigSet(cfgCtx, "notify-keyspace-events", keyspaceNotifyWant).Err()
+			if err != nil {
 				jmlog.Info("metadata keyspace push: auto-enable CONFIG SET failed (staying on SCAN)",
 					"error", err.Error(), "want", keyspaceNotifyWant)
 			} else {
-				sufficient, flags = rc.probeKeyspaceConfig(ctx)
+				sufficient, flags = rc.probeKeyspaceConfig(cfgCtx)
 				if sufficient {
 					jmlog.Info("metadata keyspace push: auto-enabled notify-keyspace-events (self-heal)",
 						"flags", flags, "db", db)
 				}
 			}
+			cfgCancel()
 		}
 	}
 	if !sufficient {
@@ -699,12 +702,15 @@ func (rc *RedisClient) runKeyspaceSubscribe() (established bool) {
 	// file changes only its i{inode} key, never a d key. Subscribed on the same
 	// connection when the server publishes string-class events.
 	patterns := []string{pattern}
-	attrOn := AttrPushEnabled() && rc.ensureAttrNotify(ctx, flags)
+	attrCtx, attrCancel := context.WithTimeout(ctx, feedStepTimeout)
+	attrOn := AttrPushEnabled() && rc.ensureAttrNotify(attrCtx, flags)
+	attrCancel()
 	if attrOn {
 		patterns = append(patterns, prefix+"i*")
 	}
 
-	sub := rc.redisDB().PSubscribe(ctx, patterns...)
+	subCtx, subCancel := context.WithTimeout(ctx, feedStepTimeout)
+	sub := rc.redisDB().PSubscribe(subCtx, patterns...)
 	defer sub.Close()
 	defer rc.noAttrFeed.Store(false)
 
@@ -712,8 +718,10 @@ func (rc *RedisClient) runKeyspaceSubscribe() (established bool) {
 	// Receive() blocks for the subscription confirmation; a failure here means
 	// PSUBSCRIBE never took effect, so we must NOT mark ENABLED or report
 	// established.
-	if _, err := sub.ReceiveTimeout(ctx, feedStepTimeout); err != nil {
-		jmlog.Warn("metadata keyspace push: PSUBSCRIBE failed", "error", err.Error(), "pattern", pattern)
+	_, subErr := sub.ReceiveTimeout(subCtx, feedStepTimeout)
+	subCancel()
+	if subErr != nil {
+		jmlog.Warn("metadata keyspace push: PSUBSCRIBE failed", "error", subErr.Error(), "pattern", pattern)
 		return false
 	}
 	if !rc.backendAdmitted(generation) {

@@ -38,10 +38,11 @@ import (
 //     kept: an old handle would keep the length that the file had before a teammate's
 //     change (juicefs patch 0045).
 
+// inPlaceLooks is how long one look at the name counts within a request: as long as
+// the mount keeps the attributes of a file. Variable for tests.
+var inPlaceLooks = time.Second
+
 const (
-	// inPlaceLooks is how long one look at the name counts within a request: as long as
-	// the mount keeps the attributes of a file.
-	inPlaceLooks = time.Second
 	// inPlacePause is between two tries at a helper that is busy or starts again.
 	inPlacePause = 25 * time.Millisecond
 	// dropWait is how long the close of a handle after a failure is waited for.
