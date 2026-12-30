@@ -294,6 +294,58 @@ func (s *Store) PublishExpected(expected MirrorToken, entry *Entry) (*Entry, err
 	return e.snapshot(), nil
 }
 
+// PublishObserved records an entry learned by probing the volume on a mirror
+// miss (Stat/Lstat fallback), only when no foreground operation owns its path
+// and expected is still the current mirror observation. It returns (false, nil)
+// when a foreground mutation owns the path or the mirror moved on.
+func (s *Store) PublishObserved(expected MirrorToken, entry *Entry) (bool, error) {
+	if entry == nil || expected.IsZero() || expected.Path != entry.Path || StreamPartialName(entry.Name) {
+		return false, nil
+	}
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+	if s.ForegroundOwned(entry.Path) {
+		return false, nil
+	}
+	s.cachePublicationMu.Lock()
+	defer s.cachePublicationMu.Unlock()
+	s.mu.RLock()
+	cached := s.pathCache[entry.Path]
+	conflict := s.preparedCreateConflictLocked(entry.Path) || (cached != nil && cached.Version != expected)
+	s.mu.RUnlock()
+	if conflict {
+		return false, nil
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return false, err
+	}
+	defer tx.Rollback()
+	if err := validateExpected(tx, expected); err != nil {
+		if errors.Is(err, ErrMirrorConflict) {
+			return false, nil
+		}
+		return false, err
+	}
+	e := entry.snapshot()
+	s.yieldInode(e)
+	e.ResetGetAttrCache()
+	if err := ftsExternalUpsert(tx, e, s.ftsDefer); err != nil {
+		return false, err
+	}
+	if err := loadEntryVersion(tx, e); err != nil {
+		return false, err
+	}
+	if err := tx.Commit(); err != nil {
+		return false, err
+	}
+	s.mu.Lock()
+	s.publishEntryLocked(e)
+	s.mu.Unlock()
+	s.wakeFTSCompactor()
+	return true, nil
+}
+
 // ConfirmAbsentDirectoryFromFUSE conditionally promotes a descriptor-confirmed
 // directory that has not yet reached the durable mirror. A cache-only entry
 // may be replaced only if no cache publication occurred after observation.

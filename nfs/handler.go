@@ -111,6 +111,7 @@ type JuiceMountHandler struct {
 	// and the content read (B-9 mid-read hole race).
 	testAfterInPlaceReadBound func(path string)
 	testReadCachedInfo        func(path string)
+	testBeforeStatPublish     func(path string)
 	// testVerifiedSSD stands in for the verified SSD route (readVerifiedSSD):
 	// handled false is a miss.
 	testVerifiedSSD        func(path string, p []byte, off int64) (int, error, bool)
@@ -3677,6 +3678,11 @@ func (jfs *juiceFS) Stat(filename string) (os.FileInfo, error) {
 		}
 	}
 
+	// Capture the mirror token BEFORE probing the volume so any concurrent
+	// rename/create/delete invalidates the observation and a stale row cannot
+	// land later and steal the inode from its renamed target (REVIEW-197 F2).
+	before, tokenErr := jfs.handler.store.CaptureMirror(filename)
+
 	// Fallback: stat the file on FUSE directly and cache it. BOUNDED: a
 	// wedged JuiceFS makes os.Stat hang forever; on the per-RPC hot path
 	// that exhausts the NFS server's concurrency budget and stales the whole
@@ -3693,8 +3699,7 @@ func (jfs *juiceFS) Stat(filename string) (os.FileInfo, error) {
 		return nil, os.ErrNotExist
 	}
 	reply := *entry
-	jfs.handler.noteSingleChildInsert(filename)
-	go jfs.handler.store.Insert(entry)
+	jfs.handler.publishObservedStat(before, tokenErr, entry)
 
 	// Override with tracked write size if available
 	if size := jfs.handler.markedSize(filename, &reply); size > reply.Size {
@@ -3702,6 +3707,38 @@ func (jfs *juiceFS) Stat(filename string) (os.FileInfo, error) {
 		reply.ResetGetAttrCache()
 	}
 	return jfs.entryToFileInfo(&reply), nil
+}
+
+// publishObservedStat persists a volume-probed entry in the foreground only
+// when the mirror observation captured before the probe is still current and
+// no foreground namespace operation owns the path (REVIEW-197 F2).
+func (h *JuiceMountHandler) publishObservedStat(before metadata.MirrorToken, tokenErr error, entry *metadata.Entry) {
+	if h.testBeforeStatPublish != nil {
+		h.testBeforeStatPublish(entry.Path)
+	}
+	if tokenErr != nil || before.IsZero() {
+		return
+	}
+	h.noteSingleChildInsert(entry.Path)
+	if _, err := h.store.PublishObserved(before, entry); err != nil {
+		jmlog.Warn("stat: could not record volume entry in mirror", "path", entry.Path, "error", err.Error())
+	}
+}
+
+// inodeForNewSave returns the inode to bind to a fresh spool entry before it
+// enters the spool index: the existing regular file's inode if one is in the
+// mirror, otherwise a new synthetic inode (REVIEW-197 F3).
+func (h *JuiceMountHandler) inodeForNewSave(filename string) uint64 {
+	if h == nil {
+		return 0
+	}
+	if h.store != nil {
+		if existing := h.store.LookupByPath(filename); existing != nil &&
+			!existing.IsDir && existing.Mode&os.ModeSymlink == 0 && existing.Inode != 0 {
+			return existing.Inode
+		}
+	}
+	return h.nextSyntheticInode()
 }
 
 // fallbackStatError maps the result of the mirror-miss FUSE stat in Stat.
@@ -3817,6 +3854,7 @@ func (jfs *juiceFS) Lstat(filename string) (os.FileInfo, error) {
 	// ModeSymlink entry. Regular files and dirs — and ENOENT — fall
 	// through to Stat unchanged, so the regular-file hot path is untouched. A
 	// timed-out probe answers JUKEBOX at once (see below).
+	before, tokenErr := jfs.handler.store.CaptureMirror(filename)
 	fi, ok := jfs.handler.lstatRel(metrics.FUSESrcForeground, filename, fuseStatTimeout())
 	if !ok {
 		// The probe timed out (wedged mount or a full gate). Stat would spend
@@ -3828,12 +3866,11 @@ func (jfs *juiceFS) Lstat(filename string) (os.FileInfo, error) {
 		if entry == nil {
 			return nil, os.ErrNotExist
 		}
-		// Seed the cache so the next GETATTR is a cache hit (and READLINK
-		// resolves the link the client now knows is a symlink).
-		jfs.handler.noteSingleChildInsert(filename)
-		jfs.handler.store.InsertToCache(entry)
-		go jfs.handler.store.Insert(entry)
-		return jfs.entryToFileInfo(entry), nil
+		// Seed the mirror in the foreground only if the token captured before
+		// lstatRel is still current and no namespace operation owns the name.
+		reply := *entry
+		jfs.handler.publishObservedStat(before, tokenErr, entry)
+		return jfs.entryToFileInfo(&reply), nil
 	}
 
 	return jfs.Stat(filename)
@@ -5512,7 +5549,7 @@ func (jfs *juiceFS) create(filename string, how nfslib.CreateHow, op *namespaceO
 	if spool != nil {
 		// The bounded RPC waits for publication; a slow SQLite writer keeps
 		// namespace ownership after the RPC returns JUKEBOX.
-		sentry, err := spool.OpenWrite(filename)
+		sentry, created, err := spool.openWriteCreated(filename)
 		if err != nil {
 			return nil, err
 		}
@@ -5521,8 +5558,8 @@ func (jfs *juiceFS) create(filename string, how nfslib.CreateHow, op *namespaceO
 		if existing != nil && (existing.IsDir || existing.Mode&os.ModeSymlink != 0 || existing.Inode == 0) {
 			existing = nil
 		}
-		live := sentry.Inode() != 0
-		if !live {
+		live := !created
+		if sentry.Inode() == 0 {
 			inode := jfs.handler.nextSyntheticInode()
 			if existing != nil {
 				inode = existing.Inode
@@ -5921,6 +5958,14 @@ func (jfs *juiceFS) rename(oldpath, newpath string, op *namespaceOperation) erro
 		(oldEntry == nil || spool.waitsForUpload(newpath)) && !spool.waitsForUpload(oldpath) {
 		asked()
 		if _, err := jfs.handler.lstatErr(oldpath); err != nil {
+			if os.IsNotExist(err) && oldEntry != nil {
+				// Nothing waits at the old name and the volume says it is gone:
+				// clear the stale mirror row (REVIEW-197 F4) via settleName so
+				// a dead mount or offline state is still guarded.
+				if settleErr := jfs.handler.settleName(oldpath); settleErr != nil {
+					jmlog.Info("rename: could not correct the row of a missing source", "path", oldpath, "error", settleErr.Error())
+				}
+			}
 			return err
 		}
 	}
