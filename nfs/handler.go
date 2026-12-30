@@ -6296,6 +6296,7 @@ func (jfs *juiceFS) rename(oldpath, newpath string, op *namespaceOperation) erro
 			if err = jfs.handler.leaveUploaded(oldpath, newpath, save); err != nil {
 				return err
 			}
+			save.base = metadata.SpoolBase{Kind: metadata.SpoolBaseAtomicConflict}
 			uploaded, skipFUSERename, beside = nil, true, true
 		}
 		if migrated > 0 && uploaded == nil && save.doneAlone(gone, err) {

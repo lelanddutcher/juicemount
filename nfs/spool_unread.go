@@ -362,7 +362,11 @@ func mirrorIsAnother(owner *metadata.Store, base metadata.SpoolBase, mirror *met
 	switch base.Kind {
 	case metadata.SpoolBaseAbsent, metadata.SpoolBaseAtomicConflict:
 		return true
-	case metadata.SpoolBasePresent, metadata.SpoolBaseReplace, metadata.SpoolBaseMoved, metadata.SpoolBaseClaimed:
+	case metadata.SpoolBasePresent, metadata.SpoolBaseReplace, metadata.SpoolBaseMoved:
+		// SpoolBaseClaimed holds the inode of this Mac's begun upload (which for a
+		// staged replace is a new server inode before MarkDrainComplete updates the
+		// mirror from the pre-upload inode), so mirror.Inode != base.Ino does not
+		// prove that the mirror holds another client's file.
 		if base.Ino == 0 {
 			return false
 		}
