@@ -1,0 +1,62 @@
+--- a/pkg/meta/redis.go
++++ b/pkg/meta/redis.go
+@@ -911,6 +911,9 @@
+ 	var err error
+ 	if attr != nil && inode != nil { // JuiceMount (patch 0046): a name asked ahead
+ 		if st, ok := m.jmAheadLookup(parent, name, inode, attr); ok {
++			if st == 0 && attr.Typ == TypeFile { // JuiceMount (patch 0061)
++				m.jmOwn.see(*inode, attr)
++			}
+ 			return st
+ 		}
+ 	}
+@@ -942,6 +945,9 @@
+ 	if err == nil {
+ 		m.parseAttr(encodedAttr, attr)
+ 		m.of.Update(foundIno, attr)
++		if attr != nil && attr.Typ == TypeFile { // JuiceMount (patch 0061)
++			m.jmOwn.see(foundIno, attr)
++		}
+ 	} else if err == redis.Nil { // corrupt entry
+ 		logger.Warnf("no attribute for inode %d (%d, %s)", foundIno, parent, name)
+ 		*attr = Attr{Typ: foundType}
+@@ -972,6 +978,9 @@
+ 			*inode = Ino(returnedIno)
+ 		}
+ 		m.parseAttr([]byte(returnedAttr), attr)
++		if attr != nil && attr.Typ == TypeFile { // JuiceMount (patch 0061)
++			m.jmOwn.see(Ino(returnedIno), attr)
++		}
+ 	} else if st == syscall.EAGAIN {
+ 		return m.Resolve(ctx, parent, path, inode, attr)
+ 	}
+@@ -985,6 +994,9 @@
+ 	a, err := m.rdb.Get(ctx, m.inodeKey(inode)).Bytes()
+ 	if err == nil {
+ 		m.parseAttr(a, attr)
++		if attr != nil && attr.Typ == TypeFile { // JuiceMount (patch 0061)
++			m.jmOwn.see(inode, attr)
++		}
+ 	}
+ 	return errno(err)
+ }
+@@ -1005,6 +1017,9 @@
+ 		return nil, errno(err)
+ 	}
+ 	m.parseAttr(a, attr)
++	if attr != nil && attr.Typ == TypeFile { // JuiceMount (patch 0061)
++		m.jmOwn.see(inode, attr)
++	}
+ 	vals, err := lr.Result()
+ 	if err != nil {
+ 		return nil, 0
+@@ -2680,6 +2695,9 @@
+ 			if a, ok := re.(string); ok {
+ 				m.parseAttr([]byte(a), es[j].Attr)
+ 				m.of.Update(es[j].Inode, es[j].Attr)
++				if es[j].Attr != nil && es[j].Attr.Typ == TypeFile { // JuiceMount (patch 0061)
++					m.jmOwn.see(es[j].Inode, es[j].Attr)
++				}
+ 			}
+ 		}
+ 	}

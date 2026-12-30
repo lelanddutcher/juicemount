@@ -122,3 +122,104 @@ func TestOnVolumeOfAFileWithoutARecord(t *testing.T) {
 		t.Fatalf("there %v, error %v; want gone and no error", there, err)
 	}
 }
+
+func TestInodeStateAgainstRedis(t *testing.T) {
+	db := liveRedisOrSkip(t)
+	ctx := context.Background()
+	rc := &RedisClient{}
+	rc.rdb.Store(db)
+
+	mkAttr := func(typ byte, parent uint64, nlink uint32, size uint64, mSec uint64, mNsec uint32, cSec uint64, cNsec uint32) []byte {
+		a := make([]byte, 71)
+		a[1] = typ << 4
+		binary.BigEndian.PutUint64(a[23:], mSec)
+		binary.BigEndian.PutUint32(a[31:], mNsec)
+		binary.BigEndian.PutUint64(a[35:], cSec)
+		binary.BigEndian.PutUint32(a[43:], cNsec)
+		binary.BigEndian.PutUint32(a[47:], nlink)
+		binary.BigEndian.PutUint64(a[51:], size)
+		binary.BigEndian.PutUint64(a[63:], parent)
+		return a
+	}
+
+	const (
+		liveIno           = 991001
+		trashedIno        = 991002
+		trashedDirIno     = 991003
+		hardLiveIno       = 991004
+		hardTrashIno      = 991005
+		hardMultiTrashIno = 991008
+		badIno            = 991006
+		missingIno        = 991007
+		hourTrash1        = juicefsTrash + 5
+		hourTrash2        = juicefsTrash + 7
+	)
+	t.Cleanup(func() {
+		db.Del(ctx,
+			"i991001", "i991002", "i991003", "i991004", "p991004",
+			"i991005", "p991005", "i991006", "i991008", "p991008",
+		)
+	})
+	db.Set(ctx, "i991001", mkAttr(1, 50, 1, 77, 100, 5, 200, 6), 0)
+	db.Set(ctx, "i991002", mkAttr(1, hourTrash1, 1, 128, 300, 9, 400, 10), 0)
+	db.Set(ctx, "i991003", mkAttr(2, hourTrash1, 2, 4096, 300, 0, 400, 0), 0)
+	db.Set(ctx, "i991004", mkAttr(1, 0, 2, 90, 500, 1, 600, 2), 0)
+	db.HSet(ctx, "p991004", "50", "1", "9223372032828243973", "1") // 50 is live, 9223372032828243973 == hourTrash1
+	db.Set(ctx, "i991005", mkAttr(1, 0, 1, 95, 700, 3, 800, 4), 0)
+	db.HSet(ctx, "p991005", "9223372032828243975", "1") // hourTrash2 only
+	db.Set(ctx, "i991008", mkAttr(1, 0, 2, 99, 750, 3, 850, 4), 0)
+	db.HSet(ctx, "p991008", "9223372032828243973", "1", "9223372032828243975", "1") // both hourTrash1 and hourTrash2
+	db.Set(ctx, "i991006", "short", 0)
+
+	got, err := rc.InodeState(ctx, liveIno)
+	wantLive := InodeState{Exists: true, Regular: true, Parent: 50, TrashDir: 0, Nlink: 1, Size: 77, MtimeNs: 100e9 + 5, CtimeNs: 200e9 + 6}
+	if err != nil || got.Exists != wantLive.Exists || got.Regular != wantLive.Regular || got.Parent != wantLive.Parent ||
+		got.TrashDir != wantLive.TrashDir || got.Nlink != wantLive.Nlink || got.Size != wantLive.Size ||
+		got.MtimeNs != wantLive.MtimeNs || got.CtimeNs != wantLive.CtimeNs {
+		t.Fatalf("live inode: got %+v, %v; want %+v", got, err, wantLive)
+	}
+
+	got, err = rc.InodeState(ctx, trashedIno)
+	wantTrashed := InodeState{Exists: true, Regular: true, Parent: hourTrash1, TrashDir: hourTrash1, Nlink: 1, Size: 128, MtimeNs: 300e9 + 9, CtimeNs: 400e9 + 10}
+	if err != nil || got.Exists != wantTrashed.Exists || got.Regular != wantTrashed.Regular || got.Parent != wantTrashed.Parent ||
+		got.TrashDir != wantTrashed.TrashDir || got.Nlink != wantTrashed.Nlink || got.Size != wantTrashed.Size ||
+		got.MtimeNs != wantTrashed.MtimeNs || got.CtimeNs != wantTrashed.CtimeNs {
+		t.Fatalf("trashed inode: got %+v, %v; want %+v", got, err, wantTrashed)
+	}
+
+	got, err = rc.InodeState(ctx, trashedDirIno)
+	if err != nil || !got.Exists || got.Regular || got.TrashDir != hourTrash1 {
+		t.Fatalf("trashed dir: got %+v, %v", got, err)
+	}
+
+	got, err = rc.InodeState(ctx, missingIno)
+	if err != nil || got.Exists {
+		t.Fatalf("missing inode: got %+v, %v; want Exists=false", got, err)
+	}
+
+	got, err = rc.InodeState(ctx, hardLiveIno)
+	if err != nil || !got.Exists || !got.Regular || got.TrashDir != 0 {
+		t.Fatalf("hard-linked inode with live link: got %+v, %v; want TrashDir=0", got, err)
+	}
+
+	got, err = rc.InodeState(ctx, hardTrashIno)
+	if err != nil || !got.Exists || !got.Regular || got.TrashDir != hourTrash2 {
+		t.Fatalf("hard-linked inode only in trash: got %+v, %v; want TrashDir=%d", got, err, hourTrash2)
+	}
+
+	got, err = rc.InodeState(ctx, hardMultiTrashIno)
+	if err != nil || !got.Exists || !got.Regular || got.TrashDir != hourTrash2 ||
+		len(got.TrashDirs) != 2 || got.TrashDirs[0] != hourTrash2 || got.TrashDirs[1] != hourTrash1 {
+		t.Fatalf("multi-hour trashed hardlink: got %+v, %v; want TrashDirs=[%d %d]", got, err, hourTrash2, hourTrash1)
+	}
+
+	if _, err := rc.InodeState(ctx, badIno); !errors.Is(err, ErrMirrorConflict) {
+		t.Fatalf("corrupt attr: got %v, want ErrMirrorConflict", err)
+	}
+
+	silent := &RedisClient{}
+	silent.rdb.Store(redis.NewClient(&redis.Options{Addr: "127.0.0.1:1", MaxRetries: -1}))
+	if _, err := silent.InodeState(ctx, liveIno); err == nil || errors.Is(err, ErrMirrorConflict) {
+		t.Fatalf("unreachable redis: got %v", err)
+	}
+}
