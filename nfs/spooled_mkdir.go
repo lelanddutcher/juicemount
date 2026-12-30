@@ -609,6 +609,9 @@ func (p *dirInodePool) manyAtOnce() bool { return p != nil && p.ctl.engineWrites
 // spoolMkdir answers MKDIR locally when it can. handled=false means the
 // caller must create the folder on the volume now, as before.
 func (jfs *juiceFS) spoolMkdir(dirname string, perm os.FileMode, op *namespaceOperation) (handled bool, err error) {
+	if err := derivativeMkdirRefusal(dirname); err != nil {
+		return true, err
+	}
 	h := jfs.handler
 	spool := h.spool.Load()
 	drainer := h.drainer.Load()

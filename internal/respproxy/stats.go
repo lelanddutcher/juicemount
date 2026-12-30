@@ -69,6 +69,8 @@ type Stats struct {
 	unauthRefused, discards           atomic.Int64
 	synthetic, protoErrors            atomic.Int64
 	connRefused, overflowClosed       atomic.Int64
+	panics, txnRefused                atomic.Int64
+	txnMaxCmds, txnMaxBytes           atomic.Int64
 
 	mu         sync.Mutex
 	byCmd      map[cmdKey]int64
@@ -454,6 +456,10 @@ type Snapshot struct {
 	ProtocolErrors    int64                       `json:"protocol_errors"`
 	ConnRefused       int64                       `json:"connections_refused"`
 	OverflowClosed    int64                       `json:"overflow_closed"`
+	InternalErrors    int64                       `json:"internal_errors"`
+	TxnRefused        int64                       `json:"transactions_refused"`
+	TxnMaxCmds        int64                       `json:"txn_max_cmds"`
+	TxnMaxBytes       int64                       `json:"txn_max_bytes"`
 	Decisions         []DecisionRow               `json:"decisions"`
 	Recent            []DecisionLog               `json:"recent_refusals"`
 	Rows              []Row                       `json:"rows"`
@@ -477,6 +483,8 @@ func (s *Stats) Snapshot() Snapshot {
 		UnauthRefused: s.unauthRefused.Load(), DiscardsIssued: s.discards.Load(),
 		SyntheticReplies: s.synthetic.Load(), ProtocolErrors: s.protoErrors.Load(),
 		ConnRefused: s.connRefused.Load(), OverflowClosed: s.overflowClosed.Load(),
+		InternalErrors: s.panics.Load(), TxnRefused: s.txnRefused.Load(),
+		TxnMaxCmds: s.txnMaxCmds.Load(), TxnMaxBytes: s.txnMaxBytes.Load(),
 		Recent:           append([]DecisionLog(nil), s.recent...),
 		UnknownWriteKeys: copyMap(s.unknownW), UnknownCommands: copyMap(s.unknownCmd),
 		Anchors: map[string]map[string]int64{}, WriteUnits: copyMap(s.units),

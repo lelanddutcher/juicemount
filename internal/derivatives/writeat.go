@@ -82,6 +82,36 @@ func OpenDirUnder(root, rel string) (*os.File, error) {
 	return os.NewFile(uintptr(fd), filepath.Join(root, clean)), nil
 }
 
+// OpenRegularAt opens a single flat regular file INSIDE dir for reading,
+// addressing it strictly through dir's descriptor with O_NOFOLLOW|O_NONBLOCK
+// and verifying the opened descriptor is a regular file. Missing files return
+// an error wrapping os.ErrNotExist; symlinks return ELOOP; non-regular files
+// (directories, FIFOs, devices) return ErrNotRegular.
+func OpenRegularAt(dir *os.File, name string) (*os.File, error) {
+	if dir == nil {
+		return nil, fmt.Errorf("derivatives: nil directory descriptor")
+	}
+	if err := validLeaf(name); err != nil {
+		return nil, err
+	}
+	fd, err := unix.Openat(int(dir.Fd()), name,
+		unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_CLOEXEC|unix.O_NONBLOCK, 0)
+	if err != nil {
+		return nil, fmt.Errorf("derivatives: open %q under %q: %w", name, dir.Name(), err)
+	}
+	f := os.NewFile(uintptr(fd), filepath.Join(dir.Name(), name))
+	fi, serr := f.Stat()
+	if serr != nil {
+		_ = f.Close()
+		return nil, serr
+	}
+	if !fi.Mode().IsRegular() {
+		_ = f.Close()
+		return nil, fmt.Errorf("refusing non-regular derivative %q (mode %s): %w", name, fi.Mode(), ErrNotRegular)
+	}
+	return f, nil
+}
+
 // WriteFileAt atomically writes one file INSIDE dir, addressing every step
 // through dir's descriptor: a temp file is created with O_EXCL|O_NOFOLLOW,
 // written, fsync'd, then renameat'd onto the final name. No step resolves a

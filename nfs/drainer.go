@@ -124,6 +124,7 @@ type Drainer struct {
 	writers           fileWriters
 	refusedEnds       refusedEnds // uploaded_file.go
 	installed         map[int64]installedIdentity
+	lateWriters       lateWriterWatch // post-rename late-writer rescue (late_writer_rescue.go)
 
 	// H-8B project leases (drain_refusal.go). nil = no lease client. Atomic:
 	// the spool's base probe reads it from NFS RPC goroutines.
@@ -195,7 +196,8 @@ type Drainer struct {
 	// Spooled MKDIR (spooled_mkdir.go). dirInodes is nil when it is off.
 	// onDirMaterialized is set once before Start. symlinkWake asks the
 	// dispatcher to retry pending symlinks (one made in a pending folder).
-	dirInodes *dirInodePool
+	dirInodes         *dirInodePool
+	dirInodesReleased chan struct{} // closed once unused reserved dir inodes release finishes
 	// direct publishes small new files whole (drain_direct.go); nil when off.
 	direct            *directPublisher
 	onDirMaterialized func(dirPath string, inode uint64)
@@ -333,6 +335,9 @@ type DrainerMetrics struct {
 	// because their AppleDouble body carried no metadata. See
 	// appleDoubleIsDefaultEmpty in sidecar.go.
 	SidecarsSkipped atomic.Int64
+	// LateWritersRescued counts replaced inodes that a teammate wrote into
+	// after an upload moved them to trash and that were rescued as conflict copies.
+	LateWritersRescued atomic.Int64
 }
 
 // NewDrainer constructs but does not start the drainer. Call Start to
@@ -533,6 +538,7 @@ func (d *Drainer) Start() {
 //
 // Repeated calls wait on the same shutdown and report its actual state.
 func (d *Drainer) Stop(deadline time.Duration) bool {
+	end := time.Now().Add(deadline)
 	d.lifecycleMu.Lock()
 	firstStop := !d.stopping
 	if !d.stopping {
@@ -543,11 +549,12 @@ func (d *Drainer) Stop(deadline time.Duration) bool {
 		if d.boundPhases != nil {
 			d.boundPhases.stopAccepting()
 		}
+		d.lateWriters.stopAccepting()
 		close(d.stop)
 		if d.started {
 			go d.awaitShutdown()
 		} else {
-			if d.replacementWorkers.isEmpty() && (d.boundPhases == nil || d.boundPhases.isEmpty()) {
+			if d.replacementWorkers.isEmpty() && (d.boundPhases == nil || d.boundPhases.isEmpty()) && d.lateWriters.isEmpty() {
 				close(d.shutdownDone)
 			} else {
 				go func() {
@@ -555,28 +562,40 @@ func (d *Drainer) Stop(deadline time.Duration) bool {
 					if d.boundPhases != nil {
 						d.boundPhases.waitAll()
 					}
+					d.lateWriters.waitAll()
 					close(d.shutdownDone)
 				}()
 			}
 		}
 	}
-	d.lifecycleMu.Unlock()
 	if firstStop && d.dirInodes != nil {
 		// Give unused reserved folder inodes back, so restarts of this app
-		// do not fill juicefs's cap. The exchange blocks in FUSE calls that a
-		// wedged mount never answers, so it runs aside and Stop waits for it
-		// at most 2 s; it is skipped when the mount check already fails.
+		// do not fill juicefs's cap. Skip when offline (no server to answer)
+		// and run asynchronously so Stop(0) never blocks.
 		d.dirInodes.close()
-		rt := d.nsRoute()
-		if ok, _ := rt.canDrain(); ok {
-			released := make(chan struct{})
-			go func() {
-				defer close(released)
-				_, _, _ = d.dirInodes.releaseAll(2 * time.Second)
-			}()
+		if !pin.IsOffline() {
+			rt := d.nsRoute()
+			if ok, _ := rt.canDrain(); ok {
+				released := make(chan struct{})
+				d.dirInodesReleased = released
+				go func() {
+					defer close(released)
+					_, _, _ = d.dirInodes.releaseAll(2 * time.Second)
+				}()
+			}
+		}
+	}
+	released := d.dirInodesReleased
+	d.lifecycleMu.Unlock()
+
+	if released != nil && deadline > 0 {
+		wait := min(2*time.Second, max(time.Until(end), 0))
+		if wait > 0 {
+			timer := time.NewTimer(wait)
 			select {
 			case <-released:
-			case <-time.After(2 * time.Second):
+				timer.Stop()
+			case <-timer.C:
 				jmlog.Info("stop: juicefs did not answer; unused reserved folder inodes stay held until it restarts")
 			}
 		}
@@ -588,10 +607,11 @@ func (d *Drainer) Stop(deadline time.Duration) bool {
 		return true
 	default:
 	}
-	if deadline <= 0 {
+	rem := time.Until(end)
+	if deadline <= 0 || rem <= 0 {
 		return false
 	}
-	timer := time.NewTimer(deadline)
+	timer := time.NewTimer(rem)
 	defer timer.Stop()
 	select {
 	case <-d.shutdownDone:
@@ -625,6 +645,7 @@ func (d *Drainer) awaitShutdown() {
 	if d.boundPhases != nil {
 		d.boundPhases.waitAll()
 	}
+	d.lateWriters.waitAll()
 	close(d.shutdownDone)
 }
 

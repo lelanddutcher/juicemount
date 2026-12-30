@@ -19,6 +19,7 @@ import (
 	"database/sql"
 	"encoding/hex"
 	"fmt"
+	"strings"
 	"sync"
 	"time"
 
@@ -84,12 +85,20 @@ CREATE TABLE IF NOT EXISTS pinned_files (
 );
 CREATE INDEX IF NOT EXISTS idx_pinned_status ON pinned_files(status);
 CREATE INDEX IF NOT EXISTS idx_pinned_root ON pinned_files(pin_root);
+CREATE TABLE IF NOT EXISTS pinned_roots (
+    root_path  TEXT PRIMARY KEY,
+    root_inode INTEGER NOT NULL DEFAULT 0,
+    created_at INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_pinned_roots_inode ON pinned_roots(root_inode) WHERE root_inode != 0;
 `
 
 // Store is a thread-safe SQLite-backed pinned-paths registry.
 type Store struct {
-	db *sql.DB
-	mu sync.RWMutex
+	db         *sql.DB
+	mu         sync.RWMutex
+	rootInodes map[string]uint64   // cached root_path -> recorded backend root_inode (guarded by mu)
+	reproving  map[string]struct{} // moved generations temporarily held during fast-reprove (guarded by mu)
 
 	// Only producer-finalized or locally restored witnesses enter this RAM
 	// index. SQLite StatusReady alone and old Prefetching byte counts cannot
@@ -231,15 +240,37 @@ func migratePinGenerations(db *sql.DB) error {
 	if _, err := db.Exec(`UPDATE pinned_files SET status=?,bytes_cached=0,last_error='',authority=X'' WHERE status=?`, int(StatusPending), int(StatusPrefetching)); err != nil {
 		return err
 	}
+	// Backfill pinned_roots from pre-existing pinned_files rows so legacy pin
+	// databases track every pinned root for inode-based rename following.
+	if _, err := db.Exec(`
+		INSERT OR IGNORE INTO pinned_roots (root_path, root_inode, created_at)
+		SELECT pin_root, 0, MIN(pinned_at)
+		FROM pinned_files
+		WHERE pin_root != ''
+		GROUP BY pin_root`); err != nil {
+		return err
+	}
 	_, err = db.Exec(`CREATE UNIQUE INDEX IF NOT EXISTS idx_pinned_generation ON pinned_files(pin_generation) WHERE pin_generation != ''`)
 	return err
 }
 
 func (s *Store) Close() error { return s.db.Close() }
 
+func normalizePinRoot(root string) string {
+	if root == "" {
+		return ""
+	}
+	trimmed := strings.TrimRight(root, "/")
+	if trimmed == "" {
+		return "/"
+	}
+	return trimmed
+}
+
 // Pin adds a single file to the registry. Idempotent; existing entries with
 // the same path are updated to Pending status (re-queue them for prefetch).
 func (s *Store) Pin(path string, size int64, root string) error {
+	root = normalizePinRoot(root)
 	generation, err := newPinGeneration()
 	if err != nil {
 		return err
@@ -262,6 +293,11 @@ func (s *Store) Pin(path string, size int64, root string) error {
 	)
 	if err != nil {
 		return fmt.Errorf("pin %q: %w", path, err)
+	}
+	if root != "" {
+		if _, err := s.db.Exec(`INSERT OR IGNORE INTO pinned_roots (root_path, root_inode, created_at) VALUES (?, 0, ?)`, root, now); err != nil {
+			return fmt.Errorf("pin root %q: %w", root, err)
+		}
 	}
 	s.RevokeReady(path)
 	return nil
@@ -295,19 +331,30 @@ func (s *Store) PinMany(entries []Entry) error {
 	}
 	defer stmt.Close()
 	now := time.Now().UnixMilli()
+	roots := make(map[string]struct{})
 	for _, e := range entries {
 		generation, genErr := newPinGeneration()
 		if genErr != nil {
 			tx.Rollback()
 			return genErr
 		}
+		pinRoot := normalizePinRoot(e.PinRoot)
 		_, err := stmt.Exec(
-			e.Path, e.Size, int(StatusPending), now, e.PinRoot, generation,
+			e.Path, e.Size, int(StatusPending), now, pinRoot, generation,
 			int(StatusPending),
 		)
 		if err != nil {
 			tx.Rollback()
 			return fmt.Errorf("pin %q: %w", e.Path, err)
+		}
+		if pinRoot != "" {
+			roots[pinRoot] = struct{}{}
+		}
+	}
+	for root := range roots {
+		if _, err := tx.Exec(`INSERT OR IGNORE INTO pinned_roots (root_path, root_inode, created_at) VALUES (?, 0, ?)`, root, now); err != nil {
+			tx.Rollback()
+			return fmt.Errorf("pin root %q: %w", root, err)
 		}
 	}
 	if err := tx.Commit(); err != nil {
@@ -322,18 +369,22 @@ func (s *Store) PinMany(entries []Entry) error {
 // Unpin removes paths under root (everything pinned with this root or
 // matching it as a prefix). Returns count removed.
 func (s *Store) Unpin(root string) (int, error) {
+	norm := normalizePinRoot(root)
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	res, err := s.db.Exec(`DELETE FROM pinned_files WHERE pin_root = ? OR path = ?`,
-		root, root)
+	res, err := s.db.Exec(`DELETE FROM pinned_files WHERE pin_root = ? OR pin_root = ? OR path = ? OR path = ?`,
+		norm, root, norm, root)
 	if err != nil {
 		return 0, err
 	}
+	_, _ = s.db.Exec(`DELETE FROM pinned_roots WHERE root_path = ? OR root_path = ?`, norm, root)
+	delete(s.rootInodes, norm)
+	delete(s.rootInodes, root)
 	n, _ := res.RowsAffected()
 	s.readyMu.Lock()
 	var removed []Entry
 	for path, entry := range s.ready {
-		if path == root || entry.PinRoot == root {
+		if path == norm || path == root || entry.PinRoot == norm || entry.PinRoot == root {
 			removed = append(removed, entry)
 			delete(s.ready, path)
 		}
@@ -352,8 +403,17 @@ func (s *Store) Unpin(root string) (int, error) {
 func (s *Store) UnpinPath(path string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	var pinRoot string
+	_ = s.db.QueryRow(`SELECT pin_root FROM pinned_files WHERE path = ?`, path).Scan(&pinRoot)
 	_, err := s.db.Exec(`DELETE FROM pinned_files WHERE path = ?`, path)
 	if err == nil {
+		if pinRoot != "" {
+			var left int
+			if qerr := s.db.QueryRow(`SELECT COUNT(*) FROM pinned_files WHERE pin_root = ?`, pinRoot).Scan(&left); qerr == nil && left == 0 {
+				_, _ = s.db.Exec(`DELETE FROM pinned_roots WHERE root_path = ?`, pinRoot)
+				delete(s.rootInodes, pinRoot)
+			}
+		}
 		s.RevokeReady(path)
 	}
 	return err
@@ -480,6 +540,9 @@ func (s *Store) ClaimPrefetch(e Entry) (Entry, bool, error) {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if _, held := s.reproving[e.Generation]; held {
+		return Entry{}, false, nil
+	}
 	status := StatusPrefetching
 	bytesCached := int64(0)
 	result, err := s.db.Exec(`UPDATE pinned_files SET pin_generation=?,status=?,bytes_cached=?,last_prefetched=?,authority=X'' WHERE path=? AND pin_generation=? AND status=?`,
@@ -743,9 +806,44 @@ func (s *Store) PinnedPaths() (map[string]struct{}, error) {
 	return out, nil
 }
 
-// Pending returns up to limit entries waiting for prefetch.
+// Pending returns up to limit entries waiting for prefetch, skipping
+// generations temporarily held for fast-reprove after a folder rename.
 func (s *Store) Pending(limit int) ([]Entry, error) {
-	return s.queryStatus(StatusPending, limit)
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	fetchLimit := limit
+	if fetchLimit > 0 {
+		fetchLimit += len(s.reproving)
+	}
+	rows, err := s.db.Query(`
+		SELECT path, size, status, bytes_cached, last_prefetched, last_error, pinned_at, pin_root, pin_generation, authority
+		FROM pinned_files
+		WHERE status = ?
+		ORDER BY pinned_at ASC
+		LIMIT ?`,
+		int(StatusPending), fetchLimit)
+	if err != nil {
+		return nil, err
+	}
+	entries, err := scanEntries(rows)
+	rows.Close()
+	if err != nil {
+		return nil, err
+	}
+	if len(s.reproving) == 0 {
+		return entries, nil
+	}
+	out := make([]Entry, 0, len(entries))
+	for _, e := range entries {
+		if _, skip := s.reproving[e.Generation]; skip {
+			continue
+		}
+		out = append(out, e)
+		if limit > 0 && len(out) >= limit {
+			break
+		}
+	}
+	return out, nil
 }
 
 // FailedOldest returns up to limit failed entries, the oldest attempt first.

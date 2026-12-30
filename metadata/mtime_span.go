@@ -768,6 +768,16 @@ func (a *attrObservations) evictLocked() {
 // attrObservation is what the last publication from Redis saw of inode.
 func (s *Store) attrObservation(inode uint64) (attrObs, bool) { return s.attrObs.get(inode) }
 
+// ObservedCtime reports the last ctime recorded by Redis metadata publications for inode
+// when its recorded mtime matches mtimeNS and its ctime is known.
+func (s *Store) ObservedCtime(inode uint64, mtimeNS int64) (int64, bool) {
+	obs, ok := s.attrObs.get(inode)
+	if !ok || obs.ctimeUnknown || obs.mtimeNS != mtimeNS {
+		return 0, false
+	}
+	return obs.ctimeNS, true
+}
+
 // attrSpan is what a Redis publication read of a file besides its mtime and
 // size: ctime is zero when not read (a SCAN reads mtime and size only).
 // lateCommit: the attr push saw another client's commit under the same

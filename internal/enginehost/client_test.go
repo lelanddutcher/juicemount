@@ -780,6 +780,12 @@ func TestClientMetaRoundTripAndCapabilities(t *testing.T) {
 	if got := DefaultClassLimits()[wire.ClassCtl]; got != 16 {
 		t.Fatalf("DefaultClassLimits()[ClassCtl] = %d, want 16", got)
 	}
+	if got, helper := DefaultClassLimits()[wire.ClassRead], jmengine.DefaultClassCaps()[wire.ClassRead]; got != helper || got != 96 {
+		t.Fatalf("DefaultClassLimits()[ClassRead] = %d, want the helper's %d (96)", got, helper)
+	}
+	if got, helper := DefaultClassLimits()[wire.ClassMeta], jmengine.DefaultClassCaps()[wire.ClassMeta]; got != helper || got != 64 {
+		t.Fatalf("DefaultClassLimits()[ClassMeta] = %d, want the helper's %d (64)", got, helper)
+	}
 	if got := DefaultClassLimits()[wire.ClassBulk]; got != 12 {
 		t.Fatalf("DefaultClassLimits()[ClassBulk] = %d, want 12", got)
 	}

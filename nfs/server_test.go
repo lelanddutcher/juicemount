@@ -112,6 +112,49 @@ func TestServerDisableRestartKeepsListenerUntilStop(t *testing.T) {
 	}
 }
 
+func TestServerEnableRestartAfterDisableRestartAndNotAfterStop(t *testing.T) {
+	store, err := metadata.Open(filepath.Join(t.TempDir(), "metadata.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	srv := NewServer(Config{ListenAddr: "127.0.0.1:0", FUSEPath: t.TempDir()}, store)
+	if err := srv.Start(); err != nil {
+		t.Fatalf("initial Start: %v", err)
+	}
+	t.Cleanup(func() { _ = srv.Stop() })
+
+	srv.DisableRestart()
+	if !srv.RestartDisabled() {
+		t.Fatal("RestartDisabled was false after DisableRestart")
+	}
+	if err := srv.Start(); err == nil {
+		t.Fatal("Start succeeded while restart disabled")
+	}
+	if !srv.EnableRestart() {
+		t.Fatal("EnableRestart returned false on live server")
+	}
+	if srv.RestartDisabled() {
+		t.Fatal("RestartDisabled stayed true after EnableRestart")
+	}
+	if err := srv.Start(); err != nil {
+		t.Fatalf("Start failed after EnableRestart on live server: %v", err)
+	}
+
+	if err := srv.DisableStart(); err != nil {
+		t.Fatalf("DisableStart: %v", err)
+	}
+	if srv.EnableRestart() {
+		t.Fatal("EnableRestart succeeded on stopped/retired server")
+	}
+	if !srv.RestartDisabled() {
+		t.Fatal("stopped server lost startDisabled flag")
+	}
+	if err := srv.Start(); err == nil {
+		t.Fatal("stopped server restarted after failed EnableRestart")
+	}
+}
+
 type shutdownTestListener struct{ closed bool }
 
 func (l *shutdownTestListener) Accept() (net.Conn, error) { return nil, net.ErrClosed }

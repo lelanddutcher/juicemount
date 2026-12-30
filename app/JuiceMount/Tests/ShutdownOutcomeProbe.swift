@@ -25,12 +25,31 @@ struct ShutdownOutcomeProbe {
         check(outcome("network_volumes_permission_denied").reason == .networkVolumesPermissionDenied, "decode NV denied")
         check(outcome("fuse_admission_pending").reason == .fuseAdmissionPending, "decode admission pending")
         check(outcome("fuse_or_link_retained").reason == .fuseOrLinkRetained, "decode retained")
+        check(outcome("uploads_pending").reason == .uploadsPending, "decode uploads pending")
+        check(outcome("nfs_mount_retained").reason == .nfsMountRetained, "decode nfs retained")
+        let withMounts = ShutdownOutcome.resolve(
+            cResult: 0,
+            fetchedJSON: #"{"complete":false,"reason":"nfs_mount_retained","detail":"busy","remaining_mounts":["/Volumes/jmtest","/tmp/fuse"]}"#)
+        check(withMounts.reason == .nfsMountRetained && withMounts.remainingMounts == ["/Volumes/jmtest", "/tmp/fuse"], "decode remaining mounts")
+        check(ShutdownMessage.statusLine(withMounts).contains("/Volumes/jmtest"), "status line names remaining NFS mount")
+        check(ShutdownMessage.forOutcome(withMounts).body.contains("/tmp/fuse"), "body names remaining FUSE mount")
+        check(outcome("volume_busy").reason == .volumeBusy, "decode volume busy")
+        check(outcome("unmount_refused").reason == .unmountRefused, "decode unmount refused")
         check(outcome("brand_new").reason == .unknown("brand_new"), "unknown reason kept as unknown")
         check(outcome("network_volumes_permission_denied").detail == "d", "detail carried")
 
+        let busyWithBlockers = ShutdownOutcome.resolve(
+            cResult: 0,
+            fetchedJSON: #"{"complete":false,"reason":"volume_busy","detail":"open files in Premiere Pro","blockers":["Premiere Pro","Finder"]}"#)
+        check(busyWithBlockers.reason == .volumeBusy && busyWithBlockers.blockers == ["Premiere Pro", "Finder"], "decode blockers")
+        check(ShutdownMessage.statusLine(busyWithBlockers).contains("Premiere Pro, Finder"), "busy status line names blockers")
+        check(ShutdownMessage.forOutcome(busyWithBlockers).body.contains("Premiere Pro, Finder"), "busy alert body names blockers")
+        check(!ShutdownMessage.forOutcome(busyWithBlockers).offersPrivacySettings, "busy does not offer privacy settings")
+        check(ShutdownMessage.statusLine(outcome("unmount_refused")).contains("Stop refused"), "unmount refused status line")
+
         // The "not granted" wording appears ONLY for the denied reason.
         let denied = "macOS Network Volumes access was not granted"
-        for reason in ["fuse_admission_pending", "fuse_or_link_retained", "incomplete", "", "brand_new"] {
+        for reason in ["fuse_admission_pending", "fuse_or_link_retained", "volume_busy", "unmount_refused", "incomplete", "", "brand_new"] {
             let m = ShutdownMessage.forOutcome(outcome(reason))
             check(!m.title.contains("not granted") && !m.body.contains("not granted"), "\(reason): must not claim Network Volumes was not granted")
             check(!ShutdownMessage.statusLine(outcome(reason)).contains("not granted"), "\(reason): status line must not claim denial")

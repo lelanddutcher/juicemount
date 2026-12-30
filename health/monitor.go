@@ -419,6 +419,17 @@ func (m *HealthMonitor) EnableNFSRemount(fn func() error) {
 	m.remountFn = fn
 }
 
+// SwapNFSRemount atomically replaces the legacy NFS auto-remount callback and
+// returns the previous callback so a caller that temporarily disarms remount
+// during an unmount attempt can restore it if macOS refuses the unmount.
+func (m *HealthMonitor) SwapNFSRemount(fn func() error) func() error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	prev := m.remountFn
+	m.remountFn = fn
+	return prev
+}
+
 // SetJuiceFSLiveness wires the exact-child liveness used by the stale-NFS
 // path (FUSEManager.ExactChildLiveness). Without it, liveness is never
 // proven and the stale path never calls the unmount helper.
@@ -473,6 +484,17 @@ func (m *HealthMonitor) EnableNFSAbsentRemount(fn func() error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.absentRemountFn = fn
+}
+
+// SwapNFSAbsentRemount atomically replaces the absent-mount recovery callback
+// and returns the previous callback so a caller that temporarily disarms it
+// during an unmount attempt can restore it if macOS refuses the unmount.
+func (m *HealthMonitor) SwapNFSAbsentRemount(fn func() error) func() error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	prev := m.absentRemountFn
+	m.absentRemountFn = fn
+	return prev
 }
 
 // SetNFSServerAddr tells the monitor where the app's own NFS listener

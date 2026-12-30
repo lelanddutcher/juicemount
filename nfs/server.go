@@ -179,6 +179,26 @@ func (s *Server) DisableRestart() {
 	s.mu.Unlock()
 }
 
+// RestartDisabled reports whether DisableRestart currently blocks Start.
+func (s *Server) RestartDisabled() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.startDisabled
+}
+
+// EnableRestart reverses DisableRestart when an attempted Stop aborts because
+// the NFS unmount was refused while this server's listener is still live.
+// A stopped or retired server can never be revived here.
+func (s *Server) EnableRestart() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.running.Load() || s.listener == nil {
+		return false
+	}
+	s.startDisabled = false
+	return true
+}
+
 // DisableStart retires this server instance and closes its listener.
 func (s *Server) DisableStart() error {
 	s.DisableRestart()

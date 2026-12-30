@@ -299,29 +299,117 @@ func admitServingRecovery(expected servingDesiredRecord) (servingDesiredRecord, 
 	return r, nil
 }
 
-func stopServingDesired() (uint64, error) {
+type stoppedServingIntent struct {
+	wasRunning   bool
+	previous     servingDesiredRecord
+	stopRevision uint64
+}
+
+func cloneServingDesiredRecord(r servingDesiredRecord) servingDesiredRecord {
+	if r.NFSRecord != nil {
+		rec := *r.NFSRecord
+		if rec.Mount != nil {
+			m := *rec.Mount
+			rec.Mount = &m
+		}
+		r.NFSRecord = &rec
+	}
+	return r
+}
+
+func stopServingDesiredWithSnapshot() (stoppedServingIntent, error) {
 	if !servingProcessMode.Load() {
-		return 0, nil
+		return stoppedServingIntent{}, nil
 	}
 	servingDesiredMu.Lock()
 	defer servingDesiredMu.Unlock()
 	old, err := readServingDesired()
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
-		return 0, err
+		return stoppedServingIntent{}, err
 	}
 	if old.Revision == ^uint64(0) {
-		return 0, errors.New("desired revision exhausted")
+		return stoppedServingIntent{}, errors.New("desired revision exhausted")
 	}
-	old.Revision++
-	if old.NFSPhase == "" {
-		old.NFSPhase = "none"
+	var saved stoppedServingIntent
+	if err == nil && old.Desired == "running" && old.Build == version.Commit {
+		saved.wasRunning = true
+		saved.previous = cloneServingDesiredRecord(old)
 	}
-	old.Desired = "stopped"
-	if err := writeServingDesired(old); err != nil {
-		return 0, err
+	next := cloneServingDesiredRecord(old)
+	next.Revision++
+	if next.NFSPhase == "" {
+		next.NFSPhase = "none"
+	}
+	next.Desired = "stopped"
+	if err := writeServingDesired(next); err != nil {
+		return stoppedServingIntent{}, err
 	}
 	servingDesiredActiveRevision = 0
-	return old.Revision, nil
+	saved.stopRevision = next.Revision
+	return saved, nil
+}
+
+func stopServingDesired() (uint64, error) {
+	saved, err := stopServingDesiredWithSnapshot()
+	if err != nil {
+		return 0, err
+	}
+	return saved.stopRevision, nil
+}
+
+// restoreServingDesired puts back a confirmed "running" desired record after
+// an attempted Stop whose NFS unmount was refused while the volume stayed
+// mounted and serving. It writes a strictly higher revision so no record is
+// rolled back, refuses if anything superseded the stop revision, and never
+// fabricates "running" intent when the pre-stop record was not running.
+//
+// When liveNFS is supplied (the proven Observed mount record from the live
+// controller), it promotes NFSPhase to "bound" and binds a clone of liveNFS —
+// closing the race where Stop began while an async mount was in-flight at
+// NFSPhase "pending" and markServingNFSBound saw the stop revision. Without a
+// proven live record, restoring "running" with NFSPhase "pending" is refused so
+// post-crash recovery can never be stranded in held-nfs-admission-uncertain.
+func restoreServingDesired(saved stoppedServingIntent, liveNFS *mountbroker.Record) error {
+	if !servingProcessMode.Load() || !saved.wasRunning {
+		return nil
+	}
+	servingDesiredMu.Lock()
+	defer servingDesiredMu.Unlock()
+	current, err := readServingDesired()
+	if err != nil {
+		return err
+	}
+	if current.Revision != saved.stopRevision || current.Desired != "stopped" || current.Build != version.Commit {
+		return errors.New("desired stop revision superseded")
+	}
+	if current.Revision == ^uint64(0) {
+		return errors.New("desired revision exhausted")
+	}
+	if err := validateOwnerIntent(saved.previous.Owner, current.Root); err != nil {
+		return err
+	}
+	restored := cloneServingDesiredRecord(saved.previous)
+	restored.Revision = current.Revision + 1
+	restored.Desired = "running"
+	if liveNFS != nil {
+		if liveNFS.State != mountbroker.Observed || liveNFS.OperationID == "" || liveNFS.BootID == "" || liveNFS.Mount == nil {
+			return errors.New("live NFS record lacks observed mount authority")
+		}
+		restored.NFSPhase = "bound"
+		restored.NFSRecord = cloneMountBrokerRecord(liveNFS)
+	} else {
+		if restored.NFSPhase == "" {
+			restored.NFSPhase = "none"
+		}
+		if restored.NFSPhase == "pending" {
+			return errors.New("cannot restore running desired state with pending NFS admission")
+		}
+	}
+	if err := writeServingDesired(restored); err != nil {
+		return err
+	}
+	servingDesiredActiveRevision = restored.Revision
+	return nil
 }
 
 func boundServingNFSRevision() uint64 {
