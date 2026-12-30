@@ -229,6 +229,12 @@ func validateExpected(tx *sql.Tx, expected MirrorToken) error {
 
 // publishEntryLocked installs only committed state. Caller holds s.mu.
 func (s *Store) publishEntryLocked(e *Entry) {
+	if e != nil && !e.IsDir && !e.LocalOnly {
+		s.uploaded.forgetIfChanged(e.Inode, e.Path, e.Size, e.Mtime, e.MtimeNsecKnown)
+		if mapped, ok := s.fileInodes.onVolume(e.Inode); ok && mapped != e.Inode {
+			s.uploaded.forgetIfChanged(mapped, e.Path, e.Size, e.Mtime, e.MtimeNsecKnown)
+		}
+	}
 	old := s.pathCache[e.Path]
 	if old != nil {
 		s.removeFromChildrenIdx(old)

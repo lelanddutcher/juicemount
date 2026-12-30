@@ -1,6 +1,7 @@
 package nfs
 
 import (
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"io"
@@ -395,6 +396,366 @@ func (f *writeFile) verifyMutation(m metadata.OnlineMutation) error {
 	return nil
 }
 
+// inPlaceProof holds the pre-operation snapshot needed to prove that an in-place
+// write or truncate produced the exact post-operation server state (no racing
+// teammate edited the file between the mutation and publication).
+// Expected block digests are computed only while a waiting rename in firstTries
+// already tracks f.name before the mutation starts. Without a pre-op digest,
+// neither mount nor direct advances remembered renames.
+type inPlaceProof struct {
+	before         *metadata.Entry
+	preExact       *metadata.Entry
+	preCtimeNs     int64
+	expectedBlocks *trackedBlocks
+	checkBlocks    []int
+	unverified     bool
+	hasExpected    bool
+}
+
+func (f *writeFile) readRangeForProof(off, size int64) ([]byte, error) {
+	if size == 0 {
+		return nil, nil
+	}
+	buf := make([]byte, size)
+	if f.inPlace != nil {
+		n, err := f.inPlace.ReadAt(buf, off)
+		if err != nil && !errors.Is(err, io.EOF) {
+			return nil, err
+		}
+		if int64(n) != size {
+			return nil, io.ErrUnexpectedEOF
+		}
+		return buf, nil
+	}
+	n, err := f.File.ReadAt(buf, off)
+	if err != nil && (errors.Is(err, syscall.EBADF) || errors.Is(err, os.ErrPermission)) {
+		rf, openErr := os.Open(f.fusePath)
+		if openErr != nil {
+			return nil, openErr
+		}
+		defer rf.Close()
+		fi, statErr := rf.Stat()
+		if statErr != nil || !os.SameFile(f.identity, fi) {
+			return nil, metadata.ErrMirrorConflict
+		}
+		n, err = rf.ReadAt(buf, off)
+		if err != nil && !errors.Is(err, io.EOF) {
+			return nil, err
+		}
+		if int64(n) != size {
+			return nil, io.ErrUnexpectedEOF
+		}
+		return buf, nil
+	}
+	if err != nil && !errors.Is(err, io.EOF) {
+		return nil, err
+	}
+	if int64(n) != size {
+		return nil, io.ErrUnexpectedEOF
+	}
+	return buf, nil
+}
+
+func (f *writeFile) hashFileBlocks(size int64) (*trackedBlocks, [32]byte, error) {
+	var zero [32]byte
+	if size < 0 || size > comparedInACall {
+		return nil, zero, io.ErrUnexpectedEOF
+	}
+	blocks := &trackedBlocks{
+		size:   size,
+		hashes: make([][32]byte, numProofBlocks(size)),
+	}
+	whole := sha256.New()
+	for b := range len(blocks.hashes) {
+		off := int64(b) * proofBlockSize
+		want := clampProofBlockLen(size - off)
+		chunk, err := f.readRangeForProof(off, want)
+		if err != nil {
+			return nil, zero, err
+		}
+		blocks.hashes[b] = sha256.Sum256(chunk)
+		whole.Write(chunk)
+	}
+	var sum [32]byte
+	copy(sum[:], whole.Sum(nil))
+	return blocks, sum, nil
+}
+
+func (f *writeFile) captureProofBefore(oldEOF int64) (*metadata.Entry, *metadata.Entry, os.FileInfo) {
+	before := f.handler.beforeChange(f.name)
+	if before == nil {
+		return nil, nil, nil
+	}
+	preInfo, err := f.fileInfo()
+	if err != nil || !oneFile(f.identity, preInfo) || preInfo.Size() != oldEOF || preInfo.Size() != before.Size {
+		return nil, nil, nil
+	}
+	if before.MtimeNsecKnown {
+		if !before.Mtime.Equal(preInfo.ModTime()) {
+			return nil, nil, nil
+		}
+		return before, nil, preInfo
+	}
+	// The mirror row may still display a throttled date from an earlier in-place
+	// write while firstTries holds the confirmed exact server date.
+	upgraded := *before
+	upgraded.Mtime = preInfo.ModTime()
+	upgraded.MtimeNsecKnown = true
+	return before, &upgraded, preInfo
+}
+
+func blockFullyCoveredByParts(blockStart, oldLen int64, parts []*gatherPart) bool {
+	if oldLen <= 0 {
+		return true
+	}
+	blockEnd := blockStart + oldLen
+	covered := blockStart
+	for _, p := range parts { // parts are sorted by offset (inOrder)
+		if p.end() <= covered {
+			continue
+		}
+		if p.off > covered {
+			return false
+		}
+		if p.end() >= blockEnd {
+			return true
+		}
+		covered = p.end()
+	}
+	return covered >= blockEnd
+}
+
+func (f *writeFile) prepareTruncateProof(oldEOF, size int64) *inPlaceProof {
+	before, preExact, preInfo := f.captureProofBefore(oldEOF)
+	if before == nil || size < 0 || size > comparedInACall {
+		return nil
+	}
+	preCtimeNs := fileCtimeNs(preInfo)
+	info, hasInfo := f.handler.firstTries.trackedEvidenceFor(f.name, before, preExact, f.handler.matchesTrackedBefore)
+	if hasInfo && !info.probed && info.wantEvidence && (info.trackedAtNs == 0 || preCtimeNs == 0 || preCtimeNs >= info.trackedAtNs) {
+		f.handler.firstTries.latchTheirsAll(f.name, f.handler.store.UploadSeq())
+		return nil
+	}
+	var baseBlocks *trackedBlocks
+	if hasInfo && !info.unverified && info.blocks != nil && info.blocks.size == oldEOF &&
+		info.ctimeNs != 0 && preCtimeNs == info.ctimeNs {
+		baseBlocks = info.blocks
+	} else {
+		curBlocks, wholeHash, err := f.hashFileBlocks(oldEOF)
+		if err != nil {
+			return nil
+		}
+		if hasInfo {
+			if info.blocks != nil && !curBlocks.equal(info.blocks) {
+				f.handler.firstTries.latchTheirsAll(f.name, f.handler.store.UploadSeq())
+				return nil
+			}
+			if info.blocks == nil && info.hasHash && wholeHash != info.sha256 {
+				f.handler.firstTries.latchTheirsAll(f.name, f.handler.store.UploadSeq())
+				return nil
+			}
+		}
+		baseBlocks = curBlocks
+	}
+	newCount := numProofBlocks(size)
+	nextHashes := make([][32]byte, newCount)
+	prefix := min(oldEOF, size)
+	fullPrefixBlocks := int(prefix / proofBlockSize)
+	copy(nextHashes, baseBlocks.hashes[:min(fullPrefixBlocks, len(baseBlocks.hashes))])
+	var checkBlocks []int
+	if fullPrefixBlocks < newCount {
+		blockStart := int64(fullPrefixBlocks) * proofBlockSize
+		keepLen := prefix - blockStart
+		newLen := clampProofBlockLen(size - blockStart)
+		buf := make([]byte, newLen)
+		if keepLen > 0 {
+			got, err := f.readRangeForProof(blockStart, keepLen)
+			if err != nil {
+				return nil
+			}
+			copy(buf, got)
+		}
+		nextHashes[fullPrefixBlocks] = sha256.Sum256(buf)
+		checkBlocks = append(checkBlocks, fullPrefixBlocks)
+		for b := fullPrefixBlocks + 1; b < newCount; b++ {
+			bLen := clampProofBlockLen(size - int64(b)*proofBlockSize)
+			nextHashes[b] = zeroBlockHash(bLen)
+		}
+	}
+	if len(checkBlocks) == 0 && newCount > 0 {
+		checkBlocks = append(checkBlocks, newCount-1)
+	}
+	return &inPlaceProof{
+		before:         before,
+		preExact:       preExact,
+		preCtimeNs:     preCtimeNs,
+		expectedBlocks: &trackedBlocks{size: size, hashes: nextHashes},
+		checkBlocks:    checkBlocks,
+		unverified:     len(checkBlocks) < newCount,
+		hasExpected:    true,
+	}
+}
+
+func (f *writeFile) prepareWriteProof(oldEOF, targetEOF int64, parts []*gatherPart) *inPlaceProof {
+	before, preExact, preInfo := f.captureProofBefore(oldEOF)
+	if before == nil || targetEOF < 0 || targetEOF > comparedInACall {
+		return nil
+	}
+	preCtimeNs := fileCtimeNs(preInfo)
+	info, hasInfo := f.handler.firstTries.trackedEvidenceFor(f.name, before, preExact, f.handler.matchesTrackedBefore)
+	if hasInfo && !info.probed && info.wantEvidence && (info.trackedAtNs == 0 || preCtimeNs == 0 || preCtimeNs >= info.trackedAtNs) {
+		f.handler.firstTries.latchTheirsAll(f.name, f.handler.store.UploadSeq())
+		return nil
+	}
+	var baseBlocks *trackedBlocks
+	baseUnverified := false
+	if hasInfo && info.blocks != nil && info.blocks.size == oldEOF &&
+		info.ctimeNs != 0 && preCtimeNs == info.ctimeNs {
+		baseBlocks = info.blocks
+		baseUnverified = info.unverified
+	} else {
+		curBlocks, wholeHash, err := f.hashFileBlocks(oldEOF)
+		if err != nil {
+			return nil
+		}
+		if hasInfo {
+			if info.blocks != nil && !curBlocks.equal(info.blocks) {
+				f.handler.firstTries.latchTheirsAll(f.name, f.handler.store.UploadSeq())
+				return nil
+			}
+			if info.blocks == nil && info.hasHash && wholeHash != info.sha256 {
+				f.handler.firstTries.latchTheirsAll(f.name, f.handler.store.UploadSeq())
+				return nil
+			}
+		}
+		baseBlocks = curBlocks
+	}
+	newCount := numProofBlocks(targetEOF)
+	nextHashes := make([][32]byte, newCount)
+	oldCount := len(baseBlocks.hashes)
+	copy(nextHashes, baseBlocks.hashes[:min(oldCount, newCount)])
+	for b := oldCount; b < newCount; b++ {
+		nextHashes[b] = zeroBlockHash(clampProofBlockLen(targetEOF - int64(b)*proofBlockSize))
+	}
+	touchedSet := make(map[int]struct{}, len(parts)+2)
+	var touched []int
+	addTouched := func(b int) {
+		if b < 0 || b >= newCount {
+			return
+		}
+		if _, seen := touchedSet[b]; !seen {
+			touchedSet[b] = struct{}{}
+			touched = append(touched, b)
+		}
+	}
+	if targetEOF > oldEOF && oldEOF > 0 && oldEOF%proofBlockSize != 0 {
+		addTouched(int((oldEOF - 1) / proofBlockSize))
+	}
+	for _, part := range parts {
+		if len(part.data) == 0 {
+			continue
+		}
+		firstB := int(part.off / proofBlockSize)
+		lastB := int((part.end() - 1) / proofBlockSize)
+		for b := firstB; b <= lastB; b++ {
+			addTouched(b)
+		}
+	}
+	for _, b := range touched {
+		blockStart := int64(b) * proofBlockSize
+		oldLen := clampProofBlockLen(oldEOF - blockStart)
+		newLen := clampProofBlockLen(targetEOF - blockStart)
+		fullCover := blockFullyCoveredByParts(blockStart, oldLen, parts)
+		var buf []byte
+		if oldLen > 0 && (baseUnverified || !fullCover) {
+			oldBytes, err := f.readRangeForProof(blockStart, oldLen)
+			if err != nil {
+				return nil
+			}
+			if baseUnverified && b < oldCount && sha256.Sum256(oldBytes) != baseBlocks.hashes[b] {
+				f.handler.firstTries.latchTheirsAll(f.name, f.handler.store.UploadSeq())
+				return nil
+			}
+			if newLen == oldLen {
+				buf = oldBytes
+			} else {
+				buf = make([]byte, newLen)
+				copy(buf, oldBytes)
+			}
+		} else {
+			buf = make([]byte, newLen)
+		}
+		blockEnd := blockStart + newLen
+		for _, part := range parts {
+			if part.end() <= blockStart || part.off >= blockEnd {
+				continue
+			}
+			lo := max(part.off, blockStart)
+			hi := min(part.end(), blockEnd)
+			copy(buf[lo-blockStart:hi-blockStart], part.data[lo-part.off:hi-part.off])
+		}
+		nextHashes[b] = sha256.Sum256(buf)
+	}
+	return &inPlaceProof{
+		before:         before,
+		preExact:       preExact,
+		preCtimeNs:     preCtimeNs,
+		expectedBlocks: &trackedBlocks{size: targetEOF, hashes: nextHashes},
+		checkBlocks:    touched,
+		unverified:     baseUnverified || len(touched) < newCount,
+		hasExpected:    true,
+	}
+}
+
+func (f *writeFile) verifyAndAdvanceLateRename(m metadata.OnlineMutation, before, e *metadata.Entry, proof *inPlaceProof) {
+	if !f.handler.firstTries.tracks(f.name) {
+		return
+	}
+	if proof == nil || !proof.hasExpected || proof.expectedBlocks == nil {
+		// Without a pre-op digest on either mount or direct, never advance
+		// remembered renames from a post-op stat or coarse time window.
+		return
+	}
+	useBefore := proof.before
+	if useBefore == nil {
+		useBefore = before
+	}
+	if useBefore == nil {
+		return
+	}
+	if f.inPlace != nil {
+		f.inPlace.seen = nil
+	}
+	postInfo, err := f.fileInfo()
+	if err != nil || !oneFile(f.identity, postInfo) || postInfo.Size() != m.TargetEOF {
+		return
+	}
+	for _, b := range proof.checkBlocks {
+		blockStart := int64(b) * proofBlockSize
+		blockLen := clampProofBlockLen(m.TargetEOF - blockStart)
+		got, err := f.readRangeForProof(blockStart, blockLen)
+		if err != nil {
+			return
+		}
+		if sha256.Sum256(got) != proof.expectedBlocks.hashes[b] {
+			f.handler.firstTries.latchTheirsAll(f.name, f.handler.store.UploadSeq())
+			return
+		}
+	}
+	if f.inPlace != nil {
+		f.inPlace.seen = nil
+	}
+	postInfo2, err := f.fileInfo()
+	if err != nil || !oneFile(f.identity, postInfo2) || postInfo2.Size() != m.TargetEOF ||
+		!postInfo2.ModTime().Equal(postInfo.ModTime()) || fileCtimeNs(postInfo2) != fileCtimeNs(postInfo) {
+		return
+	}
+	confirmed := *e
+	confirmed.Mtime = postInfo.ModTime()
+	confirmed.MtimeNsecKnown = true
+	f.handler.changedHereVerified(f.name, useBefore, proof.preExact, proof.preCtimeNs, &confirmed, fileCtimeNs(postInfo), proof.expectedBlocks, proof.unverified)
+}
+
 // publishMutation publishes an in-place WRITE or truncate. from and to
 // bracket that one operation, from its syscall to the end of its sync: the
 // Mac's own bytes, whose mtime JuiceFS stamps inside the operation on this
@@ -402,7 +763,7 @@ func (f *writeFile) verifyMutation(m metadata.OnlineMutation) error {
 // passes its own interval, so a truncate never reuses a WRITE's (review 99e
 // M2). Marked while the operation holds the path (metadata/own_marks.go): a
 // WRITE that JuiceFS commits in parts shows each part's date to the feed.
-func (f *writeFile) publishMutation(m metadata.OnlineMutation, from, to time.Time) error {
+func (f *writeFile) publishMutation(m metadata.OnlineMutation, from, to time.Time, proof *inPlaceProof) error {
 	// juicefs knows which date it gave the last part of this operation, and whether another
 	// client changed the file since the one before (own_run.go).
 	var run ownRun
@@ -447,6 +808,7 @@ func (f *writeFile) publishMutation(m metadata.OnlineMutation, from, to time.Tim
 			f.handler.store.NotifyContentChanged(f.name, row.Inode)
 		}
 	}
+	before := f.handler.beforeChange(f.name)
 	e, err := f.handler.store.CompleteOnlineMutationDated(m, at, exact)
 	published(err == nil)
 	if err != nil {
@@ -457,6 +819,7 @@ func (f *writeFile) publishMutation(m metadata.OnlineMutation, from, to time.Tim
 		ino = f.handler.fileOf(e.Inode)
 	}
 	f.handler.used.is(f.name, usedFile{file: ino, size: e.Size, mtimeNs: e.Mtime.UnixNano(), exact: e.MtimeNsecKnown})
+	f.verifyAndAdvanceLateRename(m, before, e, proof) // late_rename.go
 	f.handler.setInPlaceSize(f.name, e.Size, e.Inode)
 	f.handler.invalidateReadCaches(f.name)
 	f.handler.publishEvent(metadata.MetadataEvent{Op: "create", Path: f.name, Size: e.Size, Mtime: at.Unix(), MtimeNsec: uint32(at.Nanosecond()), Inode: e.Inode})
@@ -570,6 +933,10 @@ func (f *writeFile) truncateOwned(size int64, op *namespaceOperation) error {
 			return err
 		}
 	}
+	var proof *inPlaceProof
+	if f.handler.firstTries.tracks(f.name) {
+		proof = f.prepareTruncateProof(oldEOF, size)
+	}
 	from := time.Now()
 	if err := f.setLength(size); err != nil {
 		return err
@@ -585,7 +952,7 @@ func (f *writeFile) truncateOwned(size int64, op *namespaceOperation) error {
 	if err := f.verifyMutation(m); err != nil {
 		return err
 	}
-	if err := f.publishMutation(m, from, to); err != nil {
+	if err := f.publishMutation(m, from, to, proof); err != nil {
 		return err
 	}
 	f.handler.refusedWrites.worked(f.file)
@@ -650,7 +1017,7 @@ func (f *writeFile) writeBound(p []byte, off int64, positioned bool) (n int, err
 		req.AnnounceWrite(uint64(off), uint32(len(p)))
 	}
 	defer func() { f.note(err); req.noteWait(err) }()
-	op := f.handler.namespace.begin([]string{f.name})
+	op := f.handler.namespace.beginInPlaceWrite([]string{f.name})
 	if op == nil {
 		return 0, f.handler.namespace.refusal(f.name)
 	}
@@ -737,11 +1104,15 @@ func (f *writeFile) writeBound(p []byte, off int64, positioned bool) (n int, err
 		settled = true
 		return f.writeRounds(op, m, lead, own, &writeRound{with: with, parts: parts, bytes: bytes, full: full, since: from}, from)
 	}
+	var proof *inPlaceProof
+	if f.handler.firstTries.tracks(f.name) {
+		proof = f.prepareWriteProof(oldEOF, m.TargetEOF, parts)
+	}
 	wrote, err := f.put(parts, !positioned)
 	if n, err = f.noted(op, parts, wrote, own, err); err != nil {
 		return n, err
 	}
-	if err = f.finish(op, m, from); err != nil {
+	if err = f.finish(op, m, from, proof); err != nil {
 		return n, err
 	}
 	if f.lead != nil {

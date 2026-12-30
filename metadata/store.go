@@ -247,6 +247,8 @@ type Store struct {
 	own                         ownMarks     // this process's own changes (own_marks.go)
 	heard                       lastHeard    // last_heard.go
 	openedAt                    time.Time    // when this process opened the store and loaded rows from SQLite
+	uploaded                    uploadNotes  // uploaded_as.go
+	feedTouches                 feedTouches  // guarded by mu; tracks non-local feed updates per inode
 	evictionMu                  sync.Mutex   // serializes bounded pressure passes; never acquired under mu/publication
 	nextCacheIdentity           uint64       // fresh RAM publication identity, guarded by mu
 	readDirAfterCacheCheckHook  func()       // deterministic completeness-race tests; nil in production
@@ -299,6 +301,11 @@ type Store struct {
 	// would otherwise keep serving the pre-rename inodes). Injected via
 	// SetOnSubtreeRenamed; nil when unwired. Guarded by mu.
 	onSubtreeRenamed func(oldDir, newDir string)
+
+	// onDrainUploaded is fired after completeDrains commits a verified upload
+	// with an exact server mtime so waiting renames can advance before later
+	// local edits change the file's tuple. Guarded by mu.
+	onDrainUploaded func(path string, row *Entry, sha256 []byte)
 
 	// onPathInvalidated is fired when a REMOTE mutation (a peer's, the farm's or
 	// OpenLoupe's delete/rename, applied via RedisClient.applyEvent) changes what
@@ -826,6 +833,14 @@ func (s *Store) SetSpoolStore(ss *SpoolStore) {
 func (s *Store) SetOnSubtreeRenamed(fn func(oldDir, newDir string)) {
 	s.mu.Lock()
 	s.onSubtreeRenamed = fn
+	s.mu.Unlock()
+}
+
+// SetOnDrainUploaded registers a callback fired outside s.mu after completeDrains
+// commits an upload with an exact server date.
+func (s *Store) SetOnDrainUploaded(fn func(path string, row *Entry, sha256 []byte)) {
+	s.mu.Lock()
+	s.onDrainUploaded = fn
 	s.mu.Unlock()
 }
 
@@ -1545,29 +1560,66 @@ func (s *Store) insertWriteLocked(e *Entry) error {
 	}
 
 	s.mu.Lock()
-	// Remove old entry from children index if path existed with different parent
-	old := s.pathCache[e.Path]
-	if old != nil {
-		s.removeFromChildrenIdx(old)
-		// QA-27 (2026-05-21): if the displaced entry had a different inode,
-		// clean up its now-orphaned inodeCache mapping. See evictPathOrphanLocked.
-		s.evictPathOrphanLocked(old, e)
+	s.publishEntryLocked(e)
+	if !e.IsDir && !e.LocalOnly {
+		s.noteFeedTouchLocked(e.Inode)
 	}
-	// QA-25 (2026-05-20): juicefs preserves inode across rename. If another
-	// path previously owned this inode, evict the stale orphan now so
-	// pathCache/childrenIdx don't carry a ghost entry until reconcile prunes
-	// it (60s window). Without this, ListChildren returns ghosts AND
-	// evictOldest can rebuild inodeCache from the stale pathCache pointer,
-	// re-creating the QA-25 stale-handle bug.
-	s.evictInodeOrphanLocked(e)
-	s.subtreeUpsertLocked(old, e) // INSTANT-NAV #2: (new−old) size/count delta
-	s.inodeCache[e.Inode] = e
-	e.ObservedAt = time.Now().UnixNano()
-	s.markCachePublicationLocked(e)
-	s.pathCache[e.Path] = e
-	s.addToChildrenIdx(e)
 	s.mu.Unlock()
 	return nil
+}
+
+// feedTouches tracks monotonic per-inode sequences of non-local mirror updates
+// (feed events, attr pushes, directory reconciles, scans) so late renames can
+// tell whether any external update touched an inode while server evidence was
+// unprobed (for example during link doubt). Guarded by Store.mu.
+const feedTouchesMax = 8192
+
+type feedTouches struct {
+	next   uint64
+	minSeq uint64
+	byIno  map[uint64]uint64
+}
+
+func (s *Store) noteFeedTouchLocked(inode uint64) {
+	if inode <= 1 {
+		return
+	}
+	ft := &s.feedTouches
+	ft.next++
+	if ft.byIno == nil {
+		ft.byIno = make(map[uint64]uint64)
+	}
+	if len(ft.byIno) >= feedTouchesMax {
+		// Evict conservatively: any entry not present after reset is treated as
+		// touched at minSeq so callers comparing an older sequence see a touch.
+		ft.minSeq = ft.next
+		clear(ft.byIno)
+	}
+	ft.byIno[inode] = ft.next
+	if mapped, ok := s.fileInodes.onVolume(inode); ok && mapped > 1 && mapped != inode {
+		ft.byIno[mapped] = ft.next
+	}
+}
+
+// FeedTouchSeq returns the monotonic feed-update sequence last recorded for
+// inode (or its mapped volume inode). A change between two readings means a
+// non-local mirror update touched this inode (or the table wrapped).
+func (s *Store) FeedTouchSeq(inode uint64) uint64 {
+	if inode <= 1 {
+		return 0
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	seq := s.feedTouches.minSeq
+	if v := s.feedTouches.byIno[inode]; v > seq {
+		seq = v
+	}
+	if mapped, ok := s.fileInodes.onVolume(inode); ok && mapped > 1 && mapped != inode {
+		if v := s.feedTouches.byIno[mapped]; v > seq {
+			seq = v
+		}
+	}
+	return seq
 }
 
 // Delete removes an entry by path.
@@ -2689,6 +2741,9 @@ func (s *Store) bulkInsertBatchWithEpoch(batch []*Entry, incremental bool, expec
 			e.span.former = nil // done
 		}
 		s.publishEntryLocked(e)
+		if !e.IsDir && !e.LocalOnly {
+			s.noteFeedTouchLocked(e.Inode)
+		}
 	}
 	s.mu.Unlock()
 	s.wakeFTSCompactor()

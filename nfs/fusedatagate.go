@@ -171,6 +171,27 @@ func acquireFUSEData() (release func(), ok bool) {
 	return func() {}, false
 }
 
+// acquireFUSEDataWithin is acquireFUSEData for a caller that holds no place
+// of the NFS server: a read that waits for the far server in a line
+// (far_read.go). The reason to refuse after a quarter of a second was the
+// place that the caller kept from navigation. Without one, the caller waits
+// for the gate up to limit, and is not told to come again 4 s later for a
+// slot that is free in a moment. The ceiling is the same.
+func acquireFUSEDataWithin(limit time.Duration) (release func(), ok bool) {
+	if !fuseDataGateEnabled {
+		return func() {}, true
+	}
+	base := int64(fuseDataGateWidth())
+	for end := time.Now().Add(max(limit, fuseDataGateWait)); ; time.Sleep(2 * time.Millisecond) {
+		if tryAdmitForegroundFUSEData(effectiveFUSEDataWidth(), base) {
+			return releaseFUSEData, true
+		}
+		if !time.Now().Before(end) {
+			return func() {}, false
+		}
+	}
+}
+
 // tryAdmitForegroundFUSEData admits one foreground syscall when fewer than
 // width foreground and fewer than ceiling syscalls in all are in flight. The
 // background count is read apart from the total; a background slot is added

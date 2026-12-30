@@ -530,7 +530,7 @@ func (d *Drainer) commitItem(p pendingDrain) metadata.DrainCommitItem {
 }
 
 func itemsForPending(p pendingDrain) metadata.DrainCommitItem {
-	return metadata.DrainCommitItem{SpoolID: p.row.ID, NFSPath: p.row.NFSPath, SpoolFile: p.row.SpoolFile, Size: p.row.Size, Mtime: p.mtime, MtimeExact: p.exact, BackingIdentity: p.backingIdentity}
+	return metadata.DrainCommitItem{SpoolID: p.row.ID, NFSPath: p.row.NFSPath, SpoolFile: p.row.SpoolFile, Size: p.row.Size, Mtime: p.mtime, MtimeExact: p.exact, BackingIdentity: p.backingIdentity, SHA256: p.row.SHA256}
 }
 
 // Completion errors are not file-copy failures. The local source stays under a

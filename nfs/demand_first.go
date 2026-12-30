@@ -245,6 +245,36 @@ type pendingFUSERead struct {
 	err   error
 	start time.Time
 	stale atomic.Bool
+	turn  *pendingTurn // not nil: the read waits for its turn, perhaps (far_read.go)
+}
+
+// pendingTurn is the turn of a read in the line for the far server.
+type pendingTurn struct {
+	began atomic.Pointer[time.Time] // nil: it still waits
+	leave func()                    // the read need not begin any more. It must not wait for anything.
+}
+
+// wedged: this pread takes so long that it is presumed to hang. A read that waits for its
+// turn does not hang, however long the line is: a retry that began anew would go to the end
+// of the line, and the file would be read twice.
+func (pr *pendingFUSERead) wedged() bool {
+	start := pr.start
+	if pr.turn != nil {
+		began := pr.turn.began.Load()
+		if began == nil {
+			return false
+		}
+		start = *began
+	}
+	return time.Since(start) > pendingReadJoinMaxAge
+}
+
+// void: the bytes of this pread answer nobody.
+func (pr *pendingFUSERead) void() {
+	pr.stale.Store(true)
+	if pr.turn != nil {
+		pr.turn.leave()
+	}
 }
 
 // pendingFUSEReads holds preads that timed out and are still running, so a
@@ -294,12 +324,15 @@ func newPendingFUSEReads(max int) *pendingFUSEReads {
 	return &pendingFUSEReads{m: make(map[pendingReadKey]*pendingFUSERead), max: max, epochs: make(map[uint64]uint64), nameAt: make(map[string]uint64)}
 }
 
-// pendingFUSEReadResults is the process-wide registry. Its size is also
-// bounded by the FUSE data gate: each running entry holds one data slot.
-var pendingFUSEReadResults = newPendingFUSEReads(64)
+// pendingFUSEReadResults is the process-wide registry. A read that waits in
+// the line for the far server (far_read.go) is in it from the moment its READ
+// was told to come again, so it has room for the whole line. Each entry holds
+// a buffer of the read's own length; the line bounds their sum.
+var pendingFUSEReadResults = newPendingFUSEReads(farWaitingMax + farLongWaitingMax)
 
 // pendingReadJoinMaxAge: a retry joins a pread only while it is younger
 // than this. An older pread is presumed wedged, and the retry starts its own.
+// Its wait in the line for the far server does not count (wedged).
 //
 // It covers a legitimately slow read: the juicefs object GET timeout on a
 // slow link is 2 minutes. At 3 FUSE bounds (24 s) a retry of a read that was
@@ -324,13 +357,19 @@ func pendingReadJoinEnabled() bool {
 // epoch is r.epoch(key.ino, key.name) read before the pread started: if the inode was
 // invalidated since, the pread may hold old bytes and is not registered.
 func (r *pendingFUSEReads) adopt(key pendingReadKey, buf []byte, late <-chan readResult, epoch uint64) bool {
+	return r.adoptUntil(key, buf, late, epoch, nil)
+}
+
+// adoptUntil is adopt for a read that may still wait for its turn. turn.leave is called when
+// its bytes can answer nobody any more.
+func (r *pendingFUSEReads) adoptUntil(key pendingReadKey, buf []byte, late <-chan readResult, epoch uint64, turn *pendingTurn) bool {
 	id := key.id()
 	r.mu.Lock()
 	if _, ok := r.m[id]; ok || len(r.m) >= r.max || r.epochLocked(key.ino, key.name) != epoch {
 		r.mu.Unlock()
 		return false
 	}
-	pr := &pendingFUSERead{name: key.name, done: make(chan struct{}), buf: buf, start: time.Now()}
+	pr := &pendingFUSERead{name: key.name, done: make(chan struct{}), buf: buf, start: time.Now(), turn: turn}
 	r.m[id] = pr
 	r.mu.Unlock()
 	go func() {
@@ -372,7 +411,7 @@ func (r *pendingFUSEReads) forget(name string, tree bool) {
 	}
 	for k, pr := range r.m {
 		if pr.name == name || tree && strings.HasPrefix(pr.name, prefix) {
-			pr.stale.Store(true)
+			pr.void()
 			delete(r.m, k)
 		}
 	}
@@ -399,7 +438,7 @@ func (r *pendingFUSEReads) forgetIno(ino uint64) {
 	r.epochs[ino] = r.seq
 	for k, pr := range r.m {
 		if k.ino == ino {
-			pr.stale.Store(true)
+			pr.void()
 			delete(r.m, k)
 		}
 	}
@@ -411,7 +450,7 @@ func (r *pendingFUSEReads) forgetAll() {
 	r.mu.Lock()
 	r.bumpAllLocked()
 	for k, pr := range r.m {
-		pr.stale.Store(true)
+		pr.void()
 		delete(r.m, k)
 	}
 	r.mu.Unlock()
@@ -432,7 +471,7 @@ func (r *pendingFUSEReads) join(key pendingReadKey, p []byte, bound time.Duratio
 	id := key.id()
 	r.mu.Lock()
 	pr := r.m[id]
-	if pr != nil && time.Since(pr.start) > pendingReadJoinMaxAge {
+	if pr != nil && pr.wedged() {
 		delete(r.m, id) // presumed wedged; the retry reads on its own
 		pr = nil
 	}

@@ -37,6 +37,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -52,8 +53,8 @@ const JMPinShare = 0.9
 
 // jmPinMaxWorkers bounds the whole-block downloads of one fill, and
 // jmPinDownloads all fills together: jmPinMaxDownloads, or 1 while the
-// latest fill asked for one worker (the app's slow or metered link: one pin
-// download at a time in the whole process, re-pins included).
+// latest START asked for one worker (JMPinSetWorkers; the app's slow or metered
+// link: one pin download at a time in the whole process, re-pins included).
 const jmPinMaxWorkers = 4
 const jmPinMaxDownloads = 8
 
@@ -749,13 +750,13 @@ func (store *cachedStore) jmPinKeys(slices []JMPinSlice) []string {
 
 // JMPinFill pins the blocks of slices for owner (replacing what the owner
 // pinned before) and downloads, whole, each block that is not on disk.
-// workers bounds this fill's parallel downloads (1..4; 0 means 4); 1 also
-// limits every fill of the process to one download at a time, until a fill
-// asks for more. Only a one-worker fill waits for --demand-first's demand
-// reads of other blocks: the app asks for one worker on a slow or metered
-// read policy, where a pin download competes with the editor's reads. On a
-// lan or fast link (four workers) demand-first is on too, and waiting there
-// held each pin block up to deferMax while unpinned playback ran.
+// workers bounds this fill's parallel downloads (1..4; 0 means 4). The width of
+// all fills together is JMPinSetWorkers, which the vfs layer calls for each
+// START: a fill that waited long for its metadata must not bring back the width
+// of an earlier link. While that width is one, the app is on a slow or metered
+// link, and every fill gives way to the reads of programs (jm_give_way.go,
+// patch 0059). On a lan or fast link no fill waits: a person's reads do not
+// notice it there, and playback would hold it.
 func (store *cachedStore) JMPinFill(ctx context.Context, owner uint64, slices []JMPinSlice, attr JMPinAttr, workers int, prog *JMPinProgress) error {
 	m, err := store.jmPinManager()
 	if err != nil {
@@ -767,12 +768,7 @@ func (store *cachedStore) JMPinFill(ctx context.Context, owner uint64, slices []
 	if workers <= 0 || workers > jmPinMaxWorkers {
 		workers = jmPinMaxWorkers
 	}
-	if workers == 1 {
-		jmPinDownloads.setLimit(1)
-	} else {
-		jmPinDownloads.setLimit(jmPinMaxDownloads)
-	}
-	waitDemand := workers == 1
+	waitDemand := workers == 1 && !jmGiveWayOn
 	keys := store.jmPinKeys(slices)
 	ids := make([]string, len(keys))
 	limits := map[string]jmLimit{}
@@ -826,10 +822,12 @@ func (store *cachedStore) jmPinBlock(ctx context.Context, m *cacheManager, key s
 	if size <= 0 || size > store.conf.BlockSize {
 		return errors.New("invalid block size in key " + key)
 	}
-	if err := jmPinDownloads.acquire(ctx); err != nil {
-		return err
+	if !jmGiveWayOn { // else the one that downloads the block takes it (jmPinAttempt)
+		if err := jmPinDownloads.acquire(ctx); err != nil {
+			return err
+		}
+		defer jmPinDownloads.release()
 	}
-	defer jmPinDownloads.release()
 	var err error
 	for attempt := 0; attempt < jmPinRetries; attempt++ {
 		if attempt > 0 {
@@ -855,13 +853,8 @@ func (store *cachedStore) jmPinBlock(ctx context.Context, m *cacheManager, key s
 // jmPinAttempt makes one attempt at a block. done is true when the attempt
 // ended the block (its error, if any, is final).
 func (store *cachedStore) jmPinAttempt(ctx context.Context, m *cacheManager, key string, size int, waitDemand bool, prog *JMPinProgress) (done bool, err error) {
-	release, err := m.jmRoomFor(key, size)
-	if err != nil {
-		return true, err
-	}
-	defer release()
-	// --demand-first: reads an editor waits for go first (patch 0020), on a
-	// slow or metered link only (waitDemand; see JMPinFill).
+	// The rule before patch 0059 (JM_PIN_GIVE_WAY=0): reads of a part of a block go
+	// first on a slow or metered link.
 	if waitDemand {
 		store.demand.waitIdleCtx(ctx, key)
 	}
@@ -872,24 +865,68 @@ func (store *cachedStore) jmPinAttempt(ctx context.Context, m *cacheManager, key
 		prog.Done.Add(int64(size))
 		return true, nil
 	}
-	var fetched bool
-	p := NewOffPage(size)
-	defer p.Release()
+	var (
+		fetched bool
+		release func()
+		noRoom  error
+	)
+	defer func() {
+		if release != nil {
+			release()
+		}
+	}()
+	room := func() error {
+		release, noRoom = m.jmRoomFor(key, size)
+		return noRoom
+	}
 	// The same single flight as reads: a demand read of this block
-	// piggybacks on this download, and this fill on a read's.
-	block, err := store.group.Execute(key, func() (*Page, error) {
-		p.Acquire()
+	// piggybacks on this download, and this fill on a read's. Only the one that
+	// downloads has a place among the downloads, room and a page: a fill that
+	// joined another must not hold what the other waits for (patch 0059).
+	block, err := store.jmExecute(key, func() (*Page, error) {
+		gaveUp := func(err error) (*Page, error) {
+			return NewPage(nil), fmt.Errorf("%w: %w", errJMPinGaveUp, err)
+		}
+		var place *jmPlace
+		if jmGiveWayOn {
+			place = &jmPlace{g: store.giveWay, key: key}
+			defer place.give()
+			if err := store.jmPinReady(ctx, place); err != nil {
+				return gaveUp(err)
+			}
+		}
+		if err := room(); err != nil {
+			return gaveUp(err)
+		}
+		p := NewOffPage(size)
 		endFull := store.demand.beginFull(key)
-		err := store.load(key, p, false, false)
+		err := store.jmPinLoad(ctx, key, p, place)
 		endFull(err)
 		fetched = true
+		if cerr := ctx.Err(); cerr != nil && errors.Is(err, cerr) {
+			err = fmt.Errorf("%w: %w", errJMPinGaveUp, err)
+		}
 		return p, err
 	})
+	if err == nil && !fetched && m.jmOnDisk(key) { // the other one has written it
+		block.Release()
+		prog.Done.Add(int64(size))
+		return true, nil
+	}
+	if err == nil && release == nil {
+		err = room()
+	}
 	if err == nil {
-		err = m.jmCacheSync(key, block)
+		err = store.jmPinWrite(m, key, block)
 	}
 	block.Release()
+	if noRoom != nil {
+		return true, noRoom
+	}
 	if err != nil {
+		if cerr := ctx.Err(); cerr != nil {
+			return true, cerr
+		}
 		return false, err
 	}
 	if fetched {

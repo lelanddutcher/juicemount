@@ -3,6 +3,7 @@ package nfs
 import (
 	"fmt"
 	"path"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -93,6 +94,7 @@ func (c *existingCreates) found(name string) {
 
 // LookupFound implements internal/nfs.LookupObserver.
 func (jfs *juiceFS) LookupFound(filename string) {
+	jfs.handler.freshFolder(path.Dir(strings.Trim(filename, "/")), false) // the name can have another file by now
 	jfs.handler.existingCreates.found(filename)
 	jfs.handler.lookForGhosts(filename)
 }

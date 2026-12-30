@@ -43,6 +43,10 @@ func (s *Store) SetOwnMtime(entryPath string, inode uint64, mtime time.Time) err
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if e := s.pathCache[entryPath]; e != nil && e.Inode == inode {
+		s.uploaded.forget(inode)
+		if mapped, ok := s.fileInodes.onVolume(inode); ok {
+			s.uploaded.forget(mapped)
+		}
 		s.noteOwnDate(e, inode, e.Size, mtime)
 		e.Mtime, e.MtimeNsecKnown = mtime, true
 		e.ResetGetAttrCache()

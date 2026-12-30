@@ -342,6 +342,9 @@ func juiceFSChildEnvironment() []string {
 		// Lab switch for the per-read timeline (nfs/read_timeline.go);
 		// the child logs its object GET steps when it is "1".
 		"JM_READ_TIMELINE",
+		// JM_PIN_GIVE_WAY=0: the fetch of pinned files waits for ranged reads
+		// only, and does not judge the link itself (before juicefs patch 0059).
+		"JM_PIN_GIVE_WAY",
 	}
 	env := make([]string, 0, len(allowed))
 	for _, key := range allowed {

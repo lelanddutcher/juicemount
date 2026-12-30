@@ -257,6 +257,18 @@ type ResidentRead struct {
 	Check func() error
 }
 
+// ReadPlaceGiver is a file whose READ may have to wait for a far server. Before
+// such a READ waits it calls leave: that gives its place among the READs that
+// the server works on (DataReadRPCSemaphoreSize) to another READ, for example of
+// a file that is on this machine. The READ does not take a place again: what is
+// left of its work is the answer.
+//
+// leave is only for the goroutine of the READ, and only during the calls that
+// the READ makes on the file.
+type ReadPlaceGiver interface {
+	GiveReadPlace(leave func())
+}
+
 // serverAsker is a file whose READ may have to ask the server something before
 // it can be answered from this machine. nil: nothing to ask. The question is
 // asked while the READ holds no place and no buffer.

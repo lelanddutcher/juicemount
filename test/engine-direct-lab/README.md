@@ -27,6 +27,7 @@ export TMPDIR=/some/short/path     # optional; Unix sockets need short paths
 ./run.sh long abroad               # 100 renames in each of 5 runs; 1 to 2 hours
 ./run.sh selfcheck                 # plant a fault in each case; see below
 ./run.sh summary                   # the table of the last run
+./run.sh link far-100              # change only the link
 ./run.sh down                      # remove every container, network and volume
 ```
 
@@ -116,6 +117,10 @@ process of the machine that asks for memory. If `ps` hangs during a run, kill th
 | `oldnumber` | A program has a file open that it made. The file is uploaded and renamed, another file is made at its first name, and a teammate replaces or deletes the renamed one. The program reads for a minute. Four rounds: opened when it was made, or after the rename. | The open file gives its own bytes, the file that took its name, or an error. It never gives the other file at the first name. |
 | `openproject` | An editor opens a project: 500 small files (`-files`) at the same moment, all in the cache. Right after a start of the app, after a teammate and after this machine has saved the project (the folder has a new date, so each path must be proven again), 31 s later, one file after the other, and 200 files beside four clips that play. | No READ is told "try later", the bytes are right, and no READ of a clip waits more than 0.2 s. The numbers are the times. |
 | `opencold` | 300 small files (`-files`) at the same moment that this machine has never read. | No file ends in an error. |
+| `farfolder` | An editor far from the server opens a folder: 500 files (`-files`) of 4 to 150 KB that this machine has never read, all at the same moment. Five parts: 20 such files one after the other (what one file costs); a film of `-film` Mbit/s (20), a list and a small save with nothing beside them; the 500 files; 500 more and, 1 s later, 200 files that are on this machine's disk; 500 more beside the film, a list each second and a save every 2 s. Use `far-100` (100 Mbit/s, 200 ms) or `thin-far` (10 Mbit/s, with `-film 0`), and `-link-later`. | The right bytes, and no READ is told "try later" on `far-100`. The numbers are the times, the READs that were told to come again, how long the film stood still, and the state of the line for the far server (`LINE` in the log). |
+| `farmove` | A laptop leaves the office while the app runs: 500 small files on the near link, then the link becomes slow (`-link-later`, required), and `-pause` later (6.5 s) 200 files that are on this machine's disk, 500 that it never read, 500 more, and twice 500 more, each `-pause` after the ones before. Use `far-100`. | The right bytes. The numbers are the times of each part; the second folder must be about as fast as in `farfolder`. |
+| `besidefetch` | The app fetches a pinned folder of `-mb` MB in the background, and a person asks for something else. `-then files` (the default): 500 files (`-files`) that this machine has never read, with nothing beside them, then the same beside the fetch; `-rounds` of each. With `-moved` the fetch begins on the near link, and the link changes while it runs (`-again`: no fetch, to compare). `-then fetch`: the fetch with nothing beside it. `-then film`: beside a film of `-film` Mbit/s (`-again`: the film without a fetch). `-then busy`: beside a program that reads one small file after the other all the time. Use `far-100` or `thin-far`, and `-link-later`. The app itself runs, not `jm5`, which has no pins. | The right bytes. The fetch ends, and then the pinned files read right and nothing of them comes from the server. The numbers are the times. |
+| `killread` | 16 programs read twelve files of 48 MB that this machine does not have, over a far link, and the helper is killed four times in 50 s. Use `far-100` and `-link-later`. | No read ends in an error, and the bytes are right. (`kill` reads mostly blocks that are on this machine.) |
 | `closes` | The server asks the kernel of its own machine which program has which file open for writing (`JM_VOLUME_PATH=/vol`, set by the case; on a Mac the app asks libproc). A program writes 24 of 40 MB, flushes, is silent for `-pause` (25 s; `-long`: 5 minutes) with the file open, writes the rest and closes. Then 100 MB with `dd conv=fsync` and with `cp`, a file of 10 KB, and `-rounds` programs at once (20), each with a random order of writes, flushes, pauses, looks of other programs, a new name, a delete and a kill. A teammate lists the folder every 100 ms. `-env JM_VOLUME_PATH=` runs it with a server that cannot ask. `-files N` does only this: N files of 10 KB are copied one after the other while a program has a file of 4 MiB open, for a comparison of two builds in pairs (`small_files_copy_s`). | No look sees a file whose program still has it open. On `lan` the file is on the server within 10 s of its close. The numbers are the seconds from a close to the file on the server, and what the looks at open files cost (`look_time_percent_of_one_processor`). A plain `cp` on Linux sends its first byte after the close, so no program is ever seen with it, and it ends by silence as before. |
 | `restart` | Save 30 times, quit at once, start again. | All 30 are there. No error, no call longer than 90 s. |
 | `crash` | `kill -9` the server itself (`jm5`) every 30 s, and start it again 2 s later, during a copy of 40 files, 40 project saves in four ways of real programs, and a render that writes one file the whole time. The kernel's mount stays. `-long`: 10 minutes, 200 files up to 1 GiB, 100 saves. `-again`: the same work without a kill, to compare. | 0 application errors, every file with the right bytes in its folder and on the server, no conflict copy, nothing set aside, the volume back within 10 s each time. |
@@ -131,6 +136,15 @@ them. The server lets 256 WRITEs of one file wait (twice what macOS sends) and t
 the others to come later, which Linux does after 5 s. So `insidespeed -way dd` has
 those 5 s in it; `answers_try_later` counts them. macOS never has more than 128 on
 the way.
+
+A case with `-link-later` (`openproject`, `opencold`, `farfolder`, `besidefetch`, `killread`, and `farmove`, which keeps the app running) makes its files on
+the near link: a teammate needs minutes for 500 files on a far one. `run.sh case`
+sets the link to `lan`, waits until the case says that it is ready, and then sets
+the profile that you named.
+
+A program that asks for 500 files at once has 500 threads that wait in the kernel.
+Linux counts them in the load average: `uptime` shows 100 and more during such a
+case, although the processors are idle.
 
 `run.sh power [ROUNDS]` is the power cut. The server's state is on a disk
 that logs every write (the kernel's `dm-log-writes`). Three writers copy,

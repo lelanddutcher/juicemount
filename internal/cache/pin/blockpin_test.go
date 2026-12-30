@@ -6,6 +6,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -466,6 +467,39 @@ func TestUnpinDuringFillCancels(t *testing.T) {
 	defer f.mu.Unlock()
 	if len(f.canceled) != 1 || len(f.workers) != 1 || f.workers[0] != 1 {
 		t.Fatalf("cancel %v, workers %v", f.canceled, f.workers)
+	}
+}
+
+// A fill that began on the near link gets the width of the far one while it
+// runs, once for each change of the link.
+func TestRunningFillFollowsTheLink(t *testing.T) {
+	fastPolls(t)
+	s, p, path := pinnedFixture(t, "clip.mov", []byte("large file"))
+	var width atomic.Int64
+	width.Store(4)
+	f := &fakePinner{size: 10, steps: 1 << 30}
+	f.onPoll = func(poll int) { // Start sets the number of the poll back
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		switch {
+		case poll < 5:
+		case len(f.workers) == 1:
+			width.Store(1)
+		case len(f.workers) == 2:
+			width.Store(4)
+		default:
+			f.steps = 0
+		}
+	}
+	p.SetBlockPinner(f)
+	p.SetFillWorkers(func() int { return int(width.Load()) })
+	if err := claimAndPrefetch(t, s, p, path); err != nil {
+		t.Fatal(err)
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if !slices.Equal(f.workers, []int{4, 1, 4}) || len(f.canceled) != 0 {
+		t.Fatalf("widths %v, canceled %v", f.workers, f.canceled)
 	}
 }
 

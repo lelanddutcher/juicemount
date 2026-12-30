@@ -30,12 +30,16 @@ var errTheirs = errors.New("a teammate's version has the name")
 type shownFile struct {
 	entry *metadata.Entry // the row of the file list, nil: this Mac shows nothing there
 	save  localSave       // the save that waited there
+	late  bool            // a teammate's version came after the program asked (late_rename.go)
 }
 
 // renameKnown renames the server's file from over the file that this Mac shows at
 // to. errTheirs: another one is there, and nothing was renamed.
 func (h *JuiceMountHandler) renameKnown(from, to string, dest shownFile, guess renameGuess) error {
 	ends, d := h.renameEnds(from, to, guess), h.drainer.Load()
+	if dest.late && d != nil {
+		return errTheirs
+	}
 	if d == nil || (h.redisClient.Load() == nil && !dest.save.waits) || pin.IsOffline() {
 		return ends.rename(0) // a folder that stands for the volume (tests), or a refusal
 	}
