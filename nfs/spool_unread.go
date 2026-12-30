@@ -310,6 +310,11 @@ func (s *SpoolStore) waitingEntry(r *metadata.SpoolRow) (_ *SpoolEntry, reason s
 			}
 		}
 	}
+	if e, err := s.listFollowed(r, mirror); err != nil {
+		return nil, savedButNameless, err
+	} else if e != nil {
+		mirror = e
+	}
 	if mirror == nil || mirror.Inode == 0 || mirror.IsDir {
 		return nil, savedButNameless, errors.New("no mirror entry")
 	}

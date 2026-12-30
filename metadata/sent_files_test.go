@@ -2,6 +2,7 @@ package metadata
 
 import (
 	"crypto/sha256"
+	"errors"
 	"testing"
 )
 
@@ -76,4 +77,114 @@ func TestUploadedInode(t *testing.T) {
 		t.Fatal(err)
 	}
 	is("a later save", 4096, 0)
+}
+
+// The record of a save that replaces the server's file holds only texts that an upload was
+// about to give the name: the others cannot be there, and there is room for 64.
+func TestOnlySentTextsAreRecorded(t *testing.T) {
+	store, s := openStoreWithSpool(t)
+	sum := func(body string) []byte { h := sha256.Sum256([]byte(body)); return h[:] }
+	must := func(ok bool, err error) {
+		t.Helper()
+		if err != nil || !ok {
+			t.Fatal(ok, err)
+		}
+	}
+	id, err := s.InsertWithBase("x", "/spool/x", SpoolBase{Kind: SpoolBaseReplace, Ino: 77, MtimeNs: 5, CtimeNs: 6, Len: 7}, 0)
+	must(true, err)
+	ends := func(text string) {
+		t.Helper()
+		must(true, s.MarkReady(id, int64(len(text)), sum(text)))
+	}
+	recorded := func(want ...string) {
+		t.Helper()
+		f, err := s.SentFile(77)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var got int
+		if f != nil {
+			got = len(f.Claim.Earlier) / sentRecord
+		}
+		if got != len(want) {
+			t.Errorf("%d texts recorded, want %q", got, want)
+		}
+		for _, text := range want {
+			if f == nil || !f.Claim.Carried(int64(len(text)), sum(text)) {
+				t.Errorf("%q is not recorded", text)
+			}
+		}
+	}
+	ends("never uploaded")
+	must(s.ReopenReady(id))
+	recorded()
+
+	ends("stopped before its last step")
+	must(s.MarkDraining(id))
+	now, err := s.TakeBackDraining(id)
+	must(now != 0, err)
+	id = now
+	ends("ended once more, and goes on")
+	must(s.ReopenReady(id))
+	recorded()
+
+	ends("lost answer")
+	must(s.MarkDraining(id))
+	s.NoteSending(id)
+	must(true, s.ResetToReady(id))
+	must(s.ReopenReady(id))
+	recorded("lost answer")
+
+	ends("moved during its upload")
+	must(s.MarkDraining(id))
+	moved, err := s.MigrateActivePathsWithBase("x", "y", nil)
+	must(len(moved) == 1 && moved[0].Requeued, err)
+	id = moved[0].NewID
+	must(s.ReopenReady(id))
+	recorded("lost answer")
+
+	ends("before a restart")
+	s = NewSpoolStore(store.DB()) // it does not know which upload came how far
+	must(s.ReopenReady(id))
+	recorded("lost answer", "before a restart")
+}
+
+// A save that goes on during its upload gets a new number. Whoever asks for the save of the
+// file at that moment must find it: the record of the file is thrown away without one.
+func TestTheSaveOfAFileIsAlwaysFound(t *testing.T) {
+	_, s := openStoreWithSpool(t)
+	id, err := s.InsertWithBase("x", "/spool/x", SpoolBase{Kind: SpoolBaseReplace, Ino: 77}, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() {
+		for range 300 {
+			err := s.MarkReady(id, 1, nil)
+			if err == nil {
+				_, err = s.MarkDraining(id)
+			}
+			if err == nil {
+				id, err = s.TakeBackDraining(id)
+			}
+			if err != nil || id == 0 {
+				done <- errors.Join(err, errors.New("the save was not taken back"))
+				return
+			}
+		}
+		done <- nil
+	}()
+	for asked := 1; ; asked++ {
+		if row, err := s.SaveOfFile(77); err != nil || row == nil {
+			t.Fatalf("question %d: %v, %v", asked, row, err)
+		}
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Fatal(err)
+			}
+			return
+		default:
+		}
+	}
 }

@@ -648,6 +648,11 @@ func (r *Runtime) prepareSpool(h *jmnfs.JuiceMountHandler) error {
 		r.leases = leases
 		r.cleanup.Add(leases.Stop)
 	}
+	// JM_VOLUME_PATH is where this machine has mounted the export. With it the file
+	// service asks the kernel which program has a large save open (nfs/who_writes.go).
+	if at := os.Getenv("JM_VOLUME_PATH"); at != "" {
+		ss.SetOpenFiles(jmnfs.OpenFilesAt(at))
+	}
 	h.SetSpool(ss, dr)
 	r.rc.SetSpoolGuard(ss.KeepsName)
 	r.rc.SetUploadProbe(ss.HasPending)

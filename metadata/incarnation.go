@@ -237,6 +237,7 @@ func (s *Store) publishEntryLocked(e *Entry) {
 	s.evictInodeOrphanLocked(e)
 	s.subtreeUpsertLocked(old, e)
 	s.inodeCache[e.Inode] = e
+	e.ObservedAt = time.Now().UnixNano()
 	s.markCachePublicationLocked(e)
 	s.pathCache[e.Path] = e
 	s.addToChildrenIdx(e)

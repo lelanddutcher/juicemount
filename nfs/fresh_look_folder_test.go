@@ -125,8 +125,19 @@ func TestSwappedFolderKeepsTheTeammatesFile(t *testing.T) {
 						if copies == 0 {
 							t.Error("our save is nowhere on the volume")
 						}
-						if when == "before the upload" && old != 1 {
-							t.Errorf("the file in the renamed folder is there %d times", old)
+						if when != "before the upload" {
+							return
+						}
+						if !listed { // nobody knows the folder's number: the save goes beside theirs
+							if old != 1 {
+								t.Errorf("the file in the renamed folder is there %d times", old)
+							}
+							return
+						}
+						// The save is of the file in the renamed folder, and replaces that one.
+						renamed := filepath.Join(folder+" old", strings.TrimPrefix(dest, folder))
+						if got, err := os.ReadFile(renamed); err != nil || !bytes.Equal(got, ours) || copies != 1 {
+							t.Errorf("our save is there %d times, and not at its place in the renamed folder (%v)", copies, err)
 						}
 					})
 				}

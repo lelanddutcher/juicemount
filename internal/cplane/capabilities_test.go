@@ -94,6 +94,20 @@ func TestBatchRouteAdvertisesItsToken(t *testing.T) {
 	}
 }
 
+// A build up to 0.5.2 says "assertions" and removes a consumer's own data from the
+// sidecar. Only the second word tells a repaired build, so the route must give both.
+func TestAssertionsRouteSaysThatItKeepsUnknownKeys(t *testing.T) {
+	caps := DeriveCapabilities([]string{"/assertions"})
+	for _, want := range []string{"assertions", "assertions-keep-unknown"} {
+		if !slices.Contains(caps, want) {
+			t.Errorf("serving /assertions must say %q; got %v", want, caps)
+		}
+	}
+	if bare := DeriveCapabilities([]string{"/health"}); slices.Contains(bare, "assertions-keep-unknown") {
+		t.Errorf("a build without /assertions says %v", bare)
+	}
+}
+
 // B-7. capabilityVocab is the closed set DeriveCapabilities may emit; the
 // vendored whoami schema enum is what consumers validate against. They must be
 // the same set: a vocab-only token is advertised and then rejected by the
