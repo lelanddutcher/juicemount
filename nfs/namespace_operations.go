@@ -12,6 +12,7 @@ import (
 	"github.com/go-git/go-billy/v5"
 	"github.com/lelanddutcher/juicemount/internal/cache/pin"
 	"github.com/lelanddutcher/juicemount/internal/jmlog"
+	"github.com/lelanddutcher/juicemount/internal/liveness"
 	"github.com/lelanddutcher/juicemount/internal/metrics"
 )
 
@@ -181,6 +182,13 @@ type namespaceOperation struct {
 	backAt   time.Time
 	// what names the operation in the log.
 	what string
+	// inPlaceWrite marks an active in-place WRITE or truncate so a concurrent
+	// metadata operation (e.g. RENAME) can wait briefly for the write to finish
+	// rather than bouncing the client with JUKEBOX immediately. drainOp marks a
+	// spool drain admission, which may briefly overlap another name of the same
+	// rename while an in-place write is finishing. Guarded by owner.mu.
+	inPlaceWrite bool
+	drainOp      bool
 	// step is what the worker does now, for the log of a call that takes too long.
 	step atomic.Pointer[string]
 	// settle, set by the worker, replaces the coordinator's settle for this
@@ -335,15 +343,72 @@ func namespaceConflict(a string, aShallow bool, b string, bShallow bool) bool {
 }
 
 func (c *namespaceCoordinator) begin(names []string) *namespaceOperation {
-	return c.beginScoped(names, false)
+	return c.beginScoped(names, false, false, false)
+}
+
+// beginInPlaceWrite admits an in-place WRITE or truncate operation.
+func (c *namespaceCoordinator) beginInPlaceWrite(names []string) *namespaceOperation {
+	return c.beginScoped(names, false, true, false)
+}
+
+// beginDrain admits a spool drain upload operation.
+func (c *namespaceCoordinator) beginDrain(names []string) *namespaceOperation {
+	return c.beginScoped(names, false, false, true)
+}
+
+// onlyInPlaceWritesHold reports whether at least one conflicting active
+// operation is an in-place write and every conflicting active operation is a
+// non-failed in-place write or drain upload, along with the channel closed
+// when active operations change.
+func (c *namespaceCoordinator) onlyInPlaceWritesHold(names []string) (bool, <-chan struct{}) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.stopping {
+		return false, nil
+	}
+	clean := make([]string, len(names))
+	for i, name := range names {
+		clean[i] = cleanNamespaceName(name)
+	}
+	hasInPlace := false
+	for op, held := range c.active {
+		conflicts := false
+		for _, n := range clean {
+			for _, h := range held {
+				if namespaceConflict(n, false, h, op.shallow) {
+					conflicts = true
+					break
+				}
+			}
+			if conflicts {
+				break
+			}
+		}
+		if !conflicts {
+			continue
+		}
+		if op.failed || (!op.inPlaceWrite && !op.drainOp) {
+			return false, nil
+		}
+		if op.inPlaceWrite {
+			hasInPlace = true
+		}
+	}
+	if !hasInPlace {
+		return false, nil
+	}
+	if c.changed == nil {
+		c.changed = make(chan struct{})
+	}
+	return true, c.changed
 }
 
 // beginShallow admits a shallow operation (see namespaceOperation.shallow).
 func (c *namespaceCoordinator) beginShallow(names []string) *namespaceOperation {
-	return c.beginScoped(names, true)
+	return c.beginScoped(names, true, false, false)
 }
 
-func (c *namespaceCoordinator) beginScoped(names []string, shallow bool) *namespaceOperation {
+func (c *namespaceCoordinator) beginScoped(names []string, shallow, inPlaceWrite, drainOp bool) *namespaceOperation {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	// Failed operations stay until they are settled (namespace_settle.go) but take no slot: after a failed
@@ -384,7 +449,7 @@ func (c *namespaceCoordinator) beginScoped(names []string, shallow bool) *namesp
 	if c.quit == nil {
 		c.quit = make(chan struct{})
 	}
-	op := &namespaceOperation{owner: c, shallow: shallow, extended: make(chan struct{}, 1)}
+	op := &namespaceOperation{owner: c, shallow: shallow, inPlaceWrite: inPlaceWrite, drainOp: drainOp, extended: make(chan struct{}, 1)}
 	c.active[op] = clean
 	if c.work != nil {
 		c.work.begin()
@@ -554,15 +619,40 @@ func runNamespaceOperationUntil[T any](h *JuiceMountHandler, names []string, dea
 	}
 	hold := h.holdAnswer()
 	defer hold.end()
+	const inPlaceWriteWait = time.Second
+	inPlaceDeadline := time.Now().Add(inPlaceWriteWait)
+	if deadline.Before(inPlaceDeadline) {
+		inPlaceDeadline = deadline
+	}
 	op := h.namespace.begin(names)
 	for op == nil {
 		err := h.namespace.refusal(names...)
-		if !errors.Is(err, errFUSETimeout) || !hold.wait() {
+		if !errors.Is(err, errFUSETimeout) {
 			return zero, err
 		}
-		if op = h.namespace.begin(names); op != nil {
-			deadline = time.Now().Add(max(time.Until(deadline), nameChangeTimeout()))
+		if hold.wait() {
+			if op = h.namespace.begin(names); op != nil {
+				deadline = time.Now().Add(max(time.Until(deadline), nameChangeTimeout()))
+			}
+			continue
 		}
+		if !pin.IsOffline() && !liveness.InDoubt() {
+			if ok, ch := h.namespace.onlyInPlaceWritesHold(names); ok {
+				if rem := time.Until(inPlaceDeadline); rem > 0 {
+					timer := time.NewTimer(rem)
+					select {
+					case <-ch:
+						timer.Stop()
+						if op = h.namespace.begin(names); op != nil {
+							deadline = time.Now().Add(max(time.Until(deadline), nameChangeTimeout()))
+						}
+						continue
+					case <-timer.C:
+					}
+				}
+			}
+		}
+		return zero, err
 	}
 	if time.Until(deadline) <= 0 {
 		op.finish(nil)

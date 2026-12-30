@@ -19,6 +19,10 @@ func (jfs *juiceFS) RenameWithParentObservations(oldpath, newpath string, from, 
 	from.Handle = append([]byte(nil), from.Handle...)
 	to.Handle = append([]byte(nil), to.Handle...)
 	jfs.handler.saveComes(oldpath, newpath) // hidden_names.go
+	return jfs.tries(oldpath, newpath, func() error { return jfs.renameObserved(oldpath, newpath, from, to) })
+}
+
+func (jfs *juiceFS) renameObserved(oldpath, newpath string, from, to nfslib.ParentRenameObservation) error {
 	if err := jfs.handler.afterMoves(oldpath, newpath); err != nil {
 		return err
 	}

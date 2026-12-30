@@ -289,6 +289,15 @@
 - Some apps save by moving the old file away, putting the new one in its place and
   deleting the old one. When a teammate had saved a moment before, that deleted
   the teammate's version. Now it stays as "NAME (conflict teammate DATE)".
+- A save that waits for a slow link no longer replaces what a teammate saved meanwhile.
+  TextEdit and others write a new file and then give it the document's name. While the
+  new file goes up, macOS asks for that second step again and again, for minutes on a
+  slow link. A teammate's version that came in that time was replaced without a word.
+  Now it keeps the name, and your save goes to a conflict copy beside it. That also holds
+  when the teammate's version has the length of the old one, and when a program on your
+  Mac has changed its date or cut it since. What your Mac itself did to the file in that
+  time gives no conflict copy. Two limits stay: when the app starts again in that time,
+  or when you rename the folder in that time, the teammate's version is still replaced.
 - A save that became a conflict copy is no longer in the list of failed uploads.
   `/spool` lists these files as `file_conflicts`. Conflicts from earlier versions
   leave the failed list at the next start, and their names show the server's file.
