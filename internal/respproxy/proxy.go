@@ -1767,8 +1767,13 @@ func (c *conn) newUnit(kind UnitKind, cmds []Cmd) *Unit {
 		wantAudit: c.p.auditOn() != nil} // no description while the log is off (a single-user volume)
 	if c.principal != nil {
 		u.UpstreamName = c.upstreamName()
-		prName := c.principal.Name
-		u.ownsPendingDel = func(n uint64) bool { return c.p.Guard.ownsPendingDel(prName, n) }
+		if c.principal.Kind == KindFarm {
+			// PROXY-4: farm principals clean up their own un-trashed derivative
+			// chunks directly; Mac principals continue to defer deleted-file
+			// chunk GC to the background worker.
+			prName := c.principal.Name
+			u.ownsPendingDel = func(n uint64) bool { return c.p.Guard.ownsPendingDel(prName, n) }
+		}
 		if c.principal.Kind == KindMac {
 			// The current table, not the one of the AUTH: a grant change
 			// applies to the next unit without a reconnect.
