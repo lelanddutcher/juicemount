@@ -276,7 +276,10 @@ func (p *OwnedPinProvider) followSubtreeEventLocked(ctx context.Context, oldDir,
 	newCan := p.h.canonicalize(newDir)
 
 	var planned []pin.SubtreeMove
-	plannedOld := make(map[string]struct{})
+	trackedRoots := make(map[string]struct{}, len(roots))
+	for _, r := range roots {
+		trackedRoots[r.RootPath] = struct{}{}
+	}
 	for _, r := range roots {
 		rel, ok := p.inMount(r.RootPath)
 		if !ok || !pathWithinRel(rel, oldDir) {
@@ -297,7 +300,6 @@ func (p *OwnedPinProvider) followSubtreeEventLocked(ctx context.Context, oldDir,
 					NewPrefix: p.h.canonicalize(owner.Path),
 					RootInode: r.RootInode,
 				})
-				plannedOld[r.RootPath] = struct{}{}
 				continue
 			}
 			if cur := p.h.store.LookupByPath(rel); cur != nil && cur.Inode == r.RootInode {
@@ -317,14 +319,14 @@ func (p *OwnedPinProvider) followSubtreeEventLocked(ctx context.Context, oldDir,
 			NewPrefix: p.h.canonicalize(newRel),
 			RootInode: ino,
 		})
-		plannedOld[r.RootPath] = struct{}{}
 	}
 
 	// Subfolder renamed strictly inside an enclosing pinned root (e.g.
 	// projects/day1 -> projects/day1-selects while /volume/projects is pinned,
-	// or A/B -> A/B2 when both /volume/A and /volume/A/B/C are pinned). Refuse
-	// to follow subfolders moved outside their deepest enclosing pinned root.
-	if _, alreadyRoot := plannedOld[oldCan]; !alreadyRoot {
+	// or A/B -> A/B2 when both /volume/A and /volume/A/B/C are pinned). Skip
+	// when oldCan is itself a tracked root (handled above, including ping-pong
+	// no-ops) and refuse subfolders moved outside their deepest enclosing root.
+	if _, isTrackedRoot := trackedRoots[oldCan]; !isTrackedRoot {
 		var enclosing string
 		for _, r := range roots {
 			if len(oldCan) > len(r.RootPath) && strings.HasPrefix(oldCan, r.RootPath+"/") {
@@ -371,6 +373,13 @@ func (p *OwnedPinProvider) reconcileByInodeLocked(ctx context.Context) int {
 	}
 	var planned []pin.SubtreeMove
 	var serverMoves []serverRootMove
+	trackedByInode := make(map[uint64]pin.RootRecord, len(roots))
+	for _, r := range roots {
+		if r.RootInode != 0 {
+			trackedByInode[r.RootInode] = r
+		}
+	}
+	seenServerInode := make(map[uint64]bool, len(roots))
 	var rc *metadata.RedisClient
 	getRC := func() *metadata.RedisClient {
 		if rc != nil {
@@ -398,6 +407,10 @@ func (p *OwnedPinProvider) reconcileByInodeLocked(ctx context.Context) int {
 		}
 		if owner := p.h.store.OwnerOf(r.RootInode); owner != nil && owner.Path != rel && !checkServer {
 			if !metadata.ScanFilteredPath(owner.Path) && !isInternalSwapPath(owner.Path) {
+				if _, settled := p.h.store.AwaitSubtreeMove(owner.Path, 0, metadata.WaitName, 0); !settled {
+					p.noteRootSuspect(r.RootPath)
+					continue
+				}
 				planned = append(planned, pin.SubtreeMove{
 					OldPrefix: r.RootPath,
 					NewPrefix: p.h.canonicalize(owner.Path),
@@ -412,6 +425,7 @@ func (p *OwnedPinProvider) reconcileByInodeLocked(ctx context.Context) int {
 		// ShowFoldersAt so swaps never clobber each other in the mirror.
 		if !pin.IsOffline() && ctx.Err() == nil {
 			if client := getRC(); client != nil {
+				seenServerInode[r.RootInode] = true
 				qCtx, cancel := context.WithTimeout(ctx, pinFollowWhereTimeout)
 				place, werr := client.WhereIsFolder(qCtx, r.RootInode)
 				cancel()
@@ -423,6 +437,10 @@ func (p *OwnedPinProvider) reconcileByInodeLocked(ctx context.Context) int {
 		}
 		if owner := p.h.store.OwnerOf(r.RootInode); owner != nil && owner.Path != rel &&
 			!metadata.ScanFilteredPath(owner.Path) && !isInternalSwapPath(owner.Path) {
+			if _, settled := p.h.store.AwaitSubtreeMove(owner.Path, 0, metadata.WaitName, 0); !settled {
+				p.noteRootSuspect(r.RootPath)
+				continue
+			}
 			planned = append(planned, pin.SubtreeMove{
 				OldPrefix: r.RootPath,
 				NewPrefix: p.h.canonicalize(owner.Path),
@@ -432,17 +450,61 @@ func (p *OwnedPinProvider) reconcileByInodeLocked(ctx context.Context) int {
 	}
 
 	if len(serverMoves) > 0 {
-		places := make([]metadata.FolderPlace, len(serverMoves))
-		for i, sm := range serverMoves {
-			places[i] = sm.place
+		client := getRC()
+		// Close swap/rotation cycles before calling ShowFoldersAt: if a
+		// discovered destination currently holds another tracked root (or an
+		// ancestor of one) in the stale local mirror, query its new location on
+		// the server too so ShowFoldersAt parks colliding folders safely instead
+		// of clobbering the second root.
+		var extraPlaces []metadata.FolderPlace
+		for i := 0; i < len(serverMoves) && !pin.IsOffline() && ctx.Err() == nil; i++ {
+			dst := serverMoves[i].place.Path
+			queryColliding := func(ino uint64) {
+				if ino <= 1 || metadata.IsSyntheticInode(ino) || seenServerInode[ino] {
+					return
+				}
+				seenServerInode[ino] = true
+				qCtx, cancel := context.WithTimeout(ctx, pinFollowWhereTimeout)
+				place, werr := client.WhereIsFolder(qCtx, ino)
+				cancel()
+				if werr != nil || place.Path == "" || metadata.ScanFilteredPath(place.Path) || isInternalSwapPath(place.Path) {
+					return
+				}
+				if otherRoot, tracked := trackedByInode[ino]; tracked {
+					if otherRel, ok := p.inMount(otherRoot.RootPath); ok && place.Path != otherRel {
+						serverMoves = append(serverMoves, serverRootMove{root: otherRoot, place: place})
+					}
+					return
+				}
+				extraPlaces = append(extraPlaces, place)
+			}
+			if existing := p.h.store.LookupByPath(dst); existing != nil && existing.IsDir {
+				queryColliding(existing.Inode)
+			}
+			for _, other := range roots {
+				if other.RootInode == 0 || seenServerInode[other.RootInode] {
+					continue
+				}
+				otherRel, ok := p.inMount(other.RootPath)
+				if ok && (otherRel == dst || pathWithinRel(otherRel, dst) || pathWithinRel(dst, otherRel)) {
+					queryColliding(other.RootInode)
+				}
+			}
 		}
-		_ = getRC().ShowFoldersAt(places)
+
+		places := make([]metadata.FolderPlace, 0, len(serverMoves)+len(extraPlaces))
+		for _, sm := range serverMoves {
+			places = append(places, sm.place)
+		}
+		places = append(places, extraPlaces...)
+		_ = client.ShowFoldersAt(places)
 		for _, sm := range serverMoves {
 			owner := p.h.store.OwnerOf(sm.root.RootInode)
-			if owner == nil || owner.Path != sm.place.Path {
-				// Mirror did not finish settling this folder move yet; retry on
-				// the next tick/event instead of running fast-reprove against an
-				// unsettled mirror.
+			_, settled := p.h.store.AwaitSubtreeMove(sm.place.Path, 0, metadata.WaitName, 0)
+			if owner == nil || owner.Path != sm.place.Path || !settled {
+				// Mirror did not finish settling this folder move (or its
+				// async descendant move) yet; retry on the next tick/event
+				// instead of running fast-reprove against half-moved rows.
 				p.noteRootSuspect(sm.root.RootPath)
 				continue
 			}

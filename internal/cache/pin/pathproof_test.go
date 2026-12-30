@@ -378,3 +378,85 @@ func TestProvePathsSingleHardLinkInOutdatedNoRetryStorm(t *testing.T) {
 		t.Fatalf("1 hard link in outdated caused %d healthy fine proofs in 150ms, want 19 (single initial pass)", got)
 	}
 }
+
+type detailedTestProver struct {
+	*guardProvider
+	outdated map[string]bool
+	batchFn  func(entries []Entry) ([]PathAnswer, []bool)
+}
+
+func (p *detailedTestProver) PathOutdated(e Entry) bool { return p.outdated[e.Path] }
+func (p *detailedTestProver) ProvePaths(ctx context.Context, entries []Entry) []PathAnswer {
+	ans, _ := p.ProvePathsBatch(ctx, entries)
+	return ans
+}
+func (p *detailedTestProver) ProvePathsBatch(_ context.Context, entries []Entry) ([]PathAnswer, []bool) {
+	return p.batchFn(entries)
+}
+
+// advanceTurnCursor must advance only through the contiguous handled prefix so
+// a tail non-admitted/locally-handled row or mid-batch BUSY never skips
+// earlier unanswered healthy pins or suppresses retryNeeded.
+func TestProvePathsContiguousPrefixDoesNotSkipOnPartialFailureOrBusy(t *testing.T) {
+	t.Run("single 64-entry batch with local tail skip and transport timeout", func(t *testing.T) {
+		_, p, pp, _ := readyFiles(t, 100)
+		dp := &detailedTestProver{guardProvider: pp.guardProvider, outdated: map[string]bool{}}
+		p.provider = dp
+		p.SetFillWorkers(func() int { return 1 }) // thin link: 64 per pass
+
+		dp.batchFn = func(entries []Entry) ([]PathAnswer, []bool) {
+			ans := make([]PathAnswer, len(entries))
+			handled := make([]bool, len(entries))
+			handled[len(entries)-1] = true
+			return ans, handled
+		}
+		out := p.provePathsWithOutcome(context.Background())
+		if !out.retryNeeded || p.sweepCursor != "" {
+			t.Fatalf("tail-handled timeout skipped batch: retryNeeded=%v cursor=%q, want retryNeeded=true cursor=\"\"",
+				out.retryNeeded, p.sweepCursor)
+		}
+	})
+
+	t.Run("multi-batch turn with batch-0 tail handled and transport failure", func(t *testing.T) {
+		_, p, pp, _ := readyFiles(t, 200)
+		dp := &detailedTestProver{guardProvider: pp.guardProvider, outdated: map[string]bool{}}
+		p.provider = dp
+
+		dp.batchFn = func(entries []Entry) ([]PathAnswer, []bool) {
+			ans := make([]PathAnswer, len(entries))
+			handled := make([]bool, len(entries))
+			handled[63] = true
+			return ans, handled
+		}
+		out := p.provePathsWithOutcome(context.Background())
+		if !out.retryNeeded || p.sweepCursor != "" {
+			t.Fatalf("multi-batch tail-handled timeout skipped batch 0: retryNeeded=%v cursor=%q, want retryNeeded=true cursor=\"\"",
+				out.retryNeeded, p.sweepCursor)
+		}
+	})
+
+	t.Run("mid-batch BUSY stops cursor before first unhandled entry", func(t *testing.T) {
+		_, p, pp, paths := readyFiles(t, 64)
+		dp := &detailedTestProver{guardProvider: pp.guardProvider, outdated: map[string]bool{}}
+		p.provider = dp
+		p.SetFillWorkers(func() int { return 1 })
+
+		// 0..15 proven, 16..31 transient BUSY (unhandled), 32..63 proven.
+		dp.batchFn = func(entries []Entry) ([]PathAnswer, []bool) {
+			ans := make([]PathAnswer, len(entries))
+			handled := make([]bool, len(entries))
+			for i := range entries {
+				if i < 16 || i >= 32 {
+					ans[i] = PathProven
+					handled[i] = true
+				}
+			}
+			return ans, handled
+		}
+		out := p.provePathsWithOutcome(context.Background())
+		if !out.retryNeeded || p.sweepCursor != paths[15] {
+			t.Fatalf("mid-batch BUSY cursor = %q retryNeeded=%v, want cursor=%q retryNeeded=true",
+				p.sweepCursor, out.retryNeeded, paths[15])
+		}
+	})
+}

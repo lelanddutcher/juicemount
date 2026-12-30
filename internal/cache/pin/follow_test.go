@@ -461,3 +461,128 @@ func TestMoveSubtreesUnicodeCaseNestedAndRace(t *testing.T) {
 	close(stop)
 	wg.Wait()
 }
+
+// Store.Pending must hold s.mu.RLock() continuously across its query and
+// ClaimPrefetch must reject held generations so MoveSubtreesForReprove never
+// leaks a fast-reprove candidate to PullPending under contention.
+func TestPendingAndClaimPrefetchNeverLeakReproveHeldGeneration(t *testing.T) {
+	s, err := Open(filepath.Join(t.TempDir(), "reprove-hold.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	if err := s.SetReadyValidator(func(Entry) bool { return true }); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Pin("/vol/a/clip.mov", 1024, "/vol/a"); err != nil {
+		t.Fatal(err)
+	}
+	e, _ := s.Get("/vol/a/clip.mov")
+	claimed, ok, err := s.ClaimPrefetch(*e)
+	if err != nil || !ok {
+		t.Fatalf("ClaimPrefetch: ok=%v err=%v", ok, err)
+	}
+	if ok, err := s.CompleteReady(claimed, []byte("init")); err != nil || !ok {
+		t.Fatalf("CompleteReady: ok=%v err=%v", ok, err)
+	}
+	claimed.Status = StatusReady
+	claimed.Authority = []byte("init")
+	if admitted, err := s.AdmitReady(claimed); err != nil || !admitted {
+		t.Fatalf("AdmitReady: admitted=%v err=%v", admitted, err)
+	}
+
+	// Verify ClaimPrefetch directly refuses a held generation.
+	moved0, rel0, err := s.MoveSubtreesForReprove([]SubtreeMove{{OldPrefix: "/vol/a", NewPrefix: "/vol/b"}})
+	if err != nil || len(moved0) != 1 || !moved0[0].WasReady {
+		rel0()
+		t.Fatalf("initial MoveSubtreesForReprove: moved=%+v err=%v", moved0, err)
+	}
+	if _, stole, err := s.ClaimPrefetch(moved0[0].Entry); err != nil || stole {
+		rel0()
+		t.Fatalf("ClaimPrefetch stole held generation: stole=%v err=%v", stole, err)
+	}
+	if ok, err := s.CompleteMovedReady(moved0[0].Entry, []byte("witness")); err != nil || !ok {
+		rel0()
+		t.Fatalf("CompleteMovedReady: ok=%v err=%v", ok, err)
+	}
+	eReady := moved0[0].Entry
+	eReady.Status = StatusReady
+	eReady.Authority = []byte("witness")
+	if admitted, err := s.AdmitReady(eReady); err != nil || !admitted {
+		rel0()
+		t.Fatalf("AdmitReady: admitted=%v err=%v", admitted, err)
+	}
+	rel0()
+
+	var leaked atomic.Int64
+	var activeMu sync.Mutex
+	activeHeld := map[string]struct{}{}
+	stop := make(chan struct{})
+
+	var wg sync.WaitGroup
+	for range 3 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+				}
+				pend, err := s.Pending(10)
+				if err != nil {
+					continue
+				}
+				if len(pend) > 0 {
+					activeMu.Lock()
+					for _, pe := range pend {
+						if _, isHeld := activeHeld[pe.Generation]; isHeld {
+							leaked.Add(1)
+						}
+					}
+					activeMu.Unlock()
+				}
+			}
+		}()
+	}
+
+	from, to := "/vol/b", "/vol/a"
+	for range 200 {
+		moved, rel, err := s.MoveSubtreesForReprove([]SubtreeMove{{OldPrefix: from, NewPrefix: to}})
+		if err != nil || len(moved) != 1 || !moved[0].WasReady {
+			rel()
+			t.Fatalf("MoveSubtreesForReprove: moved=%+v err=%v", moved, err)
+		}
+		gen := moved[0].Entry.Generation
+		activeMu.Lock()
+		activeHeld[gen] = struct{}{}
+		activeMu.Unlock()
+
+		time.Sleep(200 * time.Microsecond)
+
+		ok, err := s.CompleteMovedReady(moved[0].Entry, []byte("witness"))
+		if err != nil || !ok {
+			rel()
+			t.Fatalf("CompleteMovedReady: ok=%v err=%v", ok, err)
+		}
+		re := moved[0].Entry
+		re.Status = StatusReady
+		re.Authority = []byte("witness")
+		if admitted, err := s.AdmitReady(re); err != nil || !admitted {
+			rel()
+			t.Fatalf("AdmitReady: admitted=%v err=%v", admitted, err)
+		}
+		activeMu.Lock()
+		delete(activeHeld, gen)
+		activeMu.Unlock()
+		rel()
+		from, to = to, from
+	}
+	close(stop)
+	wg.Wait()
+
+	if n := leaked.Load(); n > 0 {
+		t.Fatalf("Store.Pending leaked a MoveSubtreesForReprove-held generation %d times", n)
+	}
+}

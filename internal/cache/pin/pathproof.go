@@ -191,19 +191,19 @@ func (p *Prefetcher) peekTurn(entries []Entry, cursor *string, n int) []Entry {
 	return turn[:min(len(turn), n)]
 }
 
-// advanceTurnCursor moves cursor to the last entry in turn that was handled
-// (answered by the server or definitively non-provable locally). It reports
-// true when the last entry in turn was handled (no unanswered tail to retry).
+// advanceTurnCursor moves cursor through the contiguous handled prefix of turn
+// (entries answered by the server or definitively non-provable locally). It
+// stops before the first unhandled entry so a partial transport timeout or
+// mid-batch BUSY never skips unanswered healthy pins. It reports true when
+// every entry in turn was handled.
 func (p *Prefetcher) advanceTurnCursor(cursor *string, turn []Entry, handled []bool) bool {
 	if len(turn) == 0 {
 		return true
 	}
 	lastHandled := -1
-	for i := min(len(turn), len(handled)) - 1; i >= 0; i-- {
-		if handled[i] {
-			lastHandled = i
-			break
-		}
+	limit := min(len(turn), len(handled))
+	for i := 0; i < limit && handled[i]; i++ {
+		lastHandled = i
 	}
 	if lastHandled < 0 {
 		return false

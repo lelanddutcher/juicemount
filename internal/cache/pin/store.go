@@ -540,6 +540,9 @@ func (s *Store) ClaimPrefetch(e Entry) (Entry, bool, error) {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if _, held := s.reproving[e.Generation]; held {
+		return Entry{}, false, nil
+	}
 	status := StatusPrefetching
 	bytesCached := int64(0)
 	result, err := s.db.Exec(`UPDATE pinned_files SET pin_generation=?,status=?,bytes_cached=?,last_prefetched=?,authority=X'' WHERE path=? AND pin_generation=? AND status=?`,
@@ -807,14 +810,10 @@ func (s *Store) PinnedPaths() (map[string]struct{}, error) {
 // generations temporarily held for fast-reprove after a folder rename.
 func (s *Store) Pending(limit int) ([]Entry, error) {
 	s.mu.RLock()
-	held := len(s.reproving)
-	if held == 0 {
-		s.mu.RUnlock()
-		return s.queryStatus(StatusPending, limit)
-	}
+	defer s.mu.RUnlock()
 	fetchLimit := limit
 	if fetchLimit > 0 {
-		fetchLimit += held
+		fetchLimit += len(s.reproving)
 	}
 	rows, err := s.db.Query(`
 		SELECT path, size, status, bytes_cached, last_prefetched, last_error, pinned_at, pin_root, pin_generation, authority
@@ -824,14 +823,15 @@ func (s *Store) Pending(limit int) ([]Entry, error) {
 		LIMIT ?`,
 		int(StatusPending), fetchLimit)
 	if err != nil {
-		s.mu.RUnlock()
 		return nil, err
 	}
 	entries, err := scanEntries(rows)
 	rows.Close()
 	if err != nil {
-		s.mu.RUnlock()
 		return nil, err
+	}
+	if len(s.reproving) == 0 {
+		return entries, nil
 	}
 	out := make([]Entry, 0, len(entries))
 	for _, e := range entries {
@@ -843,7 +843,6 @@ func (s *Store) Pending(limit int) ([]Entry, error) {
 			break
 		}
 	}
-	s.mu.RUnlock()
 	return out, nil
 }
 

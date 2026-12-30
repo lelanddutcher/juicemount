@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -1079,4 +1080,302 @@ func TestPinnedFolderLockOrderingDeadlockStress(t *testing.T) {
 	if !pf.StopWithin(5 * time.Second) {
 		t.Fatal("prefetcher deadlocked on stop after lock-ordering stress")
 	}
+}
+
+// End-to-end verification that a tail non-admitted Ready row does not cause a
+// readProofs timeout to skip earlier healthy Ready pins or suppress retry in
+// PinGuardLoop.
+func TestProvePathsEndToEndTailNonAdmittedDoesNotSkipTimedOutPins(t *testing.T) {
+	x := newBoundCacheFixture(t)
+	clipPath := filepath.Join(x.fuseRoot, "media/clip.mov")
+	if err := os.WriteFile(clipPath, x.want, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(clipPath, time.Unix(1700000000, 123), time.Unix(1700000000, 123)); err != nil {
+		t.Fatal(err)
+	}
+	bodyA := bytes.Repeat([]byte{'A'}, 8192)
+	bodyB := bytes.Repeat([]byte{'C'}, 8192)
+	_, _ = addExtraPinnedFile(t, x, "media", 2, "a.mov", 121, bodyA)
+	_, _ = addExtraPinnedFile(t, x, "media", 2, "b.mov", 122, bodyB)
+	pins, pf, _, _ := pinFolderAndWaitReady(t, x, "/volume/media",
+		"/volume/media/a.mov", "/volume/media/b.mov", "/volume/media/clip.mov")
+
+	// Add a tail Ready row that is NOT admitted in RAM (simulating a failed
+	// RestoreReady entry after restart).
+	if err := pins.Pin("/volume/media/z_ghost.mov", 10, "/volume/media"); err != nil {
+		t.Fatal(err)
+	}
+	ghost, _ := pins.Get("/volume/media/z_ghost.mov")
+	if ok, err := pins.CompleteMovedReady(*ghost, []byte(`{"Version":1}`)); err != nil || !ok {
+		t.Fatalf("mark ghost Ready: ok=%v err=%v", ok, err)
+	}
+
+	b := x.jfs.handler.cacheBinding.Load()
+	origReadProofs := b.readProofs
+	var attempts atomic.Int32
+	var provenMu sync.Mutex
+	provenPaths := map[string]bool{}
+	b.readProofs = func(ctx context.Context, uuid string, q []metadata.PathProofRequest) ([]metadata.PathProofResult, error) {
+		if attempts.Add(1) == 1 {
+			return nil, context.DeadlineExceeded
+		}
+		res, err := origReadProofs(ctx, uuid, q)
+		if err == nil {
+			provenMu.Lock()
+			for i, r := range res {
+				if r.Err == nil {
+					provenPaths[q[i].Path] = true
+				}
+			}
+			provenMu.Unlock()
+		}
+		return res, err
+	}
+	t.Cleanup(func() { b.readProofs = origReadProofs })
+
+	// Run PinGuardLoop with a long interval; the first pass times out on
+	// readProofs, and the forward-prefix cursor must retry promptly (within
+	// pathProofRetryBase = 5s) instead of skipping a.mov, b.mov, clip.mov.
+	pf.Go(func() { pf.PinGuardLoop(pf.Context(), time.Hour) })
+	waitForPin(t, "timed-out pins retried despite tail non-admitted row", func() bool {
+		provenMu.Lock()
+		defer provenMu.Unlock()
+		return provenPaths["media/a.mov"] && provenPaths["media/b.mov"] && provenPaths["media/clip.mov"]
+	})
+}
+
+// Offline A <-> B swap where only ONE root (/volume/alpha) was marked suspect
+// on guard pass 1 must expand to include the colliding tracked root
+// (/volume/beta) before calling ShowFoldersAt so neither root is clobbered.
+func TestPinnedFolderOfflinePartialSuspectSwapDoesNotClobberOtherRoot(t *testing.T) {
+	x := newBoundCacheFixture(t)
+	for _, d := range []struct {
+		name string
+		ino  uint64
+	}{{"alpha", 30}, {"beta", 31}} {
+		setRedisDirAttrWithNlink(t, x, d.ino, 1, 1700000000)
+		setRedisEdge(t, x, 1, d.name, meta.TypeDirectory, d.ino)
+		e := metadata.MakeEntry(d.name, true, 0, time.Unix(1700000000, 123), d.ino)
+		e.MtimeNsecKnown = true
+		if err := x.store.Insert(e); err != nil {
+			t.Fatal(err)
+		}
+	}
+	bodyA := bytes.Repeat([]byte{'X'}, 16384)
+	bodyB := bytes.Repeat([]byte{'Y'}, 16384)
+	_, _ = addExtraPinnedFile(t, x, "alpha", 30, "a.mov", 95, bodyA)
+	_, _ = addExtraPinnedFile(t, x, "beta", 31, "b.mov", 96, bodyB)
+
+	ps, _, provider, _ := pinBoundClip(t, x, int64(len(x.want)))
+	_, _ = ps.Unpin("/volume")
+	_ = ps.Pin("/volume/alpha/a.mov", int64(len(bodyA)), "/volume/alpha")
+	_ = ps.Pin("/volume/beta/b.mov", int64(len(bodyB)), "/volume/beta")
+	worker := pin.NewPrefetcher(ps, x.fuseRoot, "/volume", 1, provider)
+	defer worker.StopWithin(5 * time.Second)
+	for _, p := range []string{"/volume/alpha/a.mov", "/volume/beta/b.mov"} {
+		e, _ := ps.Get(p)
+		if err := worker.EnqueueWait(context.Background(), *e); err != nil {
+			t.Fatalf("pin %s: %v", p, err)
+		}
+	}
+
+	// Swap alpha (30) <-> beta (31) ONLY on Redis & backing — mirror stays stale.
+	setRedisEdge(t, x, 1, "beta", meta.TypeDirectory, 30)
+	setRedisEdge(t, x, 1, "alpha", meta.TypeDirectory, 31)
+	if err := os.Rename(filepath.Join(x.fuseRoot, "alpha"), filepath.Join(x.fuseRoot, "tmp-swap")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(filepath.Join(x.fuseRoot, "beta"), filepath.Join(x.fuseRoot, "alpha")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(filepath.Join(x.fuseRoot, "tmp-swap"), filepath.Join(x.fuseRoot, "beta")); err != nil {
+		t.Fatal(err)
+	}
+
+	// Only alpha was marked suspect in guard pass 1.
+	provider.noteRootSuspect("/volume/alpha")
+	requeued := provider.ReconcileRenamedPins(context.Background())
+	if requeued != 0 {
+		t.Fatalf("partial-suspect swap requeued = %d, want 0", requeued)
+	}
+	if o30, o31 := x.store.OwnerOf(30), x.store.OwnerOf(31); o30 == nil || o30.Path != "beta" || o31 == nil || o31.Path != "alpha" {
+		t.Fatalf("mirror owners after partial-suspect swap: 30=%v 31=%v", o30, o31)
+	}
+	if !ps.IsPinnedReady("/volume/beta/a.mov") || !ps.IsPinnedReady("/volume/alpha/b.mov") {
+		t.Fatalf("partial-suspect swap Ready: beta/a=%v alpha/b=%v",
+			ps.IsPinnedReady("/volume/beta/a.mov"), ps.IsPinnedReady("/volume/alpha/b.mov"))
+	}
+}
+
+// Verifies reproveMoved releases held generations across errors, cancellation,
+// volume mismatches, and panics; concurrent Unpin racing reproveMoved leaves no
+// ghosts or leaked RAM state; and queued ping-pong renames of a nested pinned
+// root keep it Ready.
+func TestPinnedFolderReproveFailureReleaseUnpinRaceAndNestedPingPong(t *testing.T) {
+	t.Run("reproveMoved releases held generations on error, cancel, volume error, and panic", func(t *testing.T) {
+		for _, mode := range []string{"readProofs_error", "ctx_cancel", "refetch_volume_err", "panic_in_readProofs"} {
+			t.Run(mode, func(t *testing.T) {
+				x := newBoundCacheFixture(t)
+				clipPath := filepath.Join(x.fuseRoot, "media/clip.mov")
+				if err := os.WriteFile(clipPath, x.want, 0o600); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Chtimes(clipPath, time.Unix(1700000000, 123), time.Unix(1700000000, 123)); err != nil {
+					t.Fatal(err)
+				}
+				pins, _, provider, _ := pinFolderAndWaitReady(t, x, "/volume/media", "/volume/media/clip.mov")
+
+				b := x.jfs.handler.cacheBinding.Load()
+				origReadProofs := b.readProofs
+				ctx, cancel := context.WithCancel(context.Background())
+				defer cancel()
+				switch mode {
+				case "readProofs_error":
+					b.readProofs = func(context.Context, string, []metadata.PathProofRequest) ([]metadata.PathProofResult, error) {
+						return nil, errors.New("injected transport error")
+					}
+				case "ctx_cancel":
+					b.readProofs = func(c context.Context, u string, q []metadata.PathProofRequest) ([]metadata.PathProofResult, error) {
+						cancel()
+						return origReadProofs(c, u, q)
+					}
+				case "refetch_volume_err":
+					_ = x.rdb.Set(context.Background(), "setting", `{"UUID":"wrong-uuid","BlockSize":4096}`, 0).Err()
+				case "panic_in_readProofs":
+					b.readProofs = func(context.Context, string, []metadata.PathProofRequest) ([]metadata.PathProofResult, error) {
+						panic("injected panic during reproveMoved")
+					}
+				}
+
+				setRedisDirAttrWithNlink(t, x, 2, 1, 1700000000)
+				setRedisEdge(t, x, 1, "media-err", meta.TypeDirectory, 2)
+				_ = x.rdb.HDel(context.Background(), "d1", "media").Err()
+				if err := os.Rename(filepath.Join(x.fuseRoot, "media"), filepath.Join(x.fuseRoot, "media-err")); err != nil {
+					t.Fatal(err)
+				}
+				renameDirInMirror(t, x.store, "media", "media-err")
+
+				func() {
+					defer func() { _ = recover() }()
+					provider.DrainMovedPins(ctx)
+				}()
+
+				pend, err := pins.Pending(10)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if len(pend) != 1 || pend[0].Path != "/volume/media-err/clip.mov" {
+					t.Fatalf("mode=%s: Pending after failed reproveMoved = %+v, want 1 un-held moved entry", mode, pend)
+				}
+			})
+		}
+	})
+
+	t.Run("Unpin racing reproveMoved leaves zero ghosts and zero leaked live entries", func(t *testing.T) {
+		x := newBoundCacheFixture(t)
+		clipPath := filepath.Join(x.fuseRoot, "media/clip.mov")
+		if err := os.WriteFile(clipPath, x.want, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chtimes(clipPath, time.Unix(1700000000, 123), time.Unix(1700000000, 123)); err != nil {
+			t.Fatal(err)
+		}
+		pins, _, provider, _ := pinFolderAndWaitReady(t, x, "/volume/media", "/volume/media/clip.mov")
+
+		b := x.jfs.handler.cacheBinding.Load()
+		origReadProofs := b.readProofs
+		entered := make(chan struct{})
+		release := make(chan struct{})
+		var once sync.Once
+		b.readProofs = func(ctx context.Context, uuid string, q []metadata.PathProofRequest) ([]metadata.PathProofResult, error) {
+			once.Do(func() { close(entered) })
+			<-release
+			return origReadProofs(ctx, uuid, q)
+		}
+
+		setRedisDirAttrWithNlink(t, x, 2, 1, 1700000000)
+		setRedisEdge(t, x, 1, "media-unpin", meta.TypeDirectory, 2)
+		_ = x.rdb.HDel(context.Background(), "d1", "media").Err()
+		if err := os.Rename(filepath.Join(x.fuseRoot, "media"), filepath.Join(x.fuseRoot, "media-unpin")); err != nil {
+			t.Fatal(err)
+		}
+		renameDirInMirror(t, x.store, "media", "media-unpin")
+
+		done := make(chan int, 1)
+		go func() {
+			done <- provider.DrainMovedPins(context.Background())
+		}()
+
+		<-entered
+		if n, err := pins.Unpin("/volume/media-unpin"); err != nil || n != 1 {
+			close(release)
+			t.Fatalf("concurrent Unpin: n=%d err=%v", n, err)
+		}
+		close(release)
+		<-done
+
+		if pins.IsPinnedReady("/volume/media-unpin/clip.mov") {
+			t.Fatal("unpinned file was admitted Ready by racing reproveMoved")
+		}
+		if roots, err := pins.TrackedRoots(); err != nil || len(roots) != 0 {
+			t.Fatalf("ghost tracked roots after concurrent Unpin: %+v err=%v", roots, err)
+		}
+		if all, err := pins.All(); err != nil || len(all) != 0 {
+			t.Fatalf("ghost entries after concurrent Unpin: %+v err=%v", all, err)
+		}
+		provider.mu.RLock()
+		liveLen := len(provider.live)
+		provider.mu.RUnlock()
+		if liveLen != 0 {
+			t.Fatalf("leaked provider.live entries after concurrent Unpin: %d", liveLen)
+		}
+	})
+
+	t.Run("nested pinned roots keep Ready on queued ping-pong rename", func(t *testing.T) {
+		x := newBoundCacheFixture(t)
+		for _, d := range []struct {
+			p      string
+			parent uint64
+			ino    uint64
+			name   string
+		}{
+			{"A", 1, 40, "A"},
+			{"A/B", 40, 41, "B"},
+		} {
+			setRedisEdge(t, x, d.parent, d.name, meta.TypeDirectory, d.ino)
+			setRedisAttr(t, x, d.ino, meta.TypeDirectory, d.parent, 0, 1700000000)
+			e := metadata.MakeEntry(d.p, true, 0, time.Unix(1700000000, 123), d.ino)
+			e.MtimeNsecKnown = true
+			_ = x.store.Insert(e)
+		}
+		bTop := bytes.Repeat([]byte{'T'}, 8192)
+		bInner := bytes.Repeat([]byte{'I'}, 8192)
+		_, _ = addExtraPinnedFile(t, x, "A", 40, "top.mov", 111, bTop)
+		_, _ = addExtraPinnedFile(t, x, "A/B", 41, "inner.mov", 112, bInner)
+
+		ps, _, provider, _ := pinBoundClip(t, x, int64(len(x.want)))
+		_, _ = ps.Unpin("/volume")
+		_ = ps.Pin("/volume/A/top.mov", int64(len(bTop)), "/volume/A")
+		_ = ps.Pin("/volume/A/B/inner.mov", int64(len(bInner)), "/volume/A/B")
+		worker := pin.NewPrefetcher(ps, x.fuseRoot, "/volume", 1, provider)
+		defer worker.StopWithin(5 * time.Second)
+		for _, p := range []string{"/volume/A/top.mov", "/volume/A/B/inner.mov"} {
+			e, _ := ps.Get(p)
+			if err := worker.EnqueueWait(context.Background(), *e); err != nil {
+				t.Fatalf("pin %s: %v", p, err)
+			}
+		}
+
+		// Ping-pong rename queued before drain while mirror remains at A/B.
+		provider.NoteSubtreeMoved("A/B", "A/B2")
+		provider.NoteSubtreeMoved("A/B2", "A/B")
+		if requeued := provider.DrainMovedPins(context.Background()); requeued != 0 {
+			t.Fatalf("ping-pong rename requeued = %d, want 0", requeued)
+		}
+		if !ps.IsPinnedReady("/volume/A/B/inner.mov") || !ps.IsPinnedReady("/volume/A/top.mov") {
+			t.Fatalf("nested ping-pong Ready: inner=%v top=%v",
+				ps.IsPinnedReady("/volume/A/B/inner.mov"), ps.IsPinnedReady("/volume/A/top.mov"))
+		}
+	})
 }
