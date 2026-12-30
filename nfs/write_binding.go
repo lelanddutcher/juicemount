@@ -775,8 +775,14 @@ func (f *writeFile) publishMutation(m metadata.OnlineMutation, from, to time.Tim
 	}
 	// Cross-check run.seen before NoteOwnState updates attrObs to run.end.
 	if run.seen && !run.born {
-		if prevRow := f.handler.store.LookupByPath(f.name); prevRow != nil {
+		prevRow := f.handler.store.LookupByPath(f.name)
+		if prevRow == nil {
+			run.seen = false
+		} else {
 			ino, _ := serverFileOf(m.BackingIdentity)
+			if ino == 0 {
+				ino = f.handler.fileOf(prevRow.Inode)
+			}
 			var reader knownVersionReader
 			if cr := f.handler.cacheReader.Load(); cr != nil {
 				reader = cr
@@ -850,27 +856,44 @@ type observedCtimeStore interface {
 	ObservedCtime(inode uint64, mtimeNS int64) (int64, bool)
 }
 
-// verifySeenState clears run.seen if either:
-//  1. this Mac read inode through cacheReader (bypassing JuiceFS) and the cached version's
-//     ctime differs from run.start.ctime (or is unknown/ambiguous, ctime == 0); or
-//  2. the metadata feed previously observed a different ctime for row.Inode under the same
-//     mtime (catching a same-mtime teammate edit even when JuiceFS first opened the file
-//     at write time and cacheReader never cached it).
+// verifySeenState requires positive proof from JuiceMount's own observed state before
+// trusting JuiceFS's run.seen (since JuiceFS may first open the file at write time and
+// observe a teammate's newer same-mtime state). run.seen stays true only when:
+//  1. neither cacheReader.KnownVersion nor store.ObservedCtime disagrees with
+//     run.start.ctime (including ambiguous cache ctime == 0); AND
+//  2. at least one of them positively matches run.start.ctime for the file's mtime.
+//
+// store.ObservedCtime is keyed by server inode (ino), falling back to row.Inode only
+// when ino == 0.
 func verifySeenState(store observedCtimeStore, reader knownVersionReader, ino uint64, row *metadata.Entry, run *ownRun) {
-	if !run.seen || run.born || row == nil || !row.MtimeNsecKnown {
+	if !run.seen || run.born {
+		return
+	}
+	if row == nil || !row.MtimeNsecKnown {
+		run.seen = false
 		return
 	}
 	mtimeNS := row.NFSMtime().UnixNano()
+	var cacheKnown, cacheMatch bool
 	if reader != nil && ino != 0 {
-		if _, cacheCtime, cached := reader.KnownVersion(ino, cache.ResidentAttr{Size: row.Size, MtimeNS: mtimeNS, Valid: true}); cached && cacheCtime != run.start.ctime {
-			run.seen = false
-			return
+		if _, cacheCtime, cached := reader.KnownVersion(ino, cache.ResidentAttr{Size: row.Size, MtimeNS: mtimeNS, Valid: true}); cached {
+			cacheKnown = true
+			cacheMatch = cacheCtime != 0 && cacheCtime == run.start.ctime
 		}
 	}
-	if store != nil {
-		if obsCtime, known := store.ObservedCtime(row.Inode, mtimeNS); known && obsCtime != run.start.ctime {
-			run.seen = false
+	lookupIno := ino
+	if lookupIno == 0 {
+		lookupIno = row.Inode
+	}
+	var feedKnown, feedMatch bool
+	if store != nil && lookupIno != 0 {
+		if obsCtime, known := store.ObservedCtime(lookupIno, mtimeNS); known {
+			feedKnown = true
+			feedMatch = obsCtime == run.start.ctime
 		}
+	}
+	if (cacheKnown && !cacheMatch) || (feedKnown && !feedMatch) || (!cacheMatch && !feedMatch) {
+		run.seen = false
 	}
 }
 

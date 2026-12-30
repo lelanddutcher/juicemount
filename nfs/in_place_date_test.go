@@ -1278,36 +1278,138 @@ func (s stubKnownVersion) KnownVersion(uint64, cache.ResidentAttr) ([32]byte, in
 }
 
 type stubObservedCtime struct {
-	ctime int64
-	ok    bool
+	byIno map[uint64]int64
+	got   []uint64
 }
 
-func (s stubObservedCtime) ObservedCtime(uint64, int64) (int64, bool) {
-	return s.ctime, s.ok
+func (s *stubObservedCtime) ObservedCtime(ino uint64, _ int64) (int64, bool) {
+	s.got = append(s.got, ino)
+	ct, ok := s.byIno[ino]
+	return ct, ok
 }
 
-// SPEED-18: when cacheReader served a read bypassing JuiceFS or the Redis feed recorded a
-// different ctime under the same mtime, verifySeenState must clear run.seen so inPlaceDates
-// fails safe.
+// SPEED-18: verifySeenState requires positive ctime proof from either the Redis feed
+// (ObservedCtime, keyed by server inode) or cacheReader (KnownVersion) and rejects
+// whenever either disagrees or neither can prove run.start.ctime.
 func TestVerifySeenState(t *testing.T) {
 	row := &metadata.Entry{Path: "f", Inode: 9, Size: 4096, Mtime: time.Unix(0, 500), MtimeNsecKnown: true}
 	for name, tc := range map[string]struct {
-		store    observedCtimeStore
+		store    map[uint64]int64
 		reader   knownVersionReader
+		ino      uint64
+		row      *metadata.Entry
 		wantSeen bool
+		wantIno  uint64
 	}{
-		"unread_in_cache_and_unknown_feed": {stubObservedCtime{0, false}, stubKnownVersion{0, false}, true},
-		"cached_and_feed_same_ctime":       {stubObservedCtime{1000, true}, stubKnownVersion{1000, true}, true},
-		"cached_different_ctime":           {stubObservedCtime{1000, true}, stubKnownVersion{999, true}, false},
-		"cached_ambiguous_ctime0":          {stubObservedCtime{1000, true}, stubKnownVersion{0, true}, false},
-		"feed_different_ctime_no_cache":    {stubObservedCtime{999, true}, stubKnownVersion{0, false}, false},
+		"unread_in_cache_and_unknown_feed": {
+			store: nil, reader: stubKnownVersion{0, false}, ino: 9, row: row, wantSeen: false, wantIno: 9,
+		},
+		"feed_same_ctime_no_cache": {
+			store: map[uint64]int64{9: 1000}, reader: stubKnownVersion{0, false}, ino: 9, row: row, wantSeen: true, wantIno: 9,
+		},
+		"cache_same_ctime_no_feed": {
+			store: nil, reader: stubKnownVersion{1000, true}, ino: 9, row: row, wantSeen: true, wantIno: 9,
+		},
+		"cached_and_feed_same_ctime": {
+			store: map[uint64]int64{9: 1000}, reader: stubKnownVersion{1000, true}, ino: 9, row: row, wantSeen: true, wantIno: 9,
+		},
+		"cached_different_ctime": {
+			store: map[uint64]int64{9: 1000}, reader: stubKnownVersion{999, true}, ino: 9, row: row, wantSeen: false, wantIno: 9,
+		},
+		"cached_ambiguous_ctime0": {
+			store: map[uint64]int64{9: 1000}, reader: stubKnownVersion{0, true}, ino: 9, row: row, wantSeen: false, wantIno: 9,
+		},
+		"feed_different_ctime_no_cache": {
+			store: map[uint64]int64{9: 999}, reader: stubKnownVersion{0, false}, ino: 9, row: row, wantSeen: false, wantIno: 9,
+		},
+		"cache_same_ctime_feed_disagrees": {
+			store: map[uint64]int64{9: 999}, reader: stubKnownVersion{1000, true}, ino: 9, row: row, wantSeen: false, wantIno: 9,
+		},
+		"server_inode_used_over_synthetic_row_inode": {
+			store:    map[uint64]int64{42: 999, 4611686018427387911: 1000},
+			reader:   stubKnownVersion{0, false},
+			ino:      42,
+			row:      &metadata.Entry{Path: "f", Inode: 4611686018427387911, Size: 4096, Mtime: time.Unix(0, 500), MtimeNsecKnown: true},
+			wantSeen: false,
+			wantIno:  42,
+		},
+		"fallback_to_row_inode_when_server_ino_zero": {
+			store: map[uint64]int64{9: 1000}, reader: stubKnownVersion{0, false}, ino: 0, row: row, wantSeen: true, wantIno: 9,
+		},
 	} {
 		t.Run(name, func(t *testing.T) {
+			st := &stubObservedCtime{byIno: tc.store}
 			run := ownRun{process: 1, id: 1, seen: true, start: ownFileState{mtime: 500, ctime: 1000}}
-			verifySeenState(tc.store, tc.reader, 9, row, &run)
+			verifySeenState(st, tc.reader, tc.ino, tc.row, &run)
 			if run.seen != tc.wantSeen {
 				t.Errorf("%s: run.seen = %v, want %v", name, run.seen, tc.wantSeen)
 			}
+			if len(st.got) != 1 || st.got[0] != tc.wantIno {
+				t.Errorf("%s: ObservedCtime queried inodes %v, want [%d]", name, st.got, tc.wantIno)
+			}
 		})
 	}
+}
+
+// SPEED-18 safety: a file discovered only by SCAN (no attrObs ctime and not in
+// cacheReader) must never let JuiceFS's write-time Open self-certify run.Seen=true
+// over a same-mtime teammate edit.
+func TestTeammateEditSameMtimeAfterScanCaught(t *testing.T) {
+	t.Setenv("JM_PEER_REFRESH_INTERVAL", "20ms")
+	overBothEngines(t, func(t *testing.T) {
+		p := startPeerApp(t)
+		defer p.stop()
+		p.redis.mu.Lock()
+		p.redis.slices = true
+		p.redis.mu.Unlock()
+		keepBook(t, p)
+		c := p.dial()
+		const name = "/f.mov"
+
+		// File created on server before startup/SCAN: discovered via SCAN only (no attrObs ctime).
+		at := p.volume(name)
+		v1Date := time.Now().Add(-5 * time.Second).Truncate(time.Millisecond)
+		if err := os.WriteFile(at, patternedPayload(6*macPage, 7), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chtimes(at, v1Date, v1Date); err != nil {
+			t.Fatal(err)
+		}
+		if err := p.rc.SyncOnce(); err != nil {
+			t.Fatalf("SyncOnce: %v", err)
+		}
+		var row *metadata.Entry
+		untilTrue(t, "SCAN sees V1", func() bool {
+			row = p.store.LookupByPath("f.mov")
+			return row != nil && row.MtimeNsecKnown && row.Mtime.Equal(v1Date)
+		})
+		if _, ok := p.store.ObservedCtime(row.Inode, row.NFSMtime().UnixNano()); ok {
+			t.Fatalf("precondition failed: SCAN row unexpectedly had ObservedCtime")
+		}
+
+		// Mac A opens & reads page 5 of V1 without touching JuiceFS or cacheReader.
+		m := openOnMac(t, p, c, name)
+		m.read(5)
+		m.drops = 0
+
+		var contentNotified atomic.Int32
+		p.store.SetOnContentChanged(func(string, uint64) { contentNotified.Add(1) })
+
+		// Teammate edits page 5 preserving exact mtime v1Date (ctime advances).
+		theirPage(t, at, v1Date)
+
+		// First write into page 0: JuiceFS opens at write time and sees V2, so
+		// verifySeenState must reject unproven run.seen and surface the teammate edit.
+		m.writeHow(0, bytes.Repeat([]byte{0x42}, macPage), 0)
+		m.look("after first write")
+		if contentNotified.Load() == 0 {
+			t.Error("expected NotifyContentChanged to fire for same-mtime teammate edit after SCAN")
+		}
+		if m.drops == 0 {
+			t.Error("expected macOS to drop stale cached pages immediately")
+		}
+		if m.pages[5] != nil {
+			t.Error("stale V1 page 5 was retained in macOS cache")
+		}
+	})
 }

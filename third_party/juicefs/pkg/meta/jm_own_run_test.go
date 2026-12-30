@@ -278,6 +278,50 @@ func TestJMOwnRunSeenBeforeFirstWrite(t *testing.T) {
 			t.Fatalf("hot seen inode 7 evicted: %+v", got)
 		}
 	})
+
+	t.Run("conflict_survives_clean_eviction", func(t *testing.T) {
+		var r jmOwnRuns
+		const ino Ino = 100
+		r.see(ino, fileAttr(100, 100))
+		r.see(ino, fileAttr(100, 105)) // latches conflict on Mtime=100
+		for i := range jmOwnRunsMax + 100 {
+			r.see(Ino(1000+i), fileAttr(int64(i+1), int64(i+1)))
+		}
+		// Write-open sees (100, 105) again before write: must stay conflicted.
+		r.see(ino, fileAttr(100, 105))
+		r.note(ino, fileAttr(100, 105), fileAttr(200, 200))
+		if got, ok := r.of(ino); !ok || got.Seen {
+			t.Fatalf("conflict wiped by clean eviction: got %+v, ok=%v; want Seen=false", got, ok)
+		}
+	})
+
+	t.Run("mtime_bounce_caught", func(t *testing.T) {
+		var r jmOwnRuns
+		const ino Ino = 101
+		r.see(ino, fileAttr(100, 100))
+		r.see(ino, fileAttr(150, 150)) // teammate moved to M2
+		r.see(ino, fileAttr(100, 105)) // teammate bounced back to M1 with new Ctime
+		r.note(ino, fileAttr(100, 105), fileAttr(200, 200))
+		if got, ok := r.of(ino); !ok || got.Seen {
+			t.Fatalf("mtime bounce wiped conflict: got %+v, ok=%v; want Seen=false", got, ok)
+		}
+	})
+
+	t.Run("prev_own_run_catches_same_mtime_after_seen_eviction", func(t *testing.T) {
+		var r jmOwnRuns
+		const ino Ino = 102
+		r.note(ino, nil, fileAttr(100, 100)) // our own run left End=(100,100)
+		// Heavy read traffic evicts r.seen[102] while r.files[102] stays intact.
+		for i := range 2 * jmOwnRunsMax {
+			r.see(Ino(2000+i), fileAttr(int64(i+1), int64(i+1)))
+		}
+		// Teammate edited keeping Mtime=100 (Ctime=105); write-open observes it first.
+		r.see(ino, fileAttr(100, 105))
+		r.note(ino, fileAttr(100, 105), fileAttr(200, 200))
+		if got, ok := r.of(ino); !ok || got.Seen {
+			t.Fatalf("prev own run ignored after seen eviction: got %+v, ok=%v; want Seen=false", got, ok)
+		}
+	})
 }
 
 // Patch 0060: Redis meta lookup/getattr/open/readdir feed jmOwn.see so the first write
