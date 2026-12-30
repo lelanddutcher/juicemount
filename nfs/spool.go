@@ -1856,8 +1856,19 @@ func (s *SpoolStore) RecoverOnBoot(ctx context.Context) (RecoveryReport, error) 
 			// a receipt nothing proves that removal is safe: keep the bytes.
 			if fileExists && completing[r.ID] {
 				s.countLocal(r.SpoolFile, r.Size)
+			} else if completing[r.ID] {
+				// Local file was already unlinked before the hold delete failed
+				// or the process stopped: nothing was counted in s.used, so keep
+				// post-boot cleanup from subtracting r.Size from other queued files.
+				s.markUncountedLocal(r.SpoolFile)
 			} else if fileExists {
-				if _, err := s.setAsideFile(r.SpoolFile, r.NFSPath, "This file was uploaded, but this Mac has no receipt for it, so this copy was not deleted."); err != nil {
+				reason := "This file was uploaded, but this Mac has no receipt for it, so this copy was not deleted."
+				if prev, ok, err := s.meta.SetAsideFileByPath(r.SpoolFile); err != nil {
+					return report, fmt.Errorf("recover: %w", err)
+				} else if ok && prev.Reason != "" {
+					reason, _, _ = strings.Cut(prev.Reason, " It is kept at ")
+				}
+				if _, err := s.setAsideFile(r.SpoolFile, r.NFSPath, reason); err != nil {
 					return report, fmt.Errorf("recover: %w", err)
 				}
 				report.SetAside++
@@ -2351,7 +2362,7 @@ func (s *SpoolStore) completeAcknowledged(item metadata.DrainCommitItem, result 
 	if s.hasPendingBoundContinuation(item.SpoolID) || s.hasPendingBoundContinuationPath(item.NFSPath) {
 		return &metadata.PendingSpoolContinuation{Cause: metadata.ErrSpoolContinuationConflict}
 	}
-	return s.meta.CleanupDrainCompletion(item, result, func() error {
+	if err = s.meta.CleanupDrainCompletion(item, result, func() error {
 		e, ok := s.index.Lookup(item.NFSPath)
 		evicted := ok && e.ID() == item.SpoolID && s.index.DeleteIfMatches(item.NFSPath, e)
 		if evicted {
@@ -2366,12 +2377,19 @@ func (s *SpoolStore) completeAcknowledged(item metadata.DrainCommitItem, result 
 			}
 			return fmt.Errorf("retain completion after source cleanup failure: %w", err)
 		}
-		s.releaseLocal(item.SpoolFile, item.Size)
-		nfslib.NoteDrainProgress()
-		s.roomMoves()
-		s.recordDrainDone(item.SpoolID, item.NFSPath, item.SpoolFile, item.Size)
 		return nil
-	})
+	}); err != nil {
+		return err
+	}
+	// Release capacity and record completion only after the SQL hold deletion
+	// commits: CleanupDrainCompletion succeeds at most once per receipt, so a
+	// failed SQL delete followed by a retry never double-frees spool capacity.
+	s.releaseLocal(item.SpoolFile, item.Size)
+	s.forgetLocal(item.SpoolFile)
+	nfslib.NoteDrainProgress()
+	s.roomMoves()
+	s.recordDrainDone(item.SpoolID, item.NFSPath, item.SpoolFile, item.Size)
+	return nil
 }
 
 // CancelForDelete cancels any in-flight spool entry for nfsPath so a pending
