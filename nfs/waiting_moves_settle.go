@@ -253,6 +253,9 @@ func (d *Drainer) doesNotCome(m metadata.WaitingMove) (err error) {
 			return true
 		}
 		jmlog.Warn("a file that was replaced offline stays on the server: the one that was moved over it does not come", "path", o.Shown)
+		if err = d.spool.dropKept(&o); err != nil {
+			return false
+		}
 		if goesBack(&o) {
 			err = d.spool.putMoves([]metadata.WaitingMove{o})
 		} else {
@@ -263,7 +266,15 @@ func (d *Drainer) doesNotCome(m metadata.WaitingMove) (err error) {
 	if err != nil {
 		return err
 	}
-	return d.endMove(m, 0)
+	back, err := d.spool.keptComesBack(&m)
+	if err != nil {
+		return err
+	}
+	if err := d.endMove(m, 0); err != nil {
+		return err
+	}
+	d.spool.keptListed(m, back)
+	return nil
 }
 
 // wasReplacedBy reports that o goes away only because m was moved over it.
@@ -286,8 +297,11 @@ func (d *Drainer) keepName(ino uint64) error {
 	if now, ok := d.spool.moveOf(ino); !ok || now.To != m.To {
 		return errSentBusy
 	}
-	was := m.To
-	var err error
+	was := m
+	back, err := d.spool.keptComesBack(&m)
+	if err != nil {
+		return err
+	}
 	if goesBack(&m) {
 		err = d.spool.putMoves([]metadata.WaitingMove{m})
 	} else {
@@ -296,10 +310,11 @@ func (d *Drainer) keepName(ino uint64) error {
 	if err != nil {
 		return err
 	}
-	if was == "" {
-		was = m.Shown
+	d.spool.keptListed(was, back)
+	if was.To == "" {
+		was.To = m.Shown
 	}
-	d.showServer(m, was)
+	d.showServer(m, was.To)
 	return nil
 }
 
@@ -321,7 +336,11 @@ func moveNames(m metadata.WaitingMove) []string {
 	return names
 }
 
+// endMove ends the record of m, and what it kept (keptComesBack takes that out first).
 func (d *Drainer) endMove(m metadata.WaitingMove, ctimeNs int64) error {
+	if err := d.spool.dropKept(&m); err != nil {
+		return err
+	}
 	return d.spool.changeMoves(func() error { return d.spool.meta.WaitingMoveDone(m.File.Ino, ctimeNs) }, nil, m.File.Ino)
 }
 
@@ -428,6 +447,17 @@ func (d *Drainer) settleStep(rt drainRoute, ino uint64, leave bool) (again bool,
 	f, err := d.findMoved(rt, m)
 	if err != nil {
 		return false, err
+	}
+	if k := d.ns.sharedByNumber(m.File.Ino); k != nil && f.at == "" && f.other == "" && m.To == "" && sillyName(m.Places[0]) { // hidden_names.go
+		st, err := settleLook(d, rt, path.Join(path.Dir(m.Places[0]), path.Base(k.name)))
+		switch {
+		case err == nil && uint64(st.Ino) == k.file: //nolint:unconvert // int types differ on Darwin
+			d.ns.hiddenNameWent(k, &st)
+		case err == nil || errors.Is(err, os.ErrNotExist):
+			d.ns.dropHidden(k)
+		default:
+			return false, err
+		}
 	}
 	switch {
 	case f.other != "":
@@ -630,6 +660,9 @@ func (d *Drainer) settleDelete(rt drainRoute, f foundMove, leave bool) (again bo
 	}
 	switch {
 	case save != nil && f.known:
+		if err := d.spool.dropKept(&f.WaitingMove); err != nil {
+			return false, err
+		}
 		now := metadata.SpoolBase{Kind: metadata.SpoolBaseReplace, Ino: f.File.Ino, MtimeNs: f.st.Mtim.Nano(), CtimeNs: f.st.Ctim.Nano(), Len: f.st.Size}
 		return false, d.spool.changeMoves(func() error {
 			replaced, err := d.spool.meta.WaitingMoveReplaced(f.at, now)
@@ -653,6 +686,15 @@ func (d *Drainer) settleDelete(rt drainRoute, f foundMove, leave bool) (again bo
 				return false, err
 			}
 		}
+		// The file can have its own name there too, for a save that waits over it
+		// (hidden_names.go): the change time that these steps give it is this Mac's own.
+		k := d.ns.sharedByNumber(f.File.Ino)
+		if k != nil && !expectOf(k.base).matches(&f.st) {
+			k = nil
+		}
+		if k != nil {
+			ownNames.set(k.file, time.Now().Add(ownRenameTakes))
+		}
 		if same, err := d.stepAside(rt, &f, true); err != nil || !same || !f.known {
 			return err == nil, err
 		}
@@ -662,12 +704,31 @@ func (d *Drainer) settleDelete(rt drainRoute, f foundMove, leave bool) (again bo
 		if err := settleUnlink(d, rt, f.at); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return false, err
 		}
+		if k != nil {
+			d.ns.ownNameChanged(k.file)
+			d.ns.dropHidden(k)
+		}
 		if err := d.endMove(f.WaitingMove, 0); err != nil {
 			return false, err
 		}
 		d.ns.publishEvent(metadata.MetadataEvent{Op: "delete", Path: f.Home, Inode: f.File.Ino})
 		jmlog.Info("offline change: deleted on the server too", "path", f.Home, "was", f.Shown)
 		return false, nil
+	}
+	// The hidden name of an open file whose server file kept the name that this Mac
+	// showed (hidden_names.go): that name has every byte of the change. The save there
+	// becomes a conflict copy beside it; the hidden name goes.
+	if sillyName(f.at) && f.Shown != f.at {
+		if st, err := settleLook(d, rt, f.Shown); err == nil && st.Ino == f.st.Ino && st.Mode&unix.S_IFMT == unix.S_IFREG {
+			if err := settleUnlink(d, rt, f.at); err != nil && !errors.Is(err, os.ErrNotExist) {
+				return false, err
+			}
+			if k := d.ns.sharedByNumber(f.File.Ino); k != nil {
+				d.ns.dropHidden(k)
+			}
+			jmlog.Info("offline change: a hidden name goes; the file keeps its own name with a teammate's change", "path", f.Shown, "hidden_name", path.Base(f.at))
+			return false, d.endMove(f.WaitingMove, 0)
+		}
 	}
 	// A teammate changed the file, and nobody here has seen that. It stays, under a
 	// name that says what it is when the program had given it one of its own and took
@@ -844,7 +905,7 @@ func (d *Drainer) settleRenamed(rt drainRoute, f foundMove, leave bool) (again b
 	} else if row := d.ns.store.LookupByPath(f.To); row != nil && !d.spool.waitsForUpload(f.To) {
 		_ = d.ns.keepRow(row) // a listing that was read before this must not take its place
 	}
-	if f.To == f.Home {
+	if f.To == f.Home || f.To == old {
 		jmlog.Info("offline change: the file has its former name on the server again", "path", f.To)
 		return false, nil
 	}

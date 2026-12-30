@@ -174,6 +174,7 @@ func (e *SpoolEntry) setDate(t time.Time, writingOnly bool) (done bool, err erro
 		e.noteDate(t)
 		e.still.Store(nil)
 		e.noteDateLocked(t)
+		e.who.signed = time.Now()
 	}
 	return true, err
 }
@@ -305,6 +306,7 @@ func (h *JuiceMountHandler) setServerDate(op *namespaceOperation, rel string, mt
 		}
 		return h.dateLater(row, mtime, rowMtimeNs(row)) // the server gets it when the link is back
 	}
+	h.inPlaceDates.forget(row.Inode)
 	me, we := h.writeRoute()
 	if row.MtimeNsecKnown && row.NFSMtime().Equal(mtime) || h.fusePath == "" && we == nil {
 		return nil
@@ -323,6 +325,7 @@ func (h *JuiceMountHandler) setServerDate(op *namespaceOperation, rel string, mt
 		}
 		return nil
 	}
+	known := h.asKnown(rel, row) // before the change: is the file what this Mac knows?
 	got, err := h.dateOnServer(me, we, rel, mtime, false, before)
 	var refused *nfslib.NFSStatusError
 	if errors.As(err, &refused) {
@@ -346,9 +349,11 @@ func (h *JuiceMountHandler) setServerDate(op *namespaceOperation, rel string, mt
 		return nil
 	}
 	op.mutated = true
-	h.store.NoteOwnChange(h.numberOnServer(row)) // the date moved its change time
 	if !listed {
 		return nil // the feed brings the row of this file
+	}
+	if known {
+		h.noteVerifiedOwnAttr(h.numberOnServer(row))
 	}
 	if err := h.store.SetOwnMtime(rel, row.Inode, got); err != nil {
 		return err

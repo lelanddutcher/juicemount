@@ -1430,12 +1430,20 @@ func TestStopWithANameInBetween(t *testing.T) {
 }
 
 // macOS gave the old file a hidden name while the link was there, and a teammate changed
-// that file after it. Nobody finds it under that name, so it gets a conflict name.
+// that file after it. A file that got another one under the hidden name: nobody finds
+// it there, so it gets a conflict name. A change inside the file is a change of the
+// file that the server has at its name too, until the upload replaces it
+// (hidden_names.go): it keeps that name, and the save goes beside it.
 func TestHiddenNameNeverStays(t *testing.T) {
 	const hidden = "d/.nfs.2005111e.4617"
-	for name, change := range map[string]func(file string){
-		"changed":  func(file string) { overwrite(t, file, theirVersion, false) },
-		"replaced": func(file string) { swapFile(t, file, theirVersion) },
+	for name, tc := range map[string]struct {
+		change func(file string)
+		want   map[string][]byte
+	}{
+		"changed": {func(file string) { overwrite(t, file, theirVersion, false) },
+			map[string][]byte{"d/": nil, "d/x": theirVersion, "d/x (conflict)": moveSaves[0]}},
+		"replaced": {func(file string) { swapFile(t, file, theirVersion) },
+			map[string][]byte{"d/": nil, "d/x": moveSaves[0], "d/x (conflict)": theirVersion}},
 	} {
 		t.Run(name, func(t *testing.T) {
 			a := startOfflineApp(t)
@@ -1450,9 +1458,9 @@ func TestHiddenNameNeverStays(t *testing.T) {
 			a.steps(stepRemove(hidden))
 			a.link(true)
 			time.Sleep(20 * time.Millisecond) // the clock of file times has steps
-			change(filepath.Join(a.nas, hidden))
+			tc.change(filepath.Join(a.nas, hidden))
 			a.online()
-			a.treeIs(map[string][]byte{"d/": nil, "d/x": moveSaves[0], "d/x (conflict)": theirVersion})
+			a.treeIs(tc.want)
 		})
 	}
 }

@@ -324,9 +324,14 @@ func (c *conn) serve(ctx context.Context) {
 		// here. The serve loop's next readRequestHeader will then
 		// return an error and we exit cleanly. net.Conn.Close is
 		// idempotent so multiple goroutines closing is safe.
+		// Here, before the next request is read: a COMMIT behind a WRITE must know of it.
+		writeEnded := requestArrived(c.Server.Handler, w.req)
 		c.Server.rpcStarted()
 		go func(w *response) {
 			defer c.Server.rpcDone()
+			if writeEnded != nil {
+				defer writeEnded()
+			}
 			defer func() {
 				// [JM6-concurrent] Recover from handler panics so a
 				// nil-deref or unanticipated XDR state in a single

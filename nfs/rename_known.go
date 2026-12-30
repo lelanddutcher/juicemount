@@ -36,7 +36,7 @@ type shownFile struct {
 // to. errTheirs: another one is there, and nothing was renamed.
 func (h *JuiceMountHandler) renameKnown(from, to string, dest shownFile, guess renameGuess) error {
 	ends, d := h.renameEnds(from, to, guess), h.drainer.Load()
-	if d == nil || h.redisClient.Load() == nil || pin.IsOffline() {
+	if d == nil || (h.redisClient.Load() == nil && !dest.save.waits) || pin.IsOffline() {
 		return ends.rename(0) // a folder that stands for the volume (tests), or a refusal
 	}
 	if spool := h.spool.Load(); spool != nil && !dest.save.waits && spool.conflicts.unseen(to, h) != nil {
@@ -110,7 +110,12 @@ func fileOfBase(b metadata.SpoolBase) (over metadata.FileNow, known bool) {
 	case metadata.SpoolBaseAbsent:
 		return over, true
 	case metadata.SpoolBasePresent, metadata.SpoolBaseMoved, metadata.SpoolBaseReplace:
-		return metadata.FileNow{Inode: b.Ino, Size: b.Len, MtimeNs: b.MtimeNs, CtimeNs: max(b.CtimeNs, 0)}, b.Ino != 0
+		if b.CtimeNs < 0 {
+			// Negative CtimeNs is an upper bound, not an exact ctime: look at the server
+			// before replacing so a teammate's same-length/same-mtime edit is detected.
+			return metadata.FileNow{Inode: b.Ino, Size: b.Len, MtimeNs: b.MtimeNs}, false
+		}
+		return metadata.FileNow{Inode: b.Ino, Size: b.Len, MtimeNs: b.MtimeNs, CtimeNs: b.CtimeNs}, b.Ino != 0
 	}
 	return over, false
 }
@@ -183,6 +188,12 @@ func (d *Drainer) saveIsAbout(rt drainRoute, save localSave, dest string, now *u
 			}
 		}
 	}
+	if b.CtimeNs < 0 && b.Ino != 0 && (b.Kind == metadata.SpoolBasePresent || b.Kind == metadata.SpoolBaseMoved || b.Kind == metadata.SpoolBaseReplace) {
+		if renamed {
+			return sameButForCtime(metadata.FileNow{Inode: b.Ino, Size: b.Len, MtimeNs: b.MtimeNs}, there)
+		}
+		return expectOf(b).matches(now)
+	}
 	over, known := fileOfBase(b)
 	return known && sameButForCtime(over, there) && (renamed || over.CtimeNs == 0 || over.CtimeNs == there.CtimeNs)
 }
@@ -190,6 +201,20 @@ func (d *Drainer) saveIsAbout(rt drainRoute, save localSave, dest string, now *u
 // fsRenameNew renames a file of the volume to a name that must be free.
 func (h *JuiceMountHandler) fsRenameNew(from, to string) error {
 	return h.renameEnds(from, to, renameGuess{}).rename(wire.RenameFlagNoReplace)
+}
+
+// rowOfAnother reports that row, which came to name with a save that only this Mac has,
+// is of a teammate's file: a listing had put it at the save's former name. That file stays
+// there on the server. The save needs a row of its own (settleName). Else two names have
+// one number as soon as the list shows that file again: memory then drops this name, the
+// database keeps it, and the upload of the save cannot end. Nobody else hears of the
+// rename either: the event would take that file's name away in their lists.
+func (h *JuiceMountHandler) rowOfAnother(name string, row *metadata.Entry, save localSave) bool {
+	if save.base.Kind != metadata.SpoolBaseAbsent || !row.Mode.IsRegular() || syntheticInode(row.Inode) {
+		return false
+	}
+	now, ok := h.spool.Load().LookupActive(name)
+	return ok && now.Inode() != 0 && !h.store.SameFile(now.Inode(), row.Inode)
 }
 
 // renameBeside gives the server's file from, which cannot have the name to, a
@@ -235,6 +260,9 @@ func (h *JuiceMountHandler) renameBeside(source *metadata.Entry, from, to string
 		"path", to, "conflict_copy", path.Base(copied))
 	h.noteBeside(to, copied, &there, statInode(fi), fi.ModTime().UnixNano(), fi.Size())
 	settle := func() error {
+		if err := h.endReplaced(to); err != nil {
+			return err
+		}
 		if h.store.LookupByPath(from) != nil {
 			if err := h.moveRow(from, copied); err != nil {
 				return err

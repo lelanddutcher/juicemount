@@ -36,6 +36,23 @@
   "input/output error": the app asked its helper for the size of the file, and an
   answer that took longer than two seconds counted as an error. Now the program is
   told to come again.
+- A program saved a file by rename while another program had the old version open,
+  for example a preview. For 6 to 30 seconds the server then had no file under that
+  name: a teammate got "no such file", and when the program closed the old version, the
+  server had neither version until the upload ended. Now the server keeps the old file
+  under its name until the upload replaces it in one step, and the program that holds
+  the old version reads it to the end, also after the upload. The macOS and the Linux
+  NFS client both do this. A file that you delete while a program has it open is gone
+  for teammates within about a second. If a teammate saves under the name in that
+  second, their version stays, and yours goes beside it as before. Such a delete is
+  also finished when the app crashes, or quits without a link, at that moment. What a
+  program still writes into the old version stays in the old version.
+- Changing the permissions of a newly saved file while its upload is still waiting (or
+  creating it with permissions other than `0644`, such as `0600`, `0755`, or `0444`)
+  now shows those permissions right away in `ls -l` and `stat`, including after a
+  restart or rename before upload, instead of always showing `0644` until the upload
+  finishes. Changing permissions back to `0644` while the upload still waits now also
+  reaches the server instead of being skipped.
 - The menu says when a file has two versions. When somebody else saved a file while you
   worked on it, your save goes to a file of its own beside it, and the open window still
   showed the old name. Now the menu-bar icon gets an orange mark, and the menu names the
@@ -54,6 +71,14 @@
   changed in the very moment in which the link went, with the same length and date. The
   save then replaces that version. The comparison goes by the clocks of the two Macs, so
   they must be right.
+- You copy files into a folder, and a teammate renames that folder on another Mac
+  meanwhile: the copy now goes on in the renamed folder. The old folder came back with
+  the rest of the files, so the copy was split in two, and some files were there twice.
+  The same holds when the folder above it is renamed, for new folders and links inside,
+  for a file that is still being written, and when your Mac has no link at that time.
+  A file of the teammate with the same name stays; yours is beside it as a conflict copy.
+  A folder that the teammate deleted still comes back with your files, so that nothing
+  is lost.
 - After a day on which nobody changed anything, the next start of the app did not read
   the list of files again, and what teammates had changed while the app was not running
   could stay unseen for up to a day. Now each start reads the list, beside your work. On a
@@ -85,6 +110,44 @@
   of the app the program goes on; after a power cut the part that came is in the list
   of failed saves, and "Save to this Mac" puts it together. A file that fits is saved
   as before.
+- A save ends when its program closes the file. NFS has no "close", so the app took
+  silence for the end: a program that paused for longer than 45 s with its file open
+  still showed teammates half of it, and a file from a program that gave no sign of
+  its end waited 45 s for its name. Now the app asks macOS which programs have a file
+  of the volume open for writing. While one has, a new file gets no name on the server
+  and an old file is not replaced, however long the program is silent; the bytes go
+  up meanwhile into a hidden file. When the program has closed it, the file gets its
+  name about five seconds later, also a large one from a program that gives no sign of
+  its end. macOS keeps some files of its own background programs secret (the places you
+  were at, Screen Time). The app knows that these are not files of the volume, so they do not
+  hold a save back. A program that flushes its file, closes it later without a change and
+  runs on gives no sign of that close, and a drive that was mounted again tells
+  nothing about the old one: those saves end by silence, counted from the close. This
+  holds for a file from 1 MiB on whose program the
+  app can see; every other save ends by silence as before: a smaller file, a lock or
+  log file, a copy by the Finder (its helper belongs to another user), and a program
+  that was gone before the app could look. A file that stays open and silent for ten
+  minutes goes up as it is, so that a render or a recording that runs for hours is
+  on the server; one that got its last name or its date, as a project that an editor
+  keeps open, goes up after 45 s. The status names the program that a save waits
+  for. For this the drive is mounted with the kind of login that names the
+  user of each call (AUTH_SYS); a mount that the app kept over an update has the old
+  kind, and ends its saves by silence until the next mount. `JM_NFS_AUTH=null` in the
+  app's environment goes back to the old kind for every mount.
+- A program that pauses in the middle of a large new file no longer shows teammates
+  half of it. NFS has no "close": a flush and five seconds of silence counted as the
+  end of a save, so the half file got its name on the server, and teammates watched it
+  grow for a minute. Now a file of more than 16 MiB that shows no sign of its end goes
+  up after the same silence as before, but into a hidden file, and gets its name after
+  45 s of silence. A program that goes on in that time loses nothing: only what it
+  changes goes up again. Signs of an end are a date that the program sets (Finder,
+  `cp -p`, rsync), a new name, and an ordinary unmount; a file with one of them gets
+  its name as fast as before. A large file from a program that gives no sign, such as a
+  plain `cp`, is seen by teammates up to 40 s later than before on a fast link. The Mac
+  itself shows the file all the time and reads it from its own disk. Smaller files are
+  saved as before. When the Mac loses power in such a wait, the file is in the
+  list of failed saves, also when the program had written all of it: the app cannot know
+  that. "Save to this Mac" gives it back. Check it, and copy it to the volume again.
 - "Cancel Quit" works again when you quit from JuiceMount's menu while a program has a
   file open. The button did not react, and the countdown went on until the volume was
   ejected by force.
@@ -116,7 +179,8 @@
   60 MB in requests of 128 KB take 0.7 s on a fast link (1.1 s with the mount).
   Nobody is answered before the server has the bytes. When an operation fails,
   each request is done again by itself, so each one hears the answer to its own
-  bytes. Bytes that overlap are written in the order in which the requests came.
+  bytes. Bytes that overlap are written in the order in which the requests came, when one has its
+  answer before the next one is sent, as macOS does it.
   One small change alone costs what it did.
   - With the helper (engine `direct`), and for a file that keeps its length, the
     next bytes go to the server while it commits the ones before: one operation
@@ -128,6 +192,18 @@
     slow link carries about 5 of its 10 Mbit/s there. With the mount, one
     operation also asked the server six times for the free space of the volume
     (twelve round trips); it asks once for each mount now.
+
+- `ls` and Finder answer at once beside a program that changes many bytes inside a
+  file of the server. macOS took each new date of that file for a change by another
+  computer, wrote out all that it held of the file before it answered (27 s on a link
+  with 10 Mbit/s and 200 ms), and forgot what it had read. The app now tells macOS
+  which changes are its own, as it does for new files. A database that commits many
+  times a second keeps its pages in the memory of the Mac. The app says "my own change"
+  only when nobody else can have changed the file in between: JuiceFS knows it, and the
+  app asks (patch 0056, `-jm40`). A teammate's change shows as soon as before.
+- The date of a file that a program changed on the server is final when the program
+  closes the file. It could move once more a second later, and some programs then say
+  "changed by another application".
 
 - A program that empties a file and writes it again (`cat > x`, `cp` over a file,
   many editors and exporters) no longer waits for the server. Such a save changed
@@ -772,6 +848,41 @@
   just before the file's last save arrived, and then waited a minute for the next file,
   counted the first file as wrong. The lab now also tells which save a reader got, and
   asks the second client's server itself beside its kernel.
+- A rating, or another note about a clip, goes into the small file beside the clip
+  (`.logger.json`) and leaves everything else in it as it is. Before, JuiceMount wrote
+  the file again from what it knew of it, and the notes of another program in the same
+  file were gone. When a program writes the file at that moment, the rating waits for it
+  or is refused, and the sender hears it.
+- A program saves a file: it writes a new one beside it and gives that the name of the old
+  one. When the old one was itself not uploaded yet, that last step was two steps on the
+  Mac. After a crash or with a full disk between them, the text was there only under the
+  program's temporary name. And another program that opened the file in that moment could
+  hear that there is no such file. Now it is one step.
+- A file on the volume is moved over a file whose last save is not uploaded yet, and the
+  server refuses the move. That save was gone, though the move did not happen. Now it stays
+  until the server has said yes.
+- The same without a link: the app makes such a move alone, and the server hears of it when
+  the link is back. If the server then refuses, or somebody has removed the moved file
+  meanwhile, the save was in no file any more. Now its copy stays on this Mac until the
+  server has made the move. If the move does not happen, the save is in the list of failed
+  saves, and "Save to this Mac" gives you the file. Until the link is back, the copy takes
+  room among the files that wait for their upload.
+- A teammate's new file takes a name at which a save of this Mac waits for its upload, and
+  a program here (Blender, for example) then moves "the old file" away. The save that moved
+  could be missing in Finder, with "server copy incomplete" in the menu, until the folder was
+  read again. All versions were on the server. Now the save has a row of its own, except
+  when the app was started again in between.
+- For a moment a file could look empty while a save took its name: a program that opened it
+  then read nothing. This happened when two programs saved the same file by turns, and on a
+  slow link the moment was longer. A program that reads its notes, changes them and saves
+  them could lose them this way. Now it reads the old or the new version.
+- A program writes inside a file in the very moment in which another program saves over it.
+  The write ended in "input/output error". Now it hears that its file was replaced, as it
+  does a moment later.
+- A conflict copy although nobody else had saved: an upload reached the server but its answer
+  was lost, and more than 64 saves of the same file followed before the next upload. The
+  server kept the older text under the name, and the newest was in the copy. Now only a text
+  that an upload was about to send counts, and the record of it stays while the file is saved.
 
 ### Server
 

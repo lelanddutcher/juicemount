@@ -26,7 +26,8 @@
 # offlinefolders, offlinerandom, onlinecost,
 # cutduringsave, writeaftercut, cutduringchanges, begunupload, manysaves, saveinplace,
 # killsave, killhalf, longcopy, inside, insidekill, newdatabase, oldnumber, openproject,
-# opencold, farfolder, farmove, besidefetch, killread, largesave, largekill and largecut (README.md says what each checks).
+# opencold, farfolder, farmove, besidefetch, killread, largesave, largekill, largecut,
+# insidespeed and insidedate (README.md says what each checks).
 # saveinplace and longcopy also take the link thin-far (10 Mbit/s, 200 ms), the large
 # ones far-20 (20 Mbit/s, 200 ms), and farfolder, farmove, besidefetch and killread far-100 (100 Mbit/s, 200 ms).
 # Results: ED_OUT (default results/<time>, git-ignored): results.jsonl and each
@@ -188,6 +189,8 @@ later() {
   done
 }
 
+# far-100 (100 Mbit/s, 200 ms) is for farfolder, farmove, killread, and longcopy
+# with a pause in a large file (-mb 512 -part 1001 -pauses 1 -pause 40s).
 shape() {
   case "$1" in lan|abroad|thin-far|far-20|far-100|mid) ;; *) die "the link is lan, mid, abroad, thin-far, far-20 or far-100" ;; esac
   "$LAB" shape "$1" >/dev/null
