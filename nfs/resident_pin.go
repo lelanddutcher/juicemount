@@ -19,10 +19,16 @@ import (
 // OwnedPinProvider admits only app-owned FUSE materialization. Arbitrary
 // external cache fills have no provenance and cannot use this handoff.
 type OwnedPinProvider struct {
-	h    *JuiceMountHandler
-	pins *pin.Store
-	mu   sync.RWMutex
-	live map[string]pinLiveAuthority
+	h            *JuiceMountHandler
+	pins         *pin.Store
+	mu           sync.RWMutex
+	live         map[string]pinLiveAuthority
+	moveMu       sync.Mutex
+	moves        []pinSubtreeMoveEvent
+	rescanNeeded bool
+	suspectRoots map[string]struct{}
+	moveNotify   chan struct{}
+	reconcileMu  sync.Mutex
 }
 
 type pinWitness struct {
@@ -64,7 +70,16 @@ type ownedPinJob struct {
 }
 
 func NewOwnedPinProvider(h *JuiceMountHandler, pins *pin.Store) *OwnedPinProvider {
-	return &OwnedPinProvider{h: h, pins: pins, live: make(map[string]pinLiveAuthority)}
+	p := &OwnedPinProvider{
+		h:          h,
+		pins:       pins,
+		live:       make(map[string]pinLiveAuthority),
+		moveNotify: make(chan struct{}, 1),
+	}
+	if h != nil {
+		h.pinProvider.Store(p)
+	}
+	return p
 }
 
 func (p *OwnedPinProvider) DiscardReady(e pin.Entry) { p.Revoke(e.Path, e.Generation) }
@@ -173,6 +188,7 @@ func (p *OwnedPinProvider) Capture(ctx context.Context, e pin.Entry) (pin.OwnedA
 	if err != nil {
 		return fail(err)
 	}
+	p.recordRootInodeFromChain(e.PinRoot, observed.Chain)
 	j.identity, j.observed, j.binding, j.writerGeneration = identity, observed, binding, writerGen
 	return j, nil
 }
@@ -384,6 +400,7 @@ func (j *ownedPinJob) Finalize(ctx context.Context, e pin.Entry) (bool, error) {
 		p.mu.Unlock()
 		return false, err
 	}
+	p.recordRootInodeFromChain(e.PinRoot, j.observed.Chain)
 	return true, nil
 }
 
@@ -495,6 +512,7 @@ func (p *OwnedPinProvider) ValidateReady(ctx context.Context, e pin.Entry) bool 
 		p.DiscardReady(e)
 		return false
 	}
+	p.recordRootInodeFromChain(e.PinRoot, w.Observed.Chain)
 	return true
 }
 
