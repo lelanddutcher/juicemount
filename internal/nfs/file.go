@@ -227,8 +227,10 @@ func tryStat(fs billy.Filesystem, path []string) *FileAttribute {
 // per-RPC Stat amplification was the dominant cost on cached reads (~640ms
 // mean READ for chunks JuiceFS serves in microseconds).
 //
-// Returning a non-nil os.FileInfo opts the handle into the fast path; a
-// handle that returns nil falls back to the legacy fs.Stat / tryStat path.
+// Returning a non-nil os.FileInfo supplies the handle's attributes for size-
+// clamping and post-op attrs; returning nil omits post_op_attr rather than
+// falling back to a separate path-based tryStat (which could describe a
+// different file than the open handle).
 type CachedInfoProvider interface {
 	CachedInfo() os.FileInfo
 }
@@ -315,18 +317,20 @@ type eofReadObserver interface {
 }
 
 // tryCachedStat returns a FileAttribute synthesized from a handle's cached
-// info, or nil if the handle didn't supply one. fullPath is used only for
-// the file-id fallback (when Sys() doesn't carry an inode).
-func tryCachedStat(fh interface{}, fullPath string) *FileAttribute {
+// info, and provided=true when fh implements CachedInfoProvider. fullPath is
+// used only for the file-id fallback (when Sys() doesn't carry an inode).
+// When provided is true and the returned attribute is nil, the caller must
+// omit post_op_attr rather than falling back to a separate path lookup.
+func tryCachedStat(fh interface{}, fullPath string) (*FileAttribute, bool) {
 	cp, ok := fh.(CachedInfoProvider)
 	if !ok {
-		return nil
+		return nil, false
 	}
 	info := cp.CachedInfo()
 	if info == nil {
-		return nil
+		return nil, true
 	}
-	return ToFileAttribute(info, fullPath)
+	return ToFileAttribute(info, fullPath), true
 }
 
 // WriteWcc writes the `wcc_data` representation of an object.
