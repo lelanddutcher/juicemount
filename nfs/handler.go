@@ -5728,6 +5728,10 @@ func (jfs *juiceFS) captureRename(oldEntry, destEntry *metadata.Entry, oldpath, 
 
 func (jfs *juiceFS) rename(oldpath, newpath string, op *namespaceOperation) error {
 	op.what = "rename"
+	if oldpath != newpath && derivativeDirRenameForbidden(oldpath, newpath) &&
+		jfs.handler.isDirForDerivRenameGuard(oldpath, pin.IsOffline()) {
+		return derivativeDirRenameRefusal(oldpath, newpath)
+	}
 	if spool := jfs.handler.spool.Load(); spool != nil {
 		for _, name := range []string{oldpath, newpath} {
 			if spool.ReadFault(name) {
@@ -5799,6 +5803,11 @@ func (jfs *juiceFS) rename(oldpath, newpath string, op *namespaceOperation) erro
 	}
 	if err != nil {
 		return err
+	}
+	if oldpath != newpath && oldEntry != nil && oldEntry.IsDir {
+		if err := derivativeDirRenameRefusal(oldpath, newpath); err != nil {
+			return err
+		}
 	}
 	sourceToken, destinationToken, destinationParentToken := tokens.source, tokens.destination, tokens.destinationParent
 	var srcFirst *metadata.Entry
@@ -6745,6 +6754,9 @@ func (jfs *juiceFS) removeKind(filename string, rmdir bool) error {
 
 func (jfs *juiceFS) MkdirAll(dirname string, perm os.FileMode) error {
 	dirname = strings.TrimPrefix(dirname, "/")
+	if err := derivativeMkdirRefusal(dirname); err != nil {
+		return err
+	}
 	return jfs.namespaceMutation([]string{dirname}, func(op *namespaceOperation) error {
 		return jfs.mkdirOnce(dirname, perm, op)
 	})
@@ -6752,6 +6764,9 @@ func (jfs *juiceFS) MkdirAll(dirname string, perm os.FileMode) error {
 
 func (jfs *juiceFS) mkdirAll(dirname string, perm os.FileMode, op *namespaceOperation) error {
 	op.what = "mkdir"
+	if err := derivativeMkdirRefusal(dirname); err != nil {
+		return err
+	}
 	// Online with the spool: answer at local speed and let the drainer
 	// create the folder with its reserved inode (spooled_mkdir.go).
 	if handled, err := jfs.spoolMkdir(dirname, perm, op); handled {

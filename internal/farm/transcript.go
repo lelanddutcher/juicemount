@@ -432,30 +432,27 @@ func GenerateTranscript(store *derivatives.Store, path string, opt Options) AIRe
 	}
 	defer derivDir.Close()
 	rel := derivatives.AIBlobWriteNameAt(derivDir)
-	ai := loadExistingAIMerged(opt.Mount, inode)
-	ai.Transcript = tr
-	if ai.AIProviderSummary == nil {
-		ai.AIProviderSummary = map[string]string{}
+	legacyRaw, _, err := readExistingAIBlobAt(derivDir, derivatives.AIBlobNameLegacy)
+	if err != nil {
+		res.Err = fmt.Errorf("read %s: %w", derivatives.AIBlobNameLegacy, err)
+		return res
 	}
-	ai.AIProviderSummary["transcript"] = tr.Model
-	doc := &LoupeJSON{
-		LoggerVersion: 1,
-		SchemaVersion: "1.0",
-		IndexedAt:     time.Now().UTC().Format(time.RFC3339),
-		Media:         buildMedia(path, tech, hash), // full block every time (Rule B)
-		AI:            ai,
+	currentRaw, _, err := readExistingAIBlobAt(derivDir, derivatives.AIBlobName)
+	if err != nil {
+		res.Err = fmt.Errorf("read %s: %w", derivatives.AIBlobName, err)
+		return res
 	}
-
-	// Keep the version KEY consistent with the blob's NAME. Writing
-	// `logger_version` into a still-legacy-named blob silently breaks a consumer
-	// that decodes only `loupe_version`.
-	doc.SetVersionKeyForBlob(rel)
+	out, err := editAIBlob(legacyRaw, currentRaw, rel, buildMedia(path, tech, hash), tr, time.Now().UTC().Format(time.RFC3339))
+	if err != nil {
+		res.Err = fmt.Errorf("merge %s: %w", rel, err)
+		return res
+	}
 	if err := ctx.Err(); err != nil {
 		res.Err = err
 		return res
 	}
 
-	if err := writeLoupeAt(derivDir, rel, doc); err != nil {
+	if err := derivatives.WriteFileAt(derivDir, rel, out, 0o644); err != nil {
 		res.Err = fmt.Errorf("write %s: %w", rel, err)
 		return res
 	}
@@ -492,25 +489,25 @@ func GenerateTranscript(store *derivatives.Store, path string, opt Options) AIRe
 // an unbounded ReadFile is an unbounded allocation driven by another app.
 const maxAIBlobBytes = 64 << 20
 
-func loadExistingAI(mount, blobRel string) *LoupeAI {
+func loadExistingAI(mount, blobRel string) (*LoupeAI, bool, error) {
 	// Symlink guard (2026-08-04 review): this runs server-side on the farm host
 	// against a consumer-writable tree, so an unguarded ReadFile is an arbitrary
 	// local-file read on the farm.
 	// Read from the VALIDATED DESCRIPTOR. Stat-then-ReadFile resolves the name
 	// twice, so the path can be swapped for a symlink in between — the guard
 	// returns an fd precisely so the bytes read are the bytes checked.
-	fh, gerr := derivatives.OpenRegularUnder(mount, blobRel)
-	if gerr != nil {
-		return &LoupeAI{}
+	raw, exists, err := readExistingAIBlobUnder(mount, blobRel)
+	if err != nil || !exists {
+		return nil, exists, err
 	}
-	defer fh.Close()
-	if raw, err := io.ReadAll(io.LimitReader(fh, maxAIBlobBytes)); err == nil {
-		var d LoupeJSON
-		if json.Unmarshal(raw, &d) == nil && d.AI != nil {
-			return d.AI
-		}
+	if _, err := parseAIBlob(raw); err != nil {
+		return nil, true, err
 	}
-	return &LoupeAI{}
+	var d LoupeJSON
+	if err := json.Unmarshal(raw, &d); err != nil {
+		return nil, true, classifyJSONErr(err)
+	}
+	return d.AI, true, nil
 }
 
 // loadExistingAIMerged unions the AI blocks of EVERY blob present in blobDir —
@@ -526,15 +523,24 @@ func loadExistingAI(mount, blobRel string) *LoupeAI {
 //
 // Merge order is legacy-then-current (AIBlobReadPaths), so the newer file wins
 // any sub-kind both define while sub-kinds only the legacy file has survive.
-func loadExistingAIMerged(mount string, inode uint64) *LoupeAI {
+//
+// Corrupt or unreadable existing blobs return an error instead of silently
+// collapsing into an empty bundle.
+func loadExistingAIMerged(mount string, inode uint64) (*LoupeAI, error) {
 	out := &LoupeAI{}
 	// Anchored at the mount so no component of .juicemount/derivatives/<inode>/
 	// can be a symlink — this runs on the farm host against a tree the consumer
 	// can write. Order stays legacy-then-current so the newer file wins.
 	for _, name := range []string{derivatives.AIBlobNameLegacy, derivatives.AIBlobName} {
-		mergeAIInto(out, loadExistingAI(mount, derivatives.DerivBlobRel(inode, name)))
+		ai, exists, err := loadExistingAI(mount, derivatives.DerivBlobRel(inode, name))
+		if err != nil {
+			return nil, fmt.Errorf("read %s: %w", name, err)
+		}
+		if exists {
+			mergeAIInto(out, ai)
+		}
 	}
-	return out
+	return out, nil
 }
 
 // mergeAIInto unions src into dst. A sub-kind present in src replaces dst's —
@@ -587,12 +593,4 @@ func buildMedia(srcPath string, tech *Tech, hash string) LoupeMedia {
 		m.Codec = tech.Audio[0].Codec
 	}
 	return m
-}
-
-func writeLoupeAt(dir *os.File, name string, doc *LoupeJSON) error {
-	b, err := json.MarshalIndent(doc, "", "  ")
-	if err != nil {
-		return err
-	}
-	return derivatives.WriteFileAt(dir, name, b, 0o644)
 }

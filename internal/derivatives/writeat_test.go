@@ -2,7 +2,9 @@ package derivatives
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -116,5 +118,62 @@ func TestStageReaderCopiesCompletedArtifactOnce(t *testing.T) {
 	}
 	if !bytes.Equal(got, want) {
 		t.Fatalf("staged bytes differ: got %d bytes, want %d", len(got), len(want))
+	}
+}
+
+func TestOpenRegularAtGuardsSymlinksAndNonRegular(t *testing.T) {
+	mount := t.TempDir()
+	rel := DerivDirRel(880004)
+	if err := EnsureDirUnder(mount, rel); err != nil {
+		t.Fatal(err)
+	}
+	dir, err := OpenDirUnder(mount, rel)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dir.Close()
+
+	// Missing file -> os.ErrNotExist.
+	if _, err := OpenRegularAt(dir, "missing.json"); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("missing file: err=%v, want os.ErrNotExist", err)
+	}
+
+	// Regular file -> readable.
+	if err := WriteFileAt(dir, "ai.logger.json", []byte(`{"ok":1}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	f, err := OpenRegularAt(dir, "ai.logger.json")
+	if err != nil {
+		t.Fatalf("regular file: %v", err)
+	}
+	got, err := io.ReadAll(f)
+	_ = f.Close()
+	if err != nil || string(got) != `{"ok":1}` {
+		t.Fatalf("read regular: %q err=%v", string(got), err)
+	}
+
+	// Symlink -> refused (not os.ErrNotExist).
+	target := filepath.Join(t.TempDir(), "secret.json")
+	if err := os.WriteFile(target, []byte(`{"secret":1}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(target, filepath.Join(mount, rel, "link.json")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := OpenRegularAt(dir, "link.json"); err == nil || errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("symlink: err=%v, want non-ENOENT error", err)
+	}
+
+	// Subdirectory -> ErrNotRegular.
+	if err := os.Mkdir(filepath.Join(mount, rel, "subdir"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := OpenRegularAt(dir, "subdir"); !errors.Is(err, ErrNotRegular) {
+		t.Fatalf("subdir: err=%v, want ErrNotRegular", err)
+	}
+
+	// Non-flat name -> rejected.
+	if _, err := OpenRegularAt(dir, "../escape"); err == nil {
+		t.Fatal("non-flat name was accepted")
 	}
 }
