@@ -14,6 +14,7 @@ import (
 	"github.com/lelanddutcher/juicemount/internal/jmlog"
 	"github.com/lelanddutcher/juicemount/internal/liveness"
 	"github.com/lelanddutcher/juicemount/internal/metrics"
+	nfslib "github.com/lelanddutcher/juicemount/internal/nfs"
 )
 
 // namespaceCoordinator owns names until the backing mutation and mirror
@@ -184,11 +185,8 @@ type namespaceOperation struct {
 	what string
 	// inPlaceWrite marks an active in-place WRITE or truncate so a concurrent
 	// metadata operation (e.g. RENAME) can wait briefly for the write to finish
-	// rather than bouncing the client with JUKEBOX immediately. drainOp marks a
-	// spool drain admission, which may briefly overlap another name of the same
-	// rename while an in-place write is finishing. Guarded by owner.mu.
+	// rather than bouncing the client with JUKEBOX immediately. Guarded by owner.mu.
 	inPlaceWrite bool
-	drainOp      bool
 	// step is what the worker does now, for the log of a call that takes too long.
 	step atomic.Pointer[string]
 	// settle, set by the worker, replaces the coordinator's settle for this
@@ -214,6 +212,16 @@ type namespaceOperation struct {
 	// to grant a fresh nameChangeTimeout() once doubt ends.
 	inDoubtWait atomic.Bool
 	extended    chan struct{}
+	// drain marks background upload/drainer namespace leases (install, publish,
+	// completion) so overlapping foreground mutations can wait briefly for them
+	// to finish (SAVE-41) instead of returning immediate JUKEBOX.
+	drain atomic.Bool
+}
+
+func (op *namespaceOperation) markDrain() {
+	if op != nil {
+		op.drain.Store(true)
+	}
 }
 
 func (op *namespaceOperation) beginDoubtWait() {
@@ -351,9 +359,14 @@ func (c *namespaceCoordinator) beginInPlaceWrite(names []string) *namespaceOpera
 	return c.beginScoped(names, false, true, false)
 }
 
-// beginDrain admits a spool drain upload operation.
+// beginDrain admits a background drainer/upload operation (SAVE-41).
 func (c *namespaceCoordinator) beginDrain(names []string) *namespaceOperation {
 	return c.beginScoped(names, false, false, true)
+}
+
+// beginDrainShallow admits a shallow background drainer/upload operation.
+func (c *namespaceCoordinator) beginDrainShallow(names []string) *namespaceOperation {
+	return c.beginScoped(names, true, false, true)
 }
 
 // onlyInPlaceWritesHold reports whether at least one conflicting active
@@ -387,7 +400,7 @@ func (c *namespaceCoordinator) onlyInPlaceWritesHold(names []string) (bool, <-ch
 		if !conflicts {
 			continue
 		}
-		if op.failed || (!op.inPlaceWrite && !op.drainOp) {
+		if op.failed || (!op.inPlaceWrite && !op.drain.Load()) {
 			return false, nil
 		}
 		if op.inPlaceWrite {
@@ -408,9 +421,13 @@ func (c *namespaceCoordinator) beginShallow(names []string) *namespaceOperation 
 	return c.beginScoped(names, true, false, false)
 }
 
-func (c *namespaceCoordinator) beginScoped(names []string, shallow, inPlaceWrite, drainOp bool) *namespaceOperation {
+func (c *namespaceCoordinator) beginScoped(names []string, shallow, inPlaceWrite, drain bool) *namespaceOperation {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	return c.beginScopedLocked(names, shallow, inPlaceWrite, drain, true)
+}
+
+func (c *namespaceCoordinator) beginScopedLocked(names []string, shallow, inPlaceWrite, drain, recordMetric bool) *namespaceOperation {
 	// Failed operations stay until they are settled (namespace_settle.go) but take no slot: after a failed
 	// save the volume keeps working, so failures could pile up to the cap
 	// and refuse every later mutation (review L1 of #100). They still block
@@ -423,10 +440,12 @@ func (c *namespaceCoordinator) beginScoped(names []string, shallow, inPlaceWrite
 	}
 	if c.stopping || live >= 24 {
 		// Preserve original priority when both refusal conditions hold.
-		if c.stopping {
-			metrics.Default().IncAdmissionRefusal(metrics.AdmissionNamespaceStopping)
-		} else {
-			metrics.Default().IncAdmissionRefusal(metrics.AdmissionNamespaceActiveCap)
+		if recordMetric {
+			if c.stopping {
+				metrics.Default().IncAdmissionRefusal(metrics.AdmissionNamespaceStopping)
+			} else {
+				metrics.Default().IncAdmissionRefusal(metrics.AdmissionNamespaceActiveCap)
+			}
 		}
 		return nil
 	}
@@ -436,7 +455,9 @@ func (c *namespaceCoordinator) beginScoped(names []string, shallow, inPlaceWrite
 		for heldOp, held := range c.active {
 			for _, other := range held {
 				if namespaceConflict(clean[i], shallow, other, heldOp.shallow) {
-					metrics.Default().IncAdmissionRefusal(metrics.AdmissionNamespaceOverlap)
+					if recordMetric {
+						metrics.Default().IncAdmissionRefusal(metrics.AdmissionNamespaceOverlap)
+					}
 					return nil
 				}
 			}
@@ -449,7 +470,10 @@ func (c *namespaceCoordinator) beginScoped(names []string, shallow, inPlaceWrite
 	if c.quit == nil {
 		c.quit = make(chan struct{})
 	}
-	op := &namespaceOperation{owner: c, shallow: shallow, inPlaceWrite: inPlaceWrite, drainOp: drainOp, extended: make(chan struct{}, 1)}
+	op := &namespaceOperation{owner: c, shallow: shallow, inPlaceWrite: inPlaceWrite, extended: make(chan struct{}, 1)}
+	if drain {
+		op.drain.Store(true)
+	}
 	c.active[op] = clean
 	if c.work != nil {
 		c.work.begin()
@@ -464,6 +488,57 @@ func (c *namespaceCoordinator) beginScoped(names []string, shallow, inPlaceWrite
 		}
 	}
 	return op
+}
+
+// beginOrWaitDrain attempts begin(names) under c.mu. When admission is blocked
+// strictly by one or more live (non-failed) drainer/upload operations overlapping
+// names, it returns (nil, true, changed, quit) under the same lock so the caller
+// cannot miss the signalLocked() wakeup when the drainer finishes (SAVE-41).
+func (c *namespaceCoordinator) beginOrWaitDrain(names []string) (op *namespaceOperation, waitDrain bool, changed, quit <-chan struct{}) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if op = c.beginScopedLocked(names, false, false, false, false); op != nil {
+		return op, false, nil, nil
+	}
+	if c.stopping {
+		metrics.Default().IncAdmissionRefusal(metrics.AdmissionNamespaceStopping)
+		return nil, false, nil, nil
+	}
+	overlapped := false
+	for heldOp, held := range c.active {
+		conflict := false
+		for _, name := range names {
+			cn := cleanNamespaceName(name)
+			for _, other := range held {
+				if namespaceConflict(cn, false, other, heldOp.shallow) {
+					conflict = true
+					break
+				}
+			}
+			if conflict {
+				break
+			}
+		}
+		if !conflict {
+			continue
+		}
+		if heldOp.failed || !heldOp.drain.Load() {
+			metrics.Default().IncAdmissionRefusal(metrics.AdmissionNamespaceOverlap)
+			return nil, false, nil, nil
+		}
+		overlapped = true
+	}
+	if !overlapped {
+		metrics.Default().IncAdmissionRefusal(metrics.AdmissionNamespaceActiveCap)
+		return nil, false, nil, nil
+	}
+	if c.changed == nil {
+		c.changed = make(chan struct{})
+	}
+	if c.quit == nil {
+		c.quit = make(chan struct{})
+	}
+	return nil, true, c.changed, c.quit
 }
 
 // setSettles lets the drainer reclaim op once it has failed.
@@ -606,6 +681,20 @@ func nameChangeTimeout() time.Duration {
 	return mutationOpTimeout()
 }
 
+// drainFinishWait bounds how long a foreground mutation (RENAME, CREATE,
+// SETATTR, REMOVE, write open) waits for an overlapping background upload step
+// (install lease / drain completion) to finish before returning JUKEBOX (SAVE-41).
+// Upload finish typically holds the lease for 10–200 ms; waiting briefly avoids
+// a 4–5 s macOS NFS client JUKEBOX backoff stall on rapid Cmd-S.
+var drainFinishWait = 400 * time.Millisecond
+
+// maxDrainWaiters caps concurrent foreground mutations waiting for an ending
+// upload so a burst of saves on wedged uploads can never exhaust mutationSem
+// (32 slots) or starve unrelated files; rpcSem is never held by mutations.
+const maxDrainWaiters = nfslib.MutationRPCSemaphoreSize * 3 / 8
+
+var drainWaiters atomic.Int32
+
 func runNamespaceOperationUntil[T any](h *JuiceMountHandler, names []string, deadline time.Time, work func(*namespaceOperation) (T, error), abandon func(T) error) (T, error) {
 	var zero T
 	for _, name := range names {
@@ -613,7 +702,8 @@ func runNamespaceOperationUntil[T any](h *JuiceMountHandler, names []string, dea
 			return zero, err
 		}
 	}
-	if time.Until(deadline) <= 0 {
+	origBudget := time.Until(deadline)
+	if origBudget <= 0 {
 		metrics.Default().IncAdmissionRefusal(metrics.AdmissionNamespacePreDeadline)
 		return zero, errFUSETimeout
 	}
@@ -624,15 +714,71 @@ func runNamespaceOperationUntil[T any](h *JuiceMountHandler, names []string, dea
 	if deadline.Before(inPlaceDeadline) {
 		inPlaceDeadline = deadline
 	}
-	op := h.namespace.begin(names)
-	for op == nil {
+	var op *namespaceOperation
+	var drainWaitDeadline time.Time
+	var drainWaited bool
+	var wasDrainWaited bool
+	releaseDrainWait := func() {
+		if drainWaited {
+			drainWaited = false
+			drainWaiters.Add(-1)
+		}
+	}
+	defer releaseDrainWait()
+	for {
+		var waitDrain bool
+		var changed, quit <-chan struct{}
+		op, waitDrain, changed, quit = h.namespace.beginOrWaitDrain(names)
+		if op != nil {
+			break
+		}
 		err := h.namespace.refusal(names...)
 		if !errors.Is(err, errFUSETimeout) {
 			return zero, err
 		}
+		if waitDrain && drainFinishWait > 0 {
+			if !drainWaited && !wasDrainWaited {
+				if drainWaiters.Add(1) <= maxDrainWaiters {
+					drainWaited = true
+					wasDrainWaited = true
+					drainWaitDeadline = time.Now().Add(drainFinishWait)
+				} else {
+					drainWaiters.Add(-1)
+				}
+			}
+			if drainWaited {
+				if rem := min(time.Until(drainWaitDeadline), time.Until(deadline)); rem > 0 {
+					t := time.NewTimer(rem)
+					select {
+					case <-changed:
+						t.Stop()
+						continue
+					case <-quit:
+						t.Stop()
+						metrics.Default().IncAdmissionRefusal(metrics.AdmissionNamespaceStopping)
+						return zero, errFUSETimeout
+					case <-t.C:
+					}
+					if op = h.namespace.begin(names); op != nil {
+						break
+					}
+					err = h.namespace.refusal(names...)
+					if !errors.Is(err, errFUSETimeout) {
+						return zero, err
+					}
+					metrics.Default().IncAdmissionRefusal(metrics.AdmissionNamespaceOverlap)
+				} else {
+					metrics.Default().IncAdmissionRefusal(metrics.AdmissionNamespaceOverlap)
+				}
+			} else {
+				metrics.Default().IncAdmissionRefusal(metrics.AdmissionNamespaceOverlap)
+			}
+		}
+		releaseDrainWait()
 		if hold.wait() {
 			if op = h.namespace.begin(names); op != nil {
 				deadline = time.Now().Add(max(time.Until(deadline), nameChangeTimeout()))
+				break
 			}
 			continue
 		}
@@ -640,19 +786,28 @@ func runNamespaceOperationUntil[T any](h *JuiceMountHandler, names []string, dea
 			if ok, ch := h.namespace.onlyInPlaceWritesHold(names); ok {
 				if rem := time.Until(inPlaceDeadline); rem > 0 {
 					timer := time.NewTimer(rem)
+					woke := false
 					select {
 					case <-ch:
 						timer.Stop()
+						woke = true
+					case <-timer.C:
+					}
+					if woke {
 						if op = h.namespace.begin(names); op != nil {
 							deadline = time.Now().Add(max(time.Until(deadline), nameChangeTimeout()))
+							break
 						}
 						continue
-					case <-timer.C:
 					}
 				}
 			}
 		}
 		return zero, err
+	}
+	releaseDrainWait()
+	if wasDrainWaited {
+		deadline = time.Now().Add(max(time.Until(deadline), min(origBudget, nameChangeTimeout())))
 	}
 	if time.Until(deadline) <= 0 {
 		op.finish(nil)

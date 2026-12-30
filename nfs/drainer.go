@@ -651,7 +651,15 @@ func (d *Drainer) SetOnDrainCommit(fn func(metadata.DrainCommitItem) (metadata.D
 }
 
 func (d *Drainer) SetOnDrainAdmission(fn func(string) *namespaceOperation) {
-	d.onDrainAdmission = fn
+	if fn == nil {
+		d.onDrainAdmission = nil
+		return
+	}
+	d.onDrainAdmission = func(name string) *namespaceOperation {
+		op := fn(name)
+		op.markDrain()
+		return op
+	}
 }
 
 // drainPauseVisibleAfter is how long the mount check may keep the drainer
@@ -708,7 +716,15 @@ func (d *Drainer) DrainPausedReason() string {
 // SetOnDirAdmission installs the shallow admission used to create a spooled
 // folder on the volume; call before Start.
 func (d *Drainer) SetOnDirAdmission(fn func(string) *namespaceOperation) {
-	d.onDirAdmission = fn
+	if fn == nil {
+		d.onDirAdmission = nil
+		return
+	}
+	d.onDirAdmission = func(name string) *namespaceOperation {
+		op := fn(name)
+		op.markDrain()
+		return op
+	}
 }
 
 func (d *Drainer) SetOnDrainEffects(fn func(metadata.DrainCommitItem, metadata.DrainCommitResult, *os.File, []byte) error) {

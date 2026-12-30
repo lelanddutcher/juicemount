@@ -1563,7 +1563,7 @@ func (h *JuiceMountHandler) SetSpool(spool *SpoolStore, drainer *Drainer) {
 			return h.namespace.beginDrain([]string{name})
 		})
 		drainer.SetOnDirAdmission(func(name string) *namespaceOperation {
-			return h.namespace.beginShallow([]string{name})
+			return h.namespace.beginDrainShallow([]string{name})
 		})
 		drainer.SetOnDrainEffects(h.applyLegacyDrainEffects)
 		drainer.SetOnDrainSucceeded(h.publishLegacyDrainReconcile)

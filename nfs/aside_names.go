@@ -137,7 +137,7 @@ func (d *Drainer) restoreName(rt drainRoute, name string) error {
 		return nil
 	}
 	to := path.Join(path.Dir(name), b.was)
-	op := d.ns.namespace.begin([]string{name, to})
+	op := d.ns.namespace.beginDrain([]string{name, to})
 	if op == nil {
 		return errSentBusy
 	}
