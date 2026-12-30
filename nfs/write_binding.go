@@ -392,6 +392,9 @@ func (f *writeFile) publishMutation(m metadata.OnlineMutation, from, to time.Tim
 	}
 	if run.known() {
 		f.handler.store.NoteOwnState(f.name, m.TargetEOF, run.forFeed())
+		if ino, ok := serverFileOf(m.BackingIdentity); ok {
+			f.handler.store.NoteOwnChange(ino)
+		}
 	} else if !from.IsZero() && !to.Before(from) {
 		f.handler.store.NoteOwnBytes(f.name, m.TargetEOF, from, to)
 		if ino, ok := serverFileOf(m.BackingIdentity); ok {

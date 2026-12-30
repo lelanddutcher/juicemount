@@ -89,6 +89,7 @@ PATCH_FILES = {
     "patches/0055-flush-of-what-is-written-so-far.patch": ["pkg/vfs/writer.go"],
     "patches/0056-changes-of-this-process.patch": [
         "pkg/meta/interface.go", "pkg/meta/redis.go", "pkg/vfs/internal.go"],
+    "patches/0058-compare-in-the-unlink.patch": ["pkg/meta/interface.go", "pkg/meta/redis.go", "pkg/vfs/internal.go"],
 }
 VERSION_PACKAGE = "github.com/juicedata/juicefs/pkg/version"
 

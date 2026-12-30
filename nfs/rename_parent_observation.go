@@ -18,6 +18,7 @@ func (jfs *juiceFS) RenameWithParentObservations(oldpath, newpath string, from, 
 	// The namespace worker may outlive the RPC's request buffer.
 	from.Handle = append([]byte(nil), from.Handle...)
 	to.Handle = append([]byte(nil), to.Handle...)
+	jfs.handler.saveComes(oldpath, newpath) // hidden_names.go
 	if err := jfs.handler.afterMoves(oldpath, newpath); err != nil {
 		return err
 	}

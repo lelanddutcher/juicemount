@@ -882,6 +882,10 @@ func (d *Drainer) dispatchLoop() {
 		}
 		d.startLostStages(rt)
 		unsettled = d.finishHeldWork(rt)
+		if d.settleHeldNames() {
+			unsettled = true // nothing goes to these names before (hidden_names.go)
+			continue
+		}
 		sentWait := d.settleSentFiles(rt)
 		unsettled = unsettled || len(sentWait) > 0
 		movesWait := d.settleWaitingMoves(rt, sentWait)

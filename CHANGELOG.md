@@ -4,6 +4,17 @@
 
 ### App
 
+- A program saved a file by rename while another program had the old version open,
+  for example a preview. For 6 to 30 seconds the server then had no file under that
+  name: a teammate got "no such file", and when the program closed the old version, the
+  server had neither version until the upload ended. Now the server keeps the old file
+  under its name until the upload replaces it in one step, and the program that holds
+  the old version reads it to the end, also after the upload. The macOS and the Linux
+  NFS client both do this. A file that you delete while a program has it open is gone
+  for teammates within about a second. If a teammate saves under the name in that
+  second, their version stays, and yours goes beside it as before. Such a delete is
+  also finished when the app crashes, or quits without a link, at that moment. What a
+  program still writes into the old version stays in the old version.
 - Changing the permissions of a newly saved file while its upload is still waiting (or
   creating it with permissions other than `0644`, such as `0600`, `0755`, or `0444`)
   now shows those permissions right away in `ls -l` and `stat`, including after a

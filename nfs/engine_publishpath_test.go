@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -30,6 +31,7 @@ type pubDoorClient struct {
 	fsyncCount  atomic.Int64
 	onOpenWrite func(ino uint64) (uint64, error) // optional race injection
 	expects     map[uint64][]uint64              // 1109: what the next rename of a file may replace
+	unlinks     map[string][]uint64              // 1112: what the next unlink of a name may remove, by folder/name
 }
 
 func newPubDoorClient() *pubDoorClient {
@@ -348,6 +350,24 @@ func (c *pubDoorClient) Rename(ctx context.Context, parent uint64, name string, 
 	return c.mutClient.Rename(ctx, parent, name, newParent, newName, flags)
 }
 
+// Unlink compares as juicefs with patch 0058 does.
+func (c *pubDoorClient) Unlink(ctx context.Context, parent uint64, name string) error {
+	c.mu.Lock()
+	key := fmt.Sprintf("%d/%s", parent, name)
+	if want, known := c.unlinks[key]; known {
+		delete(c.unlinks, key)
+		if ino, there := c.children[parent][name]; there {
+			at := c.attrs[ino]
+			if at.Inode != want[0] || uint64(at.Mtime) != want[1] || want[2] != 0 && uint64(at.Ctime) != want[2] || at.Size != want[3] { //nolint:gosec // a test's numbers
+				c.mu.Unlock()
+				return syscall.EBUSY
+			}
+		}
+	}
+	c.mu.Unlock()
+	return c.mutClient.Unlink(ctx, parent, name)
+}
+
 func (c *pubDoorClient) ReadDir(_ context.Context, ino uint64, plus bool, _ uint64, _ uint32, _ uint64, afterName []byte) (wire.ReadDirReply, error) {
 	c.rpcCount.Add(1)
 	c.mu.Lock()
@@ -381,6 +401,67 @@ func (c *pubDoorClient) ReadDir(_ context.Context, ino uint64, plus bool, _ uint
 }
 
 func (c *pubDoorClient) Control(ctx context.Context, cmd uint32, p []byte) ([]byte, error) {
+	if cmd == jfsMsgUnlinkExpect {
+		if len(p) == 0 {
+			return []byte{byte(syscall.EINVAL)}, nil
+		}
+		if p[0] == unlinkExpectNow {
+			const fixed = 1 + 8 + 4*8
+			if len(p) <= fixed {
+				return []byte{unlinkNowReplyMark, byte(syscall.EINVAL)}, nil
+			}
+			parent := binary.BigEndian.Uint64(p[1:9])
+			var want [4]uint64
+			for i := range want {
+				want[i] = binary.BigEndian.Uint64(p[9+8*i:])
+			}
+			name := string(p[fixed:])
+			c.mu.Lock()
+			defer c.mu.Unlock()
+			if c.writeErr != nil {
+				return nil, c.writeErr
+			}
+			ch, ok := c.children[parent]
+			if !ok {
+				return []byte{unlinkNowReplyMark, byte(syscall.ENOTDIR)}, nil
+			}
+			ino, there := ch[name]
+			if !there {
+				return []byte{unlinkNowReplyMark, byte(syscall.ENOENT)}, nil
+			}
+			at := c.attrs[ino]
+			if at.Type != 1 || at.Inode != want[0] || uint64(at.Mtime) != want[1] || (want[2] != 0 && uint64(at.Ctime) != want[2]) || at.Size != want[3] { //nolint:gosec // a test's numbers
+				return []byte{unlinkNowReplyMark, byte(syscall.EBUSY)}, nil
+			}
+			delete(ch, name)
+			if at.Nlink > 0 {
+				at.Nlink--
+				at.Ctime = time.Now().UnixNano()
+				c.attrs[ino] = at
+			}
+			if at.Nlink == 0 {
+				delete(c.attrs, ino)
+				delete(c.data, ino)
+			}
+			return []byte{unlinkNowReplyMark, 0}, nil
+		}
+		fixed := 9
+		if p[0] == unlinkExpectSet {
+			fixed += 32
+		}
+		key := fmt.Sprintf("%d/%s", binary.BigEndian.Uint64(p[1:9]), p[fixed:])
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		if delete(c.unlinks, key); p[0] == unlinkExpectSet {
+			if c.unlinks == nil {
+				c.unlinks = make(map[string][]uint64)
+			}
+			for at := 9; at < fixed; at += 8 {
+				c.unlinks[key] = append(c.unlinks[key], binary.BigEndian.Uint64(p[at:]))
+			}
+		}
+		return []byte{0}, nil
+	}
 	if cmd == jfsMsgRenameExpect {
 		var fields []uint64
 		for at := 1; at < len(p); at += 8 {
