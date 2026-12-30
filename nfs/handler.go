@@ -7620,12 +7620,16 @@ func leaseStat(src metrics.FUSESource, l *readHandleLease, bound time.Duration) 
 // boundedFUSELeaseReadAt is boundedFUSEFileReadAt over a lease. It keeps its
 // own reference for as long as the pread runs; the caller keeps theirs.
 func boundedFUSELeaseReadAt(l *readHandleLease, p []byte, off int64, bound time.Duration) (int, error) {
+	return boundedLeaseReadAt(true, l, p, off, bound)
+}
+
+func boundedLeaseReadAt(gated bool, l *readHandleLease, p []byte, off int64, bound time.Duration) (int, error) {
 	rl := l.Retain()
 	if rl == nil {
 		return 0, os.ErrClosed
 	}
 	read, unused := leasedRead(rl)
-	n, err, _ := boundedFUSEReadCall(read, p, off, bound, nil, nil)
+	n, err, _ := boundedReadCall(gated, read, p, off, bound, nil, nil)
 	unused()
 	return n, err
 }
@@ -7635,7 +7639,7 @@ func boundedFUSELeaseReadAt(l *readHandleLease, p []byte, off int64, bound time.
 // goroutine that may outlive the RPC: a timed-out pread retains its private
 // buffer and its data-gate slot until the kernel call really returns.
 func boundedFUSEFileReadAt(fd *os.File, p []byte, off int64, bound time.Duration) (int, error) {
-	n, err, _ := boundedFUSEReadCall(fd.ReadAt, p, off, bound, nil, nil)
+	n, err, _ := boundedReadCall(true, fd.ReadAt, p, off, bound, nil, nil)
 	return n, err
 }
 
@@ -7645,6 +7649,15 @@ func boundedFUSEFileReadAt(fd *os.File, p []byte, off int64, bound time.Duration
 // private buffer, so the client's JUKEBOX retry can join it. refused reports
 // that the data gate was full and no pread started.
 func boundedFUSEReadCall(read func([]byte, int64) (int, error), p []byte, off int64, bound time.Duration, demand *demandGate, key *pendingReadKey) (n int, err error, refused bool) {
+	return boundedReadCall(true, read, p, off, bound, demand, key)
+}
+
+// boundedReadCall runs one bounded read. When gated is true (the read touches
+// the hidden macFUSE mount), it acquires the 16-slot macFUSE data gate first;
+// when gated is false (DirectEngine / door read without macFUSE), it skips the
+// macFUSE kext gate so cold bursts are bounded by the helper's own read lanes
+// and fuseReadTimeout rather than the 16-slot FUSE ceiling.
+func boundedReadCall(gated bool, read func([]byte, int64) (int, error), p []byte, off int64, bound time.Duration, demand *demandGate, key *pendingReadKey) (n int, err error, refused bool) {
 	var epoch uint64
 	if key != nil {
 		epoch = pendingFUSEReadResults.epoch(key.ino, key.name) // before the pread starts
@@ -7659,15 +7672,36 @@ func boundedFUSEReadCall(read func([]byte, int64) (int, error), p []byte, off in
 		readTimeline("rt fuse pread arrive", "id", id, "path", key.name, "offset", off, "len", len(p),
 			"gate_total", total, "gate_background", bg, "demand_inflight", foregroundDemand.inflight())
 	}
-	releaseData, dataOK := acquireFUSEData()
-	if !dataOK {
-		noteFUSEDataRefused()
-		if trace {
-			total, bg := fuseGateCounts()
-			readTimeline("rt fuse pread refused", "id", id, "path", key.name, "offset", off,
-				"wait_ms", time.Since(arrive).Milliseconds(), "gate_total", total, "gate_background", bg)
+	callStart := time.Now()
+	releaseData := func() {}
+	readBound := bound
+	if gated {
+		var dataOK bool
+		releaseData, dataOK = acquireFUSEDataBounded(bound)
+		if !dataOK {
+			noteFUSEDataRefused()
+			if trace {
+				total, bg := fuseGateCounts()
+				readTimeline("rt fuse pread refused", "id", id, "path", key.name, "offset", off,
+					"wait_ms", time.Since(arrive).Milliseconds(), "gate_total", total, "gate_background", bg)
+			}
+			return 0, errFUSETimeout, true
 		}
-		return 0, errFUSETimeout, true
+		if bound > 0 {
+			readBound = bound - time.Since(callStart)
+			if readBound <= 0 {
+				if fuseDataGateEnabled {
+					cancelFUSEDataSlot()
+				}
+				noteFUSEDataRefused()
+				if trace {
+					total, bg := fuseGateCounts()
+					readTimeline("rt fuse pread refused", "id", id, "path", key.name, "offset", off,
+						"wait_ms", time.Since(arrive).Milliseconds(), "gate_total", total, "gate_background", bg)
+				}
+				return 0, errFUSETimeout, true
+			}
+		}
 	}
 	preadStart := time.Now()
 	if trace {
@@ -7679,7 +7713,7 @@ func boundedFUSEReadCall(read func([]byte, int64) (int, error), p []byte, off in
 		endDemand = demand.begin()
 	}
 	tmp := offlineReadBuf(len(p))
-	n, err, done, late := readAtCallBoundedLate(read, tmp, off, bound, func() {
+	n, err, done, late := readAtCallBoundedLate(read, tmp, off, readBound, func() {
 		releaseData()
 		endDemand()
 		if trace {
@@ -7711,13 +7745,17 @@ func boundedFUSEReadCall(read func([]byte, int64) (int, error), p []byte, off in
 	return n, err, false
 }
 
+func (f *cachedFile) readUsesFUSEGate(l *readHandleLease) bool {
+	return f.handler.engineUsesFUSE() || (l != nil && unwrapFuseHandle(l.Handle()) != nil)
+}
+
 func (f *cachedFile) boundedFUSEReadAt(p []byte, off int64) (int, error) {
 	l, err := f.retainLease()
 	if err != nil {
 		return 0, err
 	}
 	read, unused := leasedRead(l)
-	n, err := joinOrReadFUSE(read, f.pendingReadKey(l, off, len(p)), f.name, p, off, fuseReadTimeout())
+	n, err := joinOrRead(f.readUsesFUSEGate(l), read, f.pendingReadKey(l, off, len(p)), f.name, p, off, fuseReadTimeout())
 	unused()
 	return n, err
 }
@@ -7742,6 +7780,10 @@ func (f *cachedFile) pendingReadKey(l *readHandleLease, off int64, n int) *pendi
 // (pendingFUSEReads.join) and starts no new pread; otherwise it reads through
 // boundedFUSEReadCall, counted as a demand read. A nil key never joins.
 func joinOrReadFUSE(read func([]byte, int64) (int, error), key *pendingReadKey, name string, p []byte, off int64, bound time.Duration) (int, error) {
+	return joinOrRead(true, read, key, name, p, off, bound)
+}
+
+func joinOrRead(gated bool, read func([]byte, int64) (int, error), key *pendingReadKey, name string, p []byte, off int64, bound time.Duration) (int, error) {
 	if key != nil && !pendingReadJoinEnabled() {
 		key = nil
 	}
@@ -7765,7 +7807,7 @@ func joinOrReadFUSE(read func([]byte, int64) (int, error), key *pendingReadKey, 
 			return n, err
 		}
 	}
-	n, err, refused := boundedFUSEReadCall(read, p, off, bound, foregroundDemand, key)
+	n, err, refused := boundedReadCall(gated, read, p, off, bound, foregroundDemand, key)
 	if errors.Is(err, errFUSETimeout) {
 		reason := "timed out"
 		if refused {
