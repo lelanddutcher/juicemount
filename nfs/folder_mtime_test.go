@@ -5,6 +5,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -679,6 +680,21 @@ func TestDateDirSymlinkAndPinningSafety(t *testing.T) {
 // syscall silently no-ops, readback detects it and falls back cleanly so the
 // folder receives its mtime on the server and waiting_attrs settles to 0.
 func TestDateFolderHandlerSilentNoOpFallsBackEndToEnd(t *testing.T) {
+	prevFD, prevFutimes := dirFDSetMtime, dirFDSetMtimeFutimes
+	t.Cleanup(func() {
+		dirFDSetMtime = prevFD
+		dirFDSetMtimeFutimes = prevFutimes
+	})
+	var fdCalls, futimesCalls atomic.Int32
+	dirFDSetMtime = func(int, int64) error {
+		fdCalls.Add(1)
+		return nil // simulate macFUSE silent no-op
+	}
+	dirFDSetMtimeFutimes = func(fd int, ns int64) error {
+		futimesCalls.Add(1)
+		return prevFutimes(fd, ns)
+	}
+
 	a := startOfflineApp(t)
 	dir := filepath.Join(a.nas, "d-dated")
 	if err := os.Mkdir(dir, 0o755); err != nil {
@@ -695,21 +711,6 @@ func TestDateFolderHandlerSilentNoOpFallsBackEndToEnd(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	prevFD, prevFutimes := dirFDSetMtime, dirFDSetMtimeFutimes
-	t.Cleanup(func() {
-		dirFDSetMtime = prevFD
-		dirFDSetMtimeFutimes = prevFutimes
-	})
-	var fdCalls, futimesCalls int
-	dirFDSetMtime = func(int, int64) error {
-		fdCalls++
-		return nil // simulate macFUSE silent no-op
-	}
-	dirFDSetMtimeFutimes = func(fd int, ns int64) error {
-		futimesCalls++
-		return prevFutimes(fd, ns)
-	}
-
 	target := time.Unix(1600000000, 0)
 	if st := a.c.setMtime("/d-dated", target); st != stOK {
 		t.Fatalf("SETATTR /d-dated: status %d", st)
@@ -722,8 +723,8 @@ func TestDateFolderHandlerSilentNoOpFallsBackEndToEnd(t *testing.T) {
 	if !got.Equal(target) {
 		t.Fatalf("server mtime of d-dated = %v (was %v), want %v", got, was, target)
 	}
-	if fdCalls < 1 || futimesCalls < 1 {
-		t.Fatalf("expected silent no-op on step 1 then futimes fallback, got fdCalls=%d futimesCalls=%d", fdCalls, futimesCalls)
+	if fdCalls.Load() < 1 || futimesCalls.Load() < 1 {
+		t.Fatalf("expected silent no-op on step 1 then futimes fallback, got fdCalls=%d futimesCalls=%d", fdCalls.Load(), futimesCalls.Load())
 	}
 	if n := a.store.CountWaitingAttrs(); n != 0 {
 		t.Fatalf("waiting_attrs still has %d entries after settle", n)
@@ -735,6 +736,17 @@ func TestDateFolderHandlerSilentNoOpFallsBackEndToEnd(t *testing.T) {
 // done — it keeps the entry persisted for retry, and once a fallback succeeds
 // on a subsequent retry, the folder gets its mtime and waiting_attrs clears.
 func TestDateFolderWaitingAttrsPersistsAndRetriesOnSilentNoOp(t *testing.T) {
+	prevFD, prevFutimes, prevParent := dirFDSetMtime, dirFDSetMtimeFutimes, dirParentFDSetMtime
+	t.Cleanup(func() {
+		dirFDSetMtime = prevFD
+		dirFDSetMtimeFutimes = prevFutimes
+		dirParentFDSetMtime = prevParent
+	})
+	// All 3 methods silently no-op on the first attempt.
+	dirFDSetMtime = func(int, int64) error { return nil }
+	dirFDSetMtimeFutimes = func(int, int64) error { return nil }
+	dirParentFDSetMtime = func(int, string, int64) error { return nil }
+
 	jfs, spool, d, root := newSpoolWiredHandlerNoDrain(t)
 	_ = spool
 	d.ns = jfs.handler
@@ -758,17 +770,6 @@ func TestDateFolderWaitingAttrsPersistsAndRetriesOnSilentNoOp(t *testing.T) {
 	if err := jfs.handler.store.Insert(row); err != nil {
 		t.Fatal(err)
 	}
-
-	prevFD, prevFutimes, prevParent := dirFDSetMtime, dirFDSetMtimeFutimes, dirParentFDSetMtime
-	t.Cleanup(func() {
-		dirFDSetMtime = prevFD
-		dirFDSetMtimeFutimes = prevFutimes
-		dirParentFDSetMtime = prevParent
-	})
-	// All 3 methods silently no-op on the first attempt.
-	dirFDSetMtime = func(int, int64) error { return nil }
-	dirFDSetMtimeFutimes = func(int, int64) error { return nil }
-	dirParentFDSetMtime = func(int, string, int64) error { return nil }
 
 	target := time.Unix(1600000000, 0)
 	if err := jfs.handler.Change(jfs).Chtimes("d-dated", target, target); err != nil {
@@ -802,4 +803,179 @@ func TestDateFolderWaitingAttrsPersistsAndRetriesOnSilentNoOp(t *testing.T) {
 	if now := dateOnDisk(t, dir); !now.Equal(target) {
 		t.Fatalf("dir mtime after retry = %v, want %v", now, target)
 	}
+}
+
+// Verifies that Step 2 (dirFDSetMtimeFutimes) truncates nanoseconds DOWN to
+// microseconds so readback agrees with dirDateApplied for sub-microsecond
+// timestamps, .999999001/.999999999 boundaries, and pre-1970 timestamps,
+// without rolling over or falling through to Step 3.
+func TestDateDirFutimesSubMicrosecondAndPre1970(t *testing.T) {
+	cases := []struct {
+		name   string
+		target time.Time
+		want   time.Time
+	}{
+		{"sub_microsecond", time.Unix(1600000000, 123_456_789), time.Unix(1600000000, 123_456_000)},
+		{"one_nanosecond", time.Unix(1600000000, 1), time.Unix(1600000000, 0)},
+		{"near_rollover_low", time.Unix(1600000000, 999_999_001), time.Unix(1600000000, 999_999_000)},
+		{"near_rollover_max", time.Unix(1600000000, 999_999_999), time.Unix(1600000000, 999_999_000)},
+		{"pre_1970_exact", time.Unix(-1, 0), time.Unix(-1, 0)},
+		{"pre_1970_sub_micro", time.Unix(-2, 999_999_999), time.Unix(-2, 999_999_000)},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := filepath.Join(t.TempDir(), "d-futimes")
+			if err := os.Mkdir(dir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			initial := time.Unix(1700000000, 0)
+			if err := os.Chtimes(dir, initial, initial); err != nil {
+				t.Fatal(err)
+			}
+
+			prevFD, prevFutimes, prevParent := dirFDSetMtime, dirFDSetMtimeFutimes, dirParentFDSetMtime
+			t.Cleanup(func() {
+				dirFDSetMtime = prevFD
+				dirFDSetMtimeFutimes = prevFutimes
+				dirParentFDSetMtime = prevParent
+			})
+			var fdCalls, futimesCalls, parentCalls int
+			dirFDSetMtime = func(int, int64) error {
+				fdCalls++
+				return nil // Step 1 silent no-op
+			}
+			dirFDSetMtimeFutimes = func(fd int, ns int64) error {
+				futimesCalls++
+				return prevFutimes(fd, ns)
+			}
+			// Even if Step 3 also silently no-ops, Step 2 must settle cleanly on its own.
+			dirParentFDSetMtime = func(int, string, int64) error {
+				parentCalls++
+				return nil
+			}
+
+			got, err := dateOpenedFile(dir, tc.target, true, func(uint64) error { return nil })
+			if err != nil {
+				t.Fatalf("dateOpenedFile(%v): %v (on disk: %v)", tc.target, err, dateOnDisk(t, dir))
+			}
+			if !got.Equal(tc.want) || !dateOnDisk(t, dir).Equal(tc.want) {
+				t.Fatalf("got %v, on disk %v, want %v", got, dateOnDisk(t, dir), tc.want)
+			}
+			if fdCalls != 1 || futimesCalls != 1 || parentCalls != 0 {
+				t.Fatalf("calls = (fd=%d, futimes=%d, parent=%d), want (1, 1, 0)", fdCalls, futimesCalls, parentCalls)
+			}
+		})
+	}
+}
+
+// Verifies that dating the volume root (rel == "" or "/") never invokes
+// dateDirByParentFD (which would open filepath.Dir(fusePath) on the host volume
+// and falsely fail with pin.ErrFUSEIdentityGate), while non-root directories
+// still use the parent-FD fallback when FD-pinned steps fail or no-op.
+func TestDateDirVolumeRootSkipsParentFDFallback(t *testing.T) {
+	target := time.Unix(1600000000, 0)
+
+	for _, rel := range []string{"", "/", "."} {
+		t.Run("root_rel_"+rel+"_skips_parent_fd_and_identity_gate", func(t *testing.T) {
+			root := t.TempDir()
+			was := time.Unix(1700000000, 0)
+			if err := os.Chtimes(root, was, was); err != nil {
+				t.Fatal(err)
+			}
+			// Arm FUSEIdentityPath on root so any attempt to open filepath.Dir(root)
+			// in dateDirByParentFD would immediately trigger pin.ErrFUSEIdentityGate.
+			pin.SetFUSEIdentityPath(root)
+			t.Cleanup(func() { pin.SetFUSEIdentityPath("") })
+
+			prevFD, prevFutimes, prevParent := dirFDSetMtime, dirFDSetMtimeFutimes, dirParentFDSetMtime
+			t.Cleanup(func() {
+				dirFDSetMtime = prevFD
+				dirFDSetMtimeFutimes = prevFutimes
+				dirParentFDSetMtime = prevParent
+			})
+			var fdCalls, futimesCalls, parentCalls int
+			dirFDSetMtime = func(int, int64) error { fdCalls++; return nil }
+			dirFDSetMtimeFutimes = func(int, int64) error { futimesCalls++; return nil }
+			dirParentFDSetMtime = func(int, string, int64) error { parentCalls++; return nil }
+
+			h := &JuiceMountHandler{fusePath: root}
+			_, err := h.dateOnServer(nil, nil, rel, target, true, func(uint64) error { return nil })
+			if errors.Is(err, pin.ErrFUSEIdentityGate) {
+				t.Fatalf("volume root falsely triggered ErrFUSEIdentityGate: %v", err)
+			}
+			if !errors.Is(err, errDirMtimeUnchanged) || !errors.Is(err, syscall.ENOTSUP) {
+				t.Fatalf("err = %v, want errDirMtimeUnchanged wrapping ENOTSUP", err)
+			}
+			if fdCalls != 1 || futimesCalls != 1 || parentCalls != 0 {
+				t.Fatalf("calls = (fd=%d, futimes=%d, parent=%d), want (1, 1, 0)", fdCalls, futimesCalls, parentCalls)
+			}
+		})
+	}
+
+	t.Run("root_succeeds_via_futimes_without_parent_fd", func(t *testing.T) {
+		root := t.TempDir()
+		was := time.Unix(1700000000, 0)
+		if err := os.Chtimes(root, was, was); err != nil {
+			t.Fatal(err)
+		}
+		pin.SetFUSEIdentityPath(root)
+		t.Cleanup(func() { pin.SetFUSEIdentityPath("") })
+
+		prevFD, prevFutimes, prevParent := dirFDSetMtime, dirFDSetMtimeFutimes, dirParentFDSetMtime
+		t.Cleanup(func() {
+			dirFDSetMtime = prevFD
+			dirFDSetMtimeFutimes = prevFutimes
+			dirParentFDSetMtime = prevParent
+		})
+		var parentCalls int
+		dirFDSetMtime = func(int, int64) error { return syscall.ENOTSUP }
+		dirFDSetMtimeFutimes = prevFutimes
+		dirParentFDSetMtime = func(int, string, int64) error { parentCalls++; return nil }
+
+		h := &JuiceMountHandler{fusePath: root}
+		got, err := h.dateOnServer(nil, nil, "", target, true, func(uint64) error { return nil })
+		if err != nil {
+			t.Fatalf("dateOnServer root: %v", err)
+		}
+		if !got.Equal(target) || !dateOnDisk(t, root).Equal(target) {
+			t.Fatalf("got %v, on disk %v, want %v", got, dateOnDisk(t, root), target)
+		}
+		if parentCalls != 0 {
+			t.Fatalf("parentCalls = %d, want 0", parentCalls)
+		}
+	})
+
+	t.Run("child_dir_still_uses_parent_fd_fallback", func(t *testing.T) {
+		root := t.TempDir()
+		sub := filepath.Join(root, "sub")
+		if err := os.Mkdir(sub, 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		prevFD, prevFutimes, prevParent := dirFDSetMtime, dirFDSetMtimeFutimes, dirParentFDSetMtime
+		t.Cleanup(func() {
+			dirFDSetMtime = prevFD
+			dirFDSetMtimeFutimes = prevFutimes
+			dirParentFDSetMtime = prevParent
+		})
+		var parentCalls int
+		dirFDSetMtime = func(int, int64) error { return nil }
+		dirFDSetMtimeFutimes = func(int, int64) error { return nil }
+		dirParentFDSetMtime = func(parentFD int, base string, ns int64) error {
+			parentCalls++
+			return prevParent(parentFD, base, ns)
+		}
+
+		h := &JuiceMountHandler{fusePath: root}
+		got, err := h.dateOnServer(nil, nil, "sub", target, true, func(uint64) error { return nil })
+		if err != nil {
+			t.Fatalf("dateOnServer sub: %v", err)
+		}
+		if !got.Equal(target) || !dateOnDisk(t, sub).Equal(target) {
+			t.Fatalf("got %v, on disk %v, want %v", got, dateOnDisk(t, sub), target)
+		}
+		if parentCalls != 1 {
+			t.Fatalf("parentCalls = %d, want 1", parentCalls)
+		}
+	})
 }

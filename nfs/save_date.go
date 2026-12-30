@@ -399,7 +399,10 @@ func (h *JuiceMountHandler) dateOnServer(me MetaEngine, we WriteEngine, rel stri
 		return time.Time{}, errFUSETimeout
 	}
 	defer func() { <-nfsLstatGate }()
-	got, err := dateOpenedFile(path.Join(h.fusePath, rel), at, dir, before)
+	cleanRel := strings.TrimPrefix(path.Clean("/"+rel), "/")
+	// For the volume root (cleanRel == ""), its parent directory lives on the
+	// host outside the FUSE mount, so only FD-pinned updates may run.
+	got, err := dateOpenedNode(path.Join(h.fusePath, cleanRel), at, dir, cleanRel != "", before)
 	metrics.Default().ObserveFUSECall(metrics.FUSESrcForeground, metrics.FUSEOpChmod, metrics.FUSEGateNFSLstat,
 		depth, wait, time.Since(start), metrics.FUSEOutcomeOK)
 	return got, err
@@ -424,6 +427,10 @@ var testOpenedInode = func(_ string, fi os.FileInfo) uint64 { return statInode(f
 // dateOpenedFile opens the file or folder at name and gives it the date at, if
 // before accepts its inode. It returns the date that the file has then.
 func dateOpenedFile(name string, at time.Time, dir bool, before func(inode uint64) error) (time.Time, error) {
+	return dateOpenedNode(name, at, dir, true, before)
+}
+
+func dateOpenedNode(name string, at time.Time, dir, allowParentFallback bool, before func(inode uint64) error) (time.Time, error) {
 	const flags = syscall.O_NOFOLLOW | syscall.O_NONBLOCK
 	f, err := os.OpenFile(name, os.O_RDONLY|flags, 0)
 	if !dir && errors.Is(err, os.ErrPermission) {
@@ -454,7 +461,7 @@ func dateOpenedFile(name string, at time.Time, dir bool, before func(inode uint6
 		testBeforeDate(name)
 	}
 	if dir {
-		return dateDir(f, name, fi, at)
+		return dateDir(f, name, fi, at, allowParentFallback)
 	}
 	return dateFile(f, at)
 }
@@ -487,7 +494,7 @@ var errDirMtimeUnchanged = fmt.Errorf("directory mtime unchanged after update: %
 // (bypassing vfs_attrlist on Darwin), and finally parent-FD-pinned utimensat
 // with AT_SYMLINK_NOFOLLOW after verifying inode, device, directory type, and
 // FUSE mount identity.
-func dateDir(f *os.File, name string, pre os.FileInfo, at time.Time) (time.Time, error) {
+func dateDir(f *os.File, name string, pre os.FileInfo, at time.Time, allowParentFallback bool) (time.Time, error) {
 	preMtime := pre.ModTime()
 	ns := at.UnixNano()
 	var lastErr error
@@ -512,8 +519,10 @@ func dateDir(f *os.File, name string, pre os.FileInfo, at time.Time) (time.Time,
 	if got, ok, err := try(func() error { return dirFDSetMtimeFutimes(int(f.Fd()), ns) }); err != nil || ok {
 		return got, err
 	}
-	if got, ok, err := try(func() error { return dateDirByParentFD(name, pre, ns) }); err != nil || ok {
-		return got, err
+	if allowParentFallback {
+		if got, ok, err := try(func() error { return dateDirByParentFD(name, pre, ns) }); err != nil || ok {
+			return got, err
+		}
 	}
 	if lastErr != nil {
 		return time.Time{}, lastErr
@@ -574,11 +583,8 @@ func dateDirByParentFD(name string, pre os.FileInfo, ns int64) error {
 
 var (
 	dirFDSetMtime        = dirFDSetMtimeDefault
-	dirFDSetMtimeFutimes = func(fd int, ns int64) error {
-		tv := unix.NsecToTimeval(ns)
-		return unix.Futimes(fd, []unix.Timeval{tv, tv})
-	}
-	dirParentFDSetMtime = func(parentFD int, base string, ns int64) error {
+	dirFDSetMtimeFutimes = dirFDSetMtimeFutimesDefault
+	dirParentFDSetMtime  = func(parentFD int, base string, ns int64) error {
 		stamp := unix.NsecToTimespec(ns)
 		return unix.UtimesNanoAt(parentFD, base, []unix.Timespec{stamp, stamp}, unix.AT_SYMLINK_NOFOLLOW)
 	}
