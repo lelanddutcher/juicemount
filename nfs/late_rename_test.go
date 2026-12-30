@@ -2525,3 +2525,258 @@ func TestLateRenameCutAfterPartialWriteCatchesPeer(t *testing.T) {
 		}
 	})
 }
+
+// SAVE-92 regression (srcTheirs trigger): a retried hidden rename after JUKEBOX where a
+// teammate replaced x between tries records an atomic-conflict hold so the follow-up
+// rename never overwrites the teammate's file, whether x.tmp already drained or waits.
+func TestHiddenHoldOverSrcTheirsRetryPreservesBothVersions(t *testing.T) {
+	for _, drained := range []bool{true, false} {
+		mode := "waiting_tmp"
+		if drained {
+			mode = "drained_tmp"
+		}
+		t.Run(mode, func(t *testing.T) {
+			eachEngine(t, func(t *testing.T, a *offlineApp) {
+				a.openOld("x")
+				h := a.srv.Handler()
+				if !drained {
+					a.uploads(false)
+				}
+				a.ok("save tmp", a.c.save("/x.tmp", stayNew))
+				if drained {
+					a.uploadsAll()
+				}
+				peer := patternedPayload(len(stayOld)+23, 43)
+				op := a.own("x")
+				a.lateRename("x", macHidden, func() { op.finish(nil) }, func() {
+					a.arrive("x", peer)
+				})
+				k := h.heldName("x")
+				if k == nil || k.base.Kind != metadata.SpoolBaseAtomicConflict {
+					t.Fatalf("held x = %+v, want SpoolBaseAtomicConflict hold", k)
+				}
+				a.ok("rename tmp over x", a.c.rename("/x.tmp", "/x"))
+				a.uploadsAll()
+				if h.heldName("x") != nil {
+					t.Fatal("hold on x was not ended after rename")
+				}
+				a.closesOld()
+				a.uploadsAll()
+
+				names, read := a.server()
+				if len(names) != 2 || !bytes.Equal(read("x"), peer) || !a.serverKeeps(stayNew) {
+					t.Fatalf("server state: names=%v x=%d wantPeer=%d hasMine=%v",
+						names, len(read("x")), len(peer), a.serverKeeps(stayNew))
+				}
+				_, gotMirror, err := a.c.read("/x")
+				if err != nil || !bytes.Equal(gotMirror, peer) {
+					t.Fatalf("mirror /x: len=%d err=%v, want peer len=%d", len(gotMirror), err, len(peer))
+				}
+			})
+		})
+	}
+}
+
+// SAVE-92 regression (late == true with normal hold): if the rename of x.tmp -> x was
+// already latched as theirs (late == true) while x holds a normal SpoolBaseReplace hold,
+// both save.waits == true and save.waits == false must still publish to a conflict copy.
+func TestHiddenHoldWithLateFlagPreservesBothVersions(t *testing.T) {
+	for _, drained := range []bool{true, false} {
+		mode := "waiting_tmp"
+		if drained {
+			mode = "drained_tmp"
+		}
+		t.Run(mode, func(t *testing.T) {
+			eachEngine(t, func(t *testing.T, a *offlineApp) {
+				a.openOld("x")
+				h := a.srv.Handler()
+				if !drained {
+					a.uploads(false)
+				}
+				a.ok("save tmp", a.c.save("/x.tmp", stayNew))
+				if drained {
+					a.uploadsAll()
+				}
+				// Hold x.tmp so the first try of x.tmp -> x hits JUKEBOX on stayOld;
+				// meanwhile teammate replaces x and this Mac hides x with a normal
+				// SpoolBaseReplace hold while firstTries still remembers stayOld.
+				peer := patternedPayload(len(stayOld)+29, 47)
+				op := a.own("x.tmp")
+				a.lateRename("x.tmp", "x", func() { op.finish(nil) }, func() {
+					a.arrive("x", peer)
+					a.hides("x")
+					k := h.heldName("x")
+					if k == nil || k.base.Kind != metadata.SpoolBaseReplace {
+						t.Errorf("precondition: held x = %+v, want normal SpoolBaseReplace hold", k)
+					}
+				})
+				a.uploadsAll()
+				a.closesOld()
+				a.uploadsAll()
+
+				names, read := a.server()
+				if len(names) != 2 || !bytes.Equal(read("x"), peer) || !a.serverKeeps(stayNew) {
+					t.Fatalf("server state: names=%v x=%d wantPeer=%d hasMine=%v",
+						names, len(read("x")), len(peer), a.serverKeeps(stayNew))
+				}
+				_, gotMirror, err := a.c.read("/x")
+				if err != nil || !bytes.Equal(gotMirror, peer) {
+					t.Fatalf("mirror /x: len=%d err=%v, want peer len=%d", len(gotMirror), err, len(peer))
+				}
+			})
+		})
+	}
+}
+
+// F3 (t5): hiding x via a hidden hold while x.tmp -> x is already remembered in
+// firstTries must NOT clear was.dest/was.destInfo via movedWithInfo (heldFrom == true).
+// Without heldFrom, hiding an untouched file that was not uploaded by this Mac clears
+// was.dest to nil and makes the retry falsely treat the held file as a teammate's
+// replacement, creating a spurious conflict copy.
+func TestLateRenameHeldFromPreservesTrackedDestOnOwnHide(t *testing.T) {
+	for _, drained := range []bool{true, false} {
+		mode := "waiting_tmp"
+		if drained {
+			mode = "drained_tmp"
+		}
+		t.Run(mode, func(t *testing.T) {
+			eachEngine(t, func(t *testing.T, a *offlineApp) {
+				// Place x on the server as a file from another client (no UploadedAs note)
+				// so madeHere("x", ...) is false and clearing was.dest turns into a conflict.
+				a.arrive("x", stayOld)
+				if st, _ := a.c.lookup("/x"); st != stOK {
+					t.Fatalf("lookup /x: %d", st)
+				}
+				h := a.srv.Handler()
+				if h.madeHere("x", h.shownRow("x")) {
+					t.Fatal("precondition: expected madeHere(x) == false")
+				}
+				if !drained {
+					a.uploads(false)
+				}
+				a.ok("save tmp", a.c.save("/x.tmp", stayNew))
+				if drained {
+					a.uploadsAll()
+				}
+				op := a.own("x.tmp")
+				a.lateRename("x.tmp", "x", func() { op.finish(nil) }, func() {
+					a.hides("x")
+					if h.heldName("x") == nil {
+						t.Error("precondition: expected hidden hold on x")
+					}
+					h.firstTries.mu.Lock()
+					found := false
+					for key, was := range h.firstTries.all {
+						if key.from == "x.tmp" && key.to == "x" {
+							found = true
+							if was.dest == nil {
+								t.Errorf("movedWithInfo cleared tracked dest while x is held")
+							}
+						}
+					}
+					h.firstTries.mu.Unlock()
+					if !found {
+						t.Error("precondition: expected firstTries entry for x.tmp -> x")
+					}
+				})
+				a.uploadsAll()
+				a.closesOld()
+				a.uploadsAll()
+
+				names, read := a.server()
+				if len(names) != 1 || !bytes.Equal(read("x"), stayNew) {
+					t.Fatalf("own hide during waiting rename caused false conflict: names=%v x=%d want=%d",
+						names, len(read("x")), len(stayNew))
+				}
+			})
+		})
+	}
+}
+
+// F3 (t7): when x is already hidden under a normal SpoolBaseReplace hold before the
+// first try of x.tmp -> x, shownOrHeldRow supplies the held version so a retry without
+// any teammate edit replaces x cleanly instead of creating a spurious conflict copy.
+// Conversely, shownOrHeldRow returns nil for a SpoolBaseAtomicConflict hold so the
+// teammate's version stays protected.
+func TestLateRenameShownOrHeldRowTracksPreHeldDest(t *testing.T) {
+	for _, drained := range []bool{true, false} {
+		mode := "waiting_tmp"
+		if drained {
+			mode = "drained_tmp"
+		}
+		t.Run(mode, func(t *testing.T) {
+			eachEngine(t, func(t *testing.T, a *offlineApp) {
+				// Place x on the server as a file from another client (no UploadedAs note)
+				// so madeHere("x", ...) is false and omitting shownOrHeldRow records dest=nil
+				// on the first try, turning the retry into a false conflict copy.
+				a.arrive("x", stayOld)
+				if st, _ := a.c.lookup("/x"); st != stOK {
+					t.Fatalf("lookup /x: %d", st)
+				}
+				h := a.srv.Handler()
+				if h.madeHere("x", h.shownRow("x")) {
+					t.Fatal("precondition: expected madeHere(x) == false")
+				}
+				if !drained {
+					a.uploads(false)
+				}
+				a.ok("save tmp", a.c.save("/x.tmp", stayNew))
+				if drained {
+					a.uploadsAll()
+				}
+				// Hide x BEFORE the first try of x.tmp -> x so the mirror has no row for x
+				// and only the normal hiddenHold exists when tries() runs its first look.
+				a.hides("x")
+				if h.shownRow("x") != nil {
+					t.Fatal("precondition: expected mirror row for x to be absent after hide")
+				}
+				if got := h.shownOrHeldRow("x"); got == nil {
+					t.Fatal("shownOrHeldRow(x) = nil for normal SpoolBaseReplace hold")
+				}
+				op := a.own("x.tmp")
+				a.lateRename("x.tmp", "x", func() { op.finish(nil) }, func() {})
+				a.uploadsAll()
+				a.closesOld()
+				a.uploadsAll()
+
+				names, read := a.server()
+				if len(names) != 1 || !bytes.Equal(read("x"), stayNew) {
+					t.Fatalf("pre-held x caused false conflict on retry: names=%v x=%d want=%d",
+						names, len(read("x")), len(stayNew))
+				}
+			})
+		})
+	}
+
+	t.Run("atomic_conflict_hold_hidden_from_shownOrHeldRow", func(t *testing.T) {
+		eachEngine(t, func(t *testing.T, a *offlineApp) {
+			a.openOld("x")
+			h := a.srv.Handler()
+			a.ok("save tmp", a.c.save("/x.tmp", stayNew))
+			a.uploadsAll()
+			peer := patternedPayload(len(stayOld)+37, 59)
+			op := a.own("x")
+			a.lateRename("x", macHidden, func() { op.finish(nil) }, func() {
+				a.arrive("x", peer)
+			})
+			k := h.heldName("x")
+			if k == nil || k.base.Kind != metadata.SpoolBaseAtomicConflict {
+				t.Fatalf("precondition: held x = %+v, want SpoolBaseAtomicConflict", k)
+			}
+			if got := h.shownOrHeldRow("x"); got != nil {
+				t.Fatalf("shownOrHeldRow(x) = %+v for AtomicConflict hold, want nil", got)
+			}
+			op2 := a.own("x.tmp")
+			a.lateRename("x.tmp", "x", func() { op2.finish(nil) }, func() {})
+			a.uploadsAll()
+			a.closesOld()
+			a.uploadsAll()
+
+			names, read := a.server()
+			if len(names) != 2 || !bytes.Equal(read("x"), peer) || !a.serverKeeps(stayNew) {
+				t.Fatalf("server state after AtomicConflict retry: names=%v x=%d wantPeer=%d hasMine=%v",
+					names, len(read("x")), len(peer), a.serverKeeps(stayNew))
+			}
+		})
+	})
+}

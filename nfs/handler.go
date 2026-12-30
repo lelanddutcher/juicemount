@@ -5911,7 +5911,7 @@ func (jfs *juiceFS) rename(oldpath, newpath string, op *namespaceOperation) erro
 		if save.waits {
 			spool := jfs.handler.spool.Load()
 			unseen := spool != nil && spool.conflicts.unseen(newpath, jfs.handler) != nil
-			if held.base.Kind == metadata.SpoolBaseAtomicConflict || unseen {
+			if late || held.base.Kind == metadata.SpoolBaseAtomicConflict || unseen {
 				known = &knownFile{base: metadata.SpoolBase{Kind: metadata.SpoolBaseAtomicConflict}, epoch: held.epoch, held: true}
 			} else {
 				known = &knownFile{base: held.base, epoch: held.epoch, held: true}
@@ -6064,11 +6064,12 @@ func (jfs *juiceFS) rename(oldpath, newpath string, op *namespaceOperation) erro
 		if heldFile != nil { // what the server has at the name: the held file, as an upload compares it
 			spool := jfs.handler.spool.Load()
 			unseen := spool != nil && spool.conflicts.unseen(newpath, jfs.handler) != nil
+			heldTheirs := late || heldFile.base.Kind == metadata.SpoolBaseAtomicConflict || unseen
 			base := heldFile.base
-			if unseen {
+			if heldTheirs {
 				base = metadata.SpoolBase{Kind: metadata.SpoolBaseAtomicConflict}
 			}
-			shown, guess.dst = shownFile{save: localSave{waits: true, base: base}}, heldFile.file
+			shown, guess.dst = shownFile{save: localSave{waits: true, base: base}, late: heldTheirs}, heldFile.file
 		}
 		move = func(from, to string) error {
 			asked()
@@ -6140,7 +6141,7 @@ func (jfs *juiceFS) rename(oldpath, newpath string, op *namespaceOperation) erro
 		unseen := spool != nil && spool.conflicts.unseen(oldpath, jfs.handler) != nil
 		over := jfs.handler.knownFile(oldpath, oldEntry, offline).base
 		switch {
-		case unseen:
+		case srcTheirs || unseen:
 			asLink(metadata.SpoolBase{Kind: metadata.SpoolBaseAtomicConflict, Ino: file})
 		case over.Kind == metadata.SpoolBaseReplace && over.Ino == file:
 			asLink(over)
