@@ -636,6 +636,16 @@ func (h *JuiceMountHandler) changedHere(name string, before *metadata.Entry, pre
 	feedSeq := h.store.FeedTouchSeq(kept.Inode)
 	trackedAtNs := h.trackedAtNow()
 	offline := h.drainer.Load() == nil || pin.IsOffline()
+	// NoteServerTime anchors trackedAtNow as a conservative lower bound (up to RTT
+	// + wall-clock quantization behind true server time). After our own online date
+	// change bumps server ctime, advance trackedAtNs strictly past that observed
+	// post-change ctime (bounded to 1s ahead of trackedAtNs) so unprobed retries do
+	// not mistake our own ctime bump for a teammate rewrite.
+	if !offline && trackedAtNs > 0 && h.firstTries.now == nil {
+		if postCtimeNs := h.beforeChangeCtime(name, after); postCtimeNs >= trackedAtNs && postCtimeNs-trackedAtNs <= int64(time.Second) {
+			trackedAtNs = postCtimeNs + 1
+		}
+	}
 	h.firstTries.followInfo(name, func(was *metadata.Entry, info trackedInfo) (*metadata.Entry, trackedInfo, bool) {
 		if info.theirs || was == nil || !h.sameVersion(was, before) {
 			return was, info, false

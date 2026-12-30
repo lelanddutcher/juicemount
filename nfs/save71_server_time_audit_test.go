@@ -297,3 +297,63 @@ func TestAuditFinding4PreSyncOwnNamesAndAnchorExpiryRevert(t *testing.T) {
 		}
 	})
 }
+
+// Regression test: when Redis TIME has non-zero RTT (or macOS microsecond wall
+// quantization), NoteServerTime anchors trackedAtNow conservatively behind true
+// server time. After our own online SETATTR date change on an unprobed tracked
+// rename destination, changedHere must advance trackedAtNs strictly past our
+// observed post-change ctime so retries do not create false conflict copies,
+// while still catching any subsequent teammate rewrite.
+func TestChangedHereAdvancesTrackedAtPastOwnDateCtimeUnderRTT(t *testing.T) {
+	askingApps(t, func(t *testing.T, a *offlineApp) {
+		a.onServer("/x", teamOld)
+		a.known("x")
+		a.hears("x")
+		a.onServer("/x.tmp", teamMine)
+		a.known("x.tmp")
+		h := a.srv.Handler()
+		// Anchor with 20ms RTT so trackedAtNow() lags true server time by 20ms.
+		time.Sleep(30 * time.Millisecond)
+		t1 := time.Now()
+		if !a.store.NoteServerTime(t1.Add(-20*time.Millisecond), t1.Add(-20*time.Millisecond), t1) {
+			t.Fatal("NoteServerTime failed")
+		}
+		origX := h.shownRow("x")
+		origTmp := h.shownRow("x.tmp")
+		key := a.fs().mutationKey("rename", "x.tmp", "x")
+		h.firstTries.put(key, firstTry{
+			source:     origTmp,
+			dest:       origX,
+			sourceInfo: h.initialTrackedInfo("x.tmp", origTmp),
+			destInfo:   h.initialTrackedInfo("x", origX),
+			at:         time.Now(),
+		}, h.firstTries.words(), false)
+		a.setDate("x", time.Unix(1700000000, 0))
+		was, ok := h.firstTries.of(key)
+		if !ok {
+			t.Fatal("tracked rename disappeared after own setDate")
+		}
+		if was.destInfo.theirs {
+			t.Fatal("own setDate erroneously latched destInfo.theirs")
+		}
+		changed, err := h.unprobedChangedOnServer("x", was.dest, was.destInfo)
+		if err != nil {
+			t.Fatalf("unprobedChangedOnServer: %v", err)
+		}
+		if changed {
+			t.Fatalf("unprobedChangedOnServer = true after own setDate (trackedAtNs=%d), want false", was.destInfo.trackedAtNs)
+		}
+		// A teammate rewrite AFTER our own setDate must still be caught.
+		time.Sleep(5 * time.Millisecond)
+		peer := patternedPayload(len(teamOld), 9)
+		a.writtenInto("x", peer)
+		a.dated("x", time.Unix(1700000000, 0))
+		changed, err = h.unprobedChangedOnServer("x", was.dest, was.destInfo)
+		if err != nil {
+			t.Fatalf("unprobedChangedOnServer after peer write: %v", err)
+		}
+		if !changed {
+			t.Fatal("unprobedChangedOnServer = false after subsequent teammate rewrite, want true")
+		}
+	})
+}
