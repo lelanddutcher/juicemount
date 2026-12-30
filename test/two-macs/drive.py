@@ -48,7 +48,7 @@ class Peer:
 
     def __init__(self, name, conn, stream):
         self.name, self.conn, self.stream = name, conn, stream
-        self.lock, self.jobs, self.count, self.offset = threading.Lock(), {}, 0, 0.0
+        self.lock, self.jobs, self.count, self.offset, self.info = threading.Lock(), {}, 0, 0.0, {}
         threading.Thread(target=self.listen, daemon=True).start()
 
     def listen(self):
@@ -421,6 +421,8 @@ class Run:
         all, spread over the seven ways."""
         each = max(1, self.o.files // 7)
         folder = self.folder("mine")
+        b_info = self.b.info or self.b.run({"op": "info"})[0]
+        darwin = b_info.get("system", "").split()[:1] == ["Darwin"]
         made = ("cp", "tag", "date", "mode", "inplace")
         for k, way in enumerate(made):
             self.b.run({"op": "fill", "path": folder, "files": each, "prefix": way, "id": self.sid("b"), "size": 16384}, timeout=3600)
@@ -435,7 +437,7 @@ class Run:
                           "mode": {"op": "chmod", "path": p, "mode": 0o600},
                           "inplace": {"op": "save", "path": p, "id": self.sid("b"), "how": "inplace", "size": 16384}}[way]
                 ops = [change, {"op": "unlink", "path": p}]
-                if way == "tag":  # macOS deletes the "._" file with its file
+                if way == "tag" and not darwin:  # macOS already deletes the "._" file with its file
                     ops.append({"op": "unlink", "path": "%s/._%s%04d" % (folder, way, n)})
                 jobs.append(ops)
         for n in range(each):
@@ -961,7 +963,7 @@ def meet(listen, tokens, names):
         conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         p = peers[hello["hello"]] = Peer(hello["hello"], conn, stream)
         trip = p.clock()
-        info = p.run({"op": "info"})[0]
+        info = p.info = p.run({"op": "info"})[0]
         print("%s: %s, round trip %.1f ms" % (p.name, info, trip * 1000), flush=True)
         if not info.get("own_volume"):
             raise SystemExit("%s: the test folder is not on a mounted volume" % p.name)
