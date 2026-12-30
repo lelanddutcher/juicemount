@@ -142,7 +142,10 @@ func TestLoadExistingAIMerged_BothBlobsNoSubKindLost(t *testing.T) {
 		}
 	}
 
-	got := loadExistingAIMerged(dir, inode)
+	got, err := loadExistingAIMerged(dir, inode)
+	if err != nil {
+		t.Fatalf("loadExistingAIMerged: %v", err)
+	}
 
 	// The legacy-only sub-kinds must survive — this is the regression.
 	if len(got.Faces) != 1 || got.Faces[0].ClusterID != "c1" {
