@@ -253,6 +253,9 @@ func TestAuditFinding4PreSyncOwnNamesAndAnchorExpiryRevert(t *testing.T) {
 		clearOwnNamesForTest(t)
 		a := startStoppableApp(t, true)
 		a.follows()
+		// Stop the background drainer before swapping Handler().store so
+		// dispatchLoop/foldersReady cannot race with the store swap or cleanup.
+		a.drainer.Stop(5 * time.Second)
 		const ino uint64 = 4242
 
 		const serverOffset = -10 * time.Minute
