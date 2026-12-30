@@ -459,13 +459,31 @@ func (g *CachePathEligibility) settleSpoolReplacement(expected SpoolReplacementP
 	if err := verifyCurrent(); err != nil {
 		return nil, err
 	}
+	saveInode := snapshots[len(snapshots)-1].Inode
+	landedInode := remote.Stage.Inode
+	var idChanges []identityChange
+	if saveInode > 1 && landedInode > 1 && landedInode&localInode == 0 {
+		s.mu.Lock()
+		idChanges = s.fileInodes.sameFile(saveInode, landedInode, true)
+		if len(idChanges) > 0 {
+			s.logIdentitiesLocked(idChanges)
+		}
+		s.mu.Unlock()
+	}
+	nextIDCount, err := s.persistAndMaybePruneFileIdentitiesTx(tx, idChanges)
+	if err != nil {
+		return nil, err
+	}
 	commitStarted = true
 	if err := tx.Commit(); err != nil {
 		discard = true
 		return nil, &PendingSpoolReplacement{Cause: err}
 	}
+	if len(idChanges) > 0 {
+		s.fileIdentitiesCount = nextIDCount
+	}
 	s.mu.Lock()
-	s.noteNumbersLocked(target.Path, snapshots[len(snapshots)-1].Inode, remote.Stage.Inode, true)
+	s.noteNumbersLocked(target.Path, saveInode, landedInode, true)
 	for _, e := range publishedEntries {
 		s.publishEntryLocked(e)
 	}

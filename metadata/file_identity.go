@@ -106,23 +106,23 @@ func set(m *map[uint64]uint64, key, value uint64) {
 
 // noteFileLocked is NoteFileInode for a caller that holds s.mu. Without a name
 // it leaves out a local number that no handle carries.
-func (s *Store) noteFileLocked(name string, inode, volumeInode uint64) {
-	s.noteNumbersLocked(name, inode, volumeInode, s.hasRowLocked(inode))
+func (s *Store) noteFileLocked(name string, inode, volumeInode uint64) []identityChange {
+	return s.noteNumbersLocked(name, inode, volumeInode, s.hasRowLocked(inode))
 }
 
 // noteNumbersLocked does it. seen: programs see the file as inode, by its name.
-func (s *Store) noteNumbersLocked(name string, inode, volumeInode uint64, seen bool) {
+func (s *Store) noteNumbersLocked(name string, inode, volumeInode uint64, seen bool) []identityChange {
 	if inode <= 1 || volumeInode <= 1 || volumeInode&localInode != 0 {
-		return
+		return nil
 	}
 	changes := s.fileInodes.sameFile(inode, volumeInode, seen)
 	if len(changes) == 0 {
-		return
+		return nil
 	}
 	if changes[0].kind == logLocalSet {
 		if _, held := s.syntheticHandles[inode]; !held {
 			if name == "" {
-				return
+				return nil
 			}
 			s.recordSyntheticHandleLocked(inode, name)
 		}
@@ -131,6 +131,7 @@ func (s *Store) noteNumbersLocked(name string, inode, volumeInode uint64, seen b
 		s.fileInodes.apply(c.kind, c.a, c.v)
 	}
 	s.logIdentitiesLocked(changes)
+	return changes
 }
 
 // identityChange is one change of fileIdentities, as the handle log has it.
@@ -189,29 +190,64 @@ func (f *fileIdentities) apply(kind byte, a, v uint64) bool {
 }
 
 // logUploads writes to the handle log, before the commit, which new numbers the
-// uploads that it ends have made. If the service dies between the commit and the change
-// of the maps, the row has the new number already, and a program that has the file open
-// still has the old one. The uploads are on the volume, so it is true in any case.
-func (s *Store) logUploads(items []DrainCommitItem, results []DrainCommitResult) {
+// uploads that it ends have made, and returns those identity changes so the
+// caller can persist them inside the same SQLite transaction. If the service
+// dies between the commit and the change of the maps, the row has the new
+// number already, and a program that has the file open still has the old one.
+// The uploads are on the volume, so it is true in any case.
+func (s *Store) logUploads(items []DrainCommitItem, results []DrainCommitResult) []identityChange {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.handles == nil {
-		return
-	}
+	var all []identityChange
 	for i, it := range items {
+		if !results[i].Done {
+			continue
+		}
 		landed := backingInode(it.BackingIdentity)
-		if e := s.pathCache[it.NFSPath]; results[i].Done && e != nil && landed > 1 {
-			s.logIdentitiesLocked(s.fileInodes.sameFile(it.saveInode(e.Inode), landed, true))
+		if landed <= 1 || landed&localInode != 0 {
+			continue
+		}
+		save := it.Inode
+		if e := s.pathCache[it.NFSPath]; e != nil {
+			save = it.saveInode(e.Inode)
+		}
+		if save <= 1 {
+			continue
+		}
+		changes := s.fileInodes.sameFile(save, landed, true)
+		if len(changes) > 0 {
+			s.logIdentitiesLocked(changes)
+			all = append(all, changes...)
 		}
 	}
+	return all
 }
 
 // NoteFileInode records that the file at name, which the mirror and its handles
 // know as inode, is volumeInode on the volume.
 func (s *Store) NoteFileInode(name string, inode, volumeInode uint64) {
+	if inode <= 1 || volumeInode <= 1 || volumeInode&localInode != 0 {
+		return
+	}
+	if s.db == nil {
+		s.mu.Lock()
+		s.noteFileLocked(name, inode, volumeInode)
+		s.mu.Unlock()
+		return
+	}
+	s.mu.RLock()
+	if len(s.fileInodes.sameFile(inode, volumeInode, s.hasRowLocked(inode))) == 0 {
+		s.mu.RUnlock()
+		return
+	}
+	s.mu.RUnlock()
+
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
 	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.noteFileLocked(name, inode, volumeInode)
+	changes := s.noteFileLocked(name, inode, volumeInode)
+	s.mu.Unlock()
+	s.persistFileIdentitiesWriteLocked(changes)
 }
 
 // AdoptFileInode is NoteFileInode for a file whose inode on the volume is not
@@ -220,29 +256,46 @@ func (s *Store) AdoptFileInode(name string, inode, volumeInode uint64) {
 	if _, known := s.FileOnVolume(inode); known {
 		return // most writes: no writer lock
 	}
+	if s.db == nil {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		if _, known := s.fileInodes.onVolume(inode); known {
+			return
+		}
+		if holder := s.inodeCache[volumeInode]; holder != nil && holder.Path != name {
+			s.noteApartLocked(name, inode, volumeInode)
+			return
+		}
+		s.noteFileLocked(name, inode, volumeInode)
+		return
+	}
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
 	s.mu.Lock()
-	defer s.mu.Unlock()
-	if _, known := s.fileInodes.onVolume(inode); known {
-		return
+	var changes []identityChange
+	if _, known := s.fileInodes.onVolume(inode); !known {
+		if holder := s.inodeCache[volumeInode]; holder != nil && holder.Path != name {
+			changes = s.noteApartLocked(name, inode, volumeInode)
+		} else {
+			changes = s.noteFileLocked(name, inode, volumeInode)
+		}
 	}
-	if holder := s.inodeCache[volumeInode]; holder != nil && holder.Path != name {
-		s.noteApartLocked(name, inode, volumeInode)
-		return
-	}
-	s.noteFileLocked(name, inode, volumeInode)
+	s.mu.Unlock()
+	s.persistFileIdentitiesWriteLocked(changes)
 }
 
 // noteApartLocked records that the local number inode lists the volume's file
 // volumeInode, which is the number of another row too.
-func (s *Store) noteApartLocked(name string, inode, volumeInode uint64) {
+func (s *Store) noteApartLocked(name string, inode, volumeInode uint64) []identityChange {
 	if inode&localInode == 0 || volumeInode <= 1 || volumeInode&localInode != 0 {
-		return
+		return nil
 	}
 	s.recordSyntheticHandleLocked(inode, name)
 	s.fileInodes.dropLocal(inode)
 	set(&s.fileInodes.apart, inode, volumeInode)
 	s.logHandleLocked(logLocalDrop, inode, 0, "")
 	s.logHandleLocked(logApartSet, inode, volumeInode, "")
+	return []identityChange{{logLocalDrop, inode, 0}, {logApartSet, inode, volumeInode}}
 }
 
 // volumeOnly is onVolume for a local number. A number of the volume is itself.
