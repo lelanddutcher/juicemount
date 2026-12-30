@@ -47,6 +47,13 @@ type lookupAliasResolver interface {
 	ResolveLookupAlias(parent, name string) (*LookupAlias, error)
 }
 
+// FolderRefresher is implemented by a filesystem whose list of a folder can be
+// behind a change that it knows of. FolderChanged has the folder dir read, and
+// can wait for that.
+type FolderRefresher interface {
+	FolderChanged(dir string)
+}
+
 // nameHolder is optionally implemented by a filesystem whose files can be out of
 // reach for a moment. HeldName returns why a file that exists cannot be looked
 // up now, and nil for any other name: "no such file" would be wrong for it.
@@ -213,6 +220,21 @@ func lookupIn(w *response, userHandle Handler, obj DirOpArg, in *[]string) error
 		if follower, ok := fs.(NameFollower); ok && !found {
 			if to := follower.FollowedName(fs.Join(reqPath...)); to != "" {
 				reqPath, found = strings.Split(to, "/"), true
+			}
+		}
+		if !found {
+			// The folder can have a change that is known and not read yet. NOENT
+			// stays in the client for as long as the folder looks unchanged.
+			// Look again in every case: during the wait another program of this
+			// Mac can have made the file, also when the folder was not read.
+			if fr, ok := fs.(FolderRefresher); ok {
+				fr.FolderChanged(fs.Join(p...))
+				_, found = cs.StatCacheOnly(fs.Join(reqPath...))
+				if follower, ok := fs.(NameFollower); ok && !found {
+					if to := follower.FollowedName(fs.Join(reqPath...)); to != "" {
+						reqPath, found = strings.Split(to, "/"), true
+					}
+				}
 			}
 		}
 		if !found {
