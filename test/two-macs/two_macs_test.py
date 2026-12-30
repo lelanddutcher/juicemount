@@ -127,5 +127,44 @@ class Save(unittest.TestCase):
                     self.assertEqual(verify(f.read()), {"id": sid, "parent": None, "size": size})
 
 
+class MineTagCleanup(unittest.TestCase):
+    def test_tag_sidecar_unlink_skipped_on_darwin_and_kept_on_linux(self):
+        for system, want_sidecar_unlink in (("Darwin host 24.0.0", False), ("Linux host 6.8.0", True)):
+            with tempfile.TemporaryDirectory() as out:
+                started_ops = []
+
+                class StubPeer:
+                    def __init__(self, name, info=None):
+                        self.name, self.info, self.offset = name, info or {}, 0.0
+
+                    def run(self, *ops, **kwargs):
+                        return [{"files": {}, "errors": {}}] * len(ops)
+
+                    def start(self, *ops, **kwargs):
+                        started_ops.append(ops)
+                        ev = threading.Event()
+                        ev.set()
+                        return self, {"done": ev, "answer": {"results": [{}] * len(ops)}}, ops
+
+                peers = {
+                    "a": StubPeer("a"),
+                    "b": StubPeer("b", {"system": system}),
+                    "server": StubPeer("server"),
+                }
+                o = types.SimpleNamespace(out=out, files=7, seed=1, pace=0.0, settle=1)
+                run = Run(peers, o)
+                run.folder = lambda name: "run/" + name
+                run.everywhere = lambda *args, **kwargs: None
+                run.settle = lambda folder: {"files": {}, "settled_s": 0.0, "after_the_server_s": 0.0}
+                with contextlib.redirect_stdout(io.StringIO()):
+                    run.case_mine()
+                run.log.close()
+                tag_jobs = [ops for ops in started_ops if ops and ops[0].get("op") == "tag"]
+                self.assertEqual(len(tag_jobs), 1, system)
+                unlinks = [op["path"] for op in tag_jobs[0] if op["op"] == "unlink"]
+                self.assertEqual(any("/._tag" in p for p in unlinks), want_sidecar_unlink, (system, unlinks))
+                self.assertTrue(run.rows[0]["ok"], (system, run.rows))
+
+
 if __name__ == "__main__":
     unittest.main()

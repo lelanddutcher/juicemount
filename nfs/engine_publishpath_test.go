@@ -413,30 +413,34 @@ func (c *pubDoorClient) Control(ctx context.Context, cmd uint32, p []byte) ([]by
 		if p[0] == unlinkExpectNow {
 			const fixed = 1 + 8 + 4*8
 			if len(p) <= fixed {
-				return []byte{unlinkNowReplyMark, byte(syscall.EINVAL)}, nil
+				return []byte{unlinkNowReplyMarker, byte(syscall.EINVAL)}, nil
 			}
 			parent := binary.BigEndian.Uint64(p[1:9])
-			var want [4]uint64
-			for i := range want {
-				want[i] = binary.BigEndian.Uint64(p[9+8*i:])
-			}
+			wantIno := binary.BigEndian.Uint64(p[9:17])
+			wantMtime := int64(binary.BigEndian.Uint64(p[17:25]))
+			wantCtime := int64(binary.BigEndian.Uint64(p[25:33]))
+			wantSize := binary.BigEndian.Uint64(p[33:41])
 			name := string(p[fixed:])
 			c.mu.Lock()
 			defer c.mu.Unlock()
+			c.note("unlink")
+			if err := c.runGate(ctx); err != nil {
+				return nil, err
+			}
 			if c.writeErr != nil {
 				return nil, c.writeErr
 			}
 			ch, ok := c.children[parent]
 			if !ok {
-				return []byte{unlinkNowReplyMark, byte(syscall.ENOTDIR)}, nil
+				return []byte{unlinkNowReplyMarker, byte(syscall.ENOTDIR)}, nil
 			}
 			ino, there := ch[name]
 			if !there {
-				return []byte{unlinkNowReplyMark, byte(syscall.ENOENT)}, nil
+				return []byte{unlinkNowReplyMarker, byte(syscall.ENOENT)}, nil
 			}
-			at := c.attrs[ino]
-			if at.Type != 1 || at.Inode != want[0] || uint64(at.Mtime) != want[1] || (want[2] != 0 && uint64(at.Ctime) != want[2]) || at.Size != want[3] { //nolint:gosec // a test's numbers
-				return []byte{unlinkNowReplyMark, byte(syscall.EBUSY)}, nil
+			at, ok := c.attrs[ino]
+			if !ok || at.Type != 1 || at.Inode != wantIno || at.Mtime != wantMtime || (wantCtime != 0 && at.Ctime != wantCtime) || at.Size != wantSize {
+				return []byte{unlinkNowReplyMarker, byte(syscall.EBUSY)}, nil
 			}
 			delete(ch, name)
 			if at.Nlink > 0 {
@@ -448,7 +452,7 @@ func (c *pubDoorClient) Control(ctx context.Context, cmd uint32, p []byte) ([]by
 				delete(c.attrs, ino)
 				delete(c.data, ino)
 			}
-			return []byte{unlinkNowReplyMark, 0}, nil
+			return []byte{unlinkNowReplyMarker, 0}, nil
 		}
 		fixed := 9
 		if p[0] == unlinkExpectSet {

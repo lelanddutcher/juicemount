@@ -56,7 +56,7 @@ class Peer:
 
     def __init__(self, name, conn, stream):
         self.name, self.conn, self.stream = name, conn, stream
-        self.lock, self.jobs, self.count, self.offset = threading.Lock(), {}, 0, 0.0
+        self.lock, self.jobs, self.count, self.offset, self.info = threading.Lock(), {}, 0, 0.0, {}
         threading.Thread(target=self.listen, daemon=True).start()
 
     def listen(self):
@@ -635,6 +635,155 @@ class Run:
             saves = self.edits([(m, wait(s, 300), lists[m.name]) for m, s in started], "")
             self.verdict("%s: %s and %s" % (label, left, right), folder, self.bases(files) + saves)
 
+    def case_gone(self, label="save and delete", ways=("rename", "inplace")):
+        """a saves each of the files while b reads it and deletes it, at nearly the same moment.
+
+        b's delete may remove the version that b read, nothing else: a's save stays
+        under its name (or beside it), and both Macs show it again. a saves one file
+        every --pace seconds; b deletes each one a random time from --window after its
+        save, so the delete comes before, during and after the moment when the save
+        reaches the server and when b hears of it. With --lead, b reads the file that
+        many seconds before the save, and deletes it after: a write in place reaches
+        the other Mac's reads at once."""
+        rounds, pace = self.o.rounds, self.o.pace
+        lo, hi = (float(x) for x in self.o.window.split(","))
+        pick = random.Random(self.o.seed)
+        for way in [w for w in self.kept(ways) if self.can(self.a, w)]:
+            totals = collections.Counter()
+            firsts = []
+            for n in range(rounds):
+                folder = self.folder("gone-%s-%d" % (way, n))
+                files = self.base(folder, self.o.files)
+                at = now() + 0.5
+                saving, deleting = [], []
+                for k, p in enumerate(files):
+                    saving.append((at + k * pace, {"op": "edit", "path": p, "id": self.sid("a"), "how": way}))
+                    off = pick.uniform(lo, hi)
+                    if self.o.lead:
+                        deleting.append((at + k * pace - self.o.lead, {"op": "rmseen", "path": p, "think": off + self.o.lead, "again": self.o.again}))
+                    else:
+                        deleting.append((at + k * pace + off, {"op": "rmseen", "path": p}))
+                deleting.sort(key=lambda x: x[0])
+                sa = [(self.a.start(c, worker="save", at=t), c) for t, c in saving]
+                # Several workers: one waits in its delete while the next one is due.
+                sb = [(self.b.start(c, worker="delete%d" % (k % 8), at=t), c) for k, (t, c) in enumerate(deleting)]
+                saves = self.edits([(self.a, wait(s, 600), [c]) for s, c in sa], way)
+                gone = [dict(wait(s, 600)[0], path=c["path"]) for s, c in sb]
+                self.note("deletes", folder=folder, deletes=gone, saves=saves)
+                s = self.settle(folder)
+                there = {os.path.join(folder, k): v for k, v in s["files"].items()}
+                where = {v[0]: p for p, v in there.items() if v}
+                # What b showed: what it read, and with --again what it read just before the delete.
+                seen = {r.get(k) for r in gone if "err" not in r for k in ("saw", "last")}
+                c = totals
+                for sv in saves:
+                    c["saves"] += 1
+                    if not sv["ok"]:
+                        c["save_refused"] += 1
+                    if sv["id"] in where:
+                        c["kept"] += 1
+                        c["at_name" if where[sv["id"]] == sv["path"] else "beside"] += 1
+                    elif sv["id"] in seen:
+                        c["deleted_after_seen"] += 1
+                    elif sv["ok"]:
+                        c["lost"] += 1
+                        if len(firsts) < 3:
+                            firsts.append({"path": sv["path"], "id": sv["id"], "t1": sv.get("t1")})
+                for r in gone:
+                    c["deletes"] += 1
+                    c["delete_err"] += 1 if r.get("err") else 0
+                    c["delete_saw_" + ("base" if r.get("saw") in files.values() else "gone" if r.get("saw") == "gone" else "save")] += 1
+                    if r.get("last") is not None:  # read again just before the delete
+                        c["at_delete_shows_" + ("base" if r["last"] in files.values() else "gone" if r["last"] == "gone" else "save")] += 1
+                if s["settled_s"] is None:
+                    c["not_settled"] += 1
+                c["damaged"] += sum(1 for v in there.values() if v and v[2])
+                self.note("gone round", way=way, round=n, **dict(c))
+                print("     round %d: %s" % (n, " ".join("%s=%s" % kv for kv in sorted(c.items()))), flush=True)
+            ok = not totals["lost"] and not totals["not_settled"] and not totals["damaged"]
+            self.row("%s: %s" % (label, way), ok, rounds=rounds, files=self.o.files, window_s=self.o.window, **dict(totals), **({"lost_first": firsts} if firsts else {}))
+
+    def case_mine(self):
+        """b changes files that it made itself, and deletes each one at once: a copy over
+        it, a tag, a date, a mode, a write in place; a new file; and a new file a few
+        seconds later, when its upload has just ended. Nothing of it may stay. --files in
+        all, spread over the seven ways."""
+        each = max(1, self.o.files // 7)
+        folder = self.folder("mine")
+        b_info = self.b.info or self.b.run({"op": "info"})[0]
+        darwin = b_info.get("system", "").split()[:1] == ["Darwin"]
+        made = ("cp", "tag", "date", "mode", "inplace")
+        for k, way in enumerate(made):
+            self.b.run({"op": "fill", "path": folder, "files": each, "prefix": way, "id": self.sid("b"), "size": 16384}, timeout=3600)
+        self.everywhere(folder, each * len(made), limit=1800)  # a lists them: they are on the server
+        jobs = []
+        for way in made:
+            for n in range(each):
+                p = "%s/%s%04d" % (folder, way, n)
+                change = {"cp": {"op": "save", "path": p, "id": self.sid("b"), "how": "cp", "size": 9000},
+                          "tag": {"op": "tag", "path": p, "id": self.sid("b")},
+                          "date": {"op": "date", "path": p, "to": time.time() - 86400 * 3 + n},
+                          "mode": {"op": "chmod", "path": p, "mode": 0o600},
+                          "inplace": {"op": "save", "path": p, "id": self.sid("b"), "how": "inplace", "size": 16384}}[way]
+                ops = [change, {"op": "unlink", "path": p}]
+                if way == "tag" and not darwin:  # macOS already deletes the "._" file with its file
+                    ops.append({"op": "unlink", "path": "%s/._%s%04d" % (folder, way, n)})
+                jobs.append(ops)
+        for n in range(each):
+            p = "%s/new%04d" % (folder, n)
+            jobs.append([{"op": "save", "path": p, "id": self.sid("b"), "how": "new", "size": 9000}, {"op": "unlink", "path": p}])
+        started = [self.b.start(*ops, worker="mine%d" % (k % 4)) for k, ops in enumerate(jobs)]
+        pick, at = random.Random(self.o.seed), now() + 0.5
+        for n in range(each):  # the delete follows its own save, when the upload has just ended
+            p, t = "%s/up%04d" % (folder, n), at + n * self.o.pace
+            started.append(self.b.start({"op": "save", "path": p, "id": self.sid("b"), "how": "new", "size": 9000, "must": True},
+                                        {"op": "sleep", "s": pick.uniform(4, 10)}, {"op": "unlink", "path": p}, worker="up%d" % (n % 128), at=t))
+        errors = collections.Counter()
+        for s in started:
+            for r in wait(s, 3600):
+                if r.get("err"):
+                    errors[r["err"]] += 1
+        s = self.settle(folder)
+        left = sorted(s["files"])
+        self.row("mine: %d deletes of files that this Mac changed just before" % (each * 7), not left and not errors and s["settled_s"] is not None,
+                 still_there=len(left), **({"first": left[:5]} if left else {}), **({"errors": dict(errors)} if errors else {}), settled_s=s["settled_s"])
+
+    def case_cost(self):
+        """b deletes a folder of --files files (rm -r), near and far: how long it takes and,
+        with --counter, how many requests the server got for one delete. --counter is a
+        command that prints the server's count of requests ({"commands": N} or N)."""
+        def counter():
+            out = subprocess.run(shlex.split(self.o.counter), capture_output=True, text=True, timeout=60).stdout
+            try:
+                return int(json.loads(out)["commands"])
+            except (ValueError, TypeError, KeyError):
+                return int(out.strip())
+        for state in ("near", "far"):
+            if state == "far" and not self.o.link:
+                continue
+            folder = self.folder("cost-%s" % state)
+            self.server.run({"op": "fill", "path": folder, "files": self.o.files, "id": self.sid(), "size": 4096}, timeout=1800)
+            self.everywhere(folder, self.o.files, limit=600)
+            if self.o.link:
+                self.link(self.b, state)
+            numbers = {}
+            try:
+                idle = None
+                if self.o.counter:
+                    c0, t0 = counter(), now()
+                    time.sleep(30)
+                    idle = (counter() - c0) / (now() - t0)
+                    c0 = counter()
+                r = self.b.run({"op": "rmtree", "path": folder}, timeout=7200)[0]
+                took = r["t1"] - r["t0"]
+                if idle is not None:
+                    numbers.update(requests_per_delete=round((counter() - c0 - idle * took) / self.o.files, 2), idle_per_s=round(idle, 1))
+            finally:
+                if self.o.link:
+                    self.link(self.b, "near")
+            self.row("cost: rm -r of %d files, %s" % (self.o.files, state), not r.get("err"), seconds=round(took, 2),
+                     ms_per_file=round(1000 * took / self.o.files, 2), **numbers, **({"err": r["err"]} if r.get("err") else {}))
+
     def case_again(self):
         """After two saves at the same moment, one goes on: without a look at the file, then after one."""
         for how in self.kept(("rename", "swap")):
@@ -1103,7 +1252,7 @@ def meet(listen, tokens, names):
         conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         p = peers[hello["hello"]] = Peer(hello["hello"], conn, stream)
         trip = p.clock()
-        info = p.run({"op": "info"})[0]
+        info = p.info = p.run({"op": "info"})[0]
         print("%s: %s, round trip %.1f ms" % (p.name, info, trip * 1000), flush=True)
         if not info.get("own_volume"):
             raise SystemExit("%s: the test folder is not on a mounted volume" % p.name)
@@ -1122,6 +1271,10 @@ def main():
     a.add_argument("--rounds", type=int, default=6)
     a.add_argument("--copied", type=int, default=200, help="folder: how many files are copied, at least 40")
     a.add_argument("--files", type=int, default=20)
+    a.add_argument("--pace", type=float, default=0.1, help="gone: seconds from one save to the next")
+    a.add_argument("--window", default="4,10", help="gone: a delete comes this many seconds (from,to) after its save")
+    a.add_argument("--lead", type=float, default=0, help="gone: b reads the file this many seconds before the save")
+    a.add_argument("--again", action="store_true", help="gone with --lead: b reads the file again just before the delete")
     a.add_argument("--minutes", type=float, default=10)
     a.add_argument("--settle", type=float, default=240, help="most seconds until all show the same")
     a.add_argument("--gaps", default="0.2,0.5,1,1.5,2,3,4,6", help="behind: seconds between the two saves")
@@ -1130,7 +1283,7 @@ def main():
     a.add_argument("--size", type=int, default=65536, help="fresh: bytes of each file")
     a.add_argument("--par", type=int, default=1, help="fresh: lines that run at the same time")
     a.add_argument("--reader", default="b", choices=MACS, help="fresh: the Mac that opens; the other one saves")
-    a.add_argument("--counter", help="alone: command that prints the proxy's counters as JSON (commands, flushes)")
+    a.add_argument("--counter", default="", help="alone/cost: command that prints the proxy's counters as JSON (commands, flushes) or server request count")
     a.add_argument("--churn", action="store_true", help="many: the folder goes on to change during the reads")
     a.add_argument("--saves", type=int, default=300, help="reads: saves in all")
     a.add_argument("--cuts", action="store_true", help="mix: cut one Mac off now and then")
@@ -1140,7 +1293,7 @@ def main():
     o = a.parse_args()
     unknown = [c for c in o.cases if not hasattr(Run, "case_" + c)]
     if unknown or not o.cases or not o.listen:
-        a.error("name the cases: see fresh many reads alone same behind again users open folder folder_far folder_offline offline far mix (and --listen, --token)")
+        a.error("name the cases: see fresh many reads alone same gone mine cost behind again users open folder folder_far folder_offline offline far mix (and --listen, --token)")
     os.makedirs(o.out, exist_ok=True)
     with open(o.token) as f:
         tokens = f.read().split()
