@@ -1,9 +1,12 @@
 package nfs
 
 import (
+	"errors"
+	"io"
 	"path"
 	"slices"
 	"sort"
+	"strings"
 	"sync"
 	"sync/atomic"
 
@@ -230,8 +233,54 @@ func (c *fileConflicts) moveLocked(o *openConflict, name, copied string) {
 	o.Path, o.Copy = name, copied
 }
 
+// usedVersion returns the server file version that f was opened for.
+func (f *cachedFile) usedVersion() (usedFile, bool) {
+	if f == nil || f.handler == nil {
+		return usedFile{}, false
+	}
+	ino := f.entryInode
+	if ino == 0 {
+		ino = f.inode
+	}
+	file := f.handler.fileOf(ino)
+	if file == 0 || syntheticInode(file) {
+		return usedFile{}, false
+	}
+	if f.entryMtimeNs != 0 || f.entryMtimeExact {
+		return usedFile{file: file, size: f.fileSize, mtimeNs: f.entryMtimeNs, exact: f.entryMtimeExact}, true
+	}
+	if f.cachedInfo != nil && !f.cachedInfo.mtime.IsZero() {
+		return usedFile{file: file, size: f.fileSize, mtimeNs: f.cachedInfo.mtime.UnixNano(), exact: true}, true
+	}
+	if f.handler.store != nil {
+		if row := f.handler.store.LookupByPath(strings.TrimPrefix(f.name, "/")); row != nil && f.handler.fileOf(row.Inode) == file && row.Size == f.fileSize {
+			return usedFile{file: file, size: row.Size, mtimeNs: row.Mtime.UnixNano(), exact: row.MtimeNsecKnown}, true
+		}
+	}
+	return usedFile{}, false
+}
+
+// NoteReadEOF records a zero-byte NFS READ that returned EOF without entering
+// ReadAt (e.g. wide-read size clamp on an empty file in internal/nfs).
+func (f *cachedFile) NoteReadEOF(off int64) {
+	if f != nil && f.fileSize == 0 && off == 0 {
+		f.noteRead(0, 0, io.EOF)
+	}
+}
+
 // noteRead counts a READ that is answered with the bytes of the server's file.
-func (f *cachedFile) noteRead(off int64, n int) {
+func (f *cachedFile) noteRead(off int64, n int, readErr error) {
+	if f == nil || f.handler == nil {
+		return
+	}
+	if s := f.successor.Load(); s != nil {
+		f = s
+	}
+	if n > 0 || (f.fileSize == 0 && off == 0 && (readErr == nil || errors.Is(readErr, io.EOF))) {
+		if v, ok := f.usedVersion(); ok {
+			f.handler.used.is(f.name, v)
+		}
+	}
 	if spool := f.handler.spool.Load(); spool != nil && n > 0 {
 		spool.conflicts.noteRead(f.name, f.inode, f.fileSize, off, int64(n))
 	}

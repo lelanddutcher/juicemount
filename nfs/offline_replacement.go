@@ -36,7 +36,7 @@ func (jfs *juiceFS) acceptOfflineReplacement(source, destination *metadata.Entry
 	if d := h.drainer.Load(); d != nil && (d.replacementDispatch == nil || !d.replacementDispatch.enabled) {
 		return false, nil
 	}
-	if s.conflicts.unseen(destination.Path, h) != nil {
+	if s.conflicts.unseen(destination.Path, h) != nil || h.unopened(destination) {
 		return false, nil // the save goes beside that version (file_conflicts.go)
 	}
 	refuse := func(err error) (bool, error) { return true, fmt.Errorf("offline replacement: %w", err) }

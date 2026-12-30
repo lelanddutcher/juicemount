@@ -121,6 +121,11 @@ type hiddenHold struct {
 	// beforeOK: pre-link stat confirmed the server file matched what this Mac knew
 	// (or its own write), so advancing k.base.CtimeNs past our link is safe.
 	beforeOK bool
+	// verifyReplace, when non-zero on a SpoolBaseAtomicConflict hold created solely
+	// because the mirror row disagreed with h.used, holds the mirror's knownBase so
+	// checkBeforeLink can confirm whether the live server file actually matches both
+	// h.used and OwnBytesMarked (a lagging mirror row behind this Mac's own write).
+	verifyReplace metadata.SpoolBase
 	// at is the file when it got the hidden name. Without a number: not known.
 	at metadata.FileNow
 	// recovered: of the run before. Nobody knows whether the server got the second name.
@@ -371,6 +376,21 @@ func (k *hiddenHold) checkBeforeLink(h *JuiceMountHandler, st *unix.Stat_t) {
 		return
 	}
 	if k.base.Kind == metadata.SpoolBaseAtomicConflict {
+		if k.verifyReplace.Kind != metadata.SpoolBaseReplace || k.verifyReplace.Ino != k.file {
+			return
+		}
+		used, ok := h.used.at(k.name)
+		if !ok || !h.usedMatchesNow(k.name, used, fileNow(st)) {
+			return
+		}
+		bound := max(-k.verifyReplace.CtimeNs, ownNames.of(k.file))
+		ctimeOK := k.verifyReplace.CtimeNs < 0 && st.Ctim.Nano() <= bound
+		if ctimeOK && h.store.OwnBytesMarked(k.name, st.Size, time.Unix(0, st.Mtim.Nano())) {
+			k.base = k.verifyReplace
+			k.base.MtimeNs, k.base.Len = st.Mtim.Nano(), st.Size
+			k.beforeOK = true
+			k.at = fileNow(st)
+		}
 		return
 	}
 	if expectOf(k.base).matches(st) {

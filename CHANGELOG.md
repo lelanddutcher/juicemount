@@ -12,6 +12,19 @@
   that deleted the file is told that the delete is done, so `rm -r` of a folder in which
   this happens ends with "directory not empty". It needs the server part of this version
   (JuiceFS -jm42); with an older one a delete goes by the name, as before.
+- Both versions are kept when a teammate saves a document while you have it open for
+  longer, even after this Mac's file list already shows the teammate's version. Until
+  now, as soon as the list updated, your next save replaced the teammate's version
+  without a conflict copy—whether you saved by rename, by moving the old file away, or
+  by writing over the file in place, and whether the teammate replaced the file or
+  edited it in place. Now, as long as nobody on this Mac has read the teammate's
+  version, both versions stay. Exporting or copying over a file that nobody on this Mac
+  opened before still replaces it without a conflict copy.
+- Copying or overwriting a teammate's file (`cp`, `/bin/cp`, or a program that writes the
+  whole file in place without emptying it first) now keeps both versions in a conflict
+  copy when two Macs save at the same moment, instead of letting the second save
+  overwrite the first. When nobody else changed the file, the original owner is still
+  preserved. Read-only files are still refused at once.
 - A folder of hundreds of small files that this Mac does not have yet opens several
   times faster over a far link (for example from abroad). Each such file costs two
   trips to the server, one after the other. Only four files were on their way at once,
