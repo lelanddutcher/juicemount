@@ -368,6 +368,9 @@ func (h *JuiceMountHandler) fileOnServer(spool *SpoolStore, name string, e *meta
 	if save.waits && !save.overAFile() {
 		return m, true // absent, or an upload has begun and sent_files.go knows
 	}
+	if save.waits && mirrorIsAnother(h.store, save.base, e) {
+		return m, true // a teammate's file has the name now; the save moves alone
+	}
 	if e == nil || !e.Mode.IsRegular() {
 		return m, false
 	}
@@ -479,37 +482,39 @@ func (c *serverChange) record(newpath string) (until func(), undo func() error, 
 
 // afterFailedRename goes on without the server after the rename of a server's file
 // ended without an answer and the link is gone. The file can have either name now.
-func (h *JuiceMountHandler) afterFailedRename(oldpath, newpath string, source, dest *metadata.Entry, save localSave) bool {
+// destSave is the save that waited at newpath before spool.renameOver ran.
+// When until is non-noop, the caller must invoke it once keepReplaced(newpath) finishes.
+func (h *JuiceMountHandler) afterFailedRename(oldpath, newpath string, source, dest *metadata.Entry, save, destSave localSave, migrated bool) (until func(), ok bool) {
+	until = func() {}
 	spool := h.spool.Load()
 	if spool == nil || hiddenName(newpath) {
-		return false
+		return until, false
 	}
 	if save.waits && save.base.Kind == metadata.SpoolBaseClaimed {
 		spool.sent.mu.Lock()
 		defer spool.sent.mu.Unlock()
-		return spool.noteSent(oldpath, save, true) == nil
+		return until, spool.noteSent(oldpath, save, true) == nil
 	}
 	file, known := h.fileOnServer(spool, oldpath, source, save)
 	if !known || file.File.Ino == 0 {
-		return false
+		return until, false
 	}
 	file.Places, file.To, file.EndedNs = []string{oldpath, newpath}, newpath, time.Now().UnixNano()
 	var put []metadata.WaitingMove
 	var sent *localSave
 	if dest != nil && dest.Mode.IsRegular() {
-		there := h.localSave(newpath)
-		old, known := h.fileOnServer(spool, newpath, dest, there)
+		old, known := h.fileOnServer(spool, newpath, dest, destSave)
 		if !known {
-			return false
+			return until, false
 		}
 		switch {
 		case old.File.Ino == 0:
-			if there.waits && there.base.Kind == metadata.SpoolBaseClaimed {
-				sent = &there
+			if !migrated && destSave.waits && destSave.base.Kind == metadata.SpoolBaseClaimed {
+				sent = &destSave
 			}
 		case old.File.Ino != file.File.Ino:
 			old.To = ""
-			if !there.waits {
+			if !destSave.waits {
 				passKept(&old, &file) // as the offline way does
 				if h.unopened(dest) {
 					old.File.CtimeNs = -1
@@ -518,15 +523,16 @@ func (h *JuiceMountHandler) afterFailedRename(oldpath, newpath string, source, d
 			put = append(put, old)
 		}
 	} else if dest != nil {
-		return false
+		return until, false
 	}
 	put = append(put, file)
 	if sent != nil {
 		spool.sent.mu.Lock()
-		defer spool.sent.mu.Unlock()
+		until = sync.OnceFunc(spool.sent.mu.Unlock)
 		former, err := spool.meta.SentFile(sent.base.Ino)
 		if err != nil || spool.noteSent(newpath, *sent, true) != nil {
-			return false
+			until()
+			return func() {}, false
 		}
 		if err := spool.putMoves(put); err != nil {
 			if former == nil {
@@ -534,16 +540,17 @@ func (h *JuiceMountHandler) afterFailedRename(oldpath, newpath string, source, d
 					_ = spool.forgetSent(f)
 				}
 			}
+			until()
 			jmlog.Warn("a rename ended without an answer and cannot wait for the server", "path", oldpath, "error", err.Error())
-			return false
+			return func() {}, false
 		}
 	} else if err := spool.putMoves(put); err != nil {
 		jmlog.Warn("a rename ended without an answer and cannot wait for the server", "path", oldpath, "error", err.Error())
-		return false
+		return until, false
 	}
 	spool.SignalReady() // the link can be back already
 	jmlog.Info("offline: a rename ended without an answer; it goes on here and the server follows", "old", oldpath, "new", newpath)
-	return true
+	return until, true
 }
 
 // deleteAlone writes down the delete of a file that a program moved away, without a

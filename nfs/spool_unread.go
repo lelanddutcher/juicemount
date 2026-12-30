@@ -337,7 +337,7 @@ func (s *SpoolStore) waitingEntry(r *metadata.SpoolRow) (_ *SpoolEntry, reason s
 	e.setEndLocked(r.Size)
 	e.cohortID.Store(r.ID)
 	inode := mirror.Inode
-	if mirrorIsAnother(base, mirror) {
+	if mirrorIsAnother(owner, base, mirror) {
 		inode = ownSyntheticInode(r.SpoolFile)
 		owner.RecordSyntheticHandle(inode, r.NFSPath)
 	}
@@ -355,15 +355,21 @@ func (s *SpoolStore) waitingEntry(r *metadata.SpoolRow) (_ *SpoolEntry, reason s
 // rather than of this save. Taking that row's inode on restart would bind the
 // save to the teammate's number: moving the save away would leave two rows with
 // one number, and an open program could later write into the teammate's file.
-func mirrorIsAnother(base metadata.SpoolBase, mirror *metadata.Entry) bool {
-	if mirror == nil || mirror.LocalOnly || syntheticInode(mirror.Inode) {
+func mirrorIsAnother(owner *metadata.Store, base metadata.SpoolBase, mirror *metadata.Entry) bool {
+	if mirror == nil || !mirror.Mode.IsRegular() || mirror.LocalOnly || syntheticInode(mirror.Inode) {
 		return false
 	}
 	switch base.Kind {
 	case metadata.SpoolBaseAbsent, metadata.SpoolBaseAtomicConflict:
 		return true
 	case metadata.SpoolBasePresent, metadata.SpoolBaseReplace, metadata.SpoolBaseMoved, metadata.SpoolBaseClaimed:
-		return base.Ino != 0 && mirror.Inode != base.Ino
+		if base.Ino == 0 {
+			return false
+		}
+		if owner != nil {
+			return !owner.SameFile(base.Ino, mirror.Inode)
+		}
+		return mirror.Inode != base.Ino
 	}
 	return false
 }

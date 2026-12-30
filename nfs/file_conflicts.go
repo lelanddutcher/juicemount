@@ -44,9 +44,10 @@ type fileConflicts struct {
 
 type openConflict struct {
 	metadata.FileConflict
-	size  int64 // of the version that read counts for
-	inode uint64
-	read  []span
+	unreadOnly bool
+	size       int64 // of the version that read counts for
+	inode      uint64
+	read       []span
 }
 
 type span struct{ from, to int64 }
@@ -69,14 +70,39 @@ func (c *fileConflicts) loadLocked(meta *metadata.SpoolStore) {
 		jmlog.Warn("spool: cannot read which conflicts nobody has seen", "error", err.Error())
 		return
 	}
+	unread, uerr := meta.ListUnreadFiles()
+	if uerr != nil {
+		jmlog.Warn("spool: cannot read which files nobody has seen", "error", uerr.Error())
+		return
+	}
 	was := make(map[int64]*openConflict, len(c.open))
+	wasUnread := make(map[string]*openConflict)
 	for _, o := range c.open {
-		was[o.ID] = o
+		if o.unreadOnly {
+			wasUnread[o.Path] = o
+		} else {
+			was[o.ID] = o
+		}
 	}
 	c.open = c.open[:0:0]
+	seenPath := make(map[string]struct{}, len(list))
 	for _, f := range list {
 		o := &openConflict{FileConflict: f}
 		if old := was[f.ID]; old != nil {
+			o.size, o.inode, o.read = old.size, old.inode, old.read
+		}
+		c.open = append(c.open, o)
+		seenPath[f.Path] = struct{}{}
+	}
+	for _, u := range unread {
+		if _, dup := seenPath[u.Path]; dup {
+			continue
+		}
+		o := &openConflict{
+			FileConflict: metadata.FileConflict{Path: u.Path, There: u.There, Unseen: true, CreatedAt: u.CreatedAt},
+			unreadOnly:   true,
+		}
+		if old := wasUnread[u.Path]; old != nil {
 			o.size, o.inode, o.read = old.size, old.inode, old.read
 		}
 		c.open = append(c.open, o)
@@ -178,7 +204,7 @@ func (c *fileConflicts) sent(rowID int64, ino uint64, mtimeNs, length int64) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	for _, o := range c.open {
-		if o.RowID != rowID {
+		if o.unreadOnly || o.RowID != rowID {
 			continue
 		}
 		if err := c.meta.FileConflictSent(rowID, ino, mtimeNs, length); err != nil {
@@ -202,7 +228,13 @@ func (c *fileConflicts) over(name string, below bool) {
 			kept = append(kept, o)
 			continue
 		}
-		if err := c.meta.FileConflictOver(o.Path); err != nil {
+		var err error
+		if o.unreadOnly {
+			err = c.meta.UnreadFileOver(o.Path)
+		} else {
+			err = c.meta.FileConflictOver(o.Path)
+		}
+		if err != nil {
 			jmlog.Warn("spool: a conflict that is over stays recorded", "path", o.Path, "error", err.Error())
 			kept = append(kept, o)
 		}
@@ -221,7 +253,7 @@ func (c *fileConflicts) renamed(from, to string, onVolume bool) {
 		if onVolume && isUnder(name, from) {
 			name = to + name[len(from):]
 		}
-		if isUnder(copied, from) {
+		if !o.unreadOnly && isUnder(copied, from) {
 			copied = to + copied[len(from):]
 		}
 		if name != o.Path || copied != o.Copy {
@@ -231,7 +263,13 @@ func (c *fileConflicts) renamed(from, to string, onVolume bool) {
 }
 
 func (c *fileConflicts) moveLocked(o *openConflict, name, copied string) {
-	if err := c.meta.MoveFileConflict(o.ID, name, copied); err != nil {
+	var err error
+	if o.unreadOnly {
+		err = c.meta.MoveUnreadFile(o.Path, name)
+	} else {
+		err = c.meta.MoveFileConflict(o.ID, name, copied)
+	}
+	if err != nil {
 		jmlog.Warn("spool: a conflict keeps its former name in the record", "path", o.Path, "error", err.Error())
 	}
 	o.Path, o.Copy = name, copied

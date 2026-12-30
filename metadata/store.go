@@ -567,6 +567,24 @@ func (s *Store) SyntheticHandlePath(inode uint64) (string, bool) {
 	return p, ok
 }
 
+// ForgetSyntheticHandle drops a synthetic handle mapping that no longer refers
+// to a live file (for example after an unuploaded local file is removed).
+func (s *Store) ForgetSyntheticHandle(inode uint64) {
+	if inode&(1<<63) == 0 {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, ok := s.syntheticHandles[inode]; !ok {
+		return
+	}
+	delete(s.syntheticHandles, inode)
+	s.fileInodes.forget(inode)
+	s.logHandleLocked(logHandleDrop, inode, 0, "")
+	s.logHandleLocked(logLocalDrop, inode, 0, "")
+	s.logHandleLocked(logApartDrop, inode, 0, "")
+}
+
 // stagePinnedForEviction is called by BulkInsert/rebuildCaches BEFORE they
 // take s.mu, so the pin-store SQL query doesn't run while the NFS hot-path
 // lock is held. The result is consumed by evictOldest on its next call

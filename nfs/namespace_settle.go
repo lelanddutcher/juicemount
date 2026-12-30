@@ -366,11 +366,14 @@ func (h *JuiceMountHandler) settleName(name string) error {
 	row := h.store.LookupByPath(name)
 	if spool := h.spool.Load(); spool != nil {
 		if save, ok := spool.LookupActive(name); ok {
-			if row != nil && !row.IsDir && row.Inode == save.Inode() {
-				return h.keepRow(row)
-			}
 			if save.Inode() == 0 {
 				save.SetInode(h.nextSyntheticInode())
+			}
+			if syntheticInode(save.Inode()) {
+				h.store.RecordSyntheticHandle(save.Inode(), name)
+			}
+			if row != nil && !row.IsDir && row.Inode == save.Inode() {
+				return h.keepRow(row)
 			}
 			e := metadata.MakeEntry(name, false, save.WrittenEnd(), save.ModTime(), save.Inode())
 			e.LocalOnly = true

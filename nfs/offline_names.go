@@ -205,6 +205,9 @@ type knownFile struct {
 	// held: the file has a hidden name on this Mac, and the server has it at this name
 	// still (hidden_names.go). Its base counts, as that of a waiting save does.
 	held bool
+	// alone: the moving save moves without a server file (a teammate's file sits
+	// at its former name), so the new name derives its base from the destination.
+	alone bool
 }
 
 func (h *JuiceMountHandler) knownFile(name string, e *metadata.Entry, offline bool) *knownFile {

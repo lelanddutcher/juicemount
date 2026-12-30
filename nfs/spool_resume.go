@@ -374,7 +374,7 @@ func (s *SpoolStore) reopenSave(r *metadata.SpoolRow) (_ *SpoolEntry, reason str
 		if mirror == nil || mirror.Inode == 0 || mirror.IsDir {
 			return nil, savedButNameless, errors.New("no mirror entry")
 		}
-		if mirrorIsAnother(base, mirror) {
+		if mirrorIsAnother(owner, base, mirror) {
 			if recErr == nil && syntheticInode(rec.Inode) {
 				inode = rec.Inode
 			} else {

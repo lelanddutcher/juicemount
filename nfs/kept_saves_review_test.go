@@ -8,6 +8,8 @@ import (
 	"slices"
 	"testing"
 	"time"
+
+	"github.com/lelanddutcher/juicemount/metadata"
 )
 
 // Two ways in which a kept save was lost (review of SAVE-83, F1 and F2).
@@ -80,10 +82,13 @@ func TestASecondFileWithoutAnAnswerKeepsTheSave(t *testing.T) {
 	a.steps(savedByRename("x", string(keptNotes))...)
 	a.steps(stepMove("f", "x"))
 	h := a.srv.Handler()
-	if !h.afterFailedRename("g", "x", a.store.LookupByPath("g"), a.store.LookupByPath("x"), localSave{}) {
+	unlock, ok := h.afterFailedRename("g", "x", a.store.LookupByPath("g"), a.store.LookupByPath("x"), localSave{}, h.localSave("x"), false)
+	if !ok {
 		t.Fatal("the rename does not go on alone")
 	}
-	if err := h.keepReplaced("x"); err != nil {
+	err := h.keepReplaced("x")
+	unlock()
+	if err != nil {
 		t.Fatal(err)
 	}
 	if err := h.renameInList("g", "x"); err != nil {
@@ -113,10 +118,13 @@ func TestAfterFailedRenameCarriesKeptSave(t *testing.T) {
 					a.steps(savedByRename("x", string(keptNotes))...)
 					a.steps(stepMove("f", "x"))
 					h := a.srv.Handler()
-					if !h.afterFailedRename("g", "x", a.store.LookupByPath("g"), a.store.LookupByPath("x"), localSave{}) {
+					unlock, ok := h.afterFailedRename("g", "x", a.store.LookupByPath("g"), a.store.LookupByPath("x"), localSave{}, h.localSave("x"), false)
+					if !ok {
 						t.Fatal("afterFailedRename returned false")
 					}
-					if err := h.keepReplaced("x"); err != nil {
+					err := h.keepReplaced("x")
+					unlock()
+					if err != nil {
 						t.Fatal(err)
 					}
 					if err := h.renameInList("g", "x"); err != nil {
@@ -167,10 +175,13 @@ func TestAfterFailedRenameOverWaitingSave(t *testing.T) {
 					a.saveByRename("x.json", keptNotes)
 					a.offline()
 					h := a.srv.Handler()
-					if !h.afterFailedRename("theirs.json", "x.json", a.store.LookupByPath("theirs.json"), a.store.LookupByPath("x.json"), localSave{}) {
+					unlock, ok := h.afterFailedRename("theirs.json", "x.json", a.store.LookupByPath("theirs.json"), a.store.LookupByPath("x.json"), localSave{}, h.localSave("x.json"), false)
+					if !ok {
 						t.Fatalf("afterFailedRename returned false (over=%v, dest=%+v)", over, a.store.LookupByPath("x.json"))
 					}
-					if err := h.keepReplaced("x.json"); err != nil {
+					err := h.keepReplaced("x.json")
+					unlock()
+					if err != nil {
 						t.Fatal(err)
 					}
 					if err := h.renameInList("theirs.json", "x.json"); err != nil {
@@ -218,10 +229,13 @@ func TestInPlaceSaveOverMovedFileEndsEarlierKeptSave(t *testing.T) {
 				a.steps(stepMove("f", "x"), stepSave("x", []byte("more notes")))
 				if viaFailed {
 					h := a.srv.Handler()
-					if !h.afterFailedRename("g", "x", a.store.LookupByPath("g"), a.store.LookupByPath("x"), localSave{}) {
+					unlock, ok := h.afterFailedRename("g", "x", a.store.LookupByPath("g"), a.store.LookupByPath("x"), localSave{}, h.localSave("x"), false)
+					if !ok {
 						t.Fatal("afterFailedRename returned false")
 					}
-					if err := h.keepReplaced("x"); err != nil {
+					err := h.keepReplaced("x")
+					unlock()
+					if err != nil {
 						t.Fatal(err)
 					}
 					if err := h.renameInList("g", "x"); err != nil {
@@ -269,4 +283,159 @@ func TestFolderRenamedAfterMovedFileLeftUpdatesKeptPath(t *testing.T) {
 			})
 		})
 	}
+}
+
+// When spool.renameOver has already migrated a waiting source save onto newpath
+// before afterFailedRename runs, afterFailedRename must use the pre-rename destSave
+// rather than re-reading newpath (which now holds the source's own migrated save).
+func TestAfterFailedRenameAfterSpoolMigration(t *testing.T) {
+	t.Run("source_save_over_server_dest", func(t *testing.T) {
+		eachEngine(t, func(t *testing.T, a *offlineApp) {
+			a.onServer("/g", moveBackup)
+			a.onServer("/x", moveOld)
+			a.known("g")
+			a.known("x")
+			a.uploads(false)
+			a.saveByRename("g", keptNotes)
+			a.spool.sweepOnce(0)
+			h := a.srv.Handler()
+			oldEntry := a.store.LookupByPath("g")
+			destEntry := a.store.LookupByPath("x")
+			save := h.localSave("g")
+			destSave := h.localSave("x")
+			known := h.knownFile("x", destEntry, false)
+			n, _, _, _, err := a.spool.renameOver("g", "x", known)
+			if err != nil || n == 0 {
+				t.Fatalf("renameOver: n=%d err=%v", n, err)
+			}
+			a.offline()
+			unlock, ok := h.afterFailedRename("g", "x", oldEntry, destEntry, save, destSave, n > 0)
+			unlock()
+			if !ok {
+				t.Fatal("afterFailedRename returned false")
+			}
+			if err := h.renameInList("g", "x"); err != nil {
+				t.Fatal(err)
+			}
+			if got := a.spool.movesWaiting(); got != 2 {
+				t.Errorf("waiting moves = %d, want 2 (both g->x and x->deleted)", got)
+			}
+			a.uploads(true)
+			a.online()
+			a.nothingWaits(20 * time.Second)
+			names, _ := a.server()
+			if !slices.Equal(names, []string{"x"}) {
+				t.Errorf("server files = %q, want [\"x\"]", names)
+			}
+			if body, _ := a.serverFile("x"); string(body) != string(keptNotes) {
+				t.Errorf("server x = %q, want %q", body, keptNotes)
+			}
+		})
+	})
+
+	t.Run("source_save_over_kept_save", func(t *testing.T) {
+		eachEngine(t, func(t *testing.T, a *offlineApp) {
+			a.onServer("/f", moveOld)
+			a.onServer("/g", moveBackup)
+			a.known("g")
+			a.uploads(false)
+			a.saveByRename("g", []byte("g-save"))
+			a.spool.sweepOnce(0)
+			a.offline()
+			a.steps(savedByRename("x", string(keptNotes))...)
+			a.steps(stepMove("f", "x"))
+			h := a.srv.Handler()
+			oldEntry := a.store.LookupByPath("g")
+			destEntry := a.store.LookupByPath("x")
+			save := h.localSave("g")
+			destSave := h.localSave("x")
+			known := h.knownFile("x", destEntry, false)
+			n, _, _, _, err := a.spool.renameOver("g", "x", known)
+			if err != nil || n == 0 {
+				t.Fatalf("renameOver: n=%d err=%v", n, err)
+			}
+			unlock, ok := h.afterFailedRename("g", "x", oldEntry, destEntry, save, destSave, n > 0)
+			unlock()
+			if !ok {
+				t.Fatal("afterFailedRename returned false")
+			}
+			if err := h.renameInList("g", "x"); err != nil {
+				t.Fatal(err)
+			}
+			// Verify g's WaitingMove carried the kept save from f (not dropped on f).
+			if gm, ok := a.spool.movedTo("x"); !ok || len(gm.Kept) != 1 {
+				t.Fatalf("movedTo(x) = %+v (ok=%v), want 1 kept save passed from f", gm, ok)
+			}
+			// If g's migrated save is set aside (e.g. crash mid-save) and g is gone
+			// on the server, the kept save must still appear in FailedSaves.
+			row, err := a.spool.Meta().LookupByPath("x")
+			if err != nil || row == nil {
+				t.Fatalf("lookup migrated x: %+v %v", row, err)
+			}
+			if err := a.spool.Meta().SetAside(row.ID, "interrupted"); err != nil {
+				t.Fatal(err)
+			}
+			a.removedThere("g")
+			a.uploads(true)
+			a.online()
+			a.nothingWaits(20 * time.Second)
+			want := []string{"x=g-save", "x=notes "}
+			if got := keptOnTheList(a); !slices.Equal(got, want) {
+				t.Errorf("failed saves = %q, want %q; %s", got, want, a.rows())
+			}
+		})
+	})
+
+	t.Run("dest_claimed_sent_lock_and_migrated_flag", func(t *testing.T) {
+		eachEngine(t, func(t *testing.T, a *offlineApp) {
+			a.onServer("/g", moveBackup)
+			a.known("g")
+			a.uploads(false)
+			a.saveByRename("x", keptNotes)
+			a.spool.sweepOnce(0)
+			row, err := a.spool.Meta().LookupByPath("x")
+			if err != nil || row == nil {
+				t.Fatalf("lookup x: %+v %v", row, err)
+			}
+			const claimedIno = uint64(777777)
+			if ok, err := a.spool.Meta().MarkDraining(row.ID); err != nil || !ok {
+				t.Fatalf("MarkDraining: %v %v", ok, err)
+			}
+			if err := a.spool.Meta().ClaimDrainBase(row.ID, claimedIno); err != nil {
+				t.Fatal(err)
+			}
+			if err := a.spool.Meta().ResetToReady(row.ID); err != nil {
+				t.Fatal(err)
+			}
+			a.offline()
+			h := a.srv.Handler()
+			destSave := h.localSave("x")
+			if !destSave.waits || destSave.base.Kind != metadata.SpoolBaseClaimed {
+				t.Fatalf("setup destSave = %+v, want SpoolBaseClaimed", destSave)
+			}
+			// When migrated == false, afterFailedRename records sent (Moved: true)
+			// and holds sent.mu until unlock() is called after keepReplaced.
+			unlock, ok := h.afterFailedRename("g", "x", a.store.LookupByPath("g"), a.store.LookupByPath("x"), localSave{}, destSave, false)
+			if !ok {
+				t.Fatal("afterFailedRename returned false")
+			}
+			if a.spool.sent.mu.TryLock() {
+				a.spool.sent.mu.Unlock()
+				t.Error("spool.sent.mu was unlocked before keepReplaced")
+			}
+			err = h.keepReplaced("x")
+			unlock()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !a.spool.sent.mu.TryLock() {
+				t.Fatal("spool.sent.mu remained locked after unlock()")
+			}
+			a.spool.sent.mu.Unlock()
+			sf, err := a.spool.Meta().SentFile(claimedIno)
+			if err != nil || sf == nil || !sf.Moved {
+				t.Fatalf("SentFile(%d) = %+v, %v; want Moved=true", claimedIno, sf, err)
+			}
+		})
+	})
 }

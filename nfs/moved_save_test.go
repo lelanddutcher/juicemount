@@ -5,6 +5,7 @@ package nfs
 import (
 	"bytes"
 	"fmt"
+	"slices"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -306,6 +307,30 @@ func TestOpenProgramAfterRestartNeverWritesTeammateFile(t *testing.T) {
 			}
 		})
 	})
+
+	t.Run("teammate_handle_refused_after_prior_refusal", func(t *testing.T) {
+		askingEngines(t, func(t *testing.T, a *offlineApp, restart func()) {
+			a.onServer("/x", teamOld)
+			a.known("x")
+			a.uploads(false)
+			a.steps(textEditSaves("x", teamMine, false)...)
+			a.spool.sweepOnce(0)
+			a.teammate("x", teamTheirs)
+			number := hearTeammate(t, a, "x")
+			restartPaused(t, a, restart, false)
+
+			h := a.srv.Handler()
+			// Simulate a prior refusal so checkResend("x", 0) invokes refuseOtherFile("x", 0).
+			h.refusedWrites.again(number)
+			teammateFH := h.export.handle(number)
+			if st := a.c.writeOnce(teammateFH, []byte("MUST-NOT-LOOP")); st != 70 {
+				t.Errorf("write through teammate handle after prior refusal = status %d, want STALE (70)", st)
+			}
+			if got, _ := a.serverFile("x"); !bytes.Equal(got, teamTheirs) {
+				t.Fatalf("teammate file damaged after prior refusal")
+			}
+		})
+	})
 }
 
 // Moving a save that went beside a version this Mac never showed
@@ -465,5 +490,197 @@ func TestMoveAloneRestoresTeammateImmediately(t *testing.T) {
 			a.uploads(true)
 			a.bothStay(teamMine)
 		})
+	})
+}
+
+// Moving a waiting save over an existing server file (SpoolBaseReplace from
+// saveByRename, or SpoolBasePresent from saveOver) after a teammate replaced
+// that file on the server must never rename the teammate's file on the server,
+// broadcast a rename event, or alias x1 to the teammate's inode — online, after
+// restart, and offline.
+func TestMovedSaveOverReplacedServerFileKeepsTeammateFile(t *testing.T) {
+	for _, way := range []string{"by_rename", "in_place"} {
+		for _, mode := range []string{"online", "restart", "offline"} {
+			t.Run(fmt.Sprintf("%s/%s", way, mode), func(t *testing.T) {
+				askingEngines(t, func(t *testing.T, a *offlineApp, restart func()) {
+					a.onServer("/x", teamOld)
+					a.known("x")
+					a.uploads(false)
+					if way == "by_rename" {
+						a.saveByRename("x", teamMine)
+					} else {
+						a.saveOver("x", teamMine)
+					}
+					a.spool.sweepOnce(0)
+					a.teammate("x", teamTheirs)
+					number := hearTeammate(t, a, "x")
+					switch mode {
+					case "restart":
+						restartPaused(t, a, restart, false)
+					case "offline":
+						a.offline()
+					}
+					var told atomic.Bool
+					hear := func(evt metadata.MetadataEvent) {
+						if evt.Op == "rename" && evt.OldPath == "x" {
+							told.Store(true)
+						}
+					}
+					a.srv.Handler().hearEvent.Store(&hear)
+					a.steps(stepMove("x", "x1"))
+					if told.Load() {
+						t.Errorf("teammates received rename event for their file")
+					}
+					if row := a.store.LookupByPath("x"); row == nil || row.Inode != number {
+						t.Errorf("mirror x = %+v, want teammate inode %d", row, number)
+					}
+					if row1 := a.store.LookupByPath("x1"); row1 == nil || row1.Inode == number || !syntheticInode(row1.Inode) || row1.Size != int64(len(teamMine)) {
+						t.Errorf("mirror x1 = %+v, want synthetic inode != %d size %d", row1, number, len(teamMine))
+					}
+					if mode == "offline" && a.spool.movesWaiting() != 0 {
+						t.Errorf("offline waiting moves = %d, want 0 (save moved alone)", a.spool.movesWaiting())
+					}
+					if spRow, err := a.spool.Meta().LookupByPath("x1"); err != nil || spRow == nil {
+						t.Errorf("spool row x1 = %+v, %v", spRow, err)
+					} else if base, _, err := a.spool.Meta().DrainBase(spRow.ID); err != nil || base.Kind != metadata.SpoolBaseAbsent {
+						t.Errorf("migrated x1 DrainBase = %+v, %v; want SpoolBaseAbsent", base, err)
+					}
+					if size, body, err := a.c.read("/x1"); err != nil || size != int64(len(teamMine)) || !bytes.Equal(body, teamMine) {
+						t.Errorf("read /x1 = size %d len %d err %v, want teamMine (%d)", size, len(body), err, len(teamMine))
+					}
+					if mode == "offline" {
+						a.online()
+					}
+					if body, ino := a.serverFile("x"); ino != number || !bytes.Equal(body, teamTheirs) {
+						t.Errorf("server x = ino %d len %d, want teammate ino %d len %d", ino, len(body), number, len(teamTheirs))
+					}
+					a.uploads(true)
+					a.bothStay(teamTheirs, teamMine)
+				})
+			})
+		}
+	}
+}
+
+// Moving a waiting save away remaps its synthetic handle to the new name, and
+// removing the moved save forgets that synthetic handle so a late READ on the
+// deleted handle can never fall back to the teammate's /x, clear unread
+// protection, or allow a follow-up save to overwrite the teammate's file.
+func TestMovedSaveRemapsAndForgetsSyntheticHandle(t *testing.T) {
+	askingEngines(t, func(t *testing.T, a *offlineApp, restart func()) {
+		a.onServer("/x", teamOld)
+		a.known("x")
+		a.uploads(false)
+		a.steps(textEditSaves("x", teamMine, false)...)
+		a.spool.sweepOnce(0)
+		a.teammate("x", teamTheirs)
+		hearTeammate(t, a, "x")
+		restartPaused(t, a, restart, false)
+
+		st, fh := a.c.lookup("/x")
+		if st != stOK {
+			t.Fatalf("LOOKUP /x status %d", st)
+		}
+		syn, err := a.srv.Handler().export.inode(fh)
+		if err != nil || !syntheticInode(syn) {
+			t.Fatalf("lookup /x inode = %d, err = %v", syn, err)
+		}
+		a.steps(stepMove("x", "x1"))
+		if p, ok := a.store.SyntheticHandlePath(syn); !ok || p != "x1" {
+			t.Errorf("after mv x x1: SyntheticHandlePath(%x) = %q, %v; want \"x1\", true", syn, p, ok)
+		}
+		a.steps(stepRemove("x1"))
+		if p, ok := a.store.SyntheticHandlePath(syn); ok {
+			t.Errorf("after rm x1: SyntheticHandlePath(%x) = %q, true; want forgotten", syn, p)
+		}
+		if rst, _ := a.c.readBy(fh); rst == stOK {
+			t.Errorf("READ on deleted synthetic handle succeeded (status 0) — resolved stale handle to teammate /x")
+		}
+		if a.spool.conflicts.unseen("x", a.srv.Handler()) == nil {
+			t.Errorf("late READ on deleted synthetic handle cleared unseen protection on teammate /x")
+		}
+		a.saveByRename("x", teamAgain)
+		a.uploads(true)
+		a.bothStay(teamTheirs, teamAgain)
+	})
+}
+
+// An in-place beside save (startOver -> SpoolBaseAtomicConflict) over a known
+// unseen teammate file works on its open handle and, when moved to x2 without a
+// restart (online or offline), isolates x2 onto its own synthetic inode and
+// keeps the teammate's file at x.
+func TestMovedInPlaceBesideSaveWithoutRestart(t *testing.T) {
+	for _, offline := range []bool{false, true} {
+		t.Run(fmt.Sprintf("offline=%v", offline), func(t *testing.T) {
+			askingEngines(t, func(t *testing.T, a *offlineApp, _ func()) {
+				a.onServer("/x", teamOld)
+				a.known("x")
+				a.uploads(false)
+				a.steps(textEditSaves("x", teamMine, false)...)
+				a.teammate("x", teamTheirs)
+				number := hearTeammate(t, a, "x")
+				a.steps(stepMove("x", "x1")) // restores x as unread teammate T
+				a.saveOver("x", teamAgain)   // in-place beside save over known unseen T
+				if offline {
+					a.offline()
+				}
+				a.steps(stepMove("x", "x2"))
+				if row := a.store.LookupByPath("x"); row == nil || row.Inode != number {
+					t.Errorf("mirror x = %+v, want teammate inode %d", row, number)
+				}
+				if row2 := a.store.LookupByPath("x2"); row2 == nil || row2.Inode == number || !syntheticInode(row2.Inode) || row2.Size != int64(len(teamAgain)) {
+					t.Errorf("mirror x2 = %+v, want synthetic inode != %d size %d", row2, number, len(teamAgain))
+				}
+				if size, body, err := a.c.read("/x2"); err != nil || size != int64(len(teamAgain)) || !bytes.Equal(body, teamAgain) {
+					t.Errorf("read /x2 = size %d len %d err %v, want teamAgain (%d)", size, len(body), err, len(teamAgain))
+				}
+				if offline {
+					a.online()
+				}
+				a.uploads(true)
+				a.nothingWaits(20 * time.Second)
+				names, _ := a.server()
+				if !slices.Equal(names, []string{"x", "x1", "x2"}) {
+					t.Errorf("server files = %q, want [\"x\" \"x1\" \"x2\"]", names)
+				}
+				for name, want := range map[string][]byte{"x": teamTheirs, "x1": teamMine, "x2": teamAgain} {
+					if body, _ := a.serverFile(name); !bytes.Equal(body, want) {
+						t.Errorf("server %s len = %d, want %d", name, len(body), len(want))
+					}
+				}
+			})
+		})
+	}
+}
+
+// If a teammate deletes a restored unread file /x on the server, a subsequent
+// long-upload rename (renameKnown) into /x clears the stale unread marker and
+// takes /x directly instead of creating a spurious conflict copy beside nothing.
+func TestRenameKnownOverDeletedUnreadFileDoesNotConflict(t *testing.T) {
+	askingEngines(t, func(t *testing.T, a *offlineApp, _ func()) {
+		a.onServer("/x", teamOld)
+		a.known("x")
+		a.uploads(false)
+		a.steps(textEditSaves("x", teamMine, false)...)
+		a.teammate("x", teamTheirs)
+		hearTeammate(t, a, "x")
+		a.steps(stepMove("x", "x1")) // restores x and marks unread
+		a.gone("x")                  // teammate deletes x on server
+		// Long upload at x.tmp is already on the server, then renamed to x via renameKnown.
+		a.teammate("x.tmp", teamAgain)
+		hearTeammate(t, a, "x.tmp")
+		a.steps(stepMove("x.tmp", "x"))
+		a.uploads(true)
+		a.nothingWaits(20 * time.Second)
+		names, _ := a.server()
+		if !slices.Equal(names, []string{"x", "x1"}) {
+			t.Errorf("server files = %q, want [\"x\" \"x1\"]", names)
+		}
+		if body, _ := a.serverFile("x"); !bytes.Equal(body, teamAgain) {
+			t.Errorf("server x len = %d, want teamAgain (%d)", len(body), len(teamAgain))
+		}
+		if list, err := a.spool.Meta().ListUnreadFiles(); err != nil || len(list) != 0 {
+			t.Errorf("unread_files = %+v, %v; want empty", list, err)
+		}
 	})
 }

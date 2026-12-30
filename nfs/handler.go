@@ -3005,14 +3005,22 @@ func (jfs *juiceFS) checkHandle(name string, inode uint64) error {
 // the server rather than moved away; returning errFileReplaced would loop
 // because SettleHandle finds it at name. Refuse with STALE instead.
 func (jfs *juiceFS) refuseOtherFile(name string, inode uint64) error {
+	clean := strings.TrimPrefix(name, "/")
+	if inode == 0 {
+		if spool := jfs.handler.spool.Load(); spool != nil {
+			if save, ok := spool.LookupActive(clean); ok {
+				inode = save.Inode()
+			}
+		}
+	}
 	if last, known := jfs.handler.store.FileOnVolume(jfs.file); known {
 		stillHere := false
 		if syntheticInode(inode) {
 			if pin.IsOffline() {
 				stillHere = true
-			} else if cur, ok := jfs.handler.inodeInRedis(name); ok && cur == last {
+			} else if cur, ok := jfs.handler.inodeInRedis(clean); ok && cur == last {
 				stillHere = true
-			} else if fi, err := jfs.handler.volumeLstat(name); err == nil && fi != nil && statInode(fi) == last {
+			} else if fi, err := jfs.handler.volumeLstat(clean); err == nil && fi != nil && statInode(fi) == last {
 				stillHere = true
 			}
 		}
@@ -6011,6 +6019,12 @@ func (jfs *juiceFS) rename(oldpath, newpath string, op *namespaceOperation) erro
 		absent := metadata.SpoolBase{Kind: metadata.SpoolBaseAbsent}
 		known = &knownFile{base: absent, epoch: save.epoch, waits: true, own: &absent}
 	}
+	if save.waits && oldEntry != nil && oldpath != newpath && mirrorIsAnother(jfs.handler.store, save.base, oldEntry) {
+		if known == nil {
+			known = &knownFile{offline: offline}
+		}
+		known.alone = true
+	}
 	if spool := jfs.handler.spool.Load(); spool != nil {
 		if alone != nil {
 			written, undo, err := alone.record(newpath)
@@ -6231,11 +6245,12 @@ func (jfs *juiceFS) rename(oldpath, newpath string, op *namespaceOperation) erro
 	// A save that goes beside a version that it did not see: that version keeps the name.
 	beside := save.waits && (late || save.base.Kind == metadata.SpoolBaseAtomicConflict) && uploaded == nil && migrated > 0
 	skipFUSERename = skipFUSERename || alone != nil || beside
-	if migrated > 0 && uploaded == nil && (here || (oldEntry != nil && jfs.handler.rowOfAnother(newpath, oldEntry, save))) {
+	if migrated > 0 && uploaded == nil && (here || (oldpath != newpath && oldEntry != nil && jfs.handler.rowOfAnother(newpath, oldEntry, save))) {
 		// The save made the name. A file that the server has there is a teammate's: it
 		// keeps the name, also when a listing has put its row there meanwhile.
 		skipFUSERename = true
 	}
+	afterFailedUnlock := func() {}
 	if !skipFUSERename {
 		// The rename's ctime change is this client's own, on every branch
 		// below (metadata/mtime_span.go; review N2 of #99).
@@ -6280,9 +6295,13 @@ func (jfs *juiceFS) rename(oldpath, newpath string, op *namespaceOperation) erro
 		if migrated > 0 && uploaded == nil && save.doneAlone(gone, err) {
 			here, skipFUSERename, err = true, true, os.ErrNotExist // as when the volume says that it has no such file
 		}
-		if endedOffline(gone, err) && !os.IsNotExist(err) && jfs.handler.afterFailedRename(oldpath, newpath, oldEntry, destEntry, save) {
-			here, skipFUSERename, err = true, true, nil
-			alone = &serverChange{}
+		if endedOffline(gone, err) && !os.IsNotExist(err) {
+			if unlock, ok := jfs.handler.afterFailedRename(oldpath, newpath, oldEntry, destEntry, save, destSave, migrated > 0); ok {
+				defer unlock()
+				afterFailedUnlock = unlock
+				here, skipFUSERename, err = true, true, nil
+				alone = &serverChange{}
+			}
 		}
 		if errors.Is(err, errNotSent) && migrated == 0 && !op.mutated {
 			return err // nothing has changed, here or there; the client comes back
@@ -6347,15 +6366,20 @@ func (jfs *juiceFS) rename(oldpath, newpath string, op *namespaceOperation) erro
 		jfs.handler.store.NoteOwnChange(jfs.handler.numberOnServer(oldEntry)) // the new name moved its change time
 	}
 	if migrated == 0 && alone != nil {
-		if err := jfs.handler.keepReplaced(newpath); err != nil {
+		err := jfs.handler.keepReplaced(newpath)
+		afterFailedUnlock()
+		if err != nil {
 			op.mutated = !offline // then the record is of a rename that the server can have made
 			stays()
 			return err
 		}
 	} else if migrated == 0 {
+		afterFailedUnlock()
 		if err := jfs.handler.endReplaced(newpath); err != nil {
 			return err
 		}
+	} else {
+		afterFailedUnlock()
 	}
 	if !late && (oldEntry == nil || (destEntry != nil && !jfs.handler.store.SameFile(oldEntry.Inode, destEntry.Inode))) {
 		jfs.handler.noteEnded(destEntry)
@@ -6499,7 +6523,10 @@ func (jfs *juiceFS) rename(oldpath, newpath string, op *namespaceOperation) erro
 		// pub/sub AND peers) rebuilds the destination entry from the event alone,
 		// and without the discriminator it collapses a renamed symlink back to a
 		// 0644 regular file — re-clobbering the type the clone above preserved.
-		if migrated > 0 && uploaded == nil && skipFUSERename && jfs.handler.rowOfAnother(newpath, oldEntry, save) {
+		if syntheticInode(oldEntry.Inode) && oldpath != newpath {
+			jfs.handler.store.RecordSyntheticHandle(oldEntry.Inode, newpath)
+		}
+		if migrated > 0 && uploaded == nil && skipFUSERename && oldpath != newpath && jfs.handler.rowOfAnother(newpath, oldEntry, save) {
 			op.settle = func() error { return jfs.handler.settleMovedSave(oldpath, newpath, oldEntry) }
 			return op.settle()
 		}
@@ -6538,6 +6565,18 @@ func (jfs *juiceFS) rename(oldpath, newpath string, op *namespaceOperation) erro
 		}
 	}
 	return nil
+}
+
+// forgetUnuploadedSynthetic drops a synthetic handle mapping when an unuploaded
+// regular file is removed, so stale handles cannot later fall back to a
+// different file at its old path.
+func (h *JuiceMountHandler) forgetUnuploadedSynthetic(inode uint64, name string, isDir bool) {
+	if !syntheticInode(inode) || isDir || isSidecarName(path.Base(name)) {
+		return
+	}
+	if _, uploaded := h.store.FileOnVolume(inode); !uploaded {
+		h.store.ForgetSyntheticHandle(inode)
+	}
 }
 
 func (jfs *juiceFS) Remove(filename string) error {
@@ -6731,6 +6770,7 @@ func (jfs *juiceFS) remove(filename string, rmdir bool, op *namespaceOperation) 
 	// Rename already carries/clears the mark (see Rename); Remove never did.
 	jfs.handler.clearWriteSize(filename)
 	jfs.handler.inPlaceHoles.forget(filename)
+	jfs.handler.forgetUnuploadedSynthetic(removedIno, filename, e != nil && e.IsDir)
 	if spool := jfs.handler.spool.Load(); spool != nil && !skipBackendRemove && !kept {
 		spool.conflicts.over(filename, true)
 	}
