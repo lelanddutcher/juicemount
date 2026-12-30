@@ -638,15 +638,15 @@ type wholeOverFile struct {
 	perm os.FileMode
 }
 
-func (f *wholeOverFile) Name() string                  { return f.name }
-func (f *wholeOverFile) Lock() error                   { return nil }
-func (f *wholeOverFile) Unlock() error                 { return nil }
-func (f *wholeOverFile) Close() error                  { return nil }
-func (f *wholeOverFile) Read([]byte) (int, error)      { return 0, syscall.EBADF }
+func (f *wholeOverFile) Name() string                      { return f.name }
+func (f *wholeOverFile) Lock() error                       { return nil }
+func (f *wholeOverFile) Unlock() error                     { return nil }
+func (f *wholeOverFile) Close() error                      { return nil }
+func (f *wholeOverFile) Read([]byte) (int, error)          { return 0, syscall.EBADF }
 func (f *wholeOverFile) ReadAt([]byte, int64) (int, error) { return 0, syscall.EBADF }
-func (f *wholeOverFile) Seek(int64, int) (int64, error) { return 0, syscall.ESPIPE }
-func (f *wholeOverFile) Truncate(int64) error          { return syscall.EINVAL }
-func (f *wholeOverFile) Write(p []byte) (int, error)   { return f.WriteAt(p, 0) }
+func (f *wholeOverFile) Seek(int64, int) (int64, error)    { return 0, syscall.ESPIPE }
+func (f *wholeOverFile) Truncate(int64) error              { return syscall.EINVAL }
+func (f *wholeOverFile) Write(p []byte) (int, error)       { return f.WriteAt(p, 0) }
 func (f *wholeOverFile) WriteAt(p []byte, off int64) (int, error) {
 	n, _, err := f.WriteAtDated(p, off, func() bool { return true })
 	return n, err
