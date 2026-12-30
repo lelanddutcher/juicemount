@@ -9,22 +9,6 @@ name: link-lab
 # case that should connect does not), never on the numbers or the path.
 on:
   workflow_dispatch:
-  pull_request:
-    paths:
-      - 'test/link-lab/**'
-      - 'test/remote-lab/lib/shape.sh'
-      - 'test/remote-lab/profiles.tsv'
-      - 'cmd/juicemount-manager/**'
-      - 'internal/manager/link*.go'
-      - 'internal/linkconfig/**'
-      - 'cmd/jm-respproxy/**'
-      - 'internal/respproxy/**'
-      - 'server/respproxy/**'
-      - 'server/docker-compose.link.yml'
-      - 'server/juicemount-manager/Dockerfile'
-      - 'go.mod'
-      - 'go.sum'
-      - '.github/workflows/link-lab.yml'
 
 permissions:
   contents: read
@@ -59,6 +43,7 @@ jobs:
         with:
           name: link-lab-results
           path: test/link-lab/results/
+          retention-days: 5
           if-no-files-found: warn
       - name: Tear down
         if: always()

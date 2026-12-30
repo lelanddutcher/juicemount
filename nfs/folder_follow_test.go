@@ -150,6 +150,9 @@ func onFollowApp(t *testing.T, cell int, run func(t *testing.T, a *followApp)) {
 	quiet := metadata.StandInQuiet
 	metadata.StandInQuiet = 200 * time.Millisecond
 	defer func() { metadata.StandInQuiet = quiet }()
+	recheck := drainOfflineRecheck
+	drainOfflineRecheck = 100 * time.Millisecond
+	defer func() { drainOfflineRecheck = recheck }()
 	direct := cell%2 == 1
 	t.Run(map[bool]string{false: "mount", true: "direct"}[direct], func(t *testing.T) {
 		onFolderHelper.Store(direct)
@@ -695,7 +698,7 @@ func TestTheFolderIsRenamedDuringALargeSave(t *testing.T) {
 // old name: it must not wait for good.
 func TestNoAnswerWhereTheFolderIs(t *testing.T) {
 	limit := folderNonsenseFor
-	folderNonsenseFor = time.Second
+	folderNonsenseFor = 250 * time.Millisecond
 	defer func() { folderNonsenseFor = limit }()
 	for _, wrong := range []string{"error", "nothing"} {
 		t.Run(wrong, func(t *testing.T) {
@@ -710,7 +713,7 @@ func TestNoAnswerWhereTheFolderIs(t *testing.T) {
 				says(wrong)
 				a.goesOn()
 				if wrong == "error" {
-					time.Sleep(4 * time.Second) // in half of that an upload by the old name was not seen yet
+					time.Sleep(time.Second) // 4x folderNonsenseFor: in half of that an upload by the old name would have started
 					var waits, attempts int
 					if err := a.store.DB().QueryRow(`SELECT count(*), max(drain_attempts) FROM spool_entries WHERE drain_state<>'done'`).Scan(&waits, &attempts); err != nil || waits != 2 || attempts > 1 {
 						t.Errorf("%d saves wait after %d attempts (%v), want 2 after none", waits, attempts, err)
@@ -832,7 +835,7 @@ func TestTheListAfterASwappedFolder(t *testing.T) {
 				}
 				a.heard("create", "", "in")
 				a.redis.changed("d", "in")
-				time.Sleep(time.Second)
+				untilTrue(t, "new in/f listed", func() bool { return a.store.LookupByPath("in/f") != nil })
 				a.goesOn()
 				a.serverIs(map[string][]byte{"out/": nil, "out/f": mine, "in/": nil, "in/f": theirs})
 				a.listsSame()
@@ -1147,11 +1150,14 @@ func TestFailedLookupsDoNotKeepStandInFolderAlive(t *testing.T) {
 			if _, _, err := a.c.v.Lookup("/in/absent"); err == nil {
 				t.Fatal("unexpected hit")
 			}
+			if a.store.LookupByPath("in") == nil {
+				break
+			}
 			time.Sleep(100 * time.Millisecond)
 		}
 		ghost := a.store.LookupByPath("in") != nil
-		time.Sleep(2 * time.Second)
 		if ghost {
+			time.Sleep(2 * time.Second)
 			t.Errorf("old name after 30 misses in 3s: present, after polling stops: present=%v", a.store.LookupByPath("in") != nil)
 		}
 	})

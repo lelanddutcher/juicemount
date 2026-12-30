@@ -25,16 +25,17 @@ import (
 
 // fakeKernel is OpenFiles.
 type fakeKernel struct {
-	mu      sync.Mutex
-	open    map[uint64][]openfiles.Holder
-	mount   int32              // how often the volume was mounted again
-	opened  int32              // how often a program opened a file
-	all     []*program         // that have not closed their file
-	ended   []int32            // programs that are not there any more
-	partial bool               // a walk cannot read every program
-	secret  []openfiles.Holder // files of macOS's own programs that it does not describe
-	away    bool               // the volume is not mounted
-	takes   time.Duration      // a walk takes so long
+	mu        sync.Mutex
+	open      map[uint64][]openfiles.Holder
+	mount     int32              // how often the volume was mounted again
+	opened    int32              // how often a program opened a file
+	all       []*program         // that have not closed their file
+	ended     []int32            // programs that are not there any more
+	partial   bool               // a walk cannot read every program
+	secret    []openfiles.Holder // files of macOS's own programs that it does not describe
+	away      bool               // the volume is not mounted
+	takes     time.Duration      // a walk takes so long
+	exactTook bool               // report takes as look.Took so host sleep jitter does not skew budget
 	// stuck, when set, makes each walk wait until it is closed: the kernel stands still.
 	stuck chan struct{}
 	// before, when set, runs at the begin of each walk, after its picture is taken.
@@ -75,7 +76,7 @@ func (k *fakeKernel) Writers() (openfiles.Look, error) {
 	look := openfiles.Look{Began: time.Now(), Whole: true}
 	k.mu.Lock()
 	k.walks++
-	n, stuck, before, takes := k.walks, k.stuck, k.before, k.takes
+	n, stuck, before, takes, exactTook := k.walks, k.stuck, k.before, k.takes, k.exactTook
 	if k.away {
 		k.mu.Unlock()
 		return look, openfiles.ErrNoVolume
@@ -92,7 +93,11 @@ func (k *fakeKernel) Writers() (openfiles.Look, error) {
 		<-stuck
 	}
 	time.Sleep(takes)
-	look.Took = time.Since(look.Began)
+	if exactTook && takes > 0 {
+		look.Took = takes
+	} else {
+		look.Took = time.Since(look.Began)
+	}
 	return look, nil
 }
 

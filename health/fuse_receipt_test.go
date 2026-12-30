@@ -62,6 +62,9 @@ func TestCustodyCapabilityRefusalPreventsChildBirth(t *testing.T) {
 }
 
 func TestMountReceiptRollbackOnlyOwnsItsChild(t *testing.T) {
+	oldWait := fuseStopChildWait
+	fuseStopChildWait = 100 * time.Millisecond
+	t.Cleanup(func() { fuseStopChildWait = oldWait })
 	owned := exec.Command("sleep", "30")
 	if err := owned.Start(); err != nil {
 		t.Fatal(err)

@@ -37,8 +37,13 @@ func (r *peerRig) wantHandle(t *testing.T, inode uint64, path string, size int64
 
 func fastRetries(t *testing.T) {
 	old := attrRetryBase
+	oldQuiet := StandInQuiet
 	attrRetryBase = 20 * time.Millisecond
-	t.Cleanup(func() { attrRetryBase = old })
+	StandInQuiet = 50 * time.Millisecond
+	t.Cleanup(func() {
+		attrRetryBase = old
+		StandInQuiet = oldQuiet
+	})
 }
 
 // The upload of a save over a file is in its last step when a teammate's rename

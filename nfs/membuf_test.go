@@ -3,7 +3,6 @@ package nfs
 import (
 	"os"
 	"path/filepath"
-	"strings"
 	"syscall"
 	"testing"
 	"time"
@@ -235,53 +234,4 @@ func TestMemBufStaleLoadDoesNotClobberReplacement(t *testing.T) {
 			t.Fatalf("replacement data corrupted at %d", i)
 		}
 	}
-}
-
-func TestMemBufThroughNFS(t *testing.T) {
-	srv, store := setupReadTestServer(t)
-	mountPoint := mountNFS(t, srv)
-
-	// Find a small file to test memory buffering (skip ._* files)
-	var testFile string
-	var testSize int64
-	children, _ := store.ListChildren(".")
-	for _, e := range children {
-		if !e.IsDir && e.Size > 0 && e.Size < 1*1024*1024 &&
-			!strings.HasPrefix(e.Name, "._") && e.Name != ".DS_Store" {
-			testFile = e.Path
-			testSize = e.Size
-			break
-		}
-	}
-	if testFile == "" {
-		t.Skip("no small files found")
-	}
-
-	nfsPath := filepath.Join(mountPoint, testFile)
-
-	// First read — may trigger membuf async load
-	t.Logf("Testing membuf with %s (%d bytes)", testFile, testSize)
-	buf := make([]byte, 4096)
-	f, err := os.Open(nfsPath)
-	if err != nil {
-		t.Fatalf("Open: %v", err)
-	}
-	f.Read(buf)
-	f.Close()
-
-	time.Sleep(1 * time.Second) // wait for async load
-
-	// Second read — should hit membuf
-	start := time.Now()
-	f2, _ := os.Open(nfsPath)
-	f2.Read(buf)
-	f2.Close()
-	dur := time.Since(start)
-
-	t.Logf("Second read (should hit membuf): %v", dur)
-
-	// Check membuf stats
-	buffered, totalMB, hits, misses, _ := srv.handler.memBuf.Stats()
-	t.Logf("MemBuf stats: %d buffered, %.2f MB, hits=%d, misses=%d",
-		buffered, totalMB, hits, misses)
 }

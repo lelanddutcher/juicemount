@@ -454,6 +454,9 @@ func TestAFlushWithoutAnAnswerEnds(t *testing.T) {
 
 // Each round trip to a far server takes 0.2 s. The depth of the folder must not count.
 func TestALineCostsFewRoundTrips(t *testing.T) {
+	oldLooks := inPlaceLooks
+	inPlaceLooks = 10 * time.Second // CI VM pauses must not expire the per-request look cache mid-RPC
+	t.Cleanup(func() { inPlaceLooks = oldLooks })
 	a, c, _ := folderApp(t, []byte("1"))
 	deep := "/"
 	for _, name := range []string{"a", "b", "c", "d", "e"} {
@@ -462,26 +465,42 @@ func TestALineCostsFewRoundTrips(t *testing.T) {
 		}
 		deep = filepath.Join(deep, name)
 	}
-	fh := a.onVolume(c, filepath.Join(deep, "file"), []byte("1"))
-	trips := func() (n int64) {
+	target := filepath.Join(deep, "file")
+	fh := a.onVolume(c, target, []byte("1"))
+	// Wait for the async startup stage sweep and the finished upload's namespace op
+	// to settle so background helper calls cannot add a spurious trip during the loop.
+	untilTrue(t, "startup stage sweep done", func() bool { return a.drainer.sweep.done.Load() })
+	a.own(target[1:]).finish(nil)
+	a.closed()
+	snap := func() map[string]int64 {
+		m := map[string]int64{}
 		a.helper().calls.Range(func(op, v any) bool {
 			if op != "write" { // it goes no further than the helper
-				n += v.(*atomic.Int64).Load()
+				m[op.(string)] = v.(*atomic.Int64).Load()
 			}
 			return true
 		})
-		return n
+		return m
 	}
-	before := trips()
+	before := snap()
 	for i := range uint64(10) {
 		if st, _ := c.call("WRITE", writeCallAt(fh, 1+i*uint64(len(oneLine)), oneLine)); st != stOK {
 			t.Fatal(st)
 		}
 	}
-	if n := trips() - before; n > 50 { // look, open, flush, close, look
-		t.Errorf("10 lines took %d trips", n)
+	after := snap()
+	var n int64
+	delta := map[string]int64{}
+	for op, v := range after {
+		if d := v - before[op]; d != 0 {
+			delta[op] = d
+			n += d
+		}
 	}
-	if want := append([]byte("1"), bytes.Repeat(oneLine, 10)...); !bytes.Equal(a.volume(filepath.Join(deep, "file")), want) {
+	if n > 50 { // look, open, flush, close, look
+		t.Errorf("10 lines took %d trips (%v)", n, delta)
+	}
+	if want := append([]byte("1"), bytes.Repeat(oneLine, 10)...); !bytes.Equal(a.volume(target), want) {
 		t.Error("the server has other bytes")
 	}
 }

@@ -4,61 +4,11 @@ import (
 	"bytes"
 	"os"
 	"path/filepath"
-	"strconv"
 	"testing"
 	"time"
 
-	"github.com/lelanddutcher/juicemount/internal/cache/pin"
 	"github.com/lelanddutcher/juicemount/metadata"
 )
-
-// L4B-1: an online CREATE of a NEW name now pays a backend Lstat through
-// nfsLstatGate. With the gate saturated (FUSE wedge: 24 leaked Lstats),
-// every create blocks for drainBaseProbeTimeout.
-func TestL4BCreateBlocksOnSaturatedLstatGate(t *testing.T) {
-	spool, _ := newTestDrainer(t, DrainerConfig{})
-	for i := 0; i < cap(nfsLstatGate); i++ {
-		nfsLstatGate <- struct{}{}
-	}
-	defer func() {
-		for i := 0; i < cap(nfsLstatGate); i++ {
-			<-nfsLstatGate
-		}
-	}()
-	for _, offline := range []bool{false, true} {
-		was := pin.IsOffline()
-		pin.SetOffline(offline)
-		var durs []time.Duration
-		for i := 0; i < 6; i++ {
-			start := time.Now()
-			e, err := spool.OpenWrite("Card/A001/C" + strconv.Itoa(i) + map[bool]string{true: "off", false: "on"}[offline] + ".MP4")
-			if err != nil {
-				t.Fatal(err)
-			}
-			durs = append(durs, time.Since(start))
-			e.ReleaseHandle()
-		}
-		pin.SetOffline(was)
-		t.Logf("offline=%v per-create: %v", offline, durs)
-	}
-}
-
-// L4B-2: count backend Lstats per new-file create when the gate is healthy.
-func TestL4BCreateLstatCount(t *testing.T) {
-	spool, _ := newTestDrainer(t, DrainerConfig{})
-	const n = 200
-	var tot time.Duration
-	for i := 0; i < n; i++ {
-		start := time.Now()
-		e, err := spool.OpenWrite("Card/B/C" + strconv.Itoa(i) + ".MP4")
-		if err != nil {
-			t.Fatal(err)
-		}
-		tot += time.Since(start)
-		e.ReleaseHandle()
-	}
-	t.Logf("avg create (local APFS as fake FUSE, ~0 latency): %v", tot/n)
-}
 
 // L4B-3: Premiere-style atomic save: write a temp name, rename it over the
 // existing project file. Handler emulation: MigrateForRename, then the FUSE

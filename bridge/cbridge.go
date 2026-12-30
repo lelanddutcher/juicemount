@@ -3370,6 +3370,10 @@ func waitForNFSWriteVerifier(generation uint64, delay time.Duration) bool {
 // budget, so six seconds lets an in-flight helper be killed and the owning
 // verifier goroutine retire. A timeout retains the mount and serving stack;
 // no replacement probe can start.
+// nfsWriteVerifierDisarmTimeout bounds waiting for the NFS write verifier to
+// retire before unmount/shutdown. Variable for fast unit tests.
+var nfsWriteVerifierDisarmTimeout = 6 * time.Second
+
 func disarmNFSWriteVerifier(reason string, timeout time.Duration) bool {
 	globalNFSWriteVerifyArmed.Store(false)
 	resetNFSWriteReadiness(true, reason)
@@ -3512,7 +3516,7 @@ func quiesceServerSerialized(deadline time.Duration) bool {
 		jmlog.Error("shutdown incomplete: NFS mount must be unmounted before handler teardown")
 		return false
 	}
-	if !disarmNFSWriteVerifier("server stopped", 6*time.Second) {
+	if !disarmNFSWriteVerifier("server stopped", nfsWriteVerifierDisarmTimeout) {
 		jmlog.Error("shutdown incomplete: NFS write verifier still owns mount")
 		return false
 	}
@@ -3796,7 +3800,7 @@ func NFSServerStopMount() C.int {
 	// The write-readiness verifier owns short-lived dd helpers that mutate the
 	// same hard mount. Retire it before unmount so it cannot hold the volume busy
 	// or race a replacement probe into the teardown window.
-	if !disarmNFSWriteVerifier("server stopping", 6*time.Second) {
+	if !disarmNFSWriteVerifier("server stopping", nfsWriteVerifierDisarmTimeout) {
 		jmlog.Error("shutdown incomplete: NFS write verifier still owns mount")
 		return 0
 	}
@@ -4003,7 +4007,7 @@ func shutdownServer(allowPending bool) C.int {
 	}
 	// See NFSServerStopMount: verifier helpers must be gone before the first
 	// unmount syscall, while the NFS server is still alive to finish their RPCs.
-	if !disarmNFSWriteVerifier("server shutting down", 6*time.Second) {
+	if !disarmNFSWriteVerifier("server shutting down", nfsWriteVerifierDisarmTimeout) {
 		jmlog.Error("shutdown incomplete: NFS write verifier still owns mount")
 		return 0
 	}

@@ -15,15 +15,15 @@ import (
 // reads: the engine makes one of its own when it starts.
 type lateSide struct {
 	sideDoer
-	after func()
+	after atomic.Pointer[func()]
 	looks atomic.Int32
 }
 
 func (s *lateSide) Do(db int, args ...[]byte) (Value, error) {
 	v, err := s.sideDoer.Do(db, args...)
 	if string(args[0]) == "HGET" && string(args[1]) == "x1" {
-		if s.after != nil {
-			s.after()
+		if fn := s.after.Load(); fn != nil {
+			(*fn)()
 		}
 		s.looks.Add(1)
 	}
@@ -72,9 +72,10 @@ func TestFutureBackupRecordIsRemoved(t *testing.T) {
 	// The server writes a good record between the look and the removal.
 	good := at(0)
 	rdb.HSet(ctx, "x1", lastBackupField, at(8760*time.Hour))
-	side.after = func() { rdb.HSet(ctx, "x1", lastBackupField, good) }
+	hook := func() { rdb.HSet(ctx, "x1", lastBackupField, good) }
+	side.after.Store(&hook)
 	r.eng.dropFutureRecord(&dropped)
-	if side.after = nil; record() != good || !dropped.IsZero() || lines() != 0 {
+	if side.after.Store(nil); record() != good || !dropped.IsZero() || lines() != 0 {
 		t.Errorf("a good record written meanwhile: now %q, %d lines in the log; want %q", record(), lines(), good)
 	}
 

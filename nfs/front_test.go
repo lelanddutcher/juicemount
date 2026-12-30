@@ -71,8 +71,8 @@ func (a *offlineApp) fronts() (names []string) {
 // when a teammate sees anything but one of the versions. None: no file.
 func (a *offlineApp) watched(name string, versions ...[]byte) (stop func()) {
 	done, end := make(chan struct{}), make(chan struct{})
-	most := int64(0)
 	spool := a.spool
+	spool.peakUsed.Store(spool.used.Load())
 	go func() {
 		defer close(done)
 		for {
@@ -87,25 +87,21 @@ func (a *offlineApp) watched(name string, versions ...[]byte) (stop func()) {
 					}
 				}
 			}
-			for range 25 { // a whole save can be over in 25 ms
-				most = max(most, spool.used.Load())
-				select {
-				case <-end:
-					return
-				case <-time.After(2 * time.Millisecond):
-				}
+			select {
+			case <-end:
+				return
+			case <-time.After(50 * time.Millisecond):
 			}
 		}
 	}()
 	over := sync.OnceFunc(func() {
-		last := spool.used.Load() // a fast computer comes here before the second look
-		defer func() { most = max(most, last) }()
 		close(end)
 		<-done
 	})
 	a.t.Cleanup(over) // of a test that stops earlier
 	return func() {
 		over()
+		most := max(spool.peakUsed.Load(), spool.used.Load())
 		if most > testRoom {
 			a.t.Errorf("the local copies took %d MiB of a room of %d", most>>20, testRoom>>20)
 		}
