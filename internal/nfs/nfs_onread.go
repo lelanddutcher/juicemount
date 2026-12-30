@@ -122,6 +122,20 @@ var readDataPool = sync.Pool{
 	},
 }
 
+// smallReadData: a READ of at most this many bytes does not take a buffer of
+// 1 MiB from readDataPool.
+const smallReadData = 256 << 10
+
+// readData is the buffer for the bytes of one READ. giveBack is nil when it is
+// not from the pool.
+func readData(count uint32) (data []byte, giveBack func()) {
+	if count <= smallReadData || count > 1<<20 {
+		return make([]byte, count), nil
+	}
+	bufPtr := readDataPool.Get().(*[]byte)
+	return (*bufPtr)[:count], func() { readDataPool.Put(bufPtr) }
+}
+
 // offlineReadRefusal maps an offline-refused READ to the right NFS status for
 // offline-transition resilience (task #71). A cold/un-pinned read can be refused
 // with pin.ErrOfflineNotAvailable at ANY of three points in onRead — the per-RPC
@@ -232,6 +246,9 @@ func readOnce(ctx context.Context, w *response, userHandle Handler, obj nfsReadA
 				return err
 			}
 		}
+	}
+	if giver, ok := fh.(ReadPlaceGiver); ok {
+		giver.GiveReadPlace(w.slot.leave)
 	}
 	var checkReadAdmission func() error
 	if provider, ok := fh.(readAdmissionProvider); ok {
@@ -391,18 +408,13 @@ func readOnce(ctx context.Context, w *response, userHandle Handler, obj nfsReadA
 	}
 
 	// [JM5] Use pooled buffer for read data when it fits the common 1MB case.
-	var pooled bool
-	if obj.Count <= 1<<20 {
-		bufPtr := readDataPool.Get().(*[]byte)
-		resp.Data = (*bufPtr)[:obj.Count]
-		pooled = true
-		defer func() {
-			if pooled {
-				readDataPool.Put(bufPtr)
-			}
-		}()
-	} else {
-		resp.Data = make([]byte, obj.Count)
+	// A small READ gets a buffer of its own length. Hundreds of them can wait
+	// for a far server at the same moment (ReadPlaceGiver), and each would keep
+	// 1 MiB of the pool.
+	data, giveBack := readData(obj.Count)
+	resp.Data = data
+	if giveBack != nil {
+		defer giveBack()
 	}
 
 	// [JM6] Subdivided read with per-RPC wall-clock budget. See

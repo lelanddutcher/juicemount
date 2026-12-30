@@ -53,6 +53,9 @@ type JuiceMountHandler struct {
 	demandDone     chan struct{}
 	fdPool         *FDPool                    // write handles (and the legacy path-keyed pool)
 	reads          *readHandlePool            // read handles by inode, over engine (nil: no engine)
+	farLine        *farLine                   // the small READs that wait for the far server (far_line.go)
+	farStop        chan struct{}              // closed when the handler stops: nobody waits for the far server any more
+	farStopOnce    sync.Once                  // for farStop
 	engine         Engine                     // engine.go: WithEngine's, or a FUSEEngine on fusePath
 	fsStat         atomic.Pointer[fsStatSnap] // engine_metapath.go: StatFS of the engine, a few seconds old
 	// staleClosed/staleMarked total what flushStaleReads dropped, so
@@ -1071,6 +1074,10 @@ func NewHandler(store *metadata.Store, fusePath string, opts ...HandlerOption) *
 		// The pool must not register its own epoch listener: the handler's
 		// listener below also tallies what it flushes for FlushStaleFDs.
 		h.reads = newReadHandlePool(noEpochEngine{h.engine}, 0, 0)
+		h.farLine, h.farStop = newFarLine(h.farLineWidth), make(chan struct{})
+		farLineStats.Lock()
+		farLineStats.line = h.farLine
+		farLineStats.Unlock()
 		h.engine.OnEpochChange(func(newEpoch uint64) {
 			h.fsStat.Store(nil) // the helper may be another volume state
 			h.flushStaleReads(newEpoch)
@@ -2473,6 +2480,9 @@ func (h *JuiceMountHandler) stopHandlerWithDeadline(deadline time.Duration) bool
 	refreshDone := h.beginDirRefreshStop()
 	h.continuations.beginStop()
 	h.writeTurns.beginStop()
+	if h.farStop != nil {
+		h.farStopOnce.Do(func() { close(h.farStop) })
+	}
 	select {
 	case <-h.edits.stop(): // each edit takes its temporary file away, which is a change of names
 	case <-time.After(deadline):
@@ -7260,6 +7270,8 @@ type cachedFile struct {
 	pos                   int64              // Read/Seek position, under fdMu
 	fusePath              string             // unpooled open and the memory buffer
 	reads                 *readHandlePool    // nil: the open is not pooled
+	leavePlace            func()             // gives the place of this READ in the NFS server back (far_read.go); nil: it has none
+	farArrived            time.Time          // when this READ began to wait for the far server (far_read.go)
 	handler               *JuiceMountHandler // for clampWriteSize on Truncate
 	cacheReader           *cache.Reader
 	cacheIdentity         metadata.CachedFileIdentity
@@ -7744,12 +7756,25 @@ func (f *cachedFile) AuthoritativeSize() (int64, error) {
 	f.sourceProof = nil
 	f.sourceProofMu.Unlock()
 	proof := f.handler.beginStrongSidecarRead(f.name)
+	// On a far link the open and the stat are a trip to the server: the READ
+	// gives its place back and waits for one of the few such questions
+	// (far_read.go).
+	far, trip, asked := f.farRoute(0, 1), time.Time{}, func() {}
+	if far {
+		done, err := f.farAsk()
+		if err != nil {
+			return 0, err
+		}
+		defer done()
+		asked, trip = done, time.Now()
+	}
 	l, err := f.ensureLease()
 	if errors.Is(err, syscall.ESTALE) {
 		s, err := f.successorFile(err)
 		if err != nil {
 			return 0, err
 		}
+		asked() // the new file asks for a place of its own: 24 that keep theirs would wait for each other
 		return s.AuthoritativeSize()
 	}
 	if err != nil && offline && !f.pinned {
@@ -7762,6 +7787,9 @@ func (f *cachedFile) AuthoritativeSize() (int64, error) {
 	info, err := leaseStat(metrics.FUSESrcForeground, l, fuseStatTimeout())
 	if err != nil {
 		return 0, err
+	}
+	if far {
+		f.handler.farLine.asked(time.Since(trip)) // what a small question costs now
 	}
 	if sidecarInfoMatches(proof, info) {
 		f.sourceProofMu.Lock()
@@ -8302,10 +8330,16 @@ func (f *cachedFile) readAtRouted(p []byte, off int64, trace *cachedReadTrace) (
 			}
 		}()
 	}
-	if err := f.ensureFuseFDTraced(trace); err != nil {
-		return 0, f.handler.classifyBlipError(err)
+	// On a far link the read waits for the server in a line, without a place
+	// in the NFS server, and opens the file in its turn (far_read.go).
+	far := f.farRoute(off, len(p))
+	releaseQoS := readQoSNoop
+	if !far {
+		if err := f.ensureFuseFDTraced(trace); err != nil {
+			return 0, f.handler.classifyBlipError(err)
+		}
+		releaseQoS = defaultReadQoS.acquire(off, len(p))
 	}
-	releaseQoS := defaultReadQoS.acquire(off, len(p))
 	qosHeld := true
 	defer func() {
 		if qosHeld {
@@ -8318,7 +8352,19 @@ func (f *cachedFile) readAtRouted(p []byte, off int64, trace *cachedReadTrace) (
 	if trace != nil {
 		fuseStart = time.Now()
 	}
-	n, err := f.boundedFUSEReadAt(p, off)
+	var n int
+	var err error
+	if far {
+		var took time.Duration
+		n, took, err = f.farRead(p, off, trace != nil && trace.Reader.Outcome == "block_unavailable")
+		readStart = time.Now().Add(-took) // the link is measured by the read, not by the wait
+		var open *farOpenError
+		if errors.As(err, &open) {
+			return 0, f.handler.classifyBlipError(open.err) // as when the open is not in the turn: nothing to try again on
+		}
+	} else {
+		n, err = f.boundedFUSEReadAt(p, off)
+	}
 	if trace != nil {
 		trace.FUSEReadNS += time.Since(fuseStart).Nanoseconds()
 	}
@@ -8359,6 +8405,13 @@ func (f *cachedFile) readAtRouted(p []byte, off int64, trace *cachedReadTrace) (
 	// timed-out syscall still owns its data-gate slot would amplify one wedge
 	// into five and recreate the cancellation storm this deadline prevents.
 	retryNeeded := shouldRetryColdFUSERead(n, err, off, f.fileSize)
+	if retryNeeded && far {
+		// The failed read may be the one of the READ before (farRead joins it): this
+		// READ has no open file yet, and a try on none is "input/output error".
+		if err := f.ensureFuseFDTraced(trace); err != nil {
+			return 0, f.handler.classifyBlipError(err)
+		}
+	}
 	if retryNeeded && trace != nil {
 		retryStart := time.Now()
 		n, err = retryColdFUSERead(f, p, off, f.fileSize, f.name, n, err)
