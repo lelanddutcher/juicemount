@@ -297,8 +297,14 @@ func readAtOnce(t *testing.T, x *boundCacheFixture, n int) atOnce {
 }
 
 func TestManyCachedFilesAtOnce(t *testing.T) {
+	counts := []int{64, 500}
+	if raceEnabled {
+		// Still >2x metadata.MaxPathProofs (64) to exercise multi-trip batching
+		// without starving 500 goroutines past the 500 ms LAN silence limit under -race.
+		counts = []int{64, 160}
+	}
 	for _, oneWay := range []time.Duration{0, 100 * time.Millisecond} {
-		for _, n := range []int{64, 500} {
+		for _, n := range counts {
 			t.Run(fmt.Sprintf("%d files, %s", n, 2*oneWay), func(t *testing.T) {
 				far := newFarRedis(t, startBoundRedis(t))
 				x := newBoundCacheFixtureWithRedis(t, far.url)

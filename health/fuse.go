@@ -1846,11 +1846,15 @@ func (fm *FUSEManager) StartMonitor() {
 	go fm.monitorLoop()
 }
 
+// fuseStopChildWait bounds waiting for the FUSE child process to exit during
+// FUSEManager.Stop(). Variable for fast unit tests.
+var fuseStopChildWait = 10 * time.Second
+
 // Stop refuses to detach a present or uncertain kernel mount. The process
 // receipt and dependencies remain owned until a repeatable typed result proves
 // exact path-tree absence and child settlement.
 func (fm *FUSEManager) Stop() FUSEStopResult {
-	return fm.stopWithBounds(10*time.Second, 2*time.Second)
+	return fm.stopWithBounds(fuseStopChildWait, 2*time.Second)
 }
 
 // tryLockWithin acquires fm.mu or returns when wait elapses. sync.Mutex.TryLock

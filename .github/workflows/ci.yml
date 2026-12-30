@@ -337,6 +337,7 @@ jobs:
             echo "TMPDIR=$RUNNER_TEMP/t"
             echo "JM_REDIS_OPTIONS_SERVER=$bin/redis-server"
             echo "JM_REDIS_OPTIONS_SERVER_SHA256=$(sum "$bin/redis-server")"
+            echo "JM_PARENT_PROOF_REDIS_SERVER=$bin/redis-server"
             echo "JM_RESPPROXY_CLI_BINARY=$bin/jm-respproxy"
             echo "JM_RESPPROXY_CLI_BINARY_SHA256=$(sum "$bin/jm-respproxy")"
             echo "JM_RESPPROXY_ENTRYPOINT=$PWD/server/respproxy/entrypoint.sh"
@@ -362,9 +363,10 @@ jobs:
       - name: A Mac enrols and writes through the proxy
         run: bash test/enrollment-e2e/run.sh "$RUNNER_TEMP/enrollment"
       - name: Saves over a file while offline, block cache and navigation, with a real Redis
-        run: >-
-          python3 scripts/tagged-tests.py run --tags redisoptionsacceptance,latency_acceptance --skip '^TestMetadataPressure'
-          ./nfs ./cache ./metadata ./health ./bridge ./internal/nfs ./internal/manager ./internal/respproxy ./cmd/jm5 ./cmd/jm-respproxy
+        run: |
+          go test -count=1 -race -run '^TestParentReadProof' ./metadata
+          python3 scripts/tagged-tests.py run --tags redisoptionsacceptance,latency_acceptance --skip '^TestMetadataPressure' \
+            ./nfs ./cache ./metadata ./health ./bridge ./internal/nfs ./internal/manager ./internal/respproxy ./cmd/jm5 ./cmd/jm-respproxy
       - name: Navigation in a folder of 131,000 files while an open hangs
         run: |
           bash scripts/test-navigation-latency.sh "$RUNNER_TEMP/navigation" all ||
@@ -497,7 +499,11 @@ jobs:
                       time.sleep(1)
                   else:
                       raise RuntimeError("Redis readiness did not match owned child")
-                  env = dict(os.environ, JM_RESPPROXY_TEST_REDIS="127.0.0.1:6380")
+                  env = dict(
+                      os.environ,
+                      JM_RESPPROXY_TEST_REDIS="127.0.0.1:6380",
+                      JM_PARENT_PROOF_REDIS_SERVER=str(binary / "redis-server"),
+                  )
                   # ./nfs runs in mac-nfs, in parts: alone it takes about 40 minutes here.
                   argv = ["go", "test", "-count=1", "-timeout=40m", "./..."]
                   argv[-1:] = [p for p in subprocess.run(["go", "list", "./..."], capture_output=True, text=True, check=True).stdout.split() if p != "github.com/lelanddutcher/juicemount/nfs"]
