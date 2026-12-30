@@ -341,26 +341,29 @@ func (p *Proxy) Start() error {
 		if acqTimeout <= 0 {
 			acqTimeout = sideTimeout
 		}
-		v, err := p.side.DoTimeout(p.cfg.VolumeDB, acqTimeout, strArgs("SET", SingletonKey, p.incarnation, "NX", "PX", strconv.FormatInt(p.cfg.SingletonTTL.Milliseconds(), 10))...)
-		if err != nil {
-			return fmt.Errorf("respproxy: singleton: %w", err)
-		}
-		if v.Null {
-			cur, _ := p.side.Do(p.cfg.VolumeDB, strArgs("GET", SingletonKey)...)
-			return fmt.Errorf("respproxy: another proxy holds %s (incarnation %q); refusing to start", SingletonKey, cur.Str)
-		}
-		if err := v.Err(); err != nil {
-			return fmt.Errorf("respproxy: singleton: %w", err)
-		}
-		if v.Type != '+' || string(v.Str) != "OK" {
-			return fmt.Errorf("respproxy: singleton: %w", errProtocol)
-		}
-		p.lastRenew.Store(&start)
-		if p.fenced() {
+		failAcquire := func(err error) error {
 			if p.cfg.StageBirth {
 				_ = p.Close()
 			}
-			return errors.New("respproxy: singleton acquisition exceeded ownership proof lifetime")
+			return err
+		}
+		v, err := p.side.DoTimeout(p.cfg.VolumeDB, acqTimeout, strArgs("SET", SingletonKey, p.incarnation, "NX", "PX", strconv.FormatInt(p.cfg.SingletonTTL.Milliseconds(), 10))...)
+		if err != nil {
+			return failAcquire(fmt.Errorf("respproxy: singleton: %w", err))
+		}
+		if v.Null {
+			cur, _ := p.side.Do(p.cfg.VolumeDB, strArgs("GET", SingletonKey)...)
+			return failAcquire(fmt.Errorf("respproxy: another proxy holds %s (incarnation %q); refusing to start", SingletonKey, cur.Str))
+		}
+		if err := v.Err(); err != nil {
+			return failAcquire(fmt.Errorf("respproxy: singleton: %w", err))
+		}
+		if v.Type != '+' || string(v.Str) != "OK" {
+			return failAcquire(fmt.Errorf("respproxy: singleton: %w", errProtocol))
+		}
+		p.lastRenew.Store(&start)
+		if p.fenced() {
+			return failAcquire(errors.New("respproxy: singleton acquisition exceeded ownership proof lifetime"))
 		}
 		if !p.cfg.StageBirth {
 			p.bgwg.Add(1)
