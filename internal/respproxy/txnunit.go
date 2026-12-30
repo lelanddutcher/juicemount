@@ -661,7 +661,15 @@ func (e *LeaseEngine) placeUnit(p Principal, u *Unit, f *unitFacts, mode placeMo
 		}
 		newHere := nonTrash(placed[n])
 		if !pl.exists {
-			if bypass && len(f.dentries) == 0 && len(f.setAttr) == 0 && len(placed[n]) == 0 &&
+			// When a principal removes a file without trash (e.g. farm replacing
+			// a derivative or any un-trashed unlink), its admitted unlink/rename
+			// txn already deleted i<n> and queued delfiles before deleteChunk
+			// removes c<n>_<idx> and decrements sliceRef. Allow that exact
+			// deletion-only chunk cleanup txn for the principal that owns the
+			// pending delfiles record, while still refusing absent inodes for
+			// all other principals and arbitrary keys.
+			ownAbsent := u.Kind == UnitTxn && u.ownsPendingDel != nil && u.ownsPendingDel(n)
+			if (bypass || ownAbsent) && len(f.dentries) == 0 && len(f.setAttr) == 0 && len(placed[n]) == 0 &&
 				f.trashKey == "" && absentChunkCleanup(u, n) {
 				continue
 			}
