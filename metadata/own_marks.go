@@ -58,11 +58,13 @@ const (
 type ownWrite struct {
 	size         int64
 	fromNS, toNS int64 // the interval JuiceFS stamped the mtime in
-	// sig is the file's slices under one exact date (from == to). An
-	// application chose that date, and a teammate's tool can choose the same
-	// one: the first event under it brings the slices, and later only they are
-	// this change.
-	sig sliceSig
+	// sig is the file's slices under one exact date (from == to). For a
+	// content upload, the first event under that date brings the slices, and
+	// later only they are this change. For a metadata-only mtime change
+	// (fixedSig), sig is seeded from what the mirror last observed and never
+	// lazily adopts an unknown incoming event's slices.
+	sig      sliceSig
+	fixedSig bool
 	// ctimeNS, when it is not 0, is the date of the attributes that this change left.
 	// Another one: somebody changed the file since, whatever date they gave it.
 	ctimeNS int64
@@ -174,13 +176,39 @@ func (o *ownMarks) noteEcho(inode uint64) {
 }
 
 func (o *ownMarks) noteContent(inode uint64, size int64, from, to time.Time) {
-	o.note(ownWrite{size: size, fromNS: from.UnixNano(), toNS: to.UnixNano()}, inode, false)
+	o.note(ownWrite{size: size, fromNS: from.UnixNano(), toNS: to.UnixNano(), sig: unknownSig}, inode, false)
 }
 
 // noteDone is noteContent after the change: an event can have used the mark
 // that was set before it, and what it brought stays.
 func (o *ownMarks) noteDone(inode uint64, size int64, date time.Time) {
-	o.note(ownWrite{size: size, fromNS: date.UnixNano(), toNS: date.UnixNano()}, inode, true)
+	o.note(ownWrite{size: size, fromNS: date.UnixNano(), toNS: date.UnixNano(), sig: unknownSig}, inode, true)
+}
+
+// OwnMtimeMark captures the slice signature observed for an inode before a
+// metadata-only mtime syscall (NoteOwnMtime) so SetOwnMtimeObserved can seed a
+// truncated post-syscall mtime without re-reading a post-race attrObs.
+type OwnMtimeMark struct {
+	sig sliceSig
+	set bool
+}
+
+// noteMtime records a metadata-only mtime change (no bytes changed), seeded
+// with the slice signature the mirror last saw for inode.
+func (o *ownMarks) noteMtime(inode uint64, size int64, date time.Time, sig sliceSig) {
+	o.note(ownWrite{size: size, fromNS: date.UnixNano(), toNS: date.UnixNano(), sig: sig, fixedSig: true}, inode, false)
+}
+
+// noteMtimeDone is noteMtime after Setattr/Chtimes returns: preserves a prior
+// fixedSig mark set before the syscall so a racing teammate edit cannot
+// overwrite the pre-syscall signature, and records the verified post-Chtimes
+// ctime when known.
+func (o *ownMarks) noteMtimeDone(inode uint64, size int64, date, ctime time.Time, sig sliceSig) {
+	var ctimeNS int64
+	if !ctime.IsZero() {
+		ctimeNS = ctime.UnixNano()
+	}
+	o.note(ownWrite{size: size, fromNS: date.UnixNano(), toNS: date.UnixNano(), sig: sig, fixedSig: true, ctimeNS: ctimeNS}, inode, true)
 }
 
 func (o *ownMarks) note(w ownWrite, inode uint64, done bool) {
@@ -189,8 +217,7 @@ func (o *ownMarks) note(w ownWrite, inode uint64, done bool) {
 	now := o.clock()
 	mk := o.touchLocked(inode, now)
 	mk.contentAt = now
-	w.sig = unknownSig
-	if w.ctimeNS != 0 {
+	if w.ctimeNS != 0 && !w.fixedSig {
 		// An exact post-commit server state (NoteOwnState) supersedes earlier
 		// ctime-less marks (such as a drain upload mark whose slice signature was
 		// never observed): otherwise a teammate restoring that earlier mtime would
@@ -210,10 +237,26 @@ func (o *ownMarks) note(w ownWrite, inode uint64, done bool) {
 	}
 	for i := 0; i < mk.n; i++ {
 		if old := &mk.writes[i]; old.size == w.size && old.fromNS == w.fromNS && old.toNS == w.toNS {
-			if !done {
-				old.sig = unknownSig // other bytes under the same date
+			if w.fixedSig && !old.fixedSig {
+				// Do not clobber an in-flight content/state mark on the same
+				// (size, date) with a stale pre-upload attrObs signature or
+				// zero out its ctimeNS/run.
+				if w.ctimeNS != 0 {
+					old.ctimeNS = w.ctimeNS
+				}
+				return
 			}
-			old.ctimeNS, old.run = w.ctimeNS, w.run
+			if !done {
+				old.sig, old.fixedSig = w.sig, w.fixedSig
+			}
+			if w.ctimeNS != 0 {
+				old.ctimeNS = w.ctimeNS
+				if w.run.ID != 0 {
+					old.run = w.run
+				}
+			} else if !w.fixedSig && !done {
+				old.ctimeNS, old.run = 0, OwnRun{}
+			}
 			return
 		}
 	}
@@ -286,13 +329,13 @@ func (o *ownMarks) exact(inode uint64, size int64, mtime time.Time, sig sliceSig
 }
 
 // stateOf is our change that left this size and date, when its mark has the date of the
-// attributes too.
+// attributes and an OwnRun too.
 func (o *ownMarks) stateOf(inode uint64, size int64, mtime time.Time) (ownWrite, bool) {
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	mk := o.m[inode]
 	for i := 0; mk != nil && i < mk.n; i++ {
-		if w := mk.writes[i]; w.ctimeNS != 0 && w.size == size && w.fromNS == mtime.UnixNano() {
+		if w := mk.writes[i]; w.ctimeNS != 0 && w.run.ID != 0 && w.size == size && w.fromNS == mtime.UnixNano() {
 			return w, true
 		}
 	}
@@ -314,13 +357,22 @@ func (o *ownMarks) exactAt(inode uint64, size int64, mtime, ctime time.Time, sig
 			continue
 		}
 		if w.ctimeNS != 0 && !ctime.IsZero() {
-			if w.ctimeNS == ctime.UnixNano() {
-				return true
+			if w.ctimeNS != ctime.UnixNano() {
+				continue
 			}
-			continue
+			// For a metadata-only mtime mark with a known prior slice
+			// signature, still require unchanged slices: a teammate edit
+			// between asKnown() and Chtimes() leaves our ctime on their bytes.
+			if w.fixedSig && w.sig.known() && sig.known() && w.sig != sig {
+				continue
+			}
+			return true
 		}
 		if w.fromNS == w.toNS && sig.known() {
 			if !w.sig.known() {
+				if w.fixedSig {
+					continue
+				}
 				w.sig = sig
 			}
 			if w.sig != sig {
@@ -403,6 +455,23 @@ func (s *Store) NoteOwnContent(path string, size int64, mtime time.Time) {
 	s.NoteOwnBytes(path, size, mtime, mtime)
 }
 
+// NoteOwnMtime records a metadata-only mtime mark for path (this process is
+// setting the file's mtime without modifying its bytes). Seeds the mark with
+// the slice signature the mirror last observed for the inode so a teammate's
+// concurrent same-length content edit under that mtime is never swallowed as
+// our own echo, and returns that pre-syscall snapshot for SetOwnMtimeObserved.
+func (s *Store) NoteOwnMtime(path string, size int64, mtime time.Time) OwnMtimeMark {
+	if s == nil {
+		return OwnMtimeMark{}
+	}
+	if e := s.ownFile(path); e != nil {
+		obs, _ := s.attrObs.get(e.Inode)
+		s.own.noteMtime(e.Inode, size, mtime, obs.sig)
+		return OwnMtimeMark{sig: obs.sig, set: true}
+	}
+	return OwnMtimeMark{}
+}
+
 func (s *Store) takeOwnChange(inode uint64) bool { return s.own.takeEcho(inode) }
 
 func (s *Store) ownEchoGen(inode uint64) uint64 { return s.own.echoGen(inode) }
@@ -418,7 +487,7 @@ func (s *Store) NoteOwnState(path string, size int64, run OwnRun) {
 	}
 	if e := s.ownFile(path); e != nil {
 		at := run.End
-		s.own.note(ownWrite{size: size, fromNS: at.Mtime, toNS: at.Mtime, ctimeNS: at.Ctime, run: run}, e.Inode, false)
+		s.own.note(ownWrite{size: size, fromNS: at.Mtime, toNS: at.Mtime, sig: unknownSig, ctimeNS: at.Ctime, run: run}, e.Inode, false)
 		s.attrObs.put(e.Inode, attrObs{mtimeNS: at.Mtime, ctimeNS: at.Ctime, sig: unknownSig}, false)
 	}
 }
