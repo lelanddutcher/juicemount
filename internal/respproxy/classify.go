@@ -424,6 +424,8 @@ type Command struct {
 	// FarmScript names the allow-listed farm-queue script an EVAL/EVALSHA/SCRIPT LOAD
 	// runs ("" if none). Only farm, manager, and admin principals may invoke these.
 	FarmScript string
+	// Costly says why only admin may send this read ("" = allowed for everyone).
+	Costly string
 }
 
 // AllowedScripts pins, by SHA1, the only Lua bodies a non-server principal
@@ -524,8 +526,10 @@ func Classify(args [][]byte) Command {
 	c.Class = info.class
 	if info.class == ClassScript {
 		c.Class, c.Keys, c.Raw, c.Script, c.FarmScript = classifyScript(name, args)
+		c.Costly = costlyRead(name, args, c.Script)
 		return c
 	}
+	c.Costly = costlyRead(name, args, "")
 	if info.keys.step == 0 {
 		return c
 	}
