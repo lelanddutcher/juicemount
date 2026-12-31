@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -15,9 +16,13 @@ import (
 	"testing"
 	"time"
 
+	"github.com/juicedata/juicefs/pkg/jmengine/wire"
 	"github.com/lelanddutcher/juicemount/internal/liveness"
 	nfslib "github.com/lelanddutcher/juicemount/internal/nfs"
 	"github.com/lelanddutcher/juicemount/metadata"
+	nfsc "github.com/willscott/go-nfs-client/nfs"
+	"github.com/willscott/go-nfs-client/nfs/rpc"
+	"github.com/willscott/go-nfs-client/nfs/xdr"
 )
 
 // hears is the feed's word about the server's file at name.
@@ -170,7 +175,15 @@ func (a *offlineApp) halfSent(name string, body []byte) {
 	}
 	a.send()
 	untilTrue(a.t, "the upload has sent its bytes", sent.Load)
-	if !a.serverKeeps(body) || !strings.Contains(a.rows(), name+" ready claimed") {
+	dir := path.Dir(name)
+	var hasBody bool
+	if dir == "." || dir == "" {
+		hasBody = a.serverKeeps(body)
+	} else {
+		names, read := a.serverIn(dir)
+		hasBody = slices.ContainsFunc(names, func(n string) bool { return bytes.Equal(read(n), body) })
+	}
+	if !hasBody || !strings.Contains(a.rows(), name+" ready claimed") {
 		a.t.Fatalf("the upload has not begun, or it ended: %s", a.rows())
 	}
 }
@@ -398,7 +411,7 @@ func TestAChangeBetweenTwoTriesIsNoTeammates(t *testing.T) {
 		h, jfs := a.srv.Handler(), a.fs()
 		a.onServer("/x", teamOld)
 		a.known("x")
-		key := jfs.mutationKey("rename", "x.tmp", "x")
+		key := jfs.lateRenameKey("x.tmp", "x")
 		// asks: a program asks for the rename and hears "try later".
 		asks := func() { h.firstTries.put(key, firstTry{dest: h.shownRow("x")}, 0, true) }
 		theirs := func() bool { _, yes, _ := jfs.teammateSince("x.tmp", "x", "x"); return yes }
@@ -715,10 +728,13 @@ func TestARenameIsRememberedUntilItsAnswer(t *testing.T) {
 	now := time.Now()
 	f := firstTries{now: func() time.Time { return now }}
 	row := metadata.MakeEntry("x", false, 5, now, 7)
-	key := func(from, to string) completedMutationKey {
-		return completedMutationKey{op: "rename", from: from, to: to}
+	end := func(name string) lateRenameEnd {
+		return lateRenameEnd{parentIno: 1, name: name}
 	}
-	has := func(k completedMutationKey, want bool) {
+	key := func(from, to string) lateRenameKey {
+		return lateRenameKey{from: end(from), to: end(to)}
+	}
+	has := func(k lateRenameKey, want bool) {
 		t.Helper()
 		if _, ok := f.of(k); ok != want {
 			t.Errorf("%v is remembered: %v, want %v", k, ok, want)
@@ -740,21 +756,21 @@ func TestARenameIsRememberedUntilItsAnswer(t *testing.T) {
 	has(a, false)
 
 	f.put(a, firstTry{dest: row}, 0, true)
-	f.moved("x", "z", nil)
+	f.moved(end("x"), end("z"), nil)
 	if was, _ := f.of(a); was.dest != nil {
 		t.Error("the file that this Mac moved away counts as there")
 	}
-	f.moved("y", "x", row)
+	f.moved(end("y"), end("x"), row)
 	if was, _ := f.of(a); was.dest != row {
 		t.Error("the file that this Mac put there is not known")
 	}
-	f.moved("y", "a", row)
+	f.moved(end("y"), end("a"), row)
 	if was, _ := f.of(a); was.source != row {
 		t.Error("the file that this Mac put at the old name is not known")
 	}
 	// A try that read the rows before this Mac told of its own change writes nothing down.
 	told := f.words()
-	f.moved("x", "z", nil)
+	f.moved(end("x"), end("z"), nil)
 	if f.put(a, firstTry{dest: row}, told, false) {
 		t.Error("a row from before this Mac's own rename is written down")
 	}
@@ -762,7 +778,7 @@ func TestARenameIsRememberedUntilItsAnswer(t *testing.T) {
 		t.Error("the row of a new look is not written down")
 	}
 	other := metadata.MakeEntry("x", false, 6, now, 8)
-	f.follow("x", func(was *metadata.Entry) *metadata.Entry {
+	f.follow(end("x"), func(was *metadata.Entry) *metadata.Entry {
 		if was != row {
 			t.Errorf("follow got %+v", was)
 		}
@@ -771,7 +787,7 @@ func TestARenameIsRememberedUntilItsAnswer(t *testing.T) {
 	if was, _ := f.of(a); was.dest != other || was.source != row || f.words() == told+1 {
 		t.Errorf("after this Mac's change of the file: %+v", was)
 	}
-	f.follow("a", func(*metadata.Entry) *metadata.Entry { return nil })
+	f.follow(end("a"), func(*metadata.Entry) *metadata.Entry { return nil })
 	if was, _ := f.of(a); was.dest != other || was.source != nil {
 		t.Errorf("after this Mac's change at the old name: %+v", was)
 	}
@@ -1293,7 +1309,7 @@ func TestLateRenameLinkDoubtPreservedMtime(t *testing.T) {
 				if !errors.Is(err, errFUSETimeout) {
 					t.Fatalf("first try: %v", err)
 				}
-				key := a.fs().mutationKey("rename", "x.tmp", "x")
+				key := a.fs().lateRenameKey("x.tmp", "x")
 				was, _ := h.firstTries.of(key)
 				if mode != "quick" && was.destInfo.probed {
 					t.Fatal("expected unprobed dest during link doubt")
@@ -1522,11 +1538,11 @@ func TestLateRenameArrivingMidCut(t *testing.T) {
 }
 
 // TestLateRenameTrackedWriteSpeedAndHashTimeout verifies that:
-// 1. Writing 16 MiB in 256 KiB WRITEs into a tracked file must stay near baseline
-//    speed (no O(N^2) double full-file reads per WRITE), while still catching peer
-//    corruptions of untouched blocks both before an overlapping write and at rename.
-// 2. hashServerFileBounded must respect lateRenameProbeTimeout and report "changed"
-//    on timeout rather than blocking RENAME indefinitely.
+//  1. Writing 16 MiB in 256 KiB WRITEs into a tracked file must stay near baseline
+//     speed (no O(N^2) double full-file reads per WRITE), while still catching peer
+//     corruptions of untouched blocks both before an overlapping write and at rename.
+//  2. hashServerFileBounded must respect lateRenameProbeTimeout and report "changed"
+//     on timeout rather than blocking RENAME indefinitely.
 func TestLateRenameTrackedWriteSpeedAndHashTimeout(t *testing.T) {
 	t.Run("trackedWriteSpeed", func(t *testing.T) {
 		askingApps(t, func(t *testing.T, a *offlineApp) {
@@ -1661,10 +1677,10 @@ type stubSoFarHandle struct {
 	canMark bool
 }
 
-func (s stubSoFarHandle) CanMark() bool                              { return s.canMark }
-func (s stubSoFarHandle) MarkSoFar(context.Context) (uint64, error)  { return 0, nil }
-func (s stubSoFarHandle) SentSoFar(context.Context, uint64) error    { return nil }
-func (s stubSoFarHandle) KeptSoFar(context.Context, uint64) error    { return nil }
+func (s stubSoFarHandle) CanMark() bool                             { return s.canMark }
+func (s stubSoFarHandle) MarkSoFar(context.Context) (uint64, error) { return 0, nil }
+func (s stubSoFarHandle) SentSoFar(context.Context, uint64) error   { return nil }
+func (s stubSoFarHandle) KeptSoFar(context.Context, uint64) error   { return nil }
 
 // TestLateRenameRuleGuards closes coverage on every late-rename safety rule
 // (sameVersion inexact guard, theirs latch in advanceTracked and teammateSince,
@@ -1691,7 +1707,7 @@ func TestLateRenameRuleGuards(t *testing.T) {
 				t.Fatal("inexact remembered date matched an exact server date 1s later")
 			}
 			// End-to-end: remember an inexact row, peer updates x within 1s (exact).
-			key := a.fs().mutationKey("rename", "x.tmp", "x")
+			key := a.fs().lateRenameKey("x.tmp", "x")
 			h.firstTries.put(key, firstTry{dest: &inexact}, 0, true)
 			peer := patternedPayload(len(teamOld), 7)
 			a.writtenInto("x", peer)
@@ -1836,7 +1852,7 @@ func TestLateRenameRuleGuards(t *testing.T) {
 				t.Fatal("cut")
 			}
 			a.hears("x")
-			key := a.fs().mutationKey("rename", "x.tmp", "x")
+			key := a.fs().lateRenameKey("x.tmp", "x")
 			was, _ := h.firstTries.of(key)
 			if !was.destInfo.theirs {
 				t.Fatal("changedHereVerified cleared theirs latch")
@@ -1866,7 +1882,7 @@ func TestLateRenameRuleGuards(t *testing.T) {
 		if !wf.goesInRounds(lead, true, false, true) {
 			t.Fatal("goesInRounds should be true when not tracked")
 		}
-		key := completedMutationKey{op: "rename", from: "x.tmp", to: "x"}
+		key := (&juiceFS{handler: h}).lateRenameKey("x.tmp", "x")
 		h.firstTries.put(key, firstTry{}, 0, true)
 		if wf.goesInRounds(lead, true, false, true) {
 			t.Fatal("goesInRounds must be false while firstTries tracks the file")
@@ -2011,7 +2027,7 @@ func TestLateRenameFeedLagAfterDoubt(t *testing.T) {
 				if err := a.fs().Rename("x.tmp", "x"); !errors.Is(err, errFUSETimeout) {
 					t.Fatalf("first try: %v", err)
 				}
-				key := a.fs().mutationKey("rename", "x.tmp", "x")
+				key := a.fs().lateRenameKey("x.tmp", "x")
 				same := patternedPayload(len(teamOld), 7)
 				a.writtenInto("x", same)
 				a.dated("x", original.Mtime)
@@ -2369,7 +2385,7 @@ func TestLateRenameBlockEdgeSeries(t *testing.T) {
 				h := a.srv.Handler()
 				free := sync.OnceFunc(a.asksOnce("x.tmp", "x"))
 				t.Cleanup(free)
-				key := a.fs().mutationKey("rename", "x.tmp", "x")
+				key := a.fs().lateRenameKey("x.tmp", "x")
 				st, fh := a.c.lookup("/x")
 				if st != stOK {
 					t.Fatal(st)
@@ -2677,10 +2693,11 @@ func TestLateRenameHeldFromPreservesTrackedDestOnOwnHide(t *testing.T) {
 					if h.heldName("x") == nil {
 						t.Error("precondition: expected hidden hold on x")
 					}
+					wantKey := a.fs().lateRenameKey("x.tmp", "x")
 					h.firstTries.mu.Lock()
 					found := false
 					for key, was := range h.firstTries.all {
-						if key.from == "x.tmp" && key.to == "x" {
+						if key.from == wantKey.from && key.to == wantKey.to {
 							found = true
 							if was.dest == nil {
 								t.Errorf("movedWithInfo cleared tracked dest while x is held")
@@ -2792,4 +2809,620 @@ func TestLateRenameShownOrHeldRowTracksPreHeldDest(t *testing.T) {
 			}
 		})
 	})
+}
+
+// mkdirOnServer creates dir (and parents) through NFS and waits until it is
+// materialized on the server with a non-LocalOnly mirror entry.
+func (a *offlineApp) mkdirOnServer(dir string) {
+	a.t.Helper()
+	parts := strings.Split(strings.TrimPrefix(dir, "/"), "/")
+	cur := ""
+	for _, p := range parts {
+		if cur == "" {
+			cur = p
+		} else {
+			cur = cur + "/" + p
+		}
+		if a.store.LookupByPath(cur) == nil {
+			if _, err := a.c.v.Mkdir("/"+cur, 0o755); err != nil {
+				a.t.Fatalf("mkdir /%s: %v", cur, err)
+			}
+		}
+		untilTrue(a.t, "dir "+cur+" materialized", func() bool {
+			a.send()
+			if _, pending := a.spool.pendingDir(cur); pending {
+				return false
+			}
+			e := a.store.LookupByPath(cur)
+			return e != nil && e.IsDir && e.Inode > 1 && !syntheticInode(e.Inode)
+		})
+	}
+}
+
+// teammateIn places a teammate's file at rel (which may be in a subdirectory)
+// on the server and delivers the feed update for it.
+func (a *offlineApp) arriveIn(rel string, body []byte) {
+	a.t.Helper()
+	if a.cl == nil {
+		swapFile(a.t, filepath.Join(a.nas, rel), body)
+		a.hears(rel)
+		return
+	}
+	a.cl.mu.Lock()
+	parent := path.Dir(rel)
+	var parentIno uint64 = 1
+	if parent != "." && parent != "" {
+		var ok bool
+		parentIno, ok = a.cl.resolveInoLocked(parent)
+		if !ok {
+			a.cl.mu.Unlock()
+			a.t.Fatalf("direct server has no dir %s", parent)
+		}
+	}
+	now := time.Now().UnixNano()
+	made := a.cl.add(parentIno, path.Base(rel), wire.Attr{
+		Type: 1, Mode: 0o644, Uid: uint32(os.Geteuid()), Gid: uint32(os.Getegid()), Nlink: 1, //nolint:gosec // test user
+		Mtime: now, Ctime: now, Atime: now, Size: uint64(len(body)),
+	})
+	a.cl.data[made.Inode] = bytes.Clone(body)
+	a.cl.mu.Unlock()
+	a.hears(rel)
+}
+
+// serverIn lists entries directly inside dir on the server and returns a reader
+// keyed by base name inside dir.
+func (a *offlineApp) serverIn(dir string) (names []string, read func(base string) []byte) {
+	a.t.Helper()
+	if a.cl != nil {
+		return a.cl.listNames(dir), func(base string) []byte {
+			b, _ := a.cl.fileBytes(path.Join(dir, base))
+			return b
+		}
+	}
+	entries, err := os.ReadDir(filepath.Join(a.nas, dir))
+	if err != nil {
+		a.t.Fatal(err)
+	}
+	for _, e := range entries {
+		names = append(names, e.Name())
+	}
+	return names, func(base string) []byte {
+		b, _ := os.ReadFile(filepath.Join(a.nas, dir, base))
+		return b
+	}
+}
+
+// keepsIn verifies that dir on the server and this Mac holds want and one
+// listed conflict copy for each of copies, and nothing else.
+func (a *offlineApp) keepsIn(dir string, want map[string][]byte, copies ...[]byte) {
+	a.t.Helper()
+	untilTrue(a.t, "the uploads end", func() bool { a.send(); return a.waiting() == 0 })
+	status, err := BuildSpoolStatus(a.spool, a.drainer)
+	if err != nil {
+		a.t.Fatal(err)
+	}
+	names, read := a.serverIn(dir)
+	var others []string
+	for _, n := range names {
+		if _, ok := want[n]; !ok {
+			others = append(others, n)
+			full := path.Join(dir, n)
+			if !slices.ContainsFunc(status.FileConflicts, func(c FileConflictView) bool { return c.ConflictPath == full }) {
+				a.t.Errorf("%s is not in the menu's list: %+v", full, status.FileConflicts)
+			}
+		}
+	}
+	for base, body := range want {
+		if b := read(base); !bytes.Equal(b, body) {
+			a.t.Errorf("the server's %s/%s has %d bytes, want %d; %s", dir, base, len(b), len(body), a.rows())
+		}
+		full := "/" + path.Join(dir, base)
+		shown := func() bool { _, got, err := a.c.read(full); return err == nil && bytes.Equal(got, body) }
+		for end := time.Now().Add(3 * time.Second); !shown() && time.Now().Before(end); {
+			time.Sleep(10 * time.Millisecond)
+		}
+		a.holds(a.c, "at the end", full, body, false)
+	}
+	for _, body := range copies {
+		if !slices.ContainsFunc(others, func(n string) bool { return strings.Contains(n, " (conflict ") && bytes.Equal(read(n), body) }) {
+			a.t.Errorf("no conflict copy in %s has the %d bytes; server has %q; %s", dir, len(body), names, a.rows())
+		}
+	}
+	if len(others) != len(copies) {
+		a.t.Errorf("the server's %s also has %q, want %d copies", dir, others, len(copies))
+	}
+	if infos, err := a.fs().ReadDir(dir); err != nil || len(infos) != len(names) {
+		a.t.Errorf("this Mac lists %d names in %s, server has %q; %v", len(infos), dir, names, err)
+	}
+}
+
+// renameOnce sends a single NFSv3 RENAME RPC with explicit parent directory
+// handles without retrying JUKEBOX.
+func (c *macClient) renameOnce(fromDirFH []byte, fromName string, toDirFH []byte, toName string) uint32 {
+	c.t.Helper()
+	r, err := c.v.Call(&struct {
+		rpc.Header
+		FromDir []byte
+		From    string
+		ToDir   []byte
+		To      string
+	}{hdr(nfsc.NFSProc3Rename), fromDirFH, fromName, toDirFH, toName})
+	if err != nil {
+		c.t.Fatalf("renameOnce: %v", err)
+	}
+	st, err := xdr.ReadUint32(r)
+	if err != nil {
+		c.t.Fatalf("renameOnce status: %v", err)
+	}
+	return st
+}
+
+// SAVE-95: renaming a parent folder while a late rename is in its retry window
+// must still recognize the prior first-try observation (via stable folder inode)
+// and preserve both the teammate's file and this Mac's save.
+func TestLateRenameSurvivesParentFolderRename(t *testing.T) {
+	// Deterministic parent-folder rename strictly between first JUKEBOX try and
+	// the retry arriving via the SAME NFSv3 directory handle (now resolved to e/),
+	// with real AUTH_UNIX credentials across both wire RPCs.
+	for state, sent := range fileStates {
+		t.Run("renamed_between_tries/"+state, func(t *testing.T) {
+			askingApps(t, func(t *testing.T, a *offlineApp) {
+				a.mkdirOnServer("d")
+				a.onServer("/d/x", teamOld)
+				a.known("d/x")
+				free := a.newFile("d/x.tmp", teamMine, sent)
+				// Cache /d's NFS directory handle on a wire client before d -> e.
+				c := a.dial()
+				dirFH := c.dir("/d/x.tmp")
+				// First wire RENAME try gets JUKEBOX while d/x.tmp is owned.
+				if st := c.renameOnce(dirFH, "x.tmp", dirFH, "x"); st != stJukebox {
+					free()
+					t.Fatalf("first wire try: status=%d, want JUKEBOX (%d)", st, stJukebox)
+				}
+				a.arriveIn("d/x", teamTheirs)
+				free()
+				if sent == fileSent {
+					untilTrue(t, "d/x.tmp upload ends", func() bool { a.send(); return !a.spool.waitsForUpload("d/x.tmp") })
+				}
+				// This Mac renames parent folder d -> e before macOS's retry arrives.
+				if !a.c.rename("/d", "/e") {
+					t.Fatalf("rename /d -> /e failed: %s", strings.Join(a.c.log, "\n"))
+				}
+				// Wire retry sends the EXACT SAME cached dir handle (c.dirs["/d"], now /e)
+				// with base names "x.tmp" -> "x".
+				if st := c.renameStatus("/d/x.tmp", "/d/x"); st != stOK {
+					t.Fatalf("wire retry with cached dir handle: status=%d\n%s", st, strings.Join(c.log, "\n"))
+				}
+				a.uploads(true)
+				a.keepsIn("e", map[string][]byte{"x": teamTheirs}, teamMine)
+				if !a.srv.Handler().firstTries.none() {
+					t.Error("renames are still remembered")
+				}
+			})
+		})
+	}
+
+	// Control: parent folder renamed with NO teammate edit replaces e/x cleanly
+	// without any spurious conflict copy.
+	t.Run("renamed_between_tries/control_no_teammate", func(t *testing.T) {
+		askingApps(t, func(t *testing.T, a *offlineApp) {
+			a.mkdirOnServer("d")
+			a.onServer("/d/x", teamOld)
+			a.known("d/x")
+			a.onServer("/d/x.tmp", teamMine)
+			a.known("d/x.tmp")
+			free := a.asksOnce("d/x.tmp", "d/x")
+			free()
+			if !a.c.rename("/d", "/e") {
+				t.Fatalf("rename /d -> /e failed: %s", strings.Join(a.c.log, "\n"))
+			}
+			if err := a.asksAgain(func() error { return a.fs().Rename("e/x.tmp", "e/x") }); err != nil {
+				t.Fatalf("retry e/x.tmp -> e/x: %v", err)
+			}
+			a.uploads(true)
+			a.keepsIn("e", map[string][]byte{"x": teamMine})
+			if !a.srv.Handler().firstTries.none() {
+				t.Error("renames are still remembered")
+			}
+		})
+	})
+}
+
+// SAVE-95: renaming an ancestor folder (a -> b) while a/sub/x.tmp -> a/sub/x is
+// waiting in its retry window must preserve both versions when the retry arrives
+// as b/sub/x.tmp -> b/sub/x.
+func TestLateRenameSurvivesAncestorFolderRename(t *testing.T) {
+	askingApps(t, func(t *testing.T, a *offlineApp) {
+		a.mkdirOnServer("a/sub")
+		a.onServer("/a/sub/x", teamOld)
+		a.known("a/sub/x")
+		a.onServer("/a/sub/x.tmp", teamMine)
+		a.known("a/sub/x.tmp")
+		free := a.asksOnce("a/sub/x.tmp", "a/sub/x")
+		a.arriveIn("a/sub/x", teamTheirs)
+		free()
+		if !a.c.rename("/a", "/b") {
+			t.Fatalf("rename /a -> /b failed: %s", strings.Join(a.c.log, "\n"))
+		}
+		if err := a.asksAgain(func() error { return a.fs().Rename("b/sub/x.tmp", "b/sub/x") }); err != nil {
+			t.Fatalf("retry b/sub/x.tmp -> b/sub/x: %v", err)
+		}
+		a.uploads(true)
+		a.keepsIn("b/sub", map[string][]byte{"x": teamTheirs}, teamMine)
+		if !a.srv.Handler().firstTries.none() {
+			t.Error("renames are still remembered")
+		}
+	})
+}
+
+// SAVE-95: a teammate renaming the parent folder (d -> e) while a late rename is
+// retrying keeps the same directory inode in the mirror; the retry at e/x.tmp ->
+// e/x must recognize the first try and keep both versions.
+func TestLateRenameSurvivesTeammateFolderRename(t *testing.T) {
+	askingApps(t, func(t *testing.T, a *offlineApp) {
+		a.mkdirOnServer("d")
+		a.onServer("/d/x", teamOld)
+		a.known("d/x")
+		a.onServer("/d/x.tmp", teamMine)
+		a.known("d/x.tmp")
+		free := a.asksOnce("d/x.tmp", "d/x")
+		a.arriveIn("d/x", teamTheirs)
+		free()
+		// Teammate renames d -> e on the server, and this Mac learns via RenameSubtreeSync.
+		if a.cl != nil {
+			if err := a.cl.Rename(context.Background(), 1, "d", 1, "e", 0); err != nil {
+				t.Fatalf("direct server rename d -> e: %v", err)
+			}
+		} else {
+			if err := os.Rename(filepath.Join(a.nas, "d"), filepath.Join(a.nas, "e")); err != nil {
+				t.Fatalf("mount server rename d -> e: %v", err)
+			}
+		}
+		srcTok, dstTok, err := a.store.CaptureRename("d", "e")
+		if err != nil {
+			t.Fatalf("CaptureRename: %v", err)
+		}
+		if _, err := a.store.RenameExpected(srcTok, dstTok); err != nil {
+			t.Fatalf("RenameExpected: %v", err)
+		}
+		if err := a.asksAgain(func() error { return a.fs().Rename("e/x.tmp", "e/x") }); err != nil {
+			t.Fatalf("retry e/x.tmp -> e/x: %v", err)
+		}
+		a.uploads(true)
+		a.keepsIn("e", map[string][]byte{"x": teamTheirs}, teamMine)
+	})
+}
+
+// SAVE-95: synthetic/unsettled offline pending folder inodes keep stable identity
+// across offline folder rename AND across materialization to a real server inode
+// via onDirMaterialized / rekeyFolderFirstTries.
+func TestLateRenameSurvivesOfflinePendingFolderRenameAndMaterialization(t *testing.T) {
+	onBothEngines(t, func(t *testing.T, start func(*testing.T) *offlineApp) {
+		a := start(t)
+		h := a.srv.Handler()
+		a.offline()
+		// Create a pending folder while offline with a synthetic inode.
+		synIno := h.nextSyntheticInode()
+		if !syntheticInode(synIno) {
+			t.Fatalf("expected synthetic inode, got %d", synIno)
+		}
+		if err := a.spool.addPendingDir("p", synIno); err != nil {
+			t.Fatalf("addPendingDir: %v", err)
+		}
+		dirEntry := metadata.MakeEntry("p", true, 0, time.Now(), synIno)
+		dirEntry.Mode = os.ModeDir | 0o755
+		dirEntry.LocalOnly = true
+		if err := a.store.Insert(dirEntry); err != nil {
+			t.Fatalf("insert pending dir: %v", err)
+		}
+		if !a.c.save("/p/x.tmp", teamMine) {
+			t.Fatalf("save /p/x.tmp failed: %s", strings.Join(a.c.log, "\n"))
+		}
+		// Record a first-try observation in p/ while p still has its synthetic inode.
+		keyBefore := a.fs().lateRenameKey("p/x.tmp", "p/x")
+		if keyBefore.from.parentIno != synIno || keyBefore.to.parentIno != synIno {
+			t.Fatalf("expected synthetic parentIno %d, got %+v", synIno, keyBefore)
+		}
+		free := a.asksOnce("p/x.tmp", "p/x")
+		free()
+		// Rename the unsettled pending folder p -> q while still offline.
+		if !a.c.rename("/p", "/q") {
+			t.Fatalf("offline rename /p -> /q failed: %s", strings.Join(a.c.log, "\n"))
+		}
+		keyAfterRename := a.fs().lateRenameKey("q/x.tmp", "q/x")
+		if keyAfterRename != keyBefore {
+			t.Fatalf("key changed across offline pending folder rename: before=%+v after=%+v", keyBefore, keyAfterRename)
+		}
+		if _, ok := h.firstTries.of(keyAfterRename); !ok {
+			t.Fatal("firstTries lost entry after offline pending folder rename")
+		}
+		// Bring link back and materialize q onto a real server inode that differs
+		// from synIno: onDirMaterialized must rekey the active firstTries entry.
+		a.online()
+		untilTrue(t, "q materialized", func() bool {
+			a.send()
+			e := a.store.LookupByPath("q")
+			return e != nil && e.IsDir && !e.LocalOnly && !syntheticInode(e.Inode)
+		})
+		qEntry := a.store.LookupByPath("q")
+		if qEntry.Inode == synIno {
+			t.Fatalf("expected real inode after materialization, still %d", qEntry.Inode)
+		}
+		keyMaterialized := a.fs().lateRenameKey("q/x.tmp", "q/x")
+		if keyMaterialized.from.parentIno != qEntry.Inode || keyMaterialized.to.parentIno != qEntry.Inode {
+			t.Fatalf("expected real parentIno %d, got %+v", qEntry.Inode, keyMaterialized)
+		}
+		if _, ok := h.firstTries.of(keyMaterialized); !ok {
+			t.Fatal("firstTries lost entry after pending folder materialized to real inode")
+		}
+		// A teammate's file arrives at q/x after the first try: the retry must keep both.
+		a.arriveIn("q/x", teamTheirs)
+		if err := a.asksAgain(func() error { return a.fs().Rename("q/x.tmp", "q/x") }); err != nil {
+			t.Fatalf("retry q/x.tmp -> q/x: %v", err)
+		}
+		a.uploads(true)
+		a.keepsIn("q", map[string][]byte{"x": teamTheirs}, teamMine)
+	})
+}
+
+// SAVE-95: concurrent folder rekey, rename tracking, and lookups stay race-free.
+func TestLateRenameFolderRekeyAndConcurrencyRace(t *testing.T) {
+	a := startOfflineApp(t)
+	h := a.srv.Handler()
+	a.mkdirOnServer("d")
+	dirIno := a.store.LookupByPath("d").Inode
+	key := a.fs().lateRenameKey("d/x.tmp", "d/x")
+	row := metadata.MakeEntry("d/x", false, 10, time.Now(), 555)
+	h.firstTries.put(key, firstTry{dest: row}, 0, true)
+	h.firstTries.answered(key, errFUSETimeout)
+
+	var wg sync.WaitGroup
+	for i := range 8 {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for j := range 100 {
+				_ = h.tracksLateRename("d/x")
+				_ = h.firstTries.none()
+				if id%2 == 0 {
+					h.firstTries.rekeyFolder(dirIno+uint64(j), dirIno+uint64(j)+1)
+				} else {
+					h.firstTries.moved(lateRenameEnd{parentIno: 1, name: "d"}, lateRenameEnd{parentIno: 1, name: "e"}, nil)
+				}
+			}
+		}(i)
+	}
+	wg.Wait()
+}
+
+// SAVE-95 Finding 1 regression: when a pending parent folder with a synthetic
+// inode materializes onto a real server inode synchronously or concurrently
+// during tries(), answered() must follow the rekeyed key so (a) successful
+// renames do not leak a firstTries entry for 2 minutes, and (b) JUKEBOX
+// renames clear firstInFlight so retries catch teammate versions instead of
+// silently overwriting them.
+func TestLateRenamePendingFolderMaterializedDuringTry(t *testing.T) {
+	t.Run("sync_materialize_on_success", func(t *testing.T) {
+		askingApps(t, func(t *testing.T, a *offlineApp) {
+			h := a.srv.Handler()
+			a.onServer("/x.tmp", teamMine)
+			a.known("x.tmp")
+			// Create pending folder p with a synthetic inode while offline, then come online
+			// with uploads paused so p remains pending until Rename("x.tmp", "p/x") invokes
+			// materializeChainOwned synchronously inside try().
+			a.offline()
+			synIno := h.nextSyntheticInode()
+			if err := a.spool.addPendingDir("p", synIno); err != nil {
+				t.Fatalf("addPendingDir: %v", err)
+			}
+			dirEntry := metadata.MakeEntry("p", true, 0, time.Now(), synIno)
+			dirEntry.Mode = os.ModeDir | 0o755
+			dirEntry.LocalOnly = true
+			if err := a.store.Insert(dirEntry); err != nil {
+				t.Fatalf("insert pending dir: %v", err)
+			}
+			a.uploads(false)
+			a.online()
+			// Confirm p is still pending with synthetic inode right before Rename.
+			if _, ok := a.spool.pendingDir("p"); !ok {
+				t.Fatal("precondition: p already materialized before Rename")
+			}
+			if err := a.fs().Rename("x.tmp", "p/x"); err != nil {
+				t.Fatalf("Rename x.tmp -> p/x: %v", err)
+			}
+			if !h.firstTries.none() {
+				h.firstTries.mu.Lock()
+				n := len(h.firstTries.all)
+				h.firstTries.mu.Unlock()
+				t.Fatalf("firstTries leaked %d entry(ies) after synchronous materialization on success", n)
+			}
+			a.uploads(true)
+			a.keepsIn("p", map[string][]byte{"x": teamMine})
+		})
+	})
+
+	t.Run("materialize_during_jukebox_preserves_teammate", func(t *testing.T) {
+		askingApps(t, func(t *testing.T, a *offlineApp) {
+			h := a.srv.Handler()
+			a.offline()
+			synIno := h.nextSyntheticInode()
+			if err := a.spool.addPendingDir("p", synIno); err != nil {
+				t.Fatalf("addPendingDir: %v", err)
+			}
+			dirEntry := metadata.MakeEntry("p", true, 0, time.Now(), synIno)
+			dirEntry.Mode = os.ModeDir | 0o755
+			dirEntry.LocalOnly = true
+			if err := a.store.Insert(dirEntry); err != nil {
+				t.Fatalf("insert pending dir: %v", err)
+			}
+			if !a.c.save("/p/x.tmp", teamMine) {
+				t.Fatalf("save /p/x.tmp: %s", strings.Join(a.c.log, "\n"))
+			}
+			// Keep p pending until try() triggers materialization, while preventing
+			// p/x.tmp from draining early.
+			a.uploads(false)
+			a.online()
+
+			// Run first try where p materializes (rekeying synIno -> realIno)
+			// INSIDE try() before try() returns JUKEBOX.
+			jfs := a.fs()
+			err := jfs.tries("p/x.tmp", "p/x", func() error {
+				a.uploads(true)
+				op := a.own("p/x.tmp")
+				defer op.finish(nil)
+				a.drainer.materializePendingDirs()
+				untilTrue(t, "p materialized inside try", func() bool {
+					e := a.store.LookupByPath("p")
+					return e != nil && e.IsDir && !e.LocalOnly && !syntheticInode(e.Inode)
+				})
+				return errFUSETimeout
+			})
+			if !errors.Is(err, errFUSETimeout) {
+				t.Fatalf("first try: %v, want errFUSETimeout", err)
+			}
+			newKey := jfs.lateRenameKey("p/x.tmp", "p/x")
+			was, ok := h.firstTries.of(newKey)
+			if !ok {
+				t.Fatal("rekeyed entry missing after JUKEBOX")
+			}
+			if was.firstInFlight {
+				t.Fatal("rekeyed entry kept firstInFlight=true after JUKEBOX")
+			}
+			// Teammate arrives at p/x; upload p/x.tmp and run the retry.
+			a.arriveIn("p/x", teamTheirs)
+			untilTrue(t, "p/x.tmp uploaded", func() bool { a.send(); return !a.spool.waitsForUpload("p/x.tmp") })
+			if err := a.asksAgain(func() error { return jfs.Rename("p/x.tmp", "p/x") }); err != nil {
+				t.Fatalf("retry p/x.tmp -> p/x: %v", err)
+			}
+			a.keepsIn("p", map[string][]byte{"x": teamTheirs}, teamMine)
+		})
+	})
+}
+
+// SAVE-95 Finding 2 regression: when a pending folder with synthetic inode row
+// materializes to realIno, materializeDirOwned must rekey firstTries even if
+// store already holds realIno (e.g. via concurrent feed/reconcile) before
+// onDirMaterialized runs.
+func TestLateRenameMaterializeRekeysWhenStoreAlreadyUpdated(t *testing.T) {
+	onBothEngines(t, func(t *testing.T, start func(*testing.T) *offlineApp) {
+		a := start(t)
+		h := a.srv.Handler()
+		// Create p on the server first so we know its realIno, then set up a
+		// pending_dirs row with a synthetic inode while store already has realIno.
+		a.mkdirOnServer("p")
+		realIno := a.store.LookupByPath("p").Inode
+		if syntheticInode(realIno) {
+			t.Fatalf("expected real inode, got %d", realIno)
+		}
+		// Force path-based EEXIST adoption on both engines so materializeDirOwned
+		// adopts realIno while store already holds realIno.
+		a.drainer.dirInodes = nil
+		synIno := h.nextSyntheticInode()
+		if err := a.spool.addPendingDir("p", synIno); err != nil {
+			t.Fatalf("addPendingDir: %v", err)
+		}
+		oldKey := lateRenameKey{
+			from: lateRenameEnd{parentIno: synIno, name: "x.tmp"},
+			to:   lateRenameEnd{parentIno: synIno, name: "x"},
+		}
+		newKey := lateRenameKey{
+			from: lateRenameEnd{parentIno: realIno, name: "x.tmp"},
+			to:   lateRenameEnd{parentIno: realIno, name: "x"},
+		}
+		row := metadata.MakeEntry("p/x", false, 100, time.Now(), 777)
+		h.firstTries.put(oldKey, firstTry{dest: row}, 0, true)
+		h.firstTries.answered(oldKey, errFUSETimeout)
+
+		// Precondition: store ALREADY holds realIno (so onDirMaterialized's
+		// e.Inode != inode branch will not fire).
+		if got := a.store.LookupByPath("p").Inode; got != realIno {
+			t.Fatalf("precondition: store inode=%d, want %d", got, realIno)
+		}
+		a.drainer.materializePendingDirs()
+		untilTrue(t, "pending dir removed", func() bool {
+			_, pending := a.spool.pendingDir("p")
+			return !pending
+		})
+
+		h.firstTries.mu.Lock()
+		_, hasOld := h.firstTries.all[oldKey]
+		gotNew, hasNew := h.firstTries.all[newKey]
+		h.firstTries.mu.Unlock()
+		if hasOld || !hasNew || gotNew.dest == nil || gotNew.dest.Inode != 777 {
+			t.Fatalf("expected rekey from synIno to realIno even when store already had realIno: hasOld=%v hasNew=%v gotNew=%+v", hasOld, hasNew, gotNew)
+		}
+	})
+}
+
+// SAVE-95 Finding 3 regression: rekeyFolder colliding with an existing live
+// entry at newKey must preserve existing.firstInFlight=false, non-nil entries,
+// probed server evidence (ctime/hash/blocks), newer timestamp, and theirs latch.
+func TestLateRenameRekeyFolderCollisionPreservesState(t *testing.T) {
+	t0 := time.Now()
+	t1 := t0.Add(5 * time.Second)
+	f := firstTries{now: func() time.Time { return t1 }}
+
+	const oldIno, newIno uint64 = (1 << 63) | 11, 5000
+	oldKey := lateRenameKey{
+		from: lateRenameEnd{parentIno: oldIno, name: "x.tmp"},
+		to:   lateRenameEnd{parentIno: oldIno, name: "x"},
+	}
+	newKey := lateRenameKey{
+		from: lateRenameEnd{parentIno: newIno, name: "x.tmp"},
+		to:   lateRenameEnd{parentIno: newIno, name: "x"},
+	}
+
+	destRow := metadata.MakeEntry("p/x", false, 4096, t0, 888)
+	destRow.MtimeNsecKnown = true
+	probedHash := [32]byte{1, 2, 3, 4}
+	probedBlocks := &trackedBlocks{size: 4096, hashes: [][32]byte{probedHash}}
+
+	// Existing entry at newKey already completed JUKEBOX (firstInFlight=false)
+	// and has probed evidence + newer timestamp.
+	f.all = map[lateRenameKey]firstTry{
+		oldKey: {
+			source:        nil,
+			dest:          nil,
+			firstInFlight: true,
+			at:            t0,
+		},
+		newKey: {
+			dest: destRow,
+			destInfo: trackedInfo{
+				ctimeNs:      t0.UnixNano(),
+				sha256:       probedHash,
+				hasHash:      true,
+				blocks:       probedBlocks,
+				probed:       true,
+				wantEvidence: true,
+			},
+			firstInFlight: false,
+			at:            t1,
+		},
+	}
+	f.count.Store(2)
+
+	f.rekeyFolder(oldIno, newIno)
+
+	got, ok := f.of(newKey)
+	if !ok {
+		t.Fatal("merged entry missing at newKey")
+	}
+	if got.firstInFlight {
+		t.Fatal("collision clobbered existing.firstInFlight=false")
+	}
+	if got.dest == nil || got.dest.Inode != 888 {
+		t.Fatalf("collision clobbered existing.dest: %+v", got.dest)
+	}
+	if !got.destInfo.probed || !got.destInfo.hasHash || got.destInfo.ctimeNs != t0.UnixNano() || got.destInfo.blocks != probedBlocks {
+		t.Fatalf("collision clobbered probed destInfo: %+v", got.destInfo)
+	}
+	if !got.at.Equal(t1) {
+		t.Fatalf("collision clobbered newer timestamp: got %v want %v", got.at, t1)
+	}
+	// Also verify oldKey resolves to the merged entry via canonicalKeyLocked.
+	gotViaOld, okOld := f.of(oldKey)
+	if !okOld || gotViaOld.dest == nil || gotViaOld.dest.Inode != 888 {
+		t.Fatalf("oldKey did not resolve to merged entry: ok=%v got=%+v", okOld, gotViaOld)
+	}
 }

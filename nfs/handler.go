@@ -5896,7 +5896,7 @@ func (jfs *juiceFS) rename(oldpath, newpath string, op *namespaceOperation) erro
 	save, offline := jfs.handler.localSave(oldpath), pin.IsOffline()
 	destSave := jfs.handler.localSave(newpath) // it ends below
 	if op != nil && op.waited && oldpath != newpath {
-		jfs.handler.firstTries.markWaited(jfs.mutationKey("rename", oldpath, newpath))
+		jfs.handler.firstTries.markWaited(jfs.lateRenameKey(oldpath, newpath))
 	}
 	// late: a teammate's version came to the new name after the program asked (late_rename.go).
 	late := false

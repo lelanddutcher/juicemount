@@ -145,7 +145,7 @@ type roundEnd struct {
 // operation is what it was.
 func (f *writeFile) goesInRounds(lead *writeLead, positioned, grows, full bool) bool {
 	if f.inPlace == nil || lead == nil || lead.alone || !positioned || grows || !full || f.file == 0 ||
-		!inRounds.Load() || f.handler.testSyncOnlineMutation != nil || f.handler.firstTries.tracks(f.name) {
+		!inRounds.Load() || f.handler.testSyncOnlineMutation != nil || f.handler.tracksLateRename(f.name) {
 		return false
 	}
 	_, ok := f.inPlace.marks()

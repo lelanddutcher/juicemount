@@ -1107,6 +1107,7 @@ func (h *JuiceMountHandler) moveWaitingFolder(d *Drainer, p metadata.PendingDir,
 	if err := d.spool.folderMade(p.Path, there.Inode); err != nil {
 		return err
 	}
+	h.rekeyFolderFirstTries(p.Inode, there.Inode)
 	if err := d.spool.removePendingDir(p); err != nil {
 		return err
 	}

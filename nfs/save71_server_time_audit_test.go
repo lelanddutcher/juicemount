@@ -320,7 +320,7 @@ func TestChangedHereAdvancesTrackedAtPastOwnDateCtimeUnderRTT(t *testing.T) {
 		}
 		origX := h.shownRow("x")
 		origTmp := h.shownRow("x.tmp")
-		key := a.fs().mutationKey("rename", "x.tmp", "x")
+		key := a.fs().lateRenameKey("x.tmp", "x")
 		h.firstTries.put(key, firstTry{
 			source:     origTmp,
 			dest:       origX,

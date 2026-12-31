@@ -7,6 +7,8 @@ import (
 	"errors"
 	"io"
 	"os"
+	"path"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -54,15 +56,15 @@ import (
 // the name keeps it, and the save goes beside it.
 //
 // Not solved here. The memory does not outlive the app: after a restart the next try is a
-// first one. Its key is the two names: after a rename of their folder the next try is a
-// first one too.
+// first one.
 
 const (
 	// firstTryKept is longer than macOS waits between two tries (30 s). A program that
 	// gave up, and asks for the same rename again in that time, gets a conflict copy at
 	// worst.
-	firstTryKept = 2 * time.Minute
-	firstTryMax  = 4096
+	firstTryKept     = 2 * time.Minute
+	firstTryMax      = 4096
+	rekeyedFolderMax = 1024
 	// lateRenameProbeTimeout bounds opportunistic server stats and content hashes in
 	// captureTracked and contentChangedOnServer so a dead or stalled link never holds
 	// an NFS RENAME RPC.
@@ -160,6 +162,22 @@ type trackedInfo struct {
 	trackedAtNs      int64          // wall-clock timestamp (UnixNano) when this version was first tracked
 }
 
+// lateRenameEnd identifies one side of a remembered rename by its stable parent
+// directory inode and base name so renaming a parent or ancestor folder does not
+// break recognition of a prior first-try observation. fallbackDir is set only when
+// the parent directory is absent from the mirror (parentIno == 0).
+type lateRenameEnd struct {
+	parentIno   uint64
+	fallbackDir string
+	name        string
+}
+
+type lateRenameKey struct {
+	principal string
+	from      lateRenameEnd
+	to        lateRenameEnd
+}
+
 // firstTry is what this Mac showed at the names of a rename when a program first asked
 // for it. nil: nothing.
 type firstTry struct {
@@ -171,8 +189,11 @@ type firstTry struct {
 }
 
 type firstTries struct {
-	mu  sync.Mutex
-	all map[completedMutationKey]firstTry
+	mu           sync.Mutex
+	all          map[lateRenameKey]firstTry
+	count        atomic.Int32
+	rekeyed      map[uint64]uint64 // materialized folder oldIno -> newIno
+	rekeyedOrder []uint64
 	// told counts the words about this Mac's own changes (moved, follow, uploaded). A try
 	// that read the rows before such a word must not write them down after it.
 	told uint64
@@ -186,9 +207,63 @@ func (f *firstTries) clock() time.Time {
 	return time.Now()
 }
 
-func (f *firstTries) of(key completedMutationKey) (firstTry, bool) {
+func (f *firstTries) canonicalInoLocked(ino uint64) uint64 {
+	if ino <= 1 || len(f.rekeyed) == 0 {
+		return ino
+	}
+	for range 8 {
+		next, ok := f.rekeyed[ino]
+		if !ok || next <= 1 || next == ino {
+			break
+		}
+		ino = next
+	}
+	return ino
+}
+
+func (f *firstTries) canonicalEndLocked(end lateRenameEnd) lateRenameEnd {
+	if end.parentIno > 1 && len(f.rekeyed) > 0 {
+		end.parentIno = f.canonicalInoLocked(end.parentIno)
+	}
+	return end
+}
+
+func (f *firstTries) canonicalKeyLocked(key lateRenameKey) lateRenameKey {
+	if len(f.rekeyed) == 0 {
+		return key
+	}
+	key.from = f.canonicalEndLocked(key.from)
+	key.to = f.canonicalEndLocked(key.to)
+	return key
+}
+
+func (f *firstTries) recordRekeyLocked(oldIno, newIno uint64) {
+	if oldIno <= 1 || newIno <= 1 || oldIno == newIno {
+		return
+	}
+	// Resolve target and guard against cycles.
+	target := f.canonicalInoLocked(newIno)
+	if target == oldIno {
+		return
+	}
+	if f.rekeyed == nil {
+		f.rekeyed = make(map[uint64]uint64)
+	}
+	if _, existed := f.rekeyed[oldIno]; !existed {
+		f.rekeyedOrder = append(f.rekeyedOrder, oldIno)
+		for len(f.rekeyedOrder) > rekeyedFolderMax {
+			evict := f.rekeyedOrder[0]
+			f.rekeyedOrder = f.rekeyedOrder[1:]
+			delete(f.rekeyed, evict)
+		}
+	}
+	f.rekeyed[oldIno] = target
+}
+
+func (f *firstTries) of(key lateRenameKey) (firstTry, bool) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	key = f.canonicalKeyLocked(key)
 	was, ok := f.all[key]
 	return was, ok && f.clock().Sub(was.at) < firstTryKept
 }
@@ -201,15 +276,16 @@ func (f *firstTries) words() uint64 {
 
 // put writes was down. false: this Mac told of a change of its own since told was read
 // (words), and was can be from before it. always: it is written down all the same.
-func (f *firstTries) put(key completedMutationKey, was firstTry, told uint64, always bool) bool {
+func (f *firstTries) put(key lateRenameKey, was firstTry, told uint64, always bool) bool {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if f.told != told && !always {
 		return false
 	}
+	key = f.canonicalKeyLocked(key)
 	was.at = f.clock()
 	if f.all == nil {
-		f.all = make(map[completedMutationKey]firstTry)
+		f.all = make(map[lateRenameKey]firstTry)
 	}
 	if _, ok := f.all[key]; !ok && len(f.all) >= firstTryMax {
 		for k, old := range f.all {
@@ -218,19 +294,23 @@ func (f *firstTries) put(key completedMutationKey, was firstTry, told uint64, al
 			}
 		}
 		if len(f.all) >= firstTryMax {
+			f.count.Store(int32(len(f.all)))
 			return true
 		}
 	}
 	f.all[key] = was
+	f.count.Store(int32(len(f.all)))
 	return true
 }
 
-// markWaited clears firstInFlight when a foreground rename waited inside
-// runNamespaceOperationUntil (e.g. SAVE-41 ending-upload wait) so teammateSince
-// still checks for teammate edits that arrived during the wait.
-func (f *firstTries) markWaited(key completedMutationKey) {
+// markWaited clears firstInFlight when a foreground rename or remove waited
+// inside runNamespaceOperationUntil (e.g. SAVE-41 ending-upload wait) so
+// teammateSince / teammateSinceRemove still checks for teammate edits that
+// arrived during the wait.
+func (f *firstTries) markWaited(key lateRenameKey) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	key = f.canonicalKeyLocked(key)
 	if was, ok := f.all[key]; ok && was.firstInFlight {
 		was.firstInFlight = false
 		f.all[key] = was
@@ -239,15 +319,17 @@ func (f *firstTries) markWaited(key completedMutationKey) {
 
 // answered ends the memory of a rename, unless the client was told to try later.
 // It reports whether the rename remains remembered.
-func (f *firstTries) answered(key completedMutationKey, err error) bool {
+func (f *firstTries) answered(key lateRenameKey, err error) bool {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	key = f.canonicalKeyLocked(key)
 	was, ok := f.all[key]
 	if !ok {
 		return false
 	}
 	if !errors.Is(err, errFUSETimeout) && !errors.Is(err, nfslib.ErrBackendBlip) && !errors.Is(err, syscall.EAGAIN) {
 		delete(f.all, key)
+		f.count.Store(int32(len(f.all)))
 		return false
 	}
 	was.firstInFlight = false
@@ -258,13 +340,15 @@ func (f *firstTries) answered(key completedMutationKey, err error) bool {
 
 // moved says that this Mac renamed from to to, which now shows row. nil: it shows another
 // file than the one that was renamed.
-func (f *firstTries) moved(from, to string, row *metadata.Entry) {
+func (f *firstTries) moved(from, to lateRenameEnd, row *metadata.Entry) {
 	f.movedWithInfo(from, to, row, trackedInfo{}, false)
 }
 
-func (f *firstTries) movedWithInfo(from, to string, row *metadata.Entry, info trackedInfo, heldFrom bool) {
+func (f *firstTries) movedWithInfo(from, to lateRenameEnd, row *metadata.Entry, info trackedInfo, heldFrom bool) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	from = f.canonicalEndLocked(from)
+	to = f.canonicalEndLocked(to)
 	f.told++
 	for key, was := range f.all {
 		switch {
@@ -286,10 +370,10 @@ func (f *firstTries) movedWithInfo(from, to string, row *metadata.Entry, info tr
 	}
 }
 
-// follow tells every remembered rename what this Mac did at name: next gets what is written
-// down for name, and returns what to write down now.
-func (f *firstTries) follow(name string, next func(was *metadata.Entry) *metadata.Entry) {
-	f.followInfo(name, func(was *metadata.Entry, info trackedInfo) (*metadata.Entry, trackedInfo, bool) {
+// follow tells every remembered rename what this Mac did at end: next gets what is written
+// down for end, and returns what to write down now.
+func (f *firstTries) follow(end lateRenameEnd, next func(was *metadata.Entry) *metadata.Entry) {
+	f.followInfo(end, func(was *metadata.Entry, info trackedInfo) (*metadata.Entry, trackedInfo, bool) {
 		after := next(was)
 		if after == was {
 			return was, info, false
@@ -298,9 +382,10 @@ func (f *firstTries) follow(name string, next func(was *metadata.Entry) *metadat
 	})
 }
 
-func (f *firstTries) followInfo(name string, next func(was *metadata.Entry, info trackedInfo) (*metadata.Entry, trackedInfo, bool)) {
+func (f *firstTries) followInfo(end lateRenameEnd, next func(was *metadata.Entry, info trackedInfo) (*metadata.Entry, trackedInfo, bool)) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	end = f.canonicalEndLocked(end)
 	now := f.clock()
 	for key, was := range f.all {
 		if now.Sub(was.at) >= firstTryKept {
@@ -308,14 +393,14 @@ func (f *firstTries) followInfo(name string, next func(was *metadata.Entry, info
 			continue
 		}
 		changed := false
-		if key.to == name {
+		if key.to == end {
 			row, info, ok := next(was.dest, was.destInfo)
 			if ok {
 				was.dest, was.destInfo = row, info
 				changed = true
 			}
 		}
-		if key.from == name {
+		if key.from == end {
 			row, info, ok := next(was.source, was.sourceInfo)
 			if ok {
 				was.source, was.sourceInfo = row, info
@@ -327,22 +412,24 @@ func (f *firstTries) followInfo(name string, next func(was *metadata.Entry, info
 			f.told++
 		}
 	}
+	f.count.Store(int32(len(f.all)))
 }
 
-func (f *firstTries) latchTheirs(key completedMutationKey, name string, uploadSeq uint64) {
+func (f *firstTries) latchTheirs(key lateRenameKey, isSource bool, uploadSeq uint64) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	key = f.canonicalKeyLocked(key)
 	was, ok := f.all[key]
 	if !ok {
 		return
 	}
 	changed := false
-	if key.from == name && !was.sourceInfo.theirs {
+	if isSource && !was.sourceInfo.theirs {
 		was.sourceInfo.theirs = true
 		was.sourceInfo.latchedUploadSeq = uploadSeq
 		changed = true
 	}
-	if key.to == name && !was.destInfo.theirs {
+	if !isSource && !was.destInfo.theirs {
 		was.destInfo.theirs = true
 		was.destInfo.latchedUploadSeq = uploadSeq
 		changed = true
@@ -353,9 +440,10 @@ func (f *firstTries) latchTheirs(key completedMutationKey, name string, uploadSe
 	}
 }
 
-func (f *firstTries) latchTheirsAll(name string, uploadSeq uint64) {
+func (f *firstTries) latchTheirsAll(end lateRenameEnd, uploadSeq uint64) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	end = f.canonicalEndLocked(end)
 	now := f.clock()
 	for key, was := range f.all {
 		if now.Sub(was.at) >= firstTryKept {
@@ -363,12 +451,12 @@ func (f *firstTries) latchTheirsAll(name string, uploadSeq uint64) {
 			continue
 		}
 		changed := false
-		if key.from == name && !was.sourceInfo.theirs {
+		if key.from == end && !was.sourceInfo.theirs {
 			was.sourceInfo.theirs = true
 			was.sourceInfo.latchedUploadSeq = uploadSeq
 			changed = true
 		}
-		if key.to == name && !was.destInfo.theirs {
+		if key.to == end && !was.destInfo.theirs {
 			was.destInfo.theirs = true
 			was.destInfo.latchedUploadSeq = uploadSeq
 			changed = true
@@ -378,11 +466,13 @@ func (f *firstTries) latchTheirsAll(name string, uploadSeq uint64) {
 			f.told++
 		}
 	}
+	f.count.Store(int32(len(f.all)))
 }
 
-func (f *firstTries) needsProbe(key completedMutationKey) bool {
+func (f *firstTries) needsProbe(key lateRenameKey) bool {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	key = f.canonicalKeyLocked(key)
 	was, ok := f.all[key]
 	if !ok || f.clock().Sub(was.at) >= firstTryKept {
 		return false
@@ -392,9 +482,10 @@ func (f *firstTries) needsProbe(key completedMutationKey) bool {
 	return srcNeeds || dstNeeds
 }
 
-func (f *firstTries) attachEvidence(key completedMutationKey, srcRow *metadata.Entry, srcInfo trackedInfo, dstRow *metadata.Entry, dstInfo trackedInfo) {
+func (f *firstTries) attachEvidence(key lateRenameKey, srcRow *metadata.Entry, srcInfo trackedInfo, dstRow *metadata.Entry, dstInfo trackedInfo) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	key = f.canonicalKeyLocked(key)
 	was, ok := f.all[key]
 	if !ok {
 		return
@@ -413,22 +504,23 @@ func (f *firstTries) attachEvidence(key completedMutationKey, srcRow *metadata.E
 	}
 }
 
-func (f *firstTries) markVerified(key completedMutationKey, name string, blocks *trackedBlocks, ctimeNs int64) {
+func (f *firstTries) markVerified(key lateRenameKey, isSource bool, blocks *trackedBlocks, ctimeNs int64) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	key = f.canonicalKeyLocked(key)
 	was, ok := f.all[key]
 	if !ok {
 		return
 	}
 	changed := false
-	if key.from == name && was.sourceInfo.unverified && was.sourceInfo.blocks == blocks {
+	if isSource && was.sourceInfo.unverified && was.sourceInfo.blocks == blocks {
 		was.sourceInfo.unverified = false
 		if ctimeNs != 0 {
 			was.sourceInfo.ctimeNs = ctimeNs
 		}
 		changed = true
 	}
-	if key.to == name && was.destInfo.unverified && was.destInfo.blocks == blocks {
+	if !isSource && was.destInfo.unverified && was.destInfo.blocks == blocks {
 		was.destInfo.unverified = false
 		if ctimeNs != 0 {
 			was.destInfo.ctimeNs = ctimeNs
@@ -438,6 +530,112 @@ func (f *firstTries) markVerified(key completedMutationKey, name string, blocks 
 	if changed {
 		f.all[key] = was
 	}
+}
+
+func trackedEvidenceScore(row *metadata.Entry, info trackedInfo) int {
+	score := 0
+	if row != nil {
+		score++
+		if row.MtimeNsecKnown {
+			score += 2
+		}
+	}
+	if info.probed {
+		score += 8
+	}
+	if info.ctimeNs != 0 {
+		score += 4
+	}
+	if info.hasHash {
+		score += 4
+	}
+	if info.blocks != nil {
+		score += 4
+		if !info.unverified {
+			score += 2
+		}
+	}
+	return score
+}
+
+func mergeTrackedSide(aRow *metadata.Entry, aInfo trackedInfo, bRow *metadata.Entry, bInfo trackedInfo) (*metadata.Entry, trackedInfo) {
+	if bInfo.theirs && !aInfo.theirs {
+		return bRow, bInfo
+	}
+	if aInfo.theirs && !bInfo.theirs {
+		return aRow, aInfo
+	}
+	if aInfo.theirs && bInfo.theirs {
+		if bInfo.latchedUploadSeq > aInfo.latchedUploadSeq {
+			aInfo.latchedUploadSeq = bInfo.latchedUploadSeq
+		}
+		if aRow == nil && bRow != nil {
+			return bRow, aInfo
+		}
+		return aRow, aInfo
+	}
+	if aRow == nil && bRow != nil {
+		return bRow, bInfo
+	}
+	if bRow == nil {
+		return aRow, aInfo
+	}
+	if trackedEvidenceScore(bRow, bInfo) > trackedEvidenceScore(aRow, aInfo) {
+		return bRow, bInfo
+	}
+	return aRow, aInfo
+}
+
+// rekeyFolder updates active remembered renames whose parent directory inode
+// changed from oldIno to newIno (e.g. when a pending offline folder with a
+// synthetic or reserved inode materializes with a different server inode) and
+// records the mapping so concurrent/in-flight callers using oldIno still resolve
+// to newIno.
+func (f *firstTries) rekeyFolder(oldIno, newIno uint64) {
+	if oldIno <= 1 || newIno <= 1 || oldIno == newIno {
+		return
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.recordRekeyLocked(oldIno, newIno)
+	f.told++
+	if len(f.all) == 0 {
+		return
+	}
+	now := f.clock()
+	var moved []struct {
+		oldKey, newKey lateRenameKey
+		was            firstTry
+	}
+	for key, was := range f.all {
+		if now.Sub(was.at) >= firstTryKept {
+			delete(f.all, key)
+			continue
+		}
+		nextKey := f.canonicalKeyLocked(key)
+		if nextKey == key {
+			continue
+		}
+		moved = append(moved, struct {
+			oldKey, newKey lateRenameKey
+			was            firstTry
+		}{oldKey: key, newKey: nextKey, was: was})
+	}
+	for _, m := range moved {
+		delete(f.all, m.oldKey)
+		was := m.was
+		if existing, ok := f.all[m.newKey]; ok && now.Sub(existing.at) < firstTryKept {
+			was.source, was.sourceInfo = mergeTrackedSide(was.source, was.sourceInfo, existing.source, existing.sourceInfo)
+			was.dest, was.destInfo = mergeTrackedSide(was.dest, was.destInfo, existing.dest, existing.destInfo)
+			was.firstInFlight = was.firstInFlight && existing.firstInFlight
+			if existing.at.After(was.at) {
+				was.at = existing.at
+			}
+		}
+		f.all[m.newKey] = was
+		f.told++
+	}
+	f.count.Store(int32(len(f.all)))
 }
 
 // matchesTrackedBefore reports whether tracked entry was matches the pre-op
@@ -455,13 +653,14 @@ func (h *JuiceMountHandler) matchesTrackedBefore(was, before, preExact *metadata
 }
 
 // trackedEvidenceFor returns the trackedInfo of an active non-diverged remembered
-// rename matching (name, before/preExact), preferring one that already carries block digests.
-func (f *firstTries) trackedEvidenceFor(name string, before, preExact *metadata.Entry, match func(was, before, preExact *metadata.Entry) bool) (trackedInfo, bool) {
-	if before == nil {
+// rename matching (end, before/preExact), preferring one that already carries block digests.
+func (f *firstTries) trackedEvidenceFor(end lateRenameEnd, before, preExact *metadata.Entry, match func(was, before, preExact *metadata.Entry) bool) (trackedInfo, bool) {
+	if before == nil || f.count.Load() == 0 {
 		return trackedInfo{}, false
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	end = f.canonicalEndLocked(end)
 	now := f.clock()
 	var best trackedInfo
 	found := false
@@ -479,41 +678,98 @@ func (f *firstTries) trackedEvidenceFor(name string, before, preExact *metadata.
 			delete(f.all, key)
 			continue
 		}
-		if key.to == name {
+		if key.to == end {
 			consider(was.dest, was.destInfo)
 		}
-		if key.from == name {
+		if key.from == end {
 			consider(was.source, was.sourceInfo)
 		}
 	}
+	f.count.Store(int32(len(f.all)))
 	return best, found
 }
 
 // none reports that no rename is remembered.
 func (f *firstTries) none() bool {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	return len(f.all) == 0
+	return f.count.Load() == 0
 }
 
-// tracks reports whether any active remembered rename involves name.
-func (f *firstTries) tracks(name string) bool {
+// tracks reports whether any active remembered rename involves end.
+func (f *firstTries) tracks(end lateRenameEnd) bool {
+	if f.count.Load() == 0 {
+		return false
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if len(f.all) == 0 {
 		return false
 	}
+	end = f.canonicalEndLocked(end)
 	now := f.clock()
 	for key, was := range f.all {
 		if now.Sub(was.at) >= firstTryKept {
 			delete(f.all, key)
 			continue
 		}
-		if key.from == name || key.to == name {
+		if key.from == end || key.to == end {
+			f.count.Store(int32(len(f.all)))
 			return true
 		}
 	}
+	f.count.Store(int32(len(f.all)))
 	return false
+}
+
+// lateRenameEnd resolves name into its stable (parentDirInode, baseName) key.
+// Must be called without holding firstTries.mu.
+func (h *JuiceMountHandler) lateRenameEnd(name string) lateRenameEnd {
+	name = strings.TrimPrefix(name, "/")
+	dir, base := path.Dir(name), path.Base(name)
+	if dir == "." || dir == "" {
+		return lateRenameEnd{parentIno: 1, name: base}
+	}
+	if h.store != nil {
+		if e := h.store.LookupByPath(dir); e != nil && e.IsDir && e.Inode != 0 {
+			return lateRenameEnd{parentIno: h.fileOf(e.Inode), name: base}
+		}
+		if e, err := h.store.LookupDurable(dir); err == nil && e != nil && e.IsDir && e.Inode != 0 {
+			return lateRenameEnd{parentIno: h.fileOf(e.Inode), name: base}
+		}
+	}
+	return lateRenameEnd{fallbackDir: dir, name: base}
+}
+
+func (jfs *juiceFS) lateRenameKey(from, to string) lateRenameKey {
+	return lateRenameKey{
+		principal: jfs.retryPrincipal,
+		from:      jfs.handler.lateRenameEnd(from),
+		to:        jfs.handler.lateRenameEnd(to),
+	}
+}
+
+func (h *JuiceMountHandler) tracksLateRename(name string) bool {
+	if h.firstTries.none() {
+		return false
+	}
+	return h.firstTries.tracks(h.lateRenameEnd(name))
+}
+
+func (h *JuiceMountHandler) trackedLateRenameEvidenceFor(name string, before, preExact *metadata.Entry) (trackedInfo, bool) {
+	if h.firstTries.none() || before == nil {
+		return trackedInfo{}, false
+	}
+	return h.firstTries.trackedEvidenceFor(h.lateRenameEnd(name), before, preExact, h.matchesTrackedBefore)
+}
+
+func (h *JuiceMountHandler) latchLateRenameTheirsAll(name string, uploadSeq uint64) {
+	if h.firstTries.none() {
+		return
+	}
+	h.firstTries.latchTheirsAll(h.lateRenameEnd(name), uploadSeq)
+}
+
+func (h *JuiceMountHandler) rekeyFolderFirstTries(oldIno, newIno uint64) {
+	h.firstTries.rekeyFolder(oldIno, newIno)
 }
 
 // trackedAtNow returns the current time in the server's clock domain for
@@ -545,15 +801,22 @@ func (h *JuiceMountHandler) initialTrackedInfo(name string, row *metadata.Entry)
 }
 
 func (h *JuiceMountHandler) movedHere(from, to string, row *metadata.Entry) {
+	if h.firstTries.none() {
+		h.firstTries.mu.Lock()
+		h.firstTries.told++
+		h.firstTries.mu.Unlock()
+		return
+	}
+	fromEnd, toEnd := h.lateRenameEnd(from), h.lateRenameEnd(to)
 	info := h.initialTrackedInfo(to, row)
-	if info.wantEvidence && h.firstTries.tracks(to) {
+	if info.wantEvidence && h.firstTries.tracks(toEnd) {
 		if d := h.drainer.Load(); d != nil && !pin.IsOffline() && !liveness.InDoubt() {
 			if probed, _, _ := h.probeServerFileBounded(d, to, row, info, lateRenameProbeTimeout, false); probed.probed {
 				info = probed
 			}
 		}
 	}
-	h.firstTries.movedWithInfo(from, to, row, info, h.heldName(from) != nil)
+	h.firstTries.movedWithInfo(fromEnd, toEnd, row, info, h.heldName(from) != nil)
 }
 
 // uploadedHere advances waiting remembered renames when a verified upload of name
@@ -563,6 +826,7 @@ func (h *JuiceMountHandler) uploadedHere(name string, row *metadata.Entry, sum [
 	if row == nil || !row.MtimeNsecKnown || h.firstTries.none() {
 		return
 	}
+	end := h.lateRenameEnd(name)
 	kept := *row
 	info := trackedInfo{
 		wantEvidence: true,
@@ -574,40 +838,47 @@ func (h *JuiceMountHandler) uploadedHere(name string, row *metadata.Entry, sum [
 		info.hasHash = true
 		info.probed = true
 	}
-	h.firstTries.followInfo(name, func(_ *metadata.Entry, _ trackedInfo) (*metadata.Entry, trackedInfo, bool) {
+	h.firstTries.followInfo(end, func(_ *metadata.Entry, _ trackedInfo) (*metadata.Entry, trackedInfo, bool) {
 		return &kept, info, true
 	})
 }
 
 // beforeChange is the row of name for changedHere, nil when no rename waits for it.
 func (h *JuiceMountHandler) beforeChange(name string) *metadata.Entry {
-	if !h.firstTries.tracks(name) {
+	if !h.tracksLateRename(name) {
 		return nil
 	}
 	return h.shownRow(name)
 }
 
-// tracksUnprobed reports whether any active remembered rename watches name
+// tracksUnprobed reports whether any active remembered rename watches end
 // without probed content evidence yet.
-func (f *firstTries) tracksUnprobed(name string) bool {
+func (f *firstTries) tracksUnprobed(end lateRenameEnd) bool {
+	if f.count.Load() == 0 {
+		return false
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if len(f.all) == 0 {
 		return false
 	}
+	end = f.canonicalEndLocked(end)
 	now := f.clock()
 	for key, was := range f.all {
 		if now.Sub(was.at) >= firstTryKept {
 			delete(f.all, key)
 			continue
 		}
-		if key.to == name && was.dest != nil && !was.destInfo.probed && was.destInfo.wantEvidence && !was.destInfo.theirs {
+		if key.to == end && was.dest != nil && !was.destInfo.probed && was.destInfo.wantEvidence && !was.destInfo.theirs {
+			f.count.Store(int32(len(f.all)))
 			return true
 		}
-		if key.from == name && was.source != nil && !was.sourceInfo.probed && was.sourceInfo.wantEvidence && !was.sourceInfo.theirs {
+		if key.from == end && was.source != nil && !was.sourceInfo.probed && was.sourceInfo.wantEvidence && !was.sourceInfo.theirs {
+			f.count.Store(int32(len(f.all)))
 			return true
 		}
 	}
+	f.count.Store(int32(len(f.all)))
 	return false
 }
 
@@ -615,7 +886,7 @@ func (f *firstTries) tracksUnprobed(name string) bool {
 // change when an unprobed tracked rename watches name online. Returns 0 when no
 // probe is needed or the server does not match before.
 func (h *JuiceMountHandler) beforeChangeCtime(name string, before *metadata.Entry) int64 {
-	if before == nil || !before.Mode.IsRegular() || before.LocalOnly || !h.firstTries.tracksUnprobed(name) {
+	if before == nil || !before.Mode.IsRegular() || before.LocalOnly || h.firstTries.none() || !h.firstTries.tracksUnprobed(h.lateRenameEnd(name)) {
 		return 0
 	}
 	d := h.drainer.Load()
@@ -640,9 +911,10 @@ func (h *JuiceMountHandler) beforeChangeCtime(name string, before *metadata.Entr
 // confirmed row that it shows now. A rename that wrote before down follows while
 // keeping its content digest; one that already observed divergence stays diverged.
 func (h *JuiceMountHandler) changedHere(name string, before *metadata.Entry, preCtimeNs int64, after *metadata.Entry) {
-	if before == nil || after == nil || !after.MtimeNsecKnown {
+	if before == nil || after == nil || !after.MtimeNsecKnown || h.firstTries.none() {
 		return
 	}
+	end := h.lateRenameEnd(name)
 	kept := *after
 	uploadSeq := h.store.UploadSeq()
 	feedSeq := h.store.FeedTouchSeq(kept.Inode)
@@ -658,7 +930,7 @@ func (h *JuiceMountHandler) changedHere(name string, before *metadata.Entry, pre
 			trackedAtNs = postCtimeNs + 1
 		}
 	}
-	h.firstTries.followInfo(name, func(was *metadata.Entry, info trackedInfo) (*metadata.Entry, trackedInfo, bool) {
+	h.firstTries.followInfo(end, func(was *metadata.Entry, info trackedInfo) (*metadata.Entry, trackedInfo, bool) {
 		if info.theirs || was == nil || !h.sameVersion(was, before) {
 			return was, info, false
 		}
@@ -688,14 +960,15 @@ func (h *JuiceMountHandler) changedHere(name string, before *metadata.Entry, pre
 // changedHereVerified says that this Mac completed a verified in-place write or cut at
 // name whose post-op server state matches our expected bytes and exact server mtime.
 func (h *JuiceMountHandler) changedHereVerified(name string, before, preExact *metadata.Entry, preCtimeNs int64, after *metadata.Entry, ctimeNs int64, blocks *trackedBlocks, unverified bool) {
-	if before == nil || after == nil || !after.MtimeNsecKnown {
+	if before == nil || after == nil || !after.MtimeNsecKnown || h.firstTries.none() {
 		return
 	}
+	end := h.lateRenameEnd(name)
 	kept := *after
 	uploadSeq := h.store.UploadSeq()
 	feedSeq := h.store.FeedTouchSeq(kept.Inode)
 	trackedAtNs := h.trackedAtNow()
-	h.firstTries.followInfo(name, func(was *metadata.Entry, info trackedInfo) (*metadata.Entry, trackedInfo, bool) {
+	h.firstTries.followInfo(end, func(was *metadata.Entry, info trackedInfo) (*metadata.Entry, trackedInfo, bool) {
 		if info.theirs || was == nil || !h.matchesTrackedBefore(was, before, preExact) {
 			return was, info, false
 		}
@@ -723,10 +996,12 @@ func (h *JuiceMountHandler) changedHereVerified(name string, before, preExact *m
 
 // tries runs one try of the rename of from to to.
 func (jfs *juiceFS) tries(from, to string, try func() error) error {
-	h, key := jfs.handler, jfs.mutationKey("rename", from, to)
+	h := jfs.handler
+	var key lateRenameKey
 	firstTime := false
 	for looks := 0; ; looks++ {
 		told := h.firstTries.words()
+		key = jfs.lateRenameKey(from, to)
 		source, dest := h.shownRow(from), h.shownOrHeldRow(to)
 		var next firstTry
 		if was, again := h.firstTries.of(key); again {
@@ -755,7 +1030,7 @@ func (jfs *juiceFS) tries(from, to string, try func() error) error {
 	return err
 }
 
-func (h *JuiceMountHandler) captureTracked(key completedMutationKey, from, to string, lazy bool) {
+func (h *JuiceMountHandler) captureTracked(key lateRenameKey, from, to string, lazy bool) {
 	d := h.drainer.Load()
 	if d == nil || pin.IsOffline() || liveness.InDoubt() {
 		return
@@ -774,10 +1049,10 @@ func (h *JuiceMountHandler) captureTracked(key completedMutationKey, from, to st
 		dstInfo, _, dstLatch = h.probeServerFileBounded(d, to, was.dest, was.destInfo, time.Until(deadline), lazy)
 	}
 	if srcLatch {
-		h.firstTries.latchTheirs(key, from, h.store.UploadSeq())
+		h.firstTries.latchTheirs(key, true, h.store.UploadSeq())
 	}
 	if dstLatch {
-		h.firstTries.latchTheirs(key, to, h.store.UploadSeq())
+		h.firstTries.latchTheirs(key, false, h.store.UploadSeq())
 	}
 	h.firstTries.attachEvidence(key, was.source, srcInfo, was.dest, dstInfo)
 }
@@ -1075,7 +1350,7 @@ func (h *JuiceMountHandler) madeHereAfter(name string, row *metadata.Entry, afte
 	return h.store.UploadedAsAfter(name, h.fileOf(row.Inode), row.Size, row.Mtime, row.MtimeNsecKnown, afterUploadSeq)
 }
 
-func (h *JuiceMountHandler) contentChangedOnServer(key completedMutationKey, name string, first *metadata.Entry, info trackedInfo) (bool, error) {
+func (h *JuiceMountHandler) contentChangedOnServer(key lateRenameKey, name string, isSource bool, first *metadata.Entry, info trackedInfo) (bool, error) {
 	d := h.drainer.Load()
 	if d == nil || pin.IsOffline() || first.LocalOnly {
 		return false, nil
@@ -1109,7 +1384,7 @@ func (h *JuiceMountHandler) contentChangedOnServer(key completedMutationKey, nam
 			return true, nil
 		}
 		if info.unverified {
-			h.firstTries.markVerified(key, name, info.blocks, st.Ctim.Nano())
+			h.firstTries.markVerified(key, isSource, info.blocks, st.Ctim.Nano())
 		}
 		return false, nil
 	}
@@ -1170,13 +1445,14 @@ func (h *JuiceMountHandler) unprobedChangedOnServer(name string, first *metadata
 // doubt and server verification cannot run safely, it returns errFUSETimeout without
 // latching divergence so the client retries once doubt clears.
 func (jfs *juiceFS) teammateSince(from, to, name string) (first *metadata.Entry, yes bool, err error) {
-	h, key := jfs.handler, jfs.mutationKey("rename", from, to)
+	h, key := jfs.handler, jfs.lateRenameKey(from, to)
 	was, ok := h.firstTries.of(key)
 	if !ok || was.firstInFlight {
 		return nil, false, nil
 	}
+	isSource := name == from
 	info := was.destInfo
-	if first = was.dest; name == from {
+	if first = was.dest; isSource {
 		first, info = was.source, was.sourceInfo
 	}
 	now := h.store.LookupByPath(name)
@@ -1205,16 +1481,16 @@ func (jfs *juiceFS) teammateSince(from, to, name string) (first *metadata.Entry,
 		return first, true, nil
 	}
 	if h.byTeammate(name, first, now) {
-		h.firstTries.latchTheirs(key, name, h.store.UploadSeq())
+		h.firstTries.latchTheirs(key, isSource, h.store.UploadSeq())
 		return first, true, nil
 	}
 	if first != nil && info.probed && (info.ctimeNs != 0 || info.hasHash || info.blocks != nil) {
-		changed, checkErr := h.contentChangedOnServer(key, name, first, info)
+		changed, checkErr := h.contentChangedOnServer(key, name, isSource, first, info)
 		if checkErr != nil {
 			return first, false, checkErr
 		}
 		if changed {
-			h.firstTries.latchTheirs(key, name, h.store.UploadSeq())
+			h.firstTries.latchTheirs(key, isSource, h.store.UploadSeq())
 			return first, true, nil
 		}
 		return first, false, nil
@@ -1225,7 +1501,7 @@ func (jfs *juiceFS) teammateSince(from, to, name string) (first *metadata.Entry,
 			return first, false, checkErr
 		}
 		if changed {
-			h.firstTries.latchTheirs(key, name, h.store.UploadSeq())
+			h.firstTries.latchTheirs(key, isSource, h.store.UploadSeq())
 			return first, true, nil
 		}
 	}
