@@ -72,6 +72,14 @@ func wantMsg(t *testing.T, fs []Finding, rule, substr string) {
 	t.Fatalf("no %s message contains %q: %v", rule, substr, fs)
 }
 
+func oneRuleBaseline(rule, snippet string, files map[string]int) *Baseline {
+	b := &Baseline{Schema: 2, Files: map[string]map[string]map[string]int{}}
+	for path, n := range files {
+		b.Files[path] = map[string]map[string]int{rule: {snippet: n}}
+	}
+	return b
+}
+
 func TestErrorWrap(t *testing.T) {
 	src := `package p
 import "fmt"
@@ -150,15 +158,13 @@ func TestBareTimer(t *testing.T) {
 	<-timer.C
 }
 func TestSelectTimeout(t *testing.T) {
+	timer := time.NewTimer(time.Millisecond)
+	defer timer.Stop()
 	select {
 	case <-time.After(time.Millisecond):
 	case <-time.NewTimer(time.Millisecond).C:
+	case <-timer.C:
 	}
-}
-func TestTimerSelect(t *testing.T) {
-	timer := time.NewTimer(time.Millisecond)
-	defer timer.Stop()
-	select { case <-timer.C: }
 }
 `
 	fs := scanTree(t, map[string]string{"p/a_test.go": src, "p/prod.go": "package p\nimport \"time\"\nfunc wait() { time.Sleep(time.Millisecond) }\n"})
@@ -269,29 +275,10 @@ func TestRange(t *testing.T) {
 	for range results {}
 	if x != 1 { t.Fatal(x) }
 }
-func TestWG(t *testing.T) {
-	var wg sync.WaitGroup
-	wg.Add(1)
-	x := 0
-	go func() { defer wg.Done(); x = 1 }()
-	wg.Wait()
-	_ = x
-}
-func TestMutex(t *testing.T) {
-	var mu sync.Mutex
-	x := 0
-	go func() { mu.Lock(); x = 1; mu.Unlock() }()
-	mu.Lock()
-	if x != 1 { t.Fatal(x) }
-	mu.Unlock()
-}
+func TestWG(t *testing.T) { var wg sync.WaitGroup; wg.Add(1); x := 0; go func() { defer wg.Done(); x = 1 }(); wg.Wait(); _ = x }
+func TestMutex(t *testing.T) { var mu sync.Mutex; x := 0; go func() { mu.Lock(); x = 1; mu.Unlock() }(); mu.Lock(); if x != 1 { t.Fatal(x) }; mu.Unlock() }
 type R struct{ err error; done chan struct{} }
-func TestField(t *testing.T) {
-	r := &R{done: make(chan struct{})}
-	go func() { r.err = nil; close(r.done) }()
-	<-r.done
-	_ = r
-}
+func TestField(t *testing.T) { r := &R{done: make(chan struct{})}; go func() { r.err = nil; close(r.done) }(); <-r.done; _ = r }
 `
 	fs = scanTree(t, map[string]string{"p/sync_test.go": neg})
 	wantLines(t, byRule(fs, RuleGoRacePickup))
@@ -366,11 +353,30 @@ func TestBaselineRatchet(t *testing.T) {
 	if res := run(nil); len(byRule(res.Findings, RuleErrorWrap)) != 1 {
 		t.Fatalf("prune did not preserve new finding blocking: %+v", res)
 	}
-	baseB := &Baseline{Schema: 2, Files: map[string]map[string]map[string]int{"p.go": {"error-wrap": {"old": 1}}}}
-	headB := &Baseline{Schema: 2, Files: map[string]map[string]map[string]int{"p.go": {"error-wrap": {"old": 2, "new": 1}}}}
-	growth := CheckBaselineGrowth(baseB, headB)
-	if len(growth) != 2 {
-		t.Fatalf("CheckBaselineGrowth findings = %d, want 2: %v", len(growth), growth)
+	baseB := oneRuleBaseline(RuleTestSleep, "time.Sleep(time.Second)", map[string]int{"old_test.go": 2})
+	if g := CheckBaselineGrowth(baseB, oneRuleBaseline(RuleTestSleep, "time.Sleep(time.Second)", map[string]int{"new_test.go": 2})); len(g) != 0 {
+		t.Fatalf("git mv flagged as growth: %v", g)
 	}
-	wantMsg(t, growth, RuleBaselineGrowth, "baseline grew error-wrap")
+	if g := CheckBaselineGrowth(baseB, oneRuleBaseline(RuleTestSleep, "time.Sleep(time.Second)", map[string]int{"a_test.go": 1, "b_test.go": 1})); len(g) != 0 {
+		t.Fatalf("split flagged as growth: %v", g)
+	}
+	growth := CheckBaselineGrowth(baseB, oneRuleBaseline(RuleTestSleep, "time.Sleep(time.Second)", map[string]int{"new_test.go": 3}))
+	if len(growth) != 1 {
+		t.Fatalf("new sleep growth findings = %d, want 1: %v", len(growth), growth)
+	}
+	wantMsg(t, growth, RuleBaselineGrowth, "baseline grew test-sleep")
+	movedRoot := writeTree(t, map[string]string{"new_test.go": "package p\nimport \"time\"\nfunc TestSleep(t *testing.T) {\n\ttime.Sleep(time.Second)\n\ttime.Sleep(time.Second)\n}\n"})
+	movedBase := filepath.Join(movedRoot, "baseline.json")
+	if err := writeBaselineFile(movedBase, baseB); err != nil {
+		t.Fatal(err)
+	}
+	if res, err := Run(Options{Root: movedRoot, BaselinePath: "baseline.json"}); err != nil || len(res.Findings) != 0 || res.Exempt != 2 {
+		t.Fatalf("moved file did not stay exempt: %+v %v", res, err)
+	}
+	if reason, ok := FindBaselineOverride("x\nTier0-Baseline-Override: widen tier0 sleep rule deliberately"); !ok || reason == "" {
+		t.Fatalf("override not parsed: %q %v", reason, ok)
+	}
+	if _, ok := FindBaselineOverride("Tier0-Baseline-Override: short"); ok {
+		t.Fatal("short override accepted")
+	}
 }

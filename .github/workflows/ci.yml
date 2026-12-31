@@ -101,13 +101,14 @@ jobs:
           GITHUB_EVENT_NAME: ${{ github.event_name }}
           PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
           PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PR_BODY: ${{ github.event.pull_request.body }}
         run: |
           go test -count=1 ./internal/tier0proof
           base_args=()
           if [ "$GITHUB_EVENT_NAME" = "pull_request" ] && [ -n "$PR_BASE_SHA" ]; then
             base_args=(--baseline-base "$PR_BASE_SHA")
           fi
-          bash scripts/tier0-proof.sh "${base_args[@]}"
+          bash scripts/tier0-proof.sh --pr-body-env PR_BODY "${base_args[@]}"
       - name: Go static lint (go vet + PR diff gofmt)
         if: steps.paths.outputs.run_go_vet == 'true'
         env:

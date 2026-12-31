@@ -27,6 +27,7 @@ func main() {
 		writeBaseline = flag.Bool("write-baseline", false, "scan and rewrite the baseline file from current findings")
 		pruneBaseline = flag.Bool("prune-baseline", false, "only remove stale entries/lower counts in the baseline (never adds new debt)")
 		baselineBase  = flag.String("baseline-base", "", "git ref of the base branch: fail if the baseline added any key or raised any count")
+		prBodyEnv     = flag.String("pr-body-env", "", "environment variable holding the PR body for Tier0-Baseline-Override")
 	)
 	var strictFiles stringList
 	flag.Var(&strictFiles, "strict-file", "file path (relative to root) to check strictly; repeatable")
@@ -78,8 +79,22 @@ func main() {
 				for _, f := range growth {
 					fmt.Println(f.String())
 				}
-				fmt.Fprintf(os.Stderr, "tier0-proof: FAIL: baseline grew by %d finding(s) against %s\n", len(growth), *baselineBase)
-				os.Exit(1)
+				reason, ok := "", false
+				if *prBodyEnv != "" {
+					reason, ok = tier0proof.FindBaselineOverride(os.Getenv(*prBodyEnv))
+				}
+				if !ok && *baselineBase != "" {
+					msgs, err := tier0proof.GitCommitMessages(rootAbs, *baselineBase+"..HEAD")
+					if err != nil {
+						fail(err)
+					}
+					reason, ok = tier0proof.FindBaselineOverride(msgs)
+				}
+				if !ok {
+					fmt.Fprintf(os.Stderr, "tier0-proof: FAIL: baseline grew by %d finding(s) against %s; add Tier0-Baseline-Override: <reason> to PR body or commit message if intentional\n", len(growth), *baselineBase)
+					os.Exit(1)
+				}
+				fmt.Printf("tier0-proof: baseline growth accepted by Tier0-Baseline-Override: %s\n", reason)
 			}
 		}
 	}

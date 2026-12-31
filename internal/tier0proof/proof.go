@@ -93,6 +93,7 @@ type Options struct {
 var allowRe = regexp.MustCompile(`^tier0:allow\s+([a-z0-9-]+)\s*:\s*(\S.*)$`)
 var errLikeRe = regexp.MustCompile(`^err\d+$`)
 var sentinelErrRe = regexp.MustCompile(`^Err[A-Z]`)
+var baselineOverrideRe = regexp.MustCompile(`(?i)^\s*Tier0-Baseline-Override\s*:[ \t]*(.*)$`)
 
 type allowKey struct {
 	rule string
@@ -2548,40 +2549,86 @@ func LoadBaselineFromGit(root, relPath, ref string) (*Baseline, bool, error) {
 	return b, true, nil
 }
 
-// CheckBaselineGrowth fails when a head baseline adds any key or increases any
-// count over the base branch baseline.
-func CheckBaselineGrowth(base, head *Baseline) []Finding {
-	if head == nil {
-		return nil
-	}
-	var out []Finding
-	for path, rules := range head.Files {
-		for rule, snippets := range rules {
-			for snippet, n := range snippets {
-				old := 0
-				if base != nil {
-					if byRule := base.Files[path]; byRule != nil {
-						if bySnippet := byRule[rule]; bySnippet != nil {
-							old = bySnippet[snippet]
-						}
-					}
-				}
-				if n > old {
-					short := snippet
-					if len(short) > 80 {
-						short = short[:80] + "..."
-					}
-					out = append(out, Finding{
-						Path: path, Rule: RuleBaselineGrowth,
-						Message: fmt.Sprintf("baseline grew %s for %q from %d to %d; fix/allow the finding or prune old entries instead of absorbing new debt",
-							rule, short, old, n),
-					})
+type baselineKey struct {
+	rule    string
+	snippet string
+}
+
+func baselineGlobalTotals(files map[string]map[string]map[string]int) (map[baselineKey]int, map[baselineKey]string) {
+	totals := map[baselineKey]int{}
+	paths := map[baselineKey]string{}
+	for _, path := range sortedKeys(files) {
+		for _, rule := range sortedKeys(files[path]) {
+			for _, snippet := range sortedKeys(files[path][rule]) {
+				k := baselineKey{rule: rule, snippet: snippet}
+				totals[k] += files[path][rule][snippet]
+				if _, ok := paths[k]; !ok {
+					paths[k] = path
 				}
 			}
 		}
 	}
+	return totals, paths
+}
+
+// CheckBaselineGrowth fails when a head baseline adds any (rule, fingerprint)
+// key or increases any global count over the base baseline. It ignores file
+// paths so git mv / file splits are neutral, while a new or edited finding
+// line still adds a key or count and blocks.
+func CheckBaselineGrowth(base, head *Baseline) []Finding {
+	if head == nil {
+		return nil
+	}
+	baseTotals := map[baselineKey]int{}
+	if base != nil {
+		baseTotals, _ = baselineGlobalTotals(base.Files)
+	}
+	headTotals, headPaths := baselineGlobalTotals(head.Files)
+	var out []Finding
+	for k, n := range headTotals {
+		old := baseTotals[k]
+		if n <= old {
+			continue
+		}
+		short := k.snippet
+		if len(short) > 80 {
+			short = short[:80] + "..."
+		}
+		out = append(out, Finding{
+			Path: headPaths[k], Rule: RuleBaselineGrowth,
+			Message: fmt.Sprintf("baseline grew %s for %q from %d to %d; fix/allow the finding, prune old entries, or add Tier0-Baseline-Override",
+				k.rule, short, old, n),
+		})
+	}
 	sortFindings(out)
 	return out
+}
+
+// FindBaselineOverride returns the first valid single-line
+// "Tier0-Baseline-Override: <reason>" directive with at least 8 non-space
+// characters, mirroring scripts/ci-test-budget.py's budget override.
+func FindBaselineOverride(text string) (string, bool) {
+	for _, line := range strings.Split(text, "\n") {
+		m := baselineOverrideRe.FindStringSubmatch(line)
+		if m == nil {
+			continue
+		}
+		reason := strings.TrimSpace(m[1])
+		if len(strings.Join(strings.Fields(reason), "")) < 8 {
+			continue
+		}
+		return reason, true
+	}
+	return "", false
+}
+
+// GitCommitMessages returns the commit messages in range for baseline override lookup.
+func GitCommitMessages(root, revRange string) (string, error) {
+	out, err := exec.Command("git", "-C", root, "log", "--format=%B", revRange).Output()
+	if err != nil {
+		return "", fmt.Errorf("git log %s: %w", revRange, err)
+	}
+	return string(out), nil
 }
 
 func findingKey(f Finding) string {
@@ -2646,30 +2693,28 @@ func PruneBaseline(root, path string) (int, error) {
 	if err != nil {
 		return 0, err
 	}
+	currentTotals, _ := baselineGlobalTotals(current.Files)
 	old, err := LoadBaseline(path)
 	if err != nil {
 		return 0, err
 	}
 	pruned := &Baseline{Schema: 2, Files: map[string]map[string]map[string]int{}}
 	removed := 0
-	for pathKey, rules := range old.Files {
-		for rule, snippets := range rules {
-			for snippet, oldN := range snippets {
-				actual := 0
-				if byRule := current.Files[pathKey]; byRule != nil {
-					if bySnippet := byRule[rule]; bySnippet != nil {
-						actual = bySnippet[snippet]
-					}
-				}
+	for _, pathKey := range sortedKeys(old.Files) {
+		for _, rule := range sortedKeys(old.Files[pathKey]) {
+			for _, snippet := range sortedKeys(old.Files[pathKey][rule]) {
+				oldN := old.Files[pathKey][rule][snippet]
+				k := baselineKey{rule: rule, snippet: snippet}
+				available := currentTotals[k]
 				keep := oldN
-				if actual < keep {
-					keep = actual
+				if available < keep {
+					keep = available
 				}
+				currentTotals[k] -= keep
+				removed += oldN - keep
 				if keep <= 0 {
-					removed += oldN
 					continue
 				}
-				removed += oldN - keep
 				if pruned.Files[pathKey] == nil {
 					pruned.Files[pathKey] = map[string]map[string]int{}
 				}
@@ -2686,7 +2731,7 @@ func PruneBaseline(root, path string) (int, error) {
 	return removed, nil
 }
 
-// Run scans root and applies allow comments, the snippet baseline and any
+// Run scans root and applies allow comments, the global snippet baseline and any
 // explicitly strict files.
 func Run(opts Options) (RunResult, error) {
 	root := opts.Root
@@ -2708,17 +2753,10 @@ func Run(opts Options) (RunResult, error) {
 			return RunResult{}, err
 		}
 	}
-	remaining := map[string]map[string]map[string]int{}
+	remaining := map[baselineKey]int{}
+	baselinePath := map[baselineKey]string{}
 	if base != nil {
-		for path, rules := range base.Files {
-			remaining[path] = map[string]map[string]int{}
-			for rule, snippets := range rules {
-				remaining[path][rule] = map[string]int{}
-				for snippet, n := range snippets {
-					remaining[path][rule][snippet] = n
-				}
-			}
-		}
+		remaining, baselinePath = baselineGlobalTotals(base.Files)
 	}
 	out := RunResult{Files: res.Files}
 	for _, f := range res.Findings {
@@ -2726,15 +2764,10 @@ func Run(opts Options) (RunResult, error) {
 			out.Findings = append(out.Findings, f)
 			continue
 		}
-		key := findingKey(f)
-		rem := remaining[f.Path]
-		matched := false
-		if rem != nil {
-			bySnippet := rem[f.Rule]
-			if bySnippet != nil && bySnippet[key] > 0 {
-				bySnippet[key]--
-				matched = true
-			}
+		key := baselineKey{rule: f.Rule, snippet: findingKey(f)}
+		matched := remaining[key] > 0
+		if matched {
+			remaining[key]--
 		}
 		if !matched || opts.StrictFiles[f.Path] {
 			out.Findings = append(out.Findings, f)
@@ -2743,22 +2776,18 @@ func Run(opts Options) (RunResult, error) {
 		out.Exempt++
 	}
 	// Any unused baseline count is stale and must be pruned by the PR.
-	for path, rules := range remaining {
-		for rule, snippets := range rules {
-			for snippet, n := range snippets {
-				if n <= 0 {
-					continue
-				}
-				short := snippet
-				if len(short) > 80 {
-					short = short[:80] + "..."
-				}
-				out.Findings = append(out.Findings, Finding{
-					Path: path, Rule: RuleBaseline,
-					Message: fmt.Sprintf("baseline has %d unused %s finding(s) for %q; prune with: bash scripts/tier0-proof.sh --prune-baseline", n, rule, short),
-				})
-			}
+	for key, n := range remaining {
+		if n <= 0 {
+			continue
 		}
+		short := key.snippet
+		if len(short) > 80 {
+			short = short[:80] + "..."
+		}
+		out.Findings = append(out.Findings, Finding{
+			Path: baselinePath[key], Rule: RuleBaseline,
+			Message: fmt.Sprintf("baseline has %d unused %s finding(s) for %q; prune with: bash scripts/tier0-proof.sh --prune-baseline", n, key.rule, short),
+		})
 	}
 	sortFindings(out.Findings)
 	return out, nil
