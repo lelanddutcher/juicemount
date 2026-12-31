@@ -84,6 +84,7 @@ type pendingDrain struct {
 	engFD           drainEffectFile // retained engine destination capability when fd == nil
 	sidecarBody     []byte          // bounded body read from the exact private source FD
 	backingIdentity string
+	ctimeNs         int64    // post-publish server ctime when observed (0: unknown)
 	main            mainFile // of a "._" file (sidecar_restore.go)
 }
 
@@ -531,7 +532,7 @@ func (d *Drainer) commitItem(p pendingDrain) metadata.DrainCommitItem {
 }
 
 func itemsForPending(p pendingDrain) metadata.DrainCommitItem {
-	return metadata.DrainCommitItem{SpoolID: p.row.ID, NFSPath: p.row.NFSPath, SpoolFile: p.row.SpoolFile, Size: p.row.Size, Mtime: p.mtime, MtimeExact: p.exact, Ctime: p.ctime, BackingIdentity: p.backingIdentity, SHA256: p.row.SHA256}
+	return metadata.DrainCommitItem{SpoolID: p.row.ID, NFSPath: p.row.NFSPath, SpoolFile: p.row.SpoolFile, Size: p.row.Size, Mtime: p.mtime, MtimeExact: p.exact, Ctime: p.ctime, BackingIdentity: p.backingIdentity, SHA256: p.row.SHA256, CtimeNs: p.ctimeNs}
 }
 
 // Completion errors are not file-copy failures. The local source stays under a

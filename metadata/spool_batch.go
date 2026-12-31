@@ -35,6 +35,8 @@ type DrainCommitItem struct {
 	Inode uint64
 	// SHA256 is the uploaded content digest when known (32 bytes).
 	SHA256 []byte
+	// CtimeNs is the post-publish server change time when observed (0: unknown).
+	CtimeNs int64
 }
 
 // saveInode is the save's own number. A local number in the row is the save's
@@ -147,12 +149,13 @@ func (s *Store) completeDrains(items []DrainCommitItem, exactSize bool) ([]Drain
 	}
 
 	type uploadedNotice struct {
-		path   string
-		row    *Entry
-		sha256 []byte
+		path    string
+		row     *Entry
+		sha256  []byte
+		ctimeNs int64
 	}
 	var notices []uploadedNotice
-	var onUploaded func(string, *Entry, []byte)
+	var onUploaded func(string, *Entry, []byte, int64)
 
 	results, err := func() ([]DrainCommitResult, error) {
 		// Keep both durable and cache-only publishers outside qualification and
@@ -387,7 +390,7 @@ func (s *Store) completeDrains(items []DrainCommitItem, exactSize bool) ([]Drain
 			}
 			if onUploaded != nil && it.MtimeExact {
 				if cur := s.pathCache[it.NFSPath]; cur != nil {
-					notices = append(notices, uploadedNotice{path: it.NFSPath, row: cur.snapshot(), sha256: it.SHA256})
+					notices = append(notices, uploadedNotice{path: it.NFSPath, row: cur.snapshot(), sha256: it.SHA256, ctimeNs: it.CtimeNs})
 				}
 			}
 		}
@@ -399,7 +402,7 @@ func (s *Store) completeDrains(items []DrainCommitItem, exactSize bool) ([]Drain
 	}
 	if onUploaded != nil {
 		for _, n := range notices {
-			onUploaded(n.path, n.row, n.sha256)
+			onUploaded(n.path, n.row, n.sha256, n.ctimeNs)
 		}
 	}
 

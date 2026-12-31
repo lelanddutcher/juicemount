@@ -310,7 +310,7 @@ type Store struct {
 	// onDrainUploaded is fired after completeDrains commits a verified upload
 	// with an exact server mtime so waiting renames can advance before later
 	// local edits change the file's tuple. Guarded by mu.
-	onDrainUploaded func(path string, row *Entry, sha256 []byte)
+	onDrainUploaded func(path string, row *Entry, sha256 []byte, ctimeNs int64)
 
 	// onPathInvalidated is fired when a REMOTE mutation (a peer's, the farm's or
 	// OpenLoupe's delete/rename, applied via RedisClient.applyEvent) changes what
@@ -848,7 +848,7 @@ func (s *Store) SetOnSubtreeRenamed(fn func(oldDir, newDir string)) {
 
 // SetOnDrainUploaded registers a callback fired outside s.mu after completeDrains
 // commits an upload with an exact server date.
-func (s *Store) SetOnDrainUploaded(fn func(path string, row *Entry, sha256 []byte)) {
+func (s *Store) SetOnDrainUploaded(fn func(path string, row *Entry, sha256 []byte, ctimeNs int64)) {
 	s.mu.Lock()
 	s.onDrainUploaded = fn
 	s.mu.Unlock()

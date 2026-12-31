@@ -151,17 +151,19 @@ func zeroBlockHash(length int64) [32]byte {
 // trackedInfo holds divergence and server-side content evidence for one side of a
 // remembered rename, independent of displayed modification time.
 type trackedInfo struct {
-	theirs           bool           // latched once a retry observes a teammate's version
-	latchedUploadSeq uint64         // upload seq when theirs was latched; older notes cannot clear theirs
-	ctimeNs          int64          // server ctime of the tracked version (0: unknown)
-	sha256           [32]byte       // content digest (whole-file when blocks == nil; rootHash when blocks != nil)
-	hasHash          bool           // sha256/blocks content digest is recorded
-	blocks           *trackedBlocks // per-256 KiB block digests when captured/updated in place
-	unverified       bool           // untouched blocks have not yet been re-read after a partial write
-	probed           bool           // server evidence was captured for this tracked version
-	wantEvidence     bool           // regular server file that needs evidence before trusting feed updates
-	feedSeq          uint64         // store.FeedTouchSeq(inode) when first tracked
-	trackedAtNs      int64          // wall-clock timestamp (UnixNano) when this version was first tracked
+	theirs           bool               // latched once a retry observes a teammate's version
+	latchedUploadSeq uint64             // upload seq when theirs was latched; older notes cannot clear theirs
+	ctimeNs          int64              // server ctime of the tracked version (0: unknown)
+	sha256           [32]byte           // content digest (whole-file when blocks == nil; rootHash when blocks != nil)
+	hasHash          bool               // sha256/blocks content digest is recorded
+	blocks           *trackedBlocks     // per-256 KiB block digests when captured/updated in place
+	unverified       bool               // untouched blocks have not yet been re-read after a partial write
+	probed           bool               // server evidence was captured for this tracked version
+	wantEvidence     bool               // regular server file that needs evidence before trusting feed updates
+	feedSeq          uint64             // store.FeedTouchSeq(inode) when first tracked
+	trackedAtNs      int64              // wall-clock timestamp (UnixNano) when this version was first tracked
+	hadWaitingSave   bool               // try 1 of REMOVE observed an active waiting local save at this name
+	waitingBase      metadata.SpoolBase // server base beneath that waiting save at try 1
 }
 
 // lateRenameEnd identifies one side of a remembered rename by its stable parent
@@ -178,6 +180,14 @@ type lateRenameKey struct {
 	principal string
 	from      lateRenameEnd
 	to        lateRenameEnd
+}
+
+func (e lateRenameEnd) empty() bool {
+	return e.parentIno == 0 && e.fallbackDir == "" && e.name == ""
+}
+
+func (k lateRenameKey) isRemove() bool {
+	return k.to.empty()
 }
 
 // firstTry is what this Mac showed at the names of a rename when a program first asked
@@ -385,10 +395,10 @@ func (f *firstTries) answeredTrack(key lateRenameKey, err error) (keep, needSync
 // moved says that this Mac renamed from to to, which now shows row. nil: it shows another
 // file than the one that was renamed.
 func (f *firstTries) moved(from, to lateRenameEnd, row *metadata.Entry) {
-	f.movedWithInfo(from, to, row, trackedInfo{}, false)
+	f.movedWithInfo(from, to, row, trackedInfo{}, false, false)
 }
 
-func (f *firstTries) movedWithInfo(from, to lateRenameEnd, row *metadata.Entry, info trackedInfo, heldFrom bool) []lateRenameKey {
+func (f *firstTries) movedWithInfo(from, to lateRenameEnd, row *metadata.Entry, info trackedInfo, heldFrom, toWaiting bool) []lateRenameKey {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	from = f.canonicalEndLocked(from)
@@ -397,16 +407,24 @@ func (f *firstTries) movedWithInfo(from, to lateRenameEnd, row *metadata.Entry, 
 	var dirty []lateRenameKey
 	for key, was := range f.all {
 		switch {
-		case key.to == from:
+		case !key.to.empty() && key.to == from:
 			if heldFrom {
 				continue // the server's file still holds from (hidden_names.go)
 			}
 			was.dest, was.destInfo = nil, trackedInfo{}
+		case key.isRemove() && key.from == from:
+			if heldFrom {
+				continue // the server's file still holds from (hidden_names.go)
+			}
+			was.source, was.sourceInfo = nil, trackedInfo{}
 		case row == nil:
 			continue
-		case key.to == to:
+		case !key.to.empty() && key.to == to:
 			was.dest, was.destInfo = row, info
 		case key.from == to:
+			if key.isRemove() && toWaiting && (was.source == nil || was.sourceInfo.wantEvidence || was.sourceInfo.theirs || was.sourceInfo.hadWaitingSave) {
+				continue // waiting save moved onto name; preserve original try-1 server file (or nil / waitingBase)
+			}
 			was.source, was.sourceInfo = row, info
 		default:
 			continue
@@ -448,7 +466,7 @@ func (f *firstTries) followInfo(end lateRenameEnd, next func(was *metadata.Entry
 			continue
 		}
 		changed := false
-		if key.to == end {
+		if !key.to.empty() && key.to == end {
 			row, info, ok := next(was.dest, was.destInfo)
 			if ok {
 				was.dest, was.destInfo = row, info
@@ -490,7 +508,7 @@ func (f *firstTries) latchTheirs(key lateRenameKey, isSource bool, uploadSeq uin
 		was.sourceInfo.latchedUploadSeq = uploadSeq
 		changed = true
 	}
-	if !isSource && !was.destInfo.theirs {
+	if !isSource && !key.to.empty() && !was.destInfo.theirs {
 		was.destInfo.theirs = true
 		was.destInfo.latchedUploadSeq = uploadSeq
 		changed = true
@@ -525,7 +543,7 @@ func (f *firstTries) latchTheirsAll(end lateRenameEnd, uploadSeq uint64) []lateR
 			was.sourceInfo.latchedUploadSeq = uploadSeq
 			changed = true
 		}
-		if key.to == end && !was.destInfo.theirs {
+		if !key.to.empty() && key.to == end && !was.destInfo.theirs {
 			was.destInfo.theirs = true
 			was.destInfo.latchedUploadSeq = uploadSeq
 			changed = true
@@ -599,7 +617,7 @@ func (f *firstTries) markVerified(key lateRenameKey, isSource bool, blocks *trac
 		}
 		changed = true
 	}
-	if !isSource && was.destInfo.unverified && was.destInfo.blocks == blocks {
+	if !isSource && !key.to.empty() && was.destInfo.unverified && was.destInfo.blocks == blocks {
 		was.destInfo.unverified = false
 		if ctimeNs != 0 {
 			was.destInfo.ctimeNs = ctimeNs
@@ -772,7 +790,7 @@ func (f *firstTries) trackedEvidenceFor(end lateRenameEnd, before, preExact *met
 			delete(f.all, key)
 			continue
 		}
-		if key.to == end {
+		if !key.to.empty() && key.to == end {
 			consider(was.dest, was.destInfo)
 		}
 		if key.from == end {
@@ -805,13 +823,18 @@ func (f *firstTries) tracks(end lateRenameEnd) bool {
 			delete(f.all, key)
 			continue
 		}
-		if key.from == end || key.to == end {
+		if key.from == end || (!key.to.empty() && key.to == end) {
 			f.count.Store(int32(len(f.all)))
 			return true
 		}
 	}
 	f.count.Store(int32(len(f.all)))
 	return false
+}
+
+func (h *JuiceMountHandler) waitsForUpload(name string) bool {
+	spool := h.spool.Load()
+	return spool != nil && spool.waitsForUpload(name)
 }
 
 // lateRenameEnd resolves name into its stable (parentDirInode, baseName) key.
@@ -838,6 +861,13 @@ func (jfs *juiceFS) lateRenameKey(from, to string) lateRenameKey {
 		principal: jfs.retryPrincipal,
 		from:      jfs.handler.lateRenameEnd(from),
 		to:        jfs.handler.lateRenameEnd(to),
+	}
+}
+
+func (jfs *juiceFS) lateRemoveKey(name string) lateRenameKey {
+	return lateRenameKey{
+		principal: jfs.retryPrincipal,
+		from:      jfs.handler.lateRenameEnd(name),
 	}
 }
 
@@ -884,11 +914,20 @@ func (h *JuiceMountHandler) trackedAtNow() int64 {
 	return 0
 }
 
+func (h *JuiceMountHandler) latchTrackedTheirs(key lateRenameKey, isSource bool) {
+	if h.firstTries.latchTheirs(key, isSource, h.store.UploadSeq()) {
+		h.syncLateRenames(false, key)
+	}
+}
+
 func (h *JuiceMountHandler) initialTrackedInfo(name string, row *metadata.Entry) trackedInfo {
-	if row == nil || !row.Mode.IsRegular() || row.LocalOnly {
+	if row == nil || !row.Mode.IsRegular() {
 		return trackedInfo{}
 	}
-	if spool := h.spool.Load(); spool != nil && spool.waitsForUpload(name) {
+	if h.waitsForUpload(name) {
+		return trackedInfo{}
+	}
+	if row.LocalOnly && syntheticInode(h.fileOf(row.Inode)) {
 		return trackedInfo{}
 	}
 	return trackedInfo{
@@ -914,21 +953,24 @@ func (h *JuiceMountHandler) movedHere(from, to string, row *metadata.Entry) {
 			}
 		}
 	}
-	if dirty := h.firstTries.movedWithInfo(fromEnd, toEnd, row, info, h.heldName(from) != nil); len(dirty) > 0 {
+	if dirty := h.firstTries.movedWithInfo(fromEnd, toEnd, row, info, h.heldName(from) != nil, h.waitsForUpload(to)); len(dirty) > 0 {
 		h.syncLateRenames(false, dirty...)
 	}
 }
 
-// uploadedHere advances waiting remembered renames when a verified upload of name
-// completes with an exact confirmed server date, before subsequent local edits can
-// change the tuple.
-func (h *JuiceMountHandler) uploadedHere(name string, row *metadata.Entry, sum []byte) {
+// uploadedHere advances waiting remembered renames and removes when a verified
+// upload of name completes with an exact confirmed server date, before
+// subsequent local edits can change the tuple.
+func (h *JuiceMountHandler) uploadedHere(name string, row *metadata.Entry, sum []byte, ctimeNs int64) {
 	if row == nil || !row.MtimeNsecKnown || h.firstTries.none() {
 		return
 	}
 	end := h.lateRenameEnd(name)
 	kept := *row
+	kept.LocalOnly = false
 	info := trackedInfo{
+		ctimeNs:      ctimeNs,
+		probed:       ctimeNs != 0,
 		wantEvidence: true,
 		feedSeq:      h.store.FeedTouchSeq(row.Inode),
 		trackedAtNs:  h.trackedAtNow(),
@@ -940,6 +982,24 @@ func (h *JuiceMountHandler) uploadedHere(name string, row *metadata.Entry, sum [
 	}
 	if dirty := h.firstTries.followInfo(end, func(_ *metadata.Entry, _ trackedInfo) (*metadata.Entry, trackedInfo, bool) {
 		return &kept, info, true
+	}); len(dirty) > 0 {
+		h.syncLateRenames(false, dirty...)
+	}
+}
+
+// uploadedCtimeAdvanced updates the recorded ctimeNs of a just-uploaded tracked
+// entry when drain completion applies the file's final mode (which bumps ctime
+// without changing bytes) and pre-chmod ctime still matched the uploaded ctime.
+func (h *JuiceMountHandler) uploadedCtimeAdvanced(name string, oldCtimeNs, newCtimeNs int64) {
+	if oldCtimeNs == 0 || newCtimeNs == 0 || oldCtimeNs == newCtimeNs || h.firstTries.none() {
+		return
+	}
+	if dirty := h.firstTries.followInfo(h.lateRenameEnd(name), func(was *metadata.Entry, info trackedInfo) (*metadata.Entry, trackedInfo, bool) {
+		if info.theirs || was == nil || !info.probed || info.ctimeNs != oldCtimeNs {
+			return was, info, false
+		}
+		info.ctimeNs = newCtimeNs
+		return was, info, true
 	}); len(dirty) > 0 {
 		h.syncLateRenames(false, dirty...)
 	}
@@ -971,7 +1031,7 @@ func (f *firstTries) tracksUnprobed(end lateRenameEnd) bool {
 			delete(f.all, key)
 			continue
 		}
-		if key.to == end && was.dest != nil && !was.destInfo.probed && was.destInfo.wantEvidence && !was.destInfo.theirs {
+		if !key.to.empty() && key.to == end && was.dest != nil && !was.destInfo.probed && was.destInfo.wantEvidence && !was.destInfo.theirs {
 			f.count.Store(int32(len(f.all)))
 			return true
 		}
@@ -985,10 +1045,26 @@ func (f *firstTries) tracksUnprobed(end lateRenameEnd) bool {
 }
 
 // beforeChangeCtime returns the server ctime of name before a local metadata
-// change when an unprobed tracked rename watches name online. Returns 0 when no
-// probe is needed or the server does not match before.
+// change when an unprobed tracked rename or remove watches name online. Returns
+// 0 when no probe is needed or the server does not match before.
 func (h *JuiceMountHandler) beforeChangeCtime(name string, before *metadata.Entry) int64 {
-	if before == nil || !before.Mode.IsRegular() || before.LocalOnly || h.firstTries.none() || !h.firstTries.tracksUnprobed(h.lateRenameEnd(name)) {
+	if h.firstTries.none() || !h.firstTries.tracksUnprobed(h.lateRenameEnd(name)) {
+		return 0
+	}
+	return h.probeTrackedCtime(name, before)
+}
+
+// beforeChangeCtimeAny returns the server ctime of name before a local chmod
+// when any tracked rename or remove (probed or unprobed) watches name online.
+func (h *JuiceMountHandler) beforeChangeCtimeAny(name string, before *metadata.Entry) int64 {
+	if before == nil || h.firstTries.none() || !h.firstTries.tracks(h.lateRenameEnd(name)) {
+		return 0
+	}
+	return h.probeTrackedCtime(name, before)
+}
+
+func (h *JuiceMountHandler) probeTrackedCtime(name string, before *metadata.Entry) int64 {
+	if before == nil || !before.Mode.IsRegular() || (before.LocalOnly && syntheticInode(h.fileOf(before.Inode))) {
 		return 0
 	}
 	d := h.drainer.Load()
@@ -1006,6 +1082,75 @@ func (h *JuiceMountHandler) beforeChangeCtime(name string, before *metadata.Entr
 		return 0
 	}
 	return st.Ctim.Nano()
+}
+
+// chmodHere advances tracked entries for name after this Mac changed its mode
+// on the server (which advances ctime without changing bytes). For unprobed
+// entries (e.g. after a link-doubt first try) it verifies preCtimeNs < trackedAtNs
+// and re-stamps trackedAtNs; for probed hashless entries (e.g. > 32 MiB) it
+// verifies preCtimeNs == info.ctimeNs and records the post-chmod ctime.
+func (h *JuiceMountHandler) chmodHere(name string, before *metadata.Entry, preCtimeNs int64) {
+	if before == nil || !h.tracksLateRename(name) {
+		return
+	}
+	postCtimeNs := h.probeTrackedCtime(name, before)
+	uploadSeq := h.store.UploadSeq()
+	feedSeq := h.store.FeedTouchSeq(before.Inode)
+	trackedAtNs := h.trackedAtNow()
+	if postCtimeNs > 0 && (trackedAtNs == 0 || postCtimeNs >= trackedAtNs) {
+		trackedAtNs = postCtimeNs + 1
+	}
+	offline := h.drainer.Load() == nil || pin.IsOffline()
+	if dirty := h.firstTries.followInfo(h.lateRenameEnd(name), func(was *metadata.Entry, info trackedInfo) (*metadata.Entry, trackedInfo, bool) {
+		if info.theirs || was == nil || !h.sameVersion(was, before) {
+			return was, info, false
+		}
+		if !info.probed && info.wantEvidence {
+			if offline {
+				if h.store.FeedTouchSeq(was.Inode) != info.feedSeq {
+					info.theirs = true
+					info.latchedUploadSeq = uploadSeq
+					return was, info, true
+				}
+				return was, info, false
+			}
+			if info.trackedAtNs == 0 || preCtimeNs == 0 || postCtimeNs == 0 || preCtimeNs >= info.trackedAtNs {
+				info.theirs = true
+				info.latchedUploadSeq = uploadSeq
+				return was, info, true
+			}
+			info.trackedAtNs = trackedAtNs
+			info.feedSeq = feedSeq
+			return was, info, true
+		}
+		if info.probed {
+			canHash := (info.blocks != nil || info.hasHash) && was.Size <= comparedInACall
+			if !canHash {
+				// Cannot re-hash on retry (hashless or > comparedInACall): preserve
+				// ctime evidence strictly instead of clearing ctimeNs to 0.
+				if info.ctimeNs != 0 {
+					if preCtimeNs == info.ctimeNs && postCtimeNs != 0 {
+						info.ctimeNs = postCtimeNs
+						info.feedSeq = feedSeq
+						return was, info, true
+					}
+					if preCtimeNs != 0 && preCtimeNs != info.ctimeNs {
+						info.theirs = true
+						info.latchedUploadSeq = uploadSeq
+						return was, info, true
+					}
+				}
+				return was, info, false
+			}
+			// Content hash exists and is hashable on retry: clear ctime so any
+			// concurrent byte rewrite is still caught by hash verification.
+			info.ctimeNs = 0
+			return was, info, true
+		}
+		return was, info, false
+	}); len(dirty) > 0 {
+		h.syncLateRenames(false, dirty...)
+	}
 }
 
 // changedHere says that this Mac changed the file's metadata (e.g. its date) at name
@@ -1146,6 +1291,71 @@ func (jfs *juiceFS) tries(from, to string, try func() error) error {
 	return err
 }
 
+// triesRemove runs one try of REMOVE for name, remembering what this Mac showed
+// at name on the first try so a retry after "try later" never deletes a
+// teammate's file that arrived or changed meanwhile (SAVE-93).
+func (jfs *juiceFS) triesRemove(name string, try func() error) error {
+	h := jfs.handler
+	var key lateRenameKey
+	firstTime := false
+	var putSync []lateRenameKey
+	for looks := 0; ; looks++ {
+		told := h.firstTries.words()
+		key = jfs.lateRemoveKey(name)
+		cur := h.shownOrHeldRow(name)
+		var next firstTry
+		if was, again := h.firstTries.of(key); again {
+			firstTime = false
+			next.firstInFlight = was.firstInFlight
+			next.persisted = was.persisted
+			if h.waitsForUpload(name) && (was.source == nil || was.sourceInfo.wantEvidence || was.sourceInfo.theirs || was.sourceInfo.hadWaitingSave) {
+				next.source, next.sourceInfo = was.source, was.sourceInfo
+			} else if cur != nil && !cur.Mode.IsRegular() {
+				next.source, next.sourceInfo = was.source, was.sourceInfo
+				if !cur.IsDir && !next.sourceInfo.theirs && (was.source == nil || was.source.Mode.IsRegular() || !h.store.SameFile(was.source.Inode, cur.Inode)) {
+					next.sourceInfo.theirs = true
+					next.sourceInfo.latchedUploadSeq = h.store.UploadSeq()
+				}
+			} else {
+				next.source, next.sourceInfo = h.advanceTracked(name, was.source, was.sourceInfo, cur)
+			}
+		} else {
+			firstTime = true
+			next.firstInFlight = true
+			next.source, next.sourceInfo = cur, h.initialTrackedInfo(name, cur)
+			if h.waitsForUpload(name) {
+				if save := h.localSave(name); save.waits {
+					next.sourceInfo.hadWaitingSave = true
+					next.sourceInfo.waitingBase = save.base
+					if save.base.Ino != 0 {
+						next.sourceInfo.feedSeq = h.store.FeedTouchSeq(save.base.Ino)
+					}
+					next.sourceInfo.trackedAtNs = h.trackedAtNow()
+				}
+			}
+		}
+		var ok bool
+		if ok, putSync = h.firstTries.putTrack(key, next, told, looks == 3); ok {
+			break
+		}
+	}
+	if len(putSync) > 0 {
+		h.syncLateRenames(false, putSync...)
+	}
+	tryStart := time.Now()
+	err := try()
+	keep, needSync := h.firstTries.answeredTrack(key, err)
+	if needSync {
+		h.syncLateRenames(false, key)
+	}
+	if keep && time.Since(tryStart) < 500*time.Millisecond && !liveness.InDoubt() {
+		if firstTime || h.firstTries.needsProbe(key) {
+			h.captureTracked(key, name, "", !firstTime)
+		}
+	}
+	return err
+}
+
 func (h *JuiceMountHandler) captureTracked(key lateRenameKey, from, to string, lazy bool) {
 	d := h.drainer.Load()
 	if d == nil || pin.IsOffline() || liveness.InDoubt() {
@@ -1200,10 +1410,10 @@ func (d *Drainer) lookNowBounded(rt drainRoute, name string, timeout time.Durati
 // otherwise the file was modified at or after the first try started (even if
 // the feed has not delivered that change yet) and the caller must latch theirs.
 func (h *JuiceMountHandler) probeServerFileBounded(d *Drainer, name string, row *metadata.Entry, base trackedInfo, timeout time.Duration, lazy bool) (trackedInfo, bool, bool) {
-	if row == nil || !row.Mode.IsRegular() || row.LocalOnly || timeout <= 0 {
+	if row == nil || !row.Mode.IsRegular() || (row.LocalOnly && syntheticInode(h.fileOf(row.Inode))) || timeout <= 0 {
 		return trackedInfo{}, timeout <= 0, false
 	}
-	if spool := h.spool.Load(); spool != nil && spool.waitsForUpload(name) {
+	if h.waitsForUpload(name) {
 		return trackedInfo{}, false, false
 	}
 	deadline := time.Now().Add(timeout)
@@ -1213,7 +1423,7 @@ func (h *JuiceMountHandler) probeServerFileBounded(d *Drainer, name string, row 
 		return trackedInfo{}, errors.Is(err, errFUSETimeout), false
 	}
 	if st.Mode&unix.S_IFMT != unix.S_IFREG {
-		return trackedInfo{}, false, false
+		return trackedInfo{}, false, lazy
 	}
 	if !h.store.SameFile(row.Inode, uint64(st.Ino)) || st.Size != row.Size { //nolint:unconvert // int types differ on Darwin
 		return trackedInfo{}, false, lazy
@@ -1244,21 +1454,22 @@ func (h *JuiceMountHandler) probeServerFileBounded(d *Drainer, name string, row 
 }
 
 type serverHashResult struct {
-	blocks *trackedBlocks
-	whole  [32]byte
-	ok     bool
+	blocks   *trackedBlocks
+	whole    [32]byte
+	ok       bool
+	timedOut bool
 }
 
 func (d *Drainer) hashServerFileBounded(rt drainRoute, rel string, ino uint64, size int64, timeout time.Duration, wantBlocks bool) serverHashResult {
 	if timeout <= 0 || size < 0 || size > comparedInACall {
-		return serverHashResult{}
+		return serverHashResult{timedOut: timeout <= 0}
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 	select {
 	case hashProbeSem <- struct{}{}:
 	case <-ctx.Done():
-		return serverHashResult{}
+		return serverHashResult{timedOut: true}
 	}
 	ch := make(chan serverHashResult, 1)
 	go func() {
@@ -1269,18 +1480,18 @@ func (d *Drainer) hashServerFileBounded(rt drainRoute, rel string, ino uint64, s
 	case res := <-ch:
 		return res
 	case <-ctx.Done():
-		return serverHashResult{}
+		return serverHashResult{timedOut: true}
 	}
 }
 
 func (d *Drainer) hashServerFileOnce(ctx context.Context, rt drainRoute, rel string, ino uint64, size int64, wantBlocks bool) serverHashResult {
 	if ctx.Err() != nil {
-		return serverHashResult{}
+		return serverHashResult{timedOut: true}
 	}
 	if delay := testHashServerReadDelay.Load(); delay != nil {
 		(*delay)(ctx, rel)
 		if ctx.Err() != nil {
-			return serverHashResult{}
+			return serverHashResult{timedOut: true}
 		}
 	}
 	f, err := d.nsOpenRead(rt, rel)
@@ -1305,7 +1516,7 @@ func (d *Drainer) hashServerFileOnce(ctx context.Context, rt drainRoute, rel str
 		var off int64
 		for blockIdx := 0; off < size; blockIdx++ {
 			if ctx.Err() != nil {
-				return serverHashResult{}
+				return serverHashResult{timedOut: true}
 			}
 			want := clampProofBlockLen(size - off)
 			chunk := buf[:want]
@@ -1337,7 +1548,7 @@ func (d *Drainer) hashServerFileOnce(ctx context.Context, rt drainRoute, rel str
 		}
 	}
 	if ctx.Err() != nil {
-		return serverHashResult{}
+		return serverHashResult{timedOut: true}
 	}
 	fi2, err := f.Stat()
 	if err != nil || statInode(fi2) != ino || fi2.Size() != size ||
@@ -1366,6 +1577,9 @@ func fileCtimeNs(info os.FileInfo) int64 {
 		return 0
 	}
 	if ei, ok := info.(engineFileInfo); ok {
+		if ei.a.Ctime.IsZero() {
+			return 0
+		}
 		return ei.a.Ctime.UnixNano()
 	}
 	if st, ok := info.Sys().(*syscall.Stat_t); ok {
@@ -1419,7 +1633,7 @@ func (h *JuiceMountHandler) advanceTracked(name string, first *metadata.Entry, i
 		return first, info
 	}
 	if first != nil && h.sameVersion(first, now) {
-		if first.MtimeNsecKnown && !now.MtimeNsecKnown {
+		if (first.MtimeNsecKnown && !now.MtimeNsecKnown) || (!first.LocalOnly && now.LocalOnly) {
 			return first, info
 		}
 		return now, info
@@ -1457,67 +1671,115 @@ func (h *JuiceMountHandler) sameVersion(a, b *metadata.Entry) bool {
 // (metadata/own_marks.go) is no proof: it says who changed the file last, and not whose
 // version was changed.
 func (h *JuiceMountHandler) madeHere(name string, row *metadata.Entry) bool {
-	return h.madeHereAfter(name, row, 0)
+	if row.LocalOnly || h.waitsForUpload(name) {
+		return true
+	}
+	return h.store.UploadedAs(name, h.fileOf(row.Inode), row.Size, row.Mtime, row.MtimeNsecKnown)
 }
 
 func (h *JuiceMountHandler) madeHereAfter(name string, row *metadata.Entry, afterUploadSeq uint64) bool {
-	if row.LocalOnly {
-		return true
-	}
-	if spool := h.spool.Load(); spool != nil && spool.waitsForUpload(name) {
+	if h.waitsForUpload(name) {
 		return true
 	}
 	return h.store.UploadedAsAfter(name, h.fileOf(row.Inode), row.Size, row.Mtime, row.MtimeNsecKnown, afterUploadSeq)
 }
 
-func (h *JuiceMountHandler) contentChangedOnServer(key lateRenameKey, name string, isSource bool, first *metadata.Entry, info trackedInfo) (bool, error) {
-	d := h.drainer.Load()
-	if d == nil || pin.IsOffline() || first.LocalOnly {
-		return false, nil
+func (i trackedInfo) offlineCtimeBound() int64 {
+	if i.probed && i.ctimeNs != 0 {
+		return i.ctimeNs
 	}
-	if spool := h.spool.Load(); spool != nil && spool.waitsForUpload(name) {
-		return false, nil
+	if i.trackedAtNs > 1 {
+		return -(i.trackedAtNs - 1)
+	}
+	if i.wantEvidence {
+		return -1
+	}
+	return 0
+}
+
+func (h *JuiceMountHandler) contentChangedOnServer(key lateRenameKey, name string, isSource bool, first *metadata.Entry, info trackedInfo) (bool, error) {
+	changed, _, err := h.contentChangedOnServerCtime(key, name, isSource, first, info, false, false)
+	return changed, err
+}
+
+func (h *JuiceMountHandler) contentChangedOnServerCtime(key lateRenameKey, name string, isSource bool, first *metadata.Entry, info trackedInfo, retryOnStatErr, allowWaiting bool) (bool, int64, error) {
+	if first.LocalOnly && !info.wantEvidence {
+		return false, 0, nil
+	}
+	if !allowWaiting && h.waitsForUpload(name) {
+		return false, 0, nil
+	}
+	d := h.drainer.Load()
+	if d == nil || pin.IsOffline() {
+		if info.wantEvidence && h.store.FeedTouchSeq(first.Inode) != info.feedSeq {
+			return true, 0, nil
+		}
+		if retryOnStatErr {
+			return false, info.offlineCtimeBound(), nil
+		}
+		return false, 0, nil
 	}
 	if liveness.InDoubt() {
-		return false, errFUSETimeout // retry after link doubt clears instead of latching a false conflict
+		return false, 0, errFUSETimeout // retry after link doubt clears instead of latching a false conflict
 	}
 	rt := d.nsRoute()
 	st, err := d.lookNowBounded(rt, d.backendPath(name), lateRenameProbeTimeout)
-	if err != nil || st.Mode&unix.S_IFMT != unix.S_IFREG {
-		return false, nil
+	if err != nil {
+		if retryOnStatErr && !errors.Is(err, os.ErrNotExist) && !errors.Is(err, syscall.ENOTDIR) {
+			return false, 0, errFUSETimeout
+		}
+		return false, 0, nil
+	}
+	if st.Mode&unix.S_IFMT != unix.S_IFREG {
+		if retryOnStatErr {
+			return true, 0, nil
+		}
+		return false, 0, nil
 	}
 	if !h.store.SameFile(first.Inode, uint64(st.Ino)) || st.Size != first.Size { //nolint:unconvert // int types differ on Darwin
-		return true, nil
+		return true, 0, nil
 	}
 	if first.MtimeNsecKnown && st.Mtim.Nano() != first.Mtime.UnixNano() {
-		return true, nil
+		return true, 0, nil
 	}
 	if !info.unverified && info.ctimeNs != 0 && st.Ctim.Nano() == info.ctimeNs {
-		return false, nil
+		return false, st.Ctim.Nano(), nil
 	}
 	if info.blocks != nil {
-		got, ok := d.hashServerFileBlocksBounded(rt, d.backendPath(name), uint64(st.Ino), st.Size, lateRenameProbeTimeout) //nolint:unconvert // int types differ on Darwin
-		if !ok {
-			return true, nil
+		res := d.hashServerFileBounded(rt, d.backendPath(name), uint64(st.Ino), st.Size, lateRenameProbeTimeout, true) //nolint:unconvert // int types differ on Darwin
+		if !res.ok {
+			if retryOnStatErr && res.timedOut {
+				return false, 0, errFUSETimeout
+			}
+			return true, 0, nil
 		}
-		if !got.equal(info.blocks) {
-			return true, nil
+		if !res.blocks.equal(info.blocks) {
+			return true, 0, nil
 		}
 		if info.unverified {
 			if h.firstTries.markVerified(key, isSource, info.blocks, st.Ctim.Nano()) {
 				h.syncLateRenames(false, key)
 			}
 		}
-		return false, nil
+		return false, st.Ctim.Nano(), nil
 	}
 	if info.hasHash {
-		sum, ok := d.hashServerFileWholeBounded(rt, d.backendPath(name), uint64(st.Ino), st.Size, lateRenameProbeTimeout) //nolint:unconvert // int types differ on Darwin
-		if !ok {
-			return true, nil
+		res := d.hashServerFileBounded(rt, d.backendPath(name), uint64(st.Ino), st.Size, lateRenameProbeTimeout, false) //nolint:unconvert // int types differ on Darwin
+		if !res.ok {
+			if retryOnStatErr && res.timedOut {
+				return false, 0, errFUSETimeout
+			}
+			return true, 0, nil
 		}
-		return sum != info.sha256, nil
+		if res.whole != info.sha256 {
+			return true, 0, nil
+		}
+		return false, st.Ctim.Nano(), nil
 	}
-	return info.ctimeNs != 0, nil
+	if info.ctimeNs != 0 {
+		return true, 0, nil
+	}
+	return false, st.Ctim.Nano(), nil
 }
 
 // unprobedChangedOnServer checks an unprobed tracked regular server file
@@ -1529,37 +1791,238 @@ func (h *JuiceMountHandler) contentChangedOnServer(key lateRenameKey, name strin
 // doubt it asks the caller to retry (errFUSETimeout) without latching theirs.
 // Offline, it falls back to FeedTouchSeq.
 func (h *JuiceMountHandler) unprobedChangedOnServer(name string, first *metadata.Entry, info trackedInfo) (bool, error) {
-	if first.LocalOnly {
-		return false, nil
+	changed, _, err := h.unprobedChangedOnServerCtime(name, first, info, false, false)
+	return changed, err
+}
+
+func (h *JuiceMountHandler) unprobedChangedOnServerCtime(name string, first *metadata.Entry, info trackedInfo, retryOnStatErr, allowWaiting bool) (bool, int64, error) {
+	if first.LocalOnly && !info.wantEvidence {
+		return false, 0, nil
 	}
-	if spool := h.spool.Load(); spool != nil && spool.waitsForUpload(name) {
-		return false, nil
+	if !allowWaiting && h.waitsForUpload(name) {
+		return false, 0, nil
 	}
 	d := h.drainer.Load()
 	if d == nil || pin.IsOffline() {
-		return h.store.FeedTouchSeq(first.Inode) != info.feedSeq, nil
+		if h.store.FeedTouchSeq(first.Inode) != info.feedSeq {
+			return true, 0, nil
+		}
+		if retryOnStatErr {
+			return false, info.offlineCtimeBound(), nil
+		}
+		return false, 0, nil
 	}
 	if liveness.InDoubt() {
-		return false, errFUSETimeout
+		return false, 0, errFUSETimeout
 	}
 	rt := d.nsRoute()
 	st, err := d.lookNowBounded(rt, d.backendPath(name), lateRenameProbeTimeout)
 	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return false, nil
+		if errors.Is(err, os.ErrNotExist) || (retryOnStatErr && errors.Is(err, syscall.ENOTDIR)) {
+			return false, 0, nil
 		}
-		return true, nil
+		if retryOnStatErr {
+			return false, 0, errFUSETimeout
+		}
+		return true, 0, nil
 	}
 	if st.Mode&unix.S_IFMT != unix.S_IFREG {
-		return false, nil
+		if retryOnStatErr {
+			return true, 0, nil
+		}
+		return false, 0, nil
 	}
 	if !h.store.SameFile(first.Inode, uint64(st.Ino)) || st.Size != first.Size { //nolint:unconvert // int types differ on Darwin
-		return true, nil
+		return true, 0, nil
 	}
 	if first.MtimeNsecKnown && st.Mtim.Nano() != first.Mtime.UnixNano() {
-		return true, nil
+		return true, 0, nil
 	}
-	return info.trackedAtNs == 0 || st.Ctim.Nano() >= info.trackedAtNs, nil
+	if info.trackedAtNs == 0 || st.Ctim.Nano() >= info.trackedAtNs {
+		return true, 0, nil
+	}
+	return false, st.Ctim.Nano(), nil
+}
+
+func (jfs *juiceFS) verifyTrackedServerForRemove(key lateRenameKey, name string, first *metadata.Entry, info trackedInfo) (bool, int64, error) {
+	h := jfs.handler
+	if first != nil && info.probed && (info.ctimeNs != 0 || info.hasHash || info.blocks != nil) {
+		changed, verifiedCtime, checkErr := h.contentChangedOnServerCtime(key, name, true, first, info, true, true)
+		if checkErr != nil {
+			return false, 0, checkErr
+		}
+		if changed {
+			h.latchTrackedTheirs(key, true)
+			return true, 0, nil
+		}
+		return false, verifiedCtime, nil
+	}
+	if first != nil && !info.probed && info.wantEvidence {
+		changed, verifiedCtime, checkErr := h.unprobedChangedOnServerCtime(name, first, info, true, true)
+		if checkErr != nil {
+			return false, 0, checkErr
+		}
+		if changed {
+			h.latchTrackedTheirs(key, true)
+			return true, 0, nil
+		}
+		return false, verifiedCtime, nil
+	}
+	return false, 0, nil
+}
+
+func (jfs *juiceFS) verifyWaitingBaseForRemove(key lateRenameKey, name string, info trackedInfo) (bool, int64, error) {
+	h := jfs.handler
+	wb := info.waitingBase
+	wantCtime := wb.CtimeNs
+	if wantCtime <= 0 {
+		wantCtime = wb.BlocksCtimeNs
+	}
+	d := h.drainer.Load()
+	if d == nil || pin.IsOffline() {
+		if h.store.FeedTouchSeq(wb.Ino) != info.feedSeq {
+			h.latchTrackedTheirs(key, true)
+			return true, 0, nil
+		}
+		if wantCtime > 0 {
+			return false, wantCtime, nil
+		}
+		if info.trackedAtNs > 1 {
+			return false, -(info.trackedAtNs - 1), nil
+		}
+		return false, -1, nil
+	}
+	if liveness.InDoubt() {
+		return false, 0, errFUSETimeout
+	}
+	st, err := d.lookNowBounded(d.nsRoute(), d.backendPath(name), lateRenameProbeTimeout)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) {
+			return false, 0, nil
+		}
+		return false, 0, errFUSETimeout
+	}
+	if st.Mode&unix.S_IFMT != unix.S_IFREG ||
+		!h.store.SameFile(wb.Ino, uint64(st.Ino)) || //nolint:unconvert // int types differ on Darwin
+		st.Size != wb.Len ||
+		(wb.MtimeNs != 0 && st.Mtim.Nano() != wb.MtimeNs) {
+		h.latchTrackedTheirs(key, true)
+		return true, 0, nil
+	}
+	if wantCtime > 0 {
+		if st.Ctim.Nano() != wantCtime {
+			h.latchTrackedTheirs(key, true)
+			return true, 0, nil
+		}
+		return false, st.Ctim.Nano(), nil
+	}
+	if info.trackedAtNs == 0 || st.Ctim.Nano() >= info.trackedAtNs {
+		h.latchTrackedTheirs(key, true)
+		return true, 0, nil
+	}
+	return false, st.Ctim.Nano(), nil
+}
+
+func (jfs *juiceFS) removeWasProbed(name string) bool {
+	was, ok := jfs.handler.firstTries.of(jfs.lateRemoveKey(name))
+	return ok && was.sourceInfo.probed
+}
+
+// teammateSinceRemove reports whether a teammate's file arrived or modified name
+// after the first try of this REMOVE. When it verifies the server file is still
+// the tracked unmodified version, it returns the verified server ctimeNs (or a
+// negative upper bound while offline) so conditional unlink (what=3) and
+// offline deleteAlone close the TOCTOU window for same-size/same-mtime edits.
+// During link doubt (or a transient probe/hash timeout), it returns
+// errFUSETimeout without latching divergence so the caller retries cleanly.
+func (jfs *juiceFS) teammateSinceRemove(name string, save localSave) (late bool, ctimeNs int64, err error) {
+	h, key := jfs.handler, jfs.lateRemoveKey(name)
+	was, ok := h.firstTries.of(key)
+	if !ok || was.firstInFlight {
+		return false, 0, nil
+	}
+	first, info := was.source, was.sourceInfo
+	now := h.store.LookupByPath(name)
+	if now == nil {
+		if k := h.heldName(name); k != nil {
+			if k.base.Kind == metadata.SpoolBaseAtomicConflict {
+				return true, 0, nil
+			}
+			now = &metadata.Entry{
+				Path:           name,
+				Mode:           0o644,
+				Inode:          k.file,
+				Size:           k.base.Len,
+				Mtime:          time.Unix(0, k.base.MtimeNs),
+				MtimeNsecKnown: k.base.MtimeNs != 0,
+			}
+		}
+	}
+	if now == nil {
+		return false, 0, nil
+	}
+	if !now.Mode.IsRegular() {
+		if !now.IsDir && (first == nil || first.Mode.IsRegular() || !h.store.SameFile(first.Inode, now.Inode)) {
+			h.latchTrackedTheirs(key, true)
+			return true, 0, nil
+		}
+		return false, 0, nil
+	}
+	if save.waits {
+		if save.onlyHere(pin.IsOffline()) {
+			return false, 0, nil
+		}
+		if info.theirs {
+			return true, 0, nil
+		}
+		if save.base.Kind == metadata.SpoolBaseAtomicConflict {
+			h.latchTrackedTheirs(key, true)
+			return true, 0, nil
+		}
+		if save.overAFile() {
+			if first == nil {
+				h.latchTrackedTheirs(key, true)
+				return true, 0, nil
+			}
+			if info.wantEvidence {
+				if save.base.Kind == metadata.SpoolBaseWeak || save.base.Ino == 0 ||
+					!h.store.SameFile(first.Inode, save.base.Ino) ||
+					save.base.Len != first.Size ||
+					(first.MtimeNsecKnown && save.base.MtimeNs != first.Mtime.UnixNano()) {
+					h.latchTrackedTheirs(key, true)
+					return true, 0, nil
+				}
+				return jfs.verifyTrackedServerForRemove(key, name, first, info)
+			}
+			if info.hadWaitingSave {
+				wb := info.waitingBase
+				if (wb.Kind != metadata.SpoolBasePresent && wb.Kind != metadata.SpoolBaseMoved && wb.Kind != metadata.SpoolBaseReplace) ||
+					wb.Ino == 0 ||
+					save.base.Kind == metadata.SpoolBaseWeak || save.base.Ino == 0 ||
+					!h.store.SameFile(wb.Ino, save.base.Ino) ||
+					save.base.Len != wb.Len ||
+					save.base.MtimeNs != wb.MtimeNs {
+					h.latchTrackedTheirs(key, true)
+					return true, 0, nil
+				}
+				return jfs.verifyWaitingBaseForRemove(key, name, info)
+			}
+			h.latchTrackedTheirs(key, true)
+			return true, 0, nil
+		}
+		return false, 0, nil
+	}
+	if info.theirs {
+		if h.store.UploadedAsAfter(name, h.fileOf(now.Inode), now.Size, now.Mtime, now.MtimeNsecKnown, info.latchedUploadSeq) {
+			return false, 0, nil
+		}
+		return true, 0, nil
+	}
+	if h.byTeammate(name, first, now) {
+		h.latchTrackedTheirs(key, true)
+		return true, 0, nil
+	}
+	return jfs.verifyTrackedServerForRemove(key, name, first, info)
 }
 
 // teammateSince reports that name shows a teammate's version that was not there when the

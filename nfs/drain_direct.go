@@ -724,8 +724,14 @@ func (d *Drainer) finishPublished(rt drainRoute, row *metadata.SpoolRow, dest st
 			return
 		}
 	}
+	postCtimeNs := fileCtimeNs(ofi)
+	if postCtimeNs == 0 && engFD != nil && d.ns != nil && d.ns.tracksLateRename(row.NFSPath) {
+		if efi, statErr := engFD.Stat(); statErr == nil && statInode(efi) == ino && efi.Size() == row.Size && efi.ModTime().Equal(mtime) {
+			postCtimeNs = fileCtimeNs(efi)
+		}
+	}
 	keep = true
-	pd := pendingDrain{row: row, dest: dest, n: row.Size, mtime: mtime, ctime: fileInfoCtime(ofi), exact: ofi.ModTime().Equal(mtime), fd: osf, engFD: engFD, sidecarBody: sidecarBody, backingIdentity: destIdentity, main: ph.main}
+	pd := pendingDrain{row: row, dest: dest, n: row.Size, mtime: mtime, ctime: fileInfoCtime(ofi), exact: ofi.ModTime().Equal(mtime), fd: osf, engFD: engFD, sidecarBody: sidecarBody, backingIdentity: destIdentity, ctimeNs: postCtimeNs, main: ph.main}
 	if d.batch != nil {
 		d.batch.enqueue(pd)
 	} else {

@@ -36,18 +36,37 @@ type persistedEntry struct {
 	LocalOnly      bool   `json:"local_only,omitempty"`
 }
 
+type persistedSpoolBase struct {
+	Kind          metadata.SpoolBaseKind `json:"kind"`
+	Ino           uint64                 `json:"ino,omitempty"`
+	MtimeNs       int64                  `json:"mtime_ns,omitempty"`
+	CtimeNs       int64                  `json:"ctime_ns,omitempty"`
+	Len           int64                  `json:"len,omitempty"`
+	Staged        bool                   `json:"staged,omitempty"`
+	SentSHA       string                 `json:"sent_sha,omitempty"`
+	SentLen       int64                  `json:"sent_len,omitempty"`
+	Earlier       string                 `json:"earlier,omitempty"`
+	Keep          bool                   `json:"keep,omitempty"`
+	Uploaded      bool                   `json:"uploaded,omitempty"`
+	Finished      bool                   `json:"finished,omitempty"`
+	Blocks        []byte                 `json:"blocks,omitempty"`
+	BlocksCtimeNs int64                  `json:"blocks_ctime_ns,omitempty"`
+}
+
 type persistedTrackedInfo struct {
-	Theirs       bool   `json:"theirs,omitempty"`
-	CtimeNs      int64  `json:"ctime_ns,omitempty"`
-	SHA256       []byte `json:"sha256,omitempty"`
-	HasHash      bool   `json:"has_hash,omitempty"`
-	BlockSize    int64  `json:"block_size,omitempty"`
-	BlockHashes  []byte `json:"block_hashes,omitempty"`
-	HasBlocks    bool   `json:"has_blocks,omitempty"`
-	Unverified   bool   `json:"unverified,omitempty"`
-	Probed       bool   `json:"probed,omitempty"`
-	WantEvidence bool   `json:"want_evidence,omitempty"`
-	TrackedAtNs  int64  `json:"tracked_at_ns,omitempty"`
+	Theirs         bool                `json:"theirs,omitempty"`
+	CtimeNs        int64               `json:"ctime_ns,omitempty"`
+	SHA256         []byte              `json:"sha256,omitempty"`
+	HasHash        bool                `json:"has_hash,omitempty"`
+	BlockSize      int64               `json:"block_size,omitempty"`
+	BlockHashes    []byte              `json:"block_hashes,omitempty"`
+	HasBlocks      bool                `json:"has_blocks,omitempty"`
+	Unverified     bool                `json:"unverified,omitempty"`
+	Probed         bool                `json:"probed,omitempty"`
+	WantEvidence   bool                `json:"want_evidence,omitempty"`
+	TrackedAtNs    int64               `json:"tracked_at_ns,omitempty"`
+	HadWaitingSave bool                `json:"had_waiting_save,omitempty"`
+	WaitingBase    *persistedSpoolBase `json:"waiting_base,omitempty"`
 }
 
 func (k lateRenameKey) toDB() metadata.LateRenameKey {
@@ -118,13 +137,37 @@ func decodePersistedEntry(pe *persistedEntry) (*metadata.Entry, error) {
 
 func encodePersistedTrackedInfo(info trackedInfo) persistedTrackedInfo {
 	p := persistedTrackedInfo{
-		Theirs:       info.theirs,
-		CtimeNs:      info.ctimeNs,
-		HasHash:      info.hasHash,
-		Unverified:   info.unverified,
-		Probed:       info.probed,
-		WantEvidence: info.wantEvidence,
-		TrackedAtNs:  info.trackedAtNs,
+		Theirs:         info.theirs,
+		CtimeNs:        info.ctimeNs,
+		HasHash:        info.hasHash,
+		Unverified:     info.unverified,
+		Probed:         info.probed,
+		WantEvidence:   info.wantEvidence,
+		TrackedAtNs:    info.trackedAtNs,
+		HadWaitingSave: info.hadWaitingSave,
+	}
+	if info.hadWaitingSave {
+		wb := info.waitingBase
+		var blocks []byte
+		if len(wb.Blocks) > 0 {
+			blocks = []byte(wb.Blocks)
+		}
+		p.WaitingBase = &persistedSpoolBase{
+			Kind:          wb.Kind,
+			Ino:           wb.Ino,
+			MtimeNs:       wb.MtimeNs,
+			CtimeNs:       wb.CtimeNs,
+			Len:           wb.Len,
+			Staged:        wb.Staged,
+			SentSHA:       wb.SentSHA,
+			SentLen:       wb.SentLen,
+			Earlier:       wb.Earlier,
+			Keep:          wb.Keep,
+			Uploaded:      wb.Uploaded,
+			Finished:      wb.Finished,
+			Blocks:        blocks,
+			BlocksCtimeNs: wb.BlocksCtimeNs,
+		}
 	}
 	if info.hasHash {
 		p.SHA256 = append([]byte(nil), info.sha256[:]...)
@@ -145,13 +188,33 @@ func encodePersistedTrackedInfo(info trackedInfo) persistedTrackedInfo {
 
 func decodePersistedTrackedInfo(p persistedTrackedInfo) (trackedInfo, error) {
 	info := trackedInfo{
-		theirs:       p.Theirs,
-		ctimeNs:      p.CtimeNs,
-		hasHash:      p.HasHash,
-		unverified:   p.Unverified,
-		probed:       p.Probed,
-		wantEvidence: p.WantEvidence,
-		trackedAtNs:  p.TrackedAtNs,
+		theirs:         p.Theirs,
+		ctimeNs:        p.CtimeNs,
+		hasHash:        p.HasHash,
+		unverified:     p.Unverified,
+		probed:         p.Probed,
+		wantEvidence:   p.WantEvidence,
+		trackedAtNs:    p.TrackedAtNs,
+		hadWaitingSave: p.HadWaitingSave,
+	}
+	if p.WaitingBase != nil {
+		wb := p.WaitingBase
+		info.waitingBase = metadata.SpoolBase{
+			Kind:          wb.Kind,
+			Ino:           wb.Ino,
+			MtimeNs:       wb.MtimeNs,
+			CtimeNs:       wb.CtimeNs,
+			Len:           wb.Len,
+			Staged:        wb.Staged,
+			SentSHA:       wb.SentSHA,
+			SentLen:       wb.SentLen,
+			Earlier:       wb.Earlier,
+			Keep:          wb.Keep,
+			Uploaded:      wb.Uploaded,
+			Finished:      wb.Finished,
+			Blocks:        string(wb.Blocks),
+			BlocksCtimeNs: wb.BlocksCtimeNs,
+		}
 	}
 	if p.HasHash {
 		if len(p.SHA256) != sha256.Size {
@@ -272,7 +335,9 @@ func (h *JuiceMountHandler) loadFirstTries(spool *SpoolStore) {
 		was.sourceInfo.latchedUploadSeq = 0
 		was.destInfo.latchedUploadSeq = 0
 		if h.store != nil {
-			if was.source != nil {
+			if was.sourceInfo.hadWaitingSave && was.sourceInfo.waitingBase.Ino != 0 {
+				was.sourceInfo.feedSeq = h.store.FeedTouchSeq(was.sourceInfo.waitingBase.Ino)
+			} else if was.source != nil {
 				was.sourceInfo.feedSeq = h.store.FeedTouchSeq(was.source.Inode)
 			}
 			if was.dest != nil {

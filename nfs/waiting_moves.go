@@ -524,9 +524,16 @@ func (h *JuiceMountHandler) afterFailedRename(oldpath, newpath string, source, d
 // link or after the call for it ended without an answer (asked). false: the usual
 // answer. undo: see putMovesFor.
 func (h *JuiceMountHandler) deleteAlone(name string, row *metadata.Entry, save localSave, asked bool) (done bool, undo func() error, err error) {
+	return h.deleteAloneBounded(name, row, save, asked, 0)
+}
+
+func (h *JuiceMountHandler) deleteAloneBounded(name string, row *metadata.Entry, save localSave, asked bool, expectCtimeNs int64) (done bool, undo func() error, err error) {
 	undo = func() error { return nil }
 	spool := h.spool.Load()
 	if spool == nil {
+		return false, undo, nil
+	}
+	if !save.waits && h.isKeptUnshown(name, row) {
 		return false, undo, nil
 	}
 	if save.waits && save.base.Kind == metadata.SpoolBaseClaimed {
@@ -544,6 +551,10 @@ func (h *JuiceMountHandler) deleteAlone(name string, row *metadata.Entry, save l
 	file.To = ""
 	if !save.waits && h.unopened(row) {
 		file.File.CtimeNs = -1
+	} else if expectCtimeNs > 0 {
+		file.File.CtimeNs = expectCtimeNs
+	} else if expectCtimeNs < 0 && (file.File.CtimeNs == 0 || (file.File.CtimeNs < 0 && expectCtimeNs > file.File.CtimeNs)) {
+		file.File.CtimeNs = expectCtimeNs
 	}
 	if m, ok := h.recentMove(name); ok {
 		file.Shown, file.MovedNs = m.was, m.at.UnixNano()
@@ -590,6 +601,12 @@ func (s *SpoolStore) noteRecentMove(from, to string) {
 		s.moves.recent = make(map[string]recentMove) // thousands of renames in a minute are no saves
 	}
 	s.moves.recent[to] = recentMove{was: was, at: time.Now()}
+}
+
+func (s *SpoolStore) forgetRecentMove(name string) {
+	s.moves.mu.Lock()
+	delete(s.moves.recent, name)
+	s.moves.mu.Unlock()
 }
 
 func (h *JuiceMountHandler) recentMove(name string) (m recentMove, ok bool) {

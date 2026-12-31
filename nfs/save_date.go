@@ -810,4 +810,19 @@ func (d *Drainer) settleDate(p *pendingDrain) {
 	if !gotCtime.IsZero() {
 		p.ctime = gotCtime
 	}
+	if p.ctimeNs != 0 || (d.ns != nil && d.ns.tracksLateRename(p.row.NFSPath)) {
+		p.ctimeNs = 0
+		var fi os.FileInfo
+		var statErr error
+		if p.fd != nil {
+			fi, statErr = p.fd.Stat()
+		} else if p.engFD != nil {
+			fi, statErr = p.engFD.Stat()
+		}
+		if statErr == nil {
+			if c := fileCtimeNs(fi); c != 0 {
+				p.ctimeNs = c
+			}
+		}
+	}
 }

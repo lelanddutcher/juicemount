@@ -152,6 +152,7 @@ func (d *Drainer) moveSaveBeside(rt drainRoute, row *metadata.SpoolRow, stage *d
 	if d.ns == nil {
 		return moved
 	}
+	d.ns.latchLateRenameTheirsAll(row.NFSPath, d.ns.store.UploadSeq())
 	if op != nil {
 		op.mutated = true
 		op.settle = func() error { return d.ns.showBeside(d, rt, row.NFSPath, copied, dest, entry) }
