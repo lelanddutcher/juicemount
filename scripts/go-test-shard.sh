@@ -3,8 +3,11 @@
 #
 #   scripts/go-test-shard.sh ./nfs 1/3 -race -timeout=20m
 #
-# The tests are dealt out in turn from the test binary's own list, so each one
-# runs in exactly one part and a new test needs no list to be kept up to date.
+# Discovered tests are partitioned deterministically with Longest-Processing-
+# Time-First (LPT) bin-packing (scripts/shard_tests.py) using
+# scripts/nfs-test-weights.json when available for ./nfs, falling back to a
+# uniform default weight for unknown tests or other packages. Each test runs in
+# exactly one part and a new test needs no list to be kept up to date.
 # go test only: benchmarks do not run.
 set -euo pipefail
 
@@ -15,13 +18,35 @@ if ! [ "$part" -ge 1 ] || ! [ "$part" -le "$parts" ]; then
   exit 2
 fi
 
-all=$(go test "$@" -list '^(Test|Example|Fuzz)' "$pkg" | grep -E '^(Test|Example|Fuzz)')
-mine=$(awk -v part="$part" -v parts="$parts" 'NR % parts == part % parts' <<<"$all")
-[ -n "$mine" ] || { echo "part $part of $parts of $pkg has no tests" >&2; exit 1; }
-echo "$pkg part $part of $parts: $(wc -l <<<"$mine") of $(wc -l <<<"$all") tests"
+script_dir=$(cd "$(dirname "$0")" && pwd)
+weights_args=()
+if [ -n "${JM_TEST_SHARD_WEIGHTS:-}" ]; then
+  if [ -f "$JM_TEST_SHARD_WEIGHTS" ]; then
+    weights_args=(--weights "$JM_TEST_SHARD_WEIGHTS")
+  fi
+else
+  case "$pkg" in
+    ./nfs|nfs|*/nfs)
+      if [ -f "$script_dir/nfs-test-weights.json" ]; then
+        weights_args=(--weights "$script_dir/nfs-test-weights.json")
+      fi
+      ;;
+  esac
+fi
 
+all=$(go test "$@" -list '^(Test|Example|Fuzz)' "$pkg" | grep -E '^(Test|Example|Fuzz)')
+stats_file=$(mktemp)
 log=$(mktemp)
-trap 'rm -f "$log"' EXIT
+trap 'rm -f "$log" "$stats_file"' EXIT
+
+mine=$(python3 "$script_dir/shard_tests.py" \
+  --part "$part" --parts "$parts" \
+  "${weights_args[@]}" \
+  --stats-file "$stats_file" <<<"$all")
+[ -n "$mine" ] || { echo "part $part of $parts of $pkg has no tests" >&2; exit 1; }
+stats=$(cat "$stats_file")
+echo "$pkg part $part of $parts: $(wc -l <<<"$mine" | tr -d ' ') of $(wc -l <<<"$all" | tr -d ' ') tests ($stats)"
+
 status=0
 # "-": BSD paste (macOS) reads no standard input without it, and the pattern would be empty.
 pattern=$(paste -sd'|' - <<<"$mine")
