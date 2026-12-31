@@ -504,6 +504,20 @@ func (f *firstTries) tracks(name string) bool {
 	return false
 }
 
+// trackedAtNow returns the current time in the server's clock domain for
+// unprobed trackedAtNs comparisons against server st.Ctim. Returns 0 (fail
+// closed) when the store is in server-time mode without a valid anchor.
+func (h *JuiceMountHandler) trackedAtNow() int64 {
+	local := h.firstTries.clock()
+	if h.firstTries.now != nil {
+		return local.UnixNano()
+	}
+	if srv, ok := h.ownTime(local); ok {
+		return srv.UnixNano()
+	}
+	return 0
+}
+
 func (h *JuiceMountHandler) initialTrackedInfo(name string, row *metadata.Entry) trackedInfo {
 	if row == nil || !row.Mode.IsRegular() || row.LocalOnly {
 		return trackedInfo{}
@@ -514,7 +528,7 @@ func (h *JuiceMountHandler) initialTrackedInfo(name string, row *metadata.Entry)
 	return trackedInfo{
 		wantEvidence: true,
 		feedSeq:      h.store.FeedTouchSeq(row.Inode),
-		trackedAtNs:  h.firstTries.clock().UnixNano(),
+		trackedAtNs:  h.trackedAtNow(),
 	}
 }
 
@@ -541,7 +555,7 @@ func (h *JuiceMountHandler) uploadedHere(name string, row *metadata.Entry, sum [
 	info := trackedInfo{
 		wantEvidence: true,
 		feedSeq:      h.store.FeedTouchSeq(row.Inode),
-		trackedAtNs:  h.firstTries.clock().UnixNano(),
+		trackedAtNs:  h.trackedAtNow(),
 	}
 	if len(sum) == sha256.Size {
 		copy(info.sha256[:], sum)
@@ -620,8 +634,18 @@ func (h *JuiceMountHandler) changedHere(name string, before *metadata.Entry, pre
 	kept := *after
 	uploadSeq := h.store.UploadSeq()
 	feedSeq := h.store.FeedTouchSeq(kept.Inode)
-	trackedAtNs := h.firstTries.clock().UnixNano()
+	trackedAtNs := h.trackedAtNow()
 	offline := h.drainer.Load() == nil || pin.IsOffline()
+	// NoteServerTime anchors trackedAtNow as a conservative lower bound (up to RTT
+	// + wall-clock quantization behind true server time). After our own online date
+	// change bumps server ctime, advance trackedAtNs strictly past that observed
+	// post-change ctime (bounded to 1s ahead of trackedAtNs) so unprobed retries do
+	// not mistake our own ctime bump for a teammate rewrite.
+	if !offline && trackedAtNs > 0 && h.firstTries.now == nil {
+		if postCtimeNs := h.beforeChangeCtime(name, after); postCtimeNs >= trackedAtNs && postCtimeNs-trackedAtNs <= int64(time.Second) {
+			trackedAtNs = postCtimeNs + 1
+		}
+	}
 	h.firstTries.followInfo(name, func(was *metadata.Entry, info trackedInfo) (*metadata.Entry, trackedInfo, bool) {
 		if info.theirs || was == nil || !h.sameVersion(was, before) {
 			return was, info, false
@@ -658,7 +682,7 @@ func (h *JuiceMountHandler) changedHereVerified(name string, before, preExact *m
 	kept := *after
 	uploadSeq := h.store.UploadSeq()
 	feedSeq := h.store.FeedTouchSeq(kept.Inode)
-	trackedAtNs := h.firstTries.clock().UnixNano()
+	trackedAtNs := h.trackedAtNow()
 	h.firstTries.followInfo(name, func(was *metadata.Entry, info trackedInfo) (*metadata.Entry, trackedInfo, bool) {
 		if info.theirs || was == nil || !h.matchesTrackedBefore(was, before, preExact) {
 			return was, info, false

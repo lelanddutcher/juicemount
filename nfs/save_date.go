@@ -409,7 +409,8 @@ func (h *JuiceMountHandler) setServerDate(op *namespaceOperation, rel string, mt
 		return nil // the feed brings the row of this file
 	}
 	if known {
-		h.noteVerifiedOwnAttr(h.numberOnServer(row))
+		ino := h.numberOnServer(row)
+		h.noteVerifiedOwnAttrAt(ino, h.postOwnAttrCtime(rel, ino, row.Size, got.UnixNano()))
 	}
 	if err := h.store.SetOwnMtime(rel, row.Inode, got); err != nil {
 		return err

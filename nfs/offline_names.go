@@ -230,24 +230,23 @@ func (k *knownFile) over(now metadata.SpoolBase, epoch uint64) (metadata.SpoolBa
 // mirror has no change time. A teammate's change that keeps the length and the date
 // is found by its change time, which is after this Mac last heard of the file.
 func (h *JuiceMountHandler) knownBase(e *metadata.Entry, save localSave) metadata.SpoolBase {
-	heard, ino := time.Now(), h.numberOnServer(e)
+	ino := h.numberOnServer(e)
+	var heard time.Time
 	if since := pin.OfflineSince(); !since.IsZero() {
 		heard = h.store.HeardUntil(ino, since) // an app that started without a link heard nothing since
+	} else if h.store.Followed() {
+		// When following a server, HeardUntil is authoritative in Redis server time
+		// (SAVE-71): local e.ObservedAt must not bypass server-time conversion or
+		// outrun last_heard when this Mac's clock is ahead of Redis.
+		heard = h.store.HeardUntil(ino, time.Now())
 	} else if e.ObservedAt > 0 {
-		heard = time.Unix(0, e.ObservedAt)
-		if h.store.Followed() {
-			if f := h.store.HeardUntil(ino, time.Now()); f.After(heard) {
-				heard = f
-			}
-		}
+		heard = h.store.HeardUntil(ino, time.Unix(0, e.ObservedAt))
 	} else if opened := h.store.OpenedAt(); !opened.IsZero() {
-		// A row loaded from SQLite at boot has no live ObservedAt: use the prior
-		// run's persisted HeardUntil when following a server, or boot time otherwise.
-		if h.store.Followed() {
-			heard = h.store.HeardUntil(ino, time.Now())
-		} else {
-			heard = opened
-		}
+		// A row loaded from SQLite at boot has no live ObservedAt: use boot time when
+		// not following a server.
+		heard = h.store.HeardUntil(ino, opened)
+	} else {
+		heard = h.store.HeardUntil(ino, time.Now())
 	}
 	fromRow := metadata.SpoolBase{Kind: metadata.SpoolBaseReplace, Ino: ino, MtimeNs: rowMtimeNs(e), Len: e.Size, CtimeNs: -heard.UnixNano()}
 	if save.waits {
@@ -259,7 +258,9 @@ func (h *JuiceMountHandler) knownBase(e *metadata.Entry, save localSave) metadat
 			// as recorded, or with bytes that it sent (sentFile).
 			return metadata.SpoolBase{Kind: metadata.SpoolBaseReplace, Ino: save.base.Ino, MtimeNs: save.base.MtimeNs, CtimeNs: save.base.CtimeNs, Len: save.base.Len}
 		case metadata.SpoolBaseWeak: // the row has the save's own size and date
-			if at := save.created.Add(time.Second); at.Before(heard) { // it is kept in whole seconds
+			if at, ok := h.store.ServerTimeFor(save.created.Add(time.Second)); !ok {
+				heard = time.Unix(0, 1) // fail safe when local time cannot be mapped to server time
+			} else if at.Before(heard) { // it is kept in whole seconds
 				heard = at
 			}
 			fromRow.MtimeNs, fromRow.Len, fromRow.CtimeNs = save.base.MtimeNs, save.base.Len, -heard.UnixNano()

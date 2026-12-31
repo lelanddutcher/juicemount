@@ -100,15 +100,15 @@ type JuiceMountHandler struct {
 	// Acceptance-only zero-byte remote-content budget. Immutable after
 	// construction; the production read hot path pays one predictable branch,
 	// never an os.Getenv call.
-	testRefuseFUSEContentReads bool
-	testBeforeInPlaceMutation  func(path, operation string) error
-	testAfterInPlaceMutation   func(path, operation string)
-	testOwnRun                 func(inode uint64) ownRun
-	testReadAfterAdmission     func(path string)
+	testRefuseFUSEContentReads    bool
+	testBeforeInPlaceMutation     func(path, operation string) error
+	testAfterInPlaceMutation      func(path, operation string)
+	testOwnRun                    func(inode uint64) ownRun
+	testReadAfterAdmission        func(path string)
 	testCacheBeforeIdentity       func(path string)
 	testCacheBeforeSecondIdentity func(path string)
-	testWriteFDStat            func(f *os.File) (os.FileInfo, error)
-	testReadAfterServingCheck  func(path string)
+	testWriteFDStat               func(f *os.File) (os.FileInfo, error)
+	testReadAfterServingCheck     func(path string)
 	// testAfterInPlaceReadBound runs between the pre-read in-place hole check
 	// and the content read (B-9 mid-read hole race).
 	testAfterInPlaceReadBound func(path string)
@@ -2741,7 +2741,9 @@ func (h *JuiceMountHandler) ToHandle(f billy.Filesystem, path []string) []byte {
 		// Evicted, or only on the volume: mint the row and the handle from the
 		// volume's answer. The Lstat is bounded, so a stalled juicefs cannot
 		// block every LOOKUP that lands here.
-		fi, ok := h.lstatRel(metrics.FUSESrcForeground, fullPath, 2*time.Second)
+		me := h.metaRoute()
+		asked := time.Now()
+		fi, ok := h.lstatWith(me, metrics.FUSESrcForeground, fullPath, 2*time.Second)
 		// The mount can answer late, and a CREATE can have come and gone meanwhile.
 		if now := h.handleInode(fullPath); now != 0 {
 			h.store.RecordSyntheticHandle(now, fullPath)
@@ -2759,6 +2761,9 @@ func (h *JuiceMountHandler) ToHandle(f billy.Filesystem, path []string) []byte {
 			if applied, err := h.store.InsertFromFeed(entry); err != nil {
 				jmlog.Warn("a file of the volume is not recorded in the list", "path", fullPath, "error", err.Error())
 			} else if applied {
+				if !entry.IsDir && me != nil && !metadata.StreamPartialName(entry.Name) {
+					h.store.NoteFileHeard(entry.Inode, asked)
+				}
 				h.store.RecordSyntheticHandle(entry.Inode, fullPath)
 				return h.export.handle(h.store.ShownInode(entry.Inode))
 			}
@@ -7231,7 +7236,8 @@ func (jc *juiceChange) Chmod(name string, mode os.FileMode) error {
 			chmodErr := h.fsChmod(me, we, rel, rights.server)
 			result.backendApplied = chmodErr == nil
 			if chmodErr == nil && row != nil && known {
-				h.noteVerifiedOwnAttr(h.numberOnServer(row))
+				ino := h.numberOnServer(row)
+				h.noteVerifiedOwnAttrAt(ino, h.postOwnAttrCtime(rel, ino, row.Size, rowMtimeNs(row)))
 			}
 			if chmodErr == nil {
 				result.errnoKnown = true

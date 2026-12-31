@@ -491,7 +491,11 @@ func (h *JuiceMountHandler) afterFailedRename(oldpath, newpath string, source, d
 	if !known || file.File.Ino == 0 {
 		return false
 	}
-	file.Places, file.To, file.EndedNs = []string{oldpath, newpath}, newpath, time.Now().UnixNano()
+	endedNs := int64(1)
+	if now, ok := h.ownTimeUpper(time.Now()); ok {
+		endedNs = max(now.UnixNano(), 1)
+	}
+	file.Places, file.To, file.EndedNs = []string{oldpath, newpath}, newpath, endedNs
 	put := []metadata.WaitingMove{file}
 	if dest != nil {
 		old, known := h.fileOnServer(spool, newpath, dest, localSave{})

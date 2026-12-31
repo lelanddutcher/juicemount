@@ -797,6 +797,9 @@ func (rc *RedisClient) runKeyspaceSubscribe() (established bool) {
 			return true
 		}
 	}
+	// Anchor last_heard to Redis server time before the feed pump begins reporting
+	// answered pings. Failure is non-fatal: last_heard fails safe until TIME succeeds.
+	rc.syncServerTime(ctx)
 
 	pumpDone := make(chan struct{})
 	go func() {
@@ -828,7 +831,7 @@ func (rc *RedisClient) runKeyspaceSubscribe() (established bool) {
 			// first session can be trusted without a SCAN (shouldSkipBootGapFill): then nothing
 			// has read what changed while the app did not run.
 			if attrCo != nil && keyspaceEngagement(rc.engaged.Load()) == keyspaceEnabled && rc.scansDone.Load() > 0 {
-				rc.noteHeard(asked)
+				rc.noteFeedHeard(asked)
 			}
 		})
 		rc.store.SaveHeard() // the link is gone, or the app stops
@@ -873,6 +876,9 @@ func (rc *RedisClient) runKeyspaceSubscribe() (established bool) {
 				return
 			case <-t.C:
 				stampAlive()
+				if rc.store != nil && rc.store.ServerTimeNeedsRefresh() {
+					rc.syncServerTime(ctx)
+				}
 			}
 		}
 	}()
@@ -1694,6 +1700,7 @@ func (rc *RedisClient) reconcileDirOnce(dirInode, generation uint64, strict, alo
 		}
 	}
 
+	asked := time.Now()
 	var raw map[string]string
 	if rc.testReadDirRaw != nil {
 		raw, err = rc.testReadDirRaw(dirInode)
@@ -1918,6 +1925,19 @@ func (rc *RedisClient) reconcileDirOnce(dirInode, generation uint64, strict, alo
 		if e := byInode[c.inode]; e != nil && e.Path == c.childPath {
 			rights = sawRights(rights, e, attrByInode[c.inode])
 		}
+	}
+	ownedSet := make(map[string]struct{}, len(owned))
+	for _, p := range owned {
+		ownedSet[p] = struct{}{}
+	}
+	for _, e := range toUpsert {
+		if e.IsDir || StreamPartialName(e.Name) || e.inodeYielded || (e.span != nil && e.span.again) {
+			continue
+		}
+		if _, held := ownedSet[e.Path]; held {
+			continue
+		}
+		rc.noteFileHeard(e.Inode, asked)
 	}
 	deferred, folderAgain := rc.readAgain(dirInode, toUpsert, owned)
 	rc.readSlicesOf(toUpsert)
