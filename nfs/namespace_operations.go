@@ -216,6 +216,9 @@ type namespaceOperation struct {
 	// completion) so overlapping foreground mutations can wait briefly for them
 	// to finish (SAVE-41) instead of returning immediate JUKEBOX.
 	drain atomic.Bool
+	// waited records that this foreground operation waited for an overlapping
+	// drainer lease (SAVE-41) before acquiring ownership.
+	waited bool
 }
 
 func (op *namespaceOperation) markDrain() {
@@ -807,6 +810,7 @@ func runNamespaceOperationUntil[T any](h *JuiceMountHandler, names []string, dea
 	}
 	releaseDrainWait()
 	if wasDrainWaited {
+		op.waited = true
 		deadline = time.Now().Add(max(time.Until(deadline), min(origBudget, nameChangeTimeout())))
 	}
 	if time.Until(deadline) <= 0 {

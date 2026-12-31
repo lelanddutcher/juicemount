@@ -305,7 +305,7 @@ type whoWatch struct {
 	commitDone    time.Time    // when the last COMMIT walk batch finished (brief tail so markCommitted lands before settle walk)
 	commitNext    *commitBatch // at most one booked shared follow-up walk waiting behind it
 	commitRest    atomic.Int64 // whoClock: no COMMIT asks before this
-	commitLate atomic.Int64 // COMMITs that waited for whoCommitWait in vain
+	commitLate    atomic.Int64 // COMMITs that waited for whoCommitWait in vain
 	// paid is the settled budget of every look, of the goroutine and of COMMITs (whoClock):
 	// when the completed looks so far are down to 1/whoShare of the time. Up to whoBank of
 	// look time ahead of now is allowed, less in-flight booked walks (bankAt). payAt is the
@@ -538,6 +538,7 @@ func (e *SpoolEntry) writtenByLocked(from writeSender) {
 		w.again, w.looked, w.since = false, time.Time{}, time.Now() // on the mount that is there now, a program can have it
 	}
 	w.wrote = time.Now()
+	e.rec.fastRename = false
 	if e.store != nil {
 		w.awake = time.Duration(e.store.who.awake.Load())
 	}
@@ -1275,6 +1276,7 @@ func (s *SpoolStore) whoHeard(saves []*SpoolEntry, look openfiles.Look, took tim
 			w.looked = look.Began // a later question found it closed
 		case len(holders) != 0:
 			w.looked, w.seen, w.holders, w.mount = look.Began, look.Began, holders, mount
+			e.rec.fastRename = false
 			if look.Began.After(w.told) {
 				w.told, w.maybe = look.Began, look.Began
 			}

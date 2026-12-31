@@ -225,6 +225,18 @@ func (f *firstTries) put(key completedMutationKey, was firstTry, told uint64, al
 	return true
 }
 
+// markWaited clears firstInFlight when a foreground rename waited inside
+// runNamespaceOperationUntil (e.g. SAVE-41 ending-upload wait) so teammateSince
+// still checks for teammate edits that arrived during the wait.
+func (f *firstTries) markWaited(key completedMutationKey) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if was, ok := f.all[key]; ok && was.firstInFlight {
+		was.firstInFlight = false
+		f.all[key] = was
+	}
+}
+
 // answered ends the memory of a rename, unless the client was told to try later.
 // It reports whether the rename remains remembered.
 func (f *firstTries) answered(key completedMutationKey, err error) bool {

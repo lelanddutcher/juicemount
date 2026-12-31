@@ -1,11 +1,9 @@
 package nfs
 
 import (
-	"path"
 	"slices"
 	"strings"
 	"sync"
-	"time"
 )
 
 // SpoolIndex is a path → *SpoolEntry in-memory lookup table.
@@ -214,12 +212,7 @@ func (idx *SpoolIndex) Rotate(moves []spoolIndexRotate) {
 		// A sign of its end (endSignLocked): its own new name (different basename,
 		// or the file itself moved out of a temp folder like Cocoa's atomic save),
 		// not a folder renamed above it and never a sillyrename to a hidden .nfs name.
-		if isSillyRenameTarget(mv.newPath) {
-			mv.entry.rec.renamed = false
-		} else if mv.ownRename || path.Base(mv.entry.nfsPath) != path.Base(mv.newPath) {
-			mv.entry.rec.renamed = true
-			mv.entry.who.signed = time.Now()
-		}
+		mv.entry.markRenamedLocked(mv.ownRename, mv.newPath)
 		mv.entry.nfsPath = mv.newPath
 		if !kept[i] || mv.drop {
 			continue

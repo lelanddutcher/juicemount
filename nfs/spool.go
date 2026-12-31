@@ -3338,12 +3338,7 @@ func (e *SpoolEntry) adoptRename(newPath string, newID int64) {
 	// A sign of its end (endSignLocked): its own new name. Not the new name of a folder above
 	// it, which somebody else can give while the program pauses (as in endedBefore), and
 	// never a sillyrename to a hidden .nfs name.
-	if isSillyRenameTarget(newPath) {
-		e.rec.renamed = false
-	} else if path.Base(e.nfsPath) != path.Base(newPath) {
-		e.rec.renamed = true
-		e.who.signed = time.Now()
-	}
+	e.markRenamedLocked(false, newPath)
 	e.nfsPath = newPath
 	e.id = newID
 	e.cohortID.Store(newID)
@@ -4072,22 +4067,44 @@ func isSillyRenameTarget(name string) bool {
 	return sillyName(name) || strings.HasPrefix(path.Base(name), gonePrefix)
 }
 
-// fastRenameLocked reports that this save was renamed into its final name,
-// every written byte is committed with no pending writes, and no earlier end
-// guess was proved wrong by a later WRITE. The caller holds e.mu.
+// markRenamedLocked records a rename into newPath. Only saves renamed while no
+// open writer is observed holding them qualify for SPEED-5 fast finalize; files
+// renamed while held open keep the full SAVE-69 whoSettle safety window on close.
+// The caller holds e.mu.
+func (e *SpoolEntry) markRenamedLocked(ownRename bool, newPath string) {
+	if isSillyRenameTarget(newPath) {
+		e.rec.renamed = false
+		e.rec.fastRename = false
+		return
+	}
+	if ownRename || path.Base(e.nfsPath) != path.Base(newPath) {
+		e.rec.renamed = true
+		e.who.signed = time.Now()
+		heldAtRename := len(e.who.holders) > 0 ||
+			(!e.who.seen.IsZero() && (e.who.left.IsZero() || e.who.seen.After(e.who.left) || e.who.told.After(e.who.left)))
+		e.rec.fastRename = !heldAtRename
+	}
+}
+
+// fastRenameLocked reports that this save was renamed into its final name while
+// no open writer held it, every written byte is committed with no pending
+// writes, and no earlier end guess was proved wrong by a later WRITE. The caller
+// holds e.mu.
 func (e *SpoolEntry) fastRenameLocked() bool {
-	return e.rec.renamed && !isSillyRenameTarget(e.nfsPath) && (e.committed || e.writtenEnd == 0) && e.wrongEnds == 0 &&
+	return e.rec.fastRename && e.rec.renamed && !isSillyRenameTarget(e.nfsPath) && (e.committed || e.writtenEnd == 0) && e.wrongEnds == 0 &&
 		!e.rec.open && len(e.rec.fresh) == 0 && e.parked == 0 &&
 		!e.writeInLineLocked()
 }
 
 // fastRenameClosedLocked reports that this save was closed by its writer BEFORE
-// its atomic rename (w.signed after w.left) and a walk saw nobody holding it.
-// Files renamed while still open keep the full SAVE-69 whoSettle window so a
-// close-and-reopen within half a second never exposes a half file. The caller holds e.mu.
+// its atomic rename (w.signed after w.left, with no subsequent open-writer
+// observation) and a walk saw nobody holding it. Files renamed while still open
+// keep the full SAVE-69 whoSettle window so a close-and-reopen within half a
+// second never exposes a half file. The caller holds e.mu.
 func (e *SpoolEntry) fastRenameClosedLocked() bool {
 	return e.fastRenameLocked() && !e.who.nobody.IsZero() && len(e.who.holders) == 0 &&
-		e.who.ofClose && !e.who.left.IsZero() && e.who.signed.After(e.who.left)
+		e.who.ofClose && !e.who.left.IsZero() && e.who.signed.After(e.who.left) &&
+		!e.who.seen.After(e.who.left) && !e.who.told.After(e.who.left) && !e.who.maybe.After(e.who.signed)
 }
 
 // fastRenameRemainingLocked returns how long remains before a fast-rename entry

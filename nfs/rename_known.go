@@ -313,8 +313,10 @@ func (h *JuiceMountHandler) leaveUploaded(from, to string, save localSave) error
 	spool := h.spool.Load()
 	spool.sent.mu.Lock() // until the row says that the save does not go on with the file
 	defer spool.sent.mu.Unlock()
-	if err := spool.noteSent(from, save, true); err != nil {
-		return err
+	if save.base.Ino != 0 {
+		if err := spool.noteSent(from, save, true); err != nil {
+			return err
+		}
 	}
 	row, err := spool.Meta().LookupByPath(to)
 	if err != nil {

@@ -651,15 +651,7 @@ func (d *Drainer) SetOnDrainCommit(fn func(metadata.DrainCommitItem) (metadata.D
 }
 
 func (d *Drainer) SetOnDrainAdmission(fn func(string) *namespaceOperation) {
-	if fn == nil {
-		d.onDrainAdmission = nil
-		return
-	}
-	d.onDrainAdmission = func(name string) *namespaceOperation {
-		op := fn(name)
-		op.markDrain()
-		return op
-	}
+	d.onDrainAdmission = fn
 }
 
 // drainPauseVisibleAfter is how long the mount check may keep the drainer

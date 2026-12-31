@@ -98,15 +98,15 @@ type JuiceMountHandler struct {
 	// Acceptance-only zero-byte remote-content budget. Immutable after
 	// construction; the production read hot path pays one predictable branch,
 	// never an os.Getenv call.
-	testRefuseFUSEContentReads bool
-	testBeforeInPlaceMutation  func(path, operation string) error
-	testAfterInPlaceMutation   func(path, operation string)
-	testOwnRun                 func(inode uint64) ownRun
-	testReadAfterAdmission     func(path string)
+	testRefuseFUSEContentReads    bool
+	testBeforeInPlaceMutation     func(path, operation string) error
+	testAfterInPlaceMutation      func(path, operation string)
+	testOwnRun                    func(inode uint64) ownRun
+	testReadAfterAdmission        func(path string)
 	testCacheBeforeIdentity       func(path string)
 	testCacheBeforeSecondIdentity func(path string)
-	testWriteFDStat            func(f *os.File) (os.FileInfo, error)
-	testReadAfterServingCheck  func(path string)
+	testWriteFDStat               func(f *os.File) (os.FileInfo, error)
+	testReadAfterServingCheck     func(path string)
 	// testAfterInPlaceReadBound runs between the pre-read in-place hole check
 	// and the content read (B-9 mid-read hole race).
 	testAfterInPlaceReadBound func(path string)
@@ -1560,7 +1560,7 @@ func (h *JuiceMountHandler) SetSpool(spool *SpoolStore, drainer *Drainer) {
 		// FUSE yet. Without this, Stat reports the Create-time size 0 until
 		// the next Redis reconcile.
 		drainer.SetOnDrainAdmission(func(name string) *namespaceOperation {
-			return h.namespace.beginDrain([]string{name})
+			return h.namespace.begin([]string{name})
 		})
 		drainer.SetOnDirAdmission(func(name string) *namespaceOperation {
 			return h.namespace.beginDrainShallow([]string{name})
@@ -5746,6 +5746,9 @@ func (jfs *juiceFS) rename(oldpath, newpath string, op *namespaceOperation) erro
 	}
 	save, offline := jfs.handler.localSave(oldpath), pin.IsOffline()
 	destSave := jfs.handler.localSave(newpath) // it ends below
+	if op != nil && op.waited && oldpath != newpath {
+		jfs.handler.firstTries.markWaited(jfs.mutationKey("rename", oldpath, newpath))
+	}
 	// late: a teammate's version came to the new name after the program asked (late_rename.go).
 	late := false
 	// alone: files of the server take part, and the server follows later.

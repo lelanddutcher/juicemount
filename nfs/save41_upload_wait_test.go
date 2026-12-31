@@ -702,3 +702,77 @@ func TestSave41WaitingMovesSettleUsesDrainLease(t *testing.T) {
 		})
 	})
 }
+
+// SAVE-41 regression: if a teammate updates the destination while RENAME waits
+// inside SAVE-41's bounded ending-upload wait (op.waited), teammateSince must
+// still detect the teammate's version and preserve both files (conflict copy)
+// instead of treating the delayed RENAME as an unwaited first attempt.
+func TestSave41TeammateEditDuringUploadWaitPreserved(t *testing.T) {
+	eachPauseApp(t, func(t *testing.T, a *offlineApp) {
+		v0 := patternedPayload(10<<10, 1)
+		v1 := patternedPayload(12<<10, 2)
+		v2 := patternedPayload(14<<10, 3)
+		teammateBody := patternedPayload(11<<10, 99)
+
+		a.onServer("/doc.txt", v0)
+		a.known("doc.txt")
+
+		if !a.c.save("/v1.tmp", v1) {
+			t.Fatalf("save v1.tmp: %v", a.c.log)
+		}
+		if !a.c.rename("/v1.tmp", "/doc.txt") {
+			t.Fatalf("rename v1: %v", a.c.log)
+		}
+
+		// Finish v1 first, then pause uploads and save v2.tmp so v2.tmp is not
+		// concurrently drained while we hold a synthetic drain lease on it.
+		a.send()
+		untilTrue(t, "v1 reaches server", func() bool {
+			got, ok := a.atName("doc.txt")
+			return ok && bytes.Equal(got, v1)
+		})
+		a.uploads(false)
+		if !a.c.save("/v2.tmp", v2) {
+			t.Fatalf("save v2.tmp: %v", a.c.log)
+		}
+
+		h := a.srv.Handler()
+		hold := h.namespace.beginDrain([]string{"v2.tmp"})
+		if hold == nil {
+			t.Fatal("beginDrain v2.tmp failed")
+		}
+		defer func() {
+			if hold != nil {
+				hold.finish(nil)
+			}
+		}()
+
+		type renameRes struct {
+			st   uint32
+			took time.Duration
+		}
+		done := make(chan renameRes, 1)
+		go func() {
+			st, took := a.c.renameOnceStatus("/v2.tmp", "/doc.txt")
+			done <- renameRes{st: st, took: took}
+		}()
+
+		// Wait until RENAME has recorded its firstTry and is parked waiting on hold.
+		untilTrue(t, "RENAME parked in SAVE-41 wait", func() bool {
+			return drainWaiters.Load() > 0
+		})
+		// Teammate updates /doc.txt while our RENAME is parked in SAVE-41!
+		a.arrive("doc.txt", teammateBody)
+		time.Sleep(30 * time.Millisecond)
+
+		hold.finish(nil)
+		hold = nil
+
+		res := <-done
+		if res.st != stOK {
+			t.Fatalf("RENAME after SAVE-41 wait status=%d (took %v), want OK", res.st, res.took)
+		}
+		a.uploads(true)
+		a.keeps(map[string][]byte{"doc.txt": teammateBody}, v2)
+	})
+}

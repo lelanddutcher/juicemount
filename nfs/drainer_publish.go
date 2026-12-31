@@ -525,6 +525,27 @@ func (d *Drainer) beginInstallLease(row *metadata.SpoolRow) (*namespaceOperation
 	return op, true
 }
 
+// beginFinishLease takes the namespace lease for an upload step and marks it as
+// a drain lease so overlapping foreground mutations wait briefly (SAVE-41)
+// instead of returning immediate JUKEBOX. Calling markDrain after admit keeps
+// test hooks installed via SetOnDrainAdmission free to block inside admit
+// before the drain flag is armed.
+func (d *Drainer) beginFinishLease(row *metadata.SpoolRow) (*namespaceOperation, bool) {
+	op, ok := d.beginInstallLease(row)
+	if ok && op != nil {
+		op.markDrain()
+	}
+	return op, ok
+}
+
+func (d *Drainer) admitDrain(name string) *namespaceOperation {
+	op := d.admit(name)
+	if op != nil {
+		op.markDrain()
+	}
+	return op
+}
+
 // drainStillClaimed reports whether row is still this worker's claimed drain.
 // A REMOVE or replacement cancels the row (DeleteActiveByPath deletes draining
 // rows), and a canceled drain must not write the name.
@@ -612,7 +633,7 @@ const drainLooksLimit = 5
 func (d *Drainer) openDrainTargetOnce(rt drainRoute, row *metadata.SpoolRow, dest string, lease leaseDecision, mtime time.Time, own *ownBytes, seen *unix.Stat_t, inPlace string) (tgt *drainTarget, unproved *unix.Stat_t, changed *changedSinceLook, _ bool) {
 	base, accepted := d.rowDrainBase(row)
 	tainted := lease.taints(accepted)
-	op, ok := d.beginInstallLease(row)
+	op, ok := d.beginFinishLease(row)
 	if !ok {
 		return nil, nil, nil, false
 	}
@@ -1141,7 +1162,7 @@ func lstatUnixWithTimeout(p string, timeout time.Duration) (unix.Stat_t, error, 
 // installNewName publishes a staged new file under the install lease. It
 // returns ok=false when it has already disposed of the row.
 func (d *Drainer) installNewName(rt drainRoute, row *metadata.SpoolRow, stage *drainStage, dest string, tainted bool) bool {
-	op, ok := d.beginInstallLease(row)
+	op, ok := d.beginFinishLease(row)
 	if !ok {
 		stage.discard()
 		return false
