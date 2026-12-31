@@ -122,6 +122,7 @@ func (s *Store) takeRights(seen []seenRights) error {
 				e.Version.Revision++
 			}
 		}
+		s.noteDirMutatedLocked(parentKeyOf(r.path))
 	}
 	return nil
 }

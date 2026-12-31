@@ -2619,6 +2619,7 @@ func nfsServerStartSerialized(configJSON *C.char, recovery *servingDesiredRecord
 						// Register all callbacks before the sweep can start the drainer.
 						rc.SetSpoolGuard(spool.KeepsName)
 						rc.SetUploadProbe(spool.HasPending)
+						rc.SetUploadList(spool.PendingPaths)
 
 						// Beside the start: connecting the lease client takes round trips, and the
 						// control plane binds only after this function. Stop() is safe for a

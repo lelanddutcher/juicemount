@@ -148,6 +148,7 @@ func (s *Store) deletePathsConditional(entries []*Entry, lost bool) error {
 					delete(s.dirVisibilityMtime, p)
 				}
 			}
+			s.notePathDeletedLocked(p)
 		}
 		// The gate prevents new cache-only children across Commit and parent
 		// removal. File removal retains bounded cache-lock chunks.
