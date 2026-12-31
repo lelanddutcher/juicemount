@@ -53,8 +53,8 @@ const numClasses = 5
 func DefaultClassLimits() map[wire.Class]int {
 	return map[wire.Class]int{
 		wire.ClassCtl:   16,
-		wire.ClassRead:  96, // as many as the helper works on at once: a folder of small files on a far link (nfs/far_line.go)
-		wire.ClassMeta:  24, // eight files that are changed in place look at their names
+		wire.ClassRead:  96, // matches jmengine.DefaultClassCaps()[ClassRead] for cold uncached folder bursts
+		wire.ClassMeta:  64, // matches jmengine.DefaultClassCaps()[ClassMeta] for concurrent GetAttr/AuthoritativeSize bursts
 		wire.ClassWrite: 16, // a change in place holds one until the server has it
 		wire.ClassBulk:  12,
 	}

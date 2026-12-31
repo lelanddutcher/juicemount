@@ -81,9 +81,30 @@ func (h *JuiceMountHandler) renameKnown(from, to string, dest shownFile, guess r
 		if over.Inode == src {
 			return ends.rename(0) // one file under two names
 		}
+		var preParentIno uint64
+		if ends.we == nil {
+			if p, kerr := d.kernelFolder(d.backendPath(to)); kerr == nil {
+				preParentIno = p
+			} else if p, ok := h.folderNumber(path.Dir(to)); ok {
+				preParentIno = p
+			}
+		}
 		if err = h.renameOver(src, over, func() error { return ends.rename(0) }); !nameTaken(err) {
 			if errors.Is(err, errExpectNotSaid) {
 				return errNotSent
+			}
+			if err == nil && over.Inode != 0 && over.Inode != src {
+				parentIno := preParentIno
+				if ends.we != nil {
+					parentIno = ends.np.Ino
+				}
+				d.watchReplacedInode(replacedTarget{
+					nfsPath:   to,
+					dest:      d.backendPath(to),
+					parentIno: parentIno,
+					destName:  path.Base(to),
+					old:       over,
+				})
 			}
 			return err
 		}

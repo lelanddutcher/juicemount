@@ -41,6 +41,10 @@ var ErrReadProofOtherFile = errors.New("the path leads to another file on the se
 // proof even if the connection or setting changes before the caller returns.
 var ErrReadProofVolume = errors.New("authoritative Redis format refused")
 
+// ErrReadProofHardLink reports that the server answered cleanly, but the file
+// has Parent=0 (a hard link) which single-parent path proofs cannot prove.
+var ErrReadProofHardLink = errors.New("hardlinked file has no single parent for path proof")
+
 // RedisPathNode is a full-width JuiceFS 1.3.1 dentry and inode-attr observation.
 type RedisPathNode struct {
 	Path                     string
@@ -104,7 +108,7 @@ func decodeReadProofAttr(raw string, wantType uint8, wantParent uint64) (RedisPa
 	// refuse them here until a separate multi-parent read contract exists.
 	// That is no proof, but it does not say that the file is another one.
 	if parent == 0 {
-		return RedisPathNode{}, ErrReadPathProof
+		return RedisPathNode{}, fmt.Errorf("%w: %w", ErrReadPathProof, ErrReadProofHardLink)
 	}
 	if parent != wantParent {
 		return RedisPathNode{}, fmt.Errorf("%w: %w", ErrReadPathProof, ErrReadProofOtherFile)

@@ -88,6 +88,10 @@ const (
 	// JMUnlinkExpect says which file an unlink may remove (JuiceMount patch
 	// 0058, pkg/vfs/jm_unlink_expect.go).
 	JMUnlinkExpect = 1112
+	// JMRescueTrash moves a trashed regular file back into its original folder
+	// without replacing any existing name (JuiceMount patch 0060,
+	// pkg/vfs/jm_rescue_trash.go).
+	JMRescueTrash = 1113
 )
 
 const (

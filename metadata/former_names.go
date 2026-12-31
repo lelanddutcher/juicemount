@@ -8,6 +8,7 @@ import (
 	"errors"
 	"os"
 	"path"
+	"slices"
 	"strconv"
 	"time"
 
@@ -76,6 +77,118 @@ func (rc *RedisClient) OnVolume(ctx context.Context, inode uint64) (exists bool,
 	}
 	parent = be64(raw, 63) // meta.Attr.Marshal
 	return decodeInodeNlink(raw) > 0 && parent < juicefsTrash, parent, nil
+}
+
+// InodeState describes an inode as Redis stores it at this moment. TrashDir is
+// non-zero (> juicefsTrash) only when the file is in an hourly trash directory
+// and has no live link outside the trash. TrashDirs lists every hourly trash
+// directory holding the inode (descending) when a hard-linked file spans
+// multiple trash hours with no live link.
+type InodeState struct {
+	Exists    bool
+	Regular   bool
+	Parent    uint64
+	TrashDir  uint64
+	TrashDirs []uint64
+	Nlink     uint64
+	Size      int64
+	MtimeNs   int64
+	CtimeNs   int64
+}
+
+// InodeState reads the raw Redis attributes of inode directly, without caches.
+// For a hard-linked inode (Parent == 0), it also inspects p<inode> so a file
+// that still has a live link outside the trash reports TrashDir == 0.
+func (rc *RedisClient) InodeState(ctx context.Context, inode uint64) (InodeState, error) {
+	if rc == nil {
+		return InodeState{}, errors.New("no connection to the metadata server")
+	}
+	key := "i" + strconv.FormatUint(inode, 10)
+	var raw []byte
+	var err error
+	if fn := rc.testReadAttrs; fn != nil {
+		vals, ferr := fn([]string{key})
+		if err = ferr; err == nil {
+			attr, there := vals[0].(string)
+			if raw = []byte(attr); !there {
+				err = redis.Nil
+			}
+		}
+	} else {
+		db := rc.redisDB()
+		if db == nil {
+			return InodeState{}, errors.New("no connection to the metadata server")
+		}
+		raw, err = db.Get(ctx, key).Bytes()
+	}
+	if errors.Is(err, redis.Nil) {
+		return InodeState{Exists: false}, nil
+	}
+	if err != nil {
+		return InodeState{}, err
+	}
+	if len(raw) < 71 {
+		return InodeState{}, ErrMirrorConflict
+	}
+	mtime, size, ok := decodeInodeAttrTime(raw)
+	ctime, okC := decodeInodeAttrCtime(raw)
+	if !ok || !okC {
+		return InodeState{}, ErrMirrorConflict
+	}
+	const typeFile = 1 // meta.TypeFile
+	parent := be64(raw, 63)
+	st := InodeState{
+		Exists:  true,
+		Regular: raw[1]>>4 == typeFile,
+		Parent:  parent,
+		Nlink:   decodeInodeNlink(raw),
+		Size:    size,
+		MtimeNs: mtime.UnixNano(),
+		CtimeNs: ctime.UnixNano(),
+	}
+	if parent > juicefsTrash {
+		st.TrashDir = parent
+	} else if parent == 0 && st.Regular {
+		if db := rc.redisDB(); db != nil {
+			parents, perr := db.HGetAll(ctx, "p"+strconv.FormatUint(inode, 10)).Result()
+			if perr != nil {
+				return InodeState{}, perr
+			}
+			var trashDirs []uint64
+			hasLive := false
+			for k, v := range parents {
+				cnt, cerr := strconv.ParseInt(v, 10, 64)
+				if cerr != nil || cnt <= 0 {
+					continue
+				}
+				p, perr := strconv.ParseUint(k, 10, 64)
+				if perr != nil {
+					continue
+				}
+				if p > juicefsTrash {
+					trashDirs = append(trashDirs, p)
+				} else if p > 0 {
+					hasLive = true
+				}
+			}
+			if !hasLive && len(trashDirs) > 0 {
+				slices.SortFunc(trashDirs, func(a, b uint64) int {
+					if a > b {
+						return -1
+					}
+					if a < b {
+						return 1
+					}
+					return 0
+				})
+				st.TrashDir = trashDirs[0]
+				if len(trashDirs) > 1 {
+					st.TrashDirs = trashDirs
+				}
+			}
+		}
+	}
+	return st, nil
 }
 
 // FileNow is a file as Redis has it at this moment. No cache is in between.

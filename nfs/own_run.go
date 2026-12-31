@@ -36,6 +36,7 @@ type ownFileState struct{ mtime, ctime int64 }
 type ownRun struct {
 	process, id uint64
 	born        bool // it began when that process made the file
+	seen        bool // start matches the exact (mtime, ctime) juicefs saw when opening/listing the file (patch 0060)
 	start, end  ownFileState
 }
 
@@ -86,6 +87,6 @@ func decodeOwnRun(reply []byte) (run ownRun, err error) {
 		n[i] = binary.BigEndian.Uint64(reply[2+8*i:])
 	}
 	at := func(i int) int64 { return int64(n[i]) } //nolint:gosec // two's complement on the wire
-	return ownRun{process: n[0], id: n[1], born: reply[1]&1 != 0,
+	return ownRun{process: n[0], id: n[1], born: reply[1]&1 != 0, seen: reply[1]&2 != 0,
 		start: ownFileState{at(2), at(3)}, end: ownFileState{at(4), at(5)}}, nil
 }

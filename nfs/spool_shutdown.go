@@ -187,7 +187,18 @@ func (h *JuiceMountHandler) stopSpoolFinalization(spool *SpoolStore, deadline ti
 	select {
 	case <-h.spoolFinalizeDone:
 		return true
-	case <-time.After(deadline):
+	default:
+	}
+	if deadline <= 0 {
+		h.spoolFinalizeCancel()
+		return false
+	}
+	timer := time.NewTimer(deadline)
+	defer timer.Stop()
+	select {
+	case <-h.spoolFinalizeDone:
+		return true
+	case <-timer.C:
 		h.spoolFinalizeCancel()
 		return false
 	}
