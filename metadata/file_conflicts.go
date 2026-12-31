@@ -33,6 +33,14 @@ type FileConflict struct {
 	CreatedAt time.Time
 }
 
+// UnreadFile records that the server's file at Path has not been read on this
+// Mac yet, without creating a conflict-copy entry in file_conflicts.
+type UnreadFile struct {
+	Path      string
+	There     uint64
+	CreatedAt time.Time
+}
+
 const fileConflictsSchema = `
 CREATE TABLE IF NOT EXISTS file_conflicts (
     id           INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -48,6 +56,11 @@ CREATE TABLE IF NOT EXISTS file_conflicts (
 );
 CREATE INDEX IF NOT EXISTS idx_file_conflicts_unseen ON file_conflicts(unseen) WHERE unseen<>0;
 CREATE INDEX IF NOT EXISTS idx_file_conflicts_row ON file_conflicts(row_id);
+CREATE TABLE IF NOT EXISTS unread_files (
+    path         TEXT PRIMARY KEY,
+    there_ino    INTEGER NOT NULL,
+    created_at   INTEGER NOT NULL
+);
 `
 
 // fileConflictsKept is how many records of conflicts that are over stay for the
@@ -56,6 +69,9 @@ const fileConflictsKept = 200
 
 // noteFileConflictTx records c. An unseen one of the same name ends: c stands for it.
 func noteFileConflictTx(tx *sql.Tx, c FileConflict) error {
+	if _, err := tx.Exec(`DELETE FROM unread_files WHERE path=?`, c.Path); err != nil {
+		return err
+	}
 	if _, err := tx.Exec(`DELETE FROM file_conflicts WHERE path=? AND copy=? AND unseen<>0`, c.Path, c.Copy); err != nil {
 		return err
 	}
@@ -144,6 +160,46 @@ func (s *SpoolStore) execConflict(query string, args ...any) error {
 // UnseenFileConflicts returns the conflicts whose other version nobody here read.
 func (s *SpoolStore) UnseenFileConflicts() ([]FileConflict, error) {
 	return s.fileConflicts(`WHERE unseen<>0 ORDER BY id`)
+}
+
+// NoteUnreadFile records that the server's file there at path has not been read
+// on this Mac yet. Stored separately from file_conflicts so unread markers never
+// appear in the menu, never evict conflict history, and stay invisible to older
+// builds.
+func (s *SpoolStore) NoteUnreadFile(path string, there uint64) error {
+	return s.execConflict(`INSERT INTO unread_files(path, there_ino, created_at) VALUES(?,?,?)
+	 ON CONFLICT(path) DO UPDATE SET there_ino=excluded.there_ino, created_at=excluded.created_at`,
+		path, int64(there), time.Now().Unix()) //nolint:gosec // two's complement in the table
+}
+
+// UnreadFileOver removes the unread marker for path once read or deleted.
+func (s *SpoolStore) UnreadFileOver(path string) error {
+	return s.execConflict(`DELETE FROM unread_files WHERE path=?`, path)
+}
+
+// MoveUnreadFile follows a rename of an unread file or its parent folder.
+func (s *SpoolStore) MoveUnreadFile(oldPath, newPath string) error {
+	return s.execConflict(`UPDATE OR REPLACE unread_files SET path=? WHERE path=?`, newPath, oldPath)
+}
+
+// ListUnreadFiles returns all unread server files that have no conflict copy yet.
+func (s *SpoolStore) ListUnreadFiles() ([]UnreadFile, error) {
+	rows, err := s.db.Query(`SELECT path, there_ino, created_at FROM unread_files ORDER BY path`)
+	if err != nil {
+		return nil, fmt.Errorf("spool unread files: %w", err)
+	}
+	defer rows.Close()
+	var out []UnreadFile
+	for rows.Next() {
+		var u UnreadFile
+		var there, created int64
+		if err := rows.Scan(&u.Path, &there, &created); err != nil {
+			return nil, err
+		}
+		u.There, u.CreatedAt = uint64(there), time.Unix(created, 0) //nolint:gosec // two's complement in the table
+		out = append(out, u)
+	}
+	return out, rows.Err()
 }
 
 // ListFileConflicts returns the newest conflicts first.

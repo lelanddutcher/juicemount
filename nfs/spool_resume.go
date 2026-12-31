@@ -358,9 +358,25 @@ func (s *SpoolStore) reopenSave(r *metadata.SpoolRow) (_ *SpoolEntry, reason str
 	inode, settle := uint64(0), false
 	if recErr == nil && rec.Path != r.NFSPath && rec.Inode != 0 {
 		was := owner.LookupByPath(rec.Path)
-		half := was != nil && !was.IsDir && was.Inode == rec.Inode
-		if half || mirror == nil || mirror.Inode == 0 || mirror.IsDir {
-			inode, settle = rec.Inode, true
+		// A save that moved alone off a teammate's file (such as an in-place
+		// beside save whose pre-rename record still names the teammate's real
+		// inode) must never re-adopt that real inode on crash recovery. Keep an
+		// already-settled synthetic mirror inode at r.NFSPath, or mint a fresh
+		// synthetic inode if the crash fell before mirror settlement.
+		movedAlone := !syntheticInode(rec.Inode) && (base.Kind == metadata.SpoolBaseAbsent ||
+			base.Kind == metadata.SpoolBaseAtomicConflict || mirrorIsAnother(owner, base, was))
+		if movedAlone {
+			if mirror != nil && !mirror.IsDir && syntheticInode(mirror.Inode) {
+				inode = mirror.Inode
+			} else {
+				inode, settle = metadata.NewSyntheticInode(), true
+			}
+			owner.RecordSyntheticHandle(inode, r.NFSPath)
+		} else {
+			half := was != nil && !was.IsDir && was.Inode == rec.Inode
+			if half || mirror == nil || mirror.Inode == 0 || mirror.IsDir {
+				inode, settle = rec.Inode, true
+			}
 		}
 	}
 	if inode == 0 && mirror == nil && recErr == nil && rec.Inode != 0 {
@@ -374,7 +390,16 @@ func (s *SpoolStore) reopenSave(r *metadata.SpoolRow) (_ *SpoolEntry, reason str
 		if mirror == nil || mirror.Inode == 0 || mirror.IsDir {
 			return nil, savedButNameless, errors.New("no mirror entry")
 		}
-		inode = mirror.Inode
+		if mirrorIsAnother(owner, base, mirror) {
+			if recErr == nil && syntheticInode(rec.Inode) {
+				inode = rec.Inode
+			} else {
+				inode = metadata.NewSyntheticInode()
+			}
+			owner.RecordSyntheticHandle(inode, r.NFSPath)
+		} else {
+			inode = mirror.Inode
+		}
 	}
 	// Cut what no record covers. The date of the save is the copy's: keep it.
 	if fi.Size() != e.writtenEnd {

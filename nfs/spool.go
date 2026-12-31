@@ -2697,9 +2697,10 @@ func (s *SpoolStore) renameOver(oldPath, newPath string, known *knownFile) (move
 		if exact && known != nil && known.own != nil {
 			return *known.own, oldEpoch // the file that it replaces moves with it
 		}
-		if exact && known != nil && known.offline && old.Kind == metadata.SpoolBaseClaimed {
-			// Its upload began and the link is gone. The claim is of a file under the
-			// old name; it says nothing about the one that has the new name.
+		if exact && known != nil && (known.alone || (known.offline && old.Kind == metadata.SpoolBaseClaimed)) {
+			// Either a teammate's file took the old name so the save moves alone,
+			// or its upload began and the link is gone: the old base says nothing
+			// about the file at the new name.
 			old = metadata.SpoolBase{Kind: metadata.SpoolBaseAbsent}
 		}
 		base := renamedSpoolBase(exact, old, destBase)
