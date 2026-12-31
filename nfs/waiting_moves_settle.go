@@ -551,7 +551,7 @@ func (d *Drainer) renameFound(rt drainRoute, f *foundMove, to string) (same bool
 	if !slices.Contains(m.Places, to) {
 		m.Places = append(slices.Clone(m.Places), to)
 	}
-	if until, ok := d.ns.ownTime(time.Now().Add(ownRenameTakes)); ok {
+	if until, ok := d.ns.ownTimeUpper(time.Now().Add(ownRenameTakes)); ok {
 		m.EndedNs = max(until.UnixNano(), 1)
 	} else {
 		m.EndedNs = 1
@@ -562,7 +562,7 @@ func (d *Drainer) renameFound(rt drainRoute, f *foundMove, to string) (same bool
 	d.noteOwn(from)
 	err := settleRename(d, rt, from, to, wire.RenameFlagNoReplace)
 	if !errors.Is(err, context.DeadlineExceeded) || errors.Is(err, enginehost.ErrCallEnded) {
-		if now, ok := d.ns.ownTime(time.Now()); ok {
+		if now, ok := d.ns.ownTimeUpper(time.Now()); ok {
 			m.EndedNs = max(now.UnixNano(), 1)
 		} else {
 			m.EndedNs = 1
@@ -704,7 +704,7 @@ func (d *Drainer) settleDelete(rt drainRoute, f foundMove, leave bool) (again bo
 		var preStamped bool
 		if k != nil {
 			wasOwn = ownNames.of(k.file)
-			if until, ok := d.ns.ownTime(time.Now().Add(ownRenameTakes)); ok {
+			if until, ok := d.ns.ownTimeUpper(time.Now().Add(ownRenameTakes)); ok {
 				ownNames.set(k.file, until)
 				preStamped = true
 			}

@@ -98,15 +98,15 @@ type JuiceMountHandler struct {
 	// Acceptance-only zero-byte remote-content budget. Immutable after
 	// construction; the production read hot path pays one predictable branch,
 	// never an os.Getenv call.
-	testRefuseFUSEContentReads bool
-	testBeforeInPlaceMutation  func(path, operation string) error
-	testAfterInPlaceMutation   func(path, operation string)
-	testOwnRun                 func(inode uint64) ownRun
-	testReadAfterAdmission     func(path string)
+	testRefuseFUSEContentReads    bool
+	testBeforeInPlaceMutation     func(path, operation string) error
+	testAfterInPlaceMutation      func(path, operation string)
+	testOwnRun                    func(inode uint64) ownRun
+	testReadAfterAdmission        func(path string)
 	testCacheBeforeIdentity       func(path string)
 	testCacheBeforeSecondIdentity func(path string)
-	testWriteFDStat            func(f *os.File) (os.FileInfo, error)
-	testReadAfterServingCheck  func(path string)
+	testWriteFDStat               func(f *os.File) (os.FileInfo, error)
+	testReadAfterServingCheck     func(path string)
 	// testAfterInPlaceReadBound runs between the pre-read in-place hole check
 	// and the content read (B-9 mid-read hole race).
 	testAfterInPlaceReadBound func(path string)
@@ -7139,7 +7139,8 @@ func (jc *juiceChange) Chmod(name string, mode os.FileMode) error {
 			chmodErr := h.fsChmod(me, we, rel, rights.server)
 			result.backendApplied = chmodErr == nil
 			if chmodErr == nil && row != nil && known {
-				h.noteVerifiedOwnAttr(h.numberOnServer(row))
+				ino := h.numberOnServer(row)
+				h.noteVerifiedOwnAttrAt(ino, h.postOwnAttrCtime(rel, ino, row.Size, rowMtimeNs(row)))
 			}
 			if chmodErr == nil {
 				result.errnoKnown = true

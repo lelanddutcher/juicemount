@@ -445,6 +445,116 @@ func (h *lastHeard) toServerLocked(t, now time.Time, strict bool) (time.Time, bo
 	return t, true
 }
 
+// toServerUpperLocked converts a local time t to a tight upper bound on Redis
+// server time at t. Because Redis read serverAt at some instant in [t0, t1]
+// (and Redis TIME floors to whole microseconds), true server time at localAt (t1)
+// is at most serverAt + rtt + 1µs.
+func (h *lastHeard) toServerUpperLocked(t, now time.Time, strict bool) (time.Time, bool) {
+	if h.clock.synced {
+		wallAge := now.Round(0).Sub(h.clock.wallAt)
+		if hasMonotonic(now) && hasMonotonic(h.clock.localAt) {
+			monoAge := now.Sub(h.clock.localAt)
+			drift := wallAge - monoAge
+			if strict {
+				if monoAge < 0 || monoAge > serverTimeMaxAge {
+					return time.Time{}, false
+				}
+				if drift.Abs() > serverTimeDriftLimit {
+					return time.Time{}, false
+				}
+			}
+			headroom := h.clock.rtt + time.Microsecond
+			if hasMonotonic(t) {
+				monoElapsed := t.Sub(h.clock.localAt)
+				wallElapsed := t.Round(0).Sub(h.clock.wallAt)
+				elapsed := monoElapsed
+				// Track small forward wall-vs-mono slew/quantization (e.g. macOS
+				// 1µs gettimeofday quantization or NTP/timed slew), while refusing
+				// to follow a large forward wall-clock jump (> serverTimeDriftLimit).
+				if wallElapsed > elapsed && wallElapsed-monoElapsed <= serverTimeDriftLimit {
+					elapsed = wallElapsed
+				}
+				return h.clock.serverAt.Add(headroom).Add(elapsed), true
+			}
+			if strict && drift.Abs() > serverTimeDriftLimit {
+				return time.Time{}, false
+			}
+			adj := time.Duration(0)
+			if drift < 0 && -drift <= serverTimeDriftLimit {
+				adj = -drift
+			}
+			return h.clock.serverAt.Add(headroom).Add(t.Round(0).Sub(h.clock.wallAt) + adj), true
+		}
+		if strict && (wallAge < -serverTimeDriftLimit || wallAge > serverTimeMaxAge) {
+			return time.Time{}, false
+		}
+		headroom := h.clock.rtt + time.Microsecond
+		return h.clock.serverAt.Add(headroom).Add(t.Round(0).Sub(h.clock.wallAt)), true
+	}
+	if strict {
+		return time.Time{}, false
+	}
+	if h.earlierServer && h.earlierOffsetValid {
+		if now.Round(0).Add(serverTimeDriftLimit).Before(h.earlierWall) {
+			return time.Time{}, false
+		}
+		return t.Round(0).Add(h.earlierOffset), true
+	}
+	if h.serverDomain || h.earlierServer {
+		return time.Time{}, false
+	}
+	return t, true
+}
+
+// ownStampTimeLocked computes the server-domain timestamp for an own mutation
+// (upload, verified chmod/date, or rename) that just completed at local t.
+//
+// When observedCtimeNs > 0 (the server's actual post-mutation st.Ctim), it
+// returns max(serverLow, observedCtimeNs) provided observedCtimeNs <= serverUpper,
+// giving the exact server ctime with zero future window even under large RTT.
+//
+// When observedCtimeNs == 0, it uses serverAt + rtt + 1µs + monoElapsed (plus at
+// most 5ms of forward wall-vs-mono slew) so normal Redis TIME RTT and macOS
+// microsecond quantization/slew do not place the stamp behind our own st.Ctim.
+func (h *lastHeard) ownStampTimeLocked(t, now time.Time, observedCtimeNs int64) (int64, bool) {
+	low, ok := h.toServerLocked(t, now, true)
+	if !ok {
+		return 0, false
+	}
+	upper, ok := h.toServerUpperLocked(t, now, true)
+	if !ok {
+		return 0, false
+	}
+	lowNs := low.UnixNano()
+	upperNs := upper.UnixNano()
+	if observedCtimeNs > 0 {
+		if observedCtimeNs <= upperNs {
+			return max(lowNs, observedCtimeNs), true
+		}
+		return lowNs, true
+	}
+	var elapsed time.Duration
+	if hasMonotonic(t) && hasMonotonic(h.clock.localAt) {
+		elapsed = t.Sub(h.clock.localAt)
+		wallElapsed := t.Round(0).Sub(h.clock.wallAt)
+		const maxSlewCap = 5 * time.Millisecond
+		if wallElapsed > elapsed {
+			slew := wallElapsed - elapsed
+			if slew > maxSlewCap {
+				slew = maxSlewCap
+			}
+			elapsed += slew
+		}
+	} else {
+		elapsed = t.Round(0).Sub(h.clock.wallAt)
+	}
+	stamp := h.clock.serverAt.Add(h.clock.rtt + time.Microsecond + elapsed).UnixNano()
+	if stamp > upperNs {
+		stamp = upperNs
+	}
+	return max(lowNs, stamp), true
+}
+
 // ServerTimeFor converts a local timestamp to server time when a server-clock mapping is
 // available, or returns t unchanged when operating in legacy local-clock mode. Returns
 // ok=false if server-time mode is active and the clock cannot be safely converted.
@@ -597,11 +707,17 @@ func (s *Store) NoteUploaded(inode uint64) {
 // before the first SCAN keeps it. Callers must only call this after a live
 // comparison confirmed the server's file matched what this Mac knew.
 func (s *Store) NoteVerifiedOwnChange(inode uint64) {
+	s.NoteVerifiedOwnChangeAt(inode, 0)
+}
+
+// NoteVerifiedOwnChangeAt is NoteVerifiedOwnChange with the server's observed
+// post-mutation ctime (0 if unavailable).
+func (s *Store) NoteVerifiedOwnChangeAt(inode uint64, observedCtimeNs int64) {
 	h := &s.heard
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if h.followed {
-		h.noteOwnLocked(inode)
+		h.noteOwnAtCtimeLocked(inode, observedCtimeNs)
 	}
 }
 
@@ -625,7 +741,9 @@ func (s *Store) NoteOwnChange(inode uint64) {
 			return // fail safe when server clock is unavailable or stale
 		}
 		if srvNow.Sub(time.Unix(0, h.at)) < heardJust {
-			h.noteOwnAtLocked(inode, srvNow.UnixNano())
+			if stampNs, ok := h.ownStampTimeLocked(now, now, 0); ok {
+				h.noteOwnAtLocked(inode, stampNs)
+			}
 		}
 		return
 	}
@@ -683,6 +801,10 @@ func (s *Store) NoteFileHeard(inode uint64, asked time.Time) {
 }
 
 func (h *lastHeard) noteOwnLocked(inode uint64) {
+	h.noteOwnAtCtimeLocked(inode, 0)
+}
+
+func (h *lastHeard) noteOwnAtCtimeLocked(inode uint64, observedCtimeNs int64) {
 	if inode == 0 {
 		return
 	}
@@ -691,14 +813,18 @@ func (h *lastHeard) noteOwnLocked(inode uint64) {
 		// Require a live, fresh, undrifted Redis TIME anchor (strict=true) so a stale
 		// persisted offset across restarts (e.g. after NTP fixes the local clock) can
 		// never stamp h.own ahead of true server time.
-		srvNow, ok := h.toServerLocked(now, now, true)
+		stampNs, ok := h.ownStampTimeLocked(now, now, observedCtimeNs)
 		if !ok {
 			return
 		}
-		h.noteOwnAtLocked(inode, srvNow.UnixNano())
+		h.noteOwnAtLocked(inode, stampNs)
 		return
 	}
-	h.noteOwnAtLocked(inode, now.UnixNano())
+	ns := now.UnixNano()
+	if observedCtimeNs > ns && observedCtimeNs-ns <= int64(time.Second) {
+		ns = observedCtimeNs
+	}
+	h.noteOwnAtLocked(inode, ns)
 }
 
 func (h *lastHeard) noteOwnAtLocked(inode uint64, whenNs int64) {
@@ -741,6 +867,52 @@ func (s *Store) ServerTimeAt(local time.Time) (time.Time, bool) {
 		// wall time is never stamped into ownNames, hidden_holds, WaitingMove, or
 		// late-rename tracking before the server clock is anchored.
 		return time.Time{}, false
+	}
+	return local, true
+}
+
+// ServerTimeUpperAt converts a local timestamp into a tight upper bound in the
+// store's heard clock domain. Fails closed (ok=false) in the same pre-sync,
+// stale, or drifted states as ServerTimeAt.
+func (s *Store) ServerTimeUpperAt(local time.Time) (time.Time, bool) {
+	if s == nil {
+		return local, true
+	}
+	h := &s.heard
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.serverDomain || h.clock.synced || h.earlierServer {
+		return h.toServerUpperLocked(local, h.nowLocked(), true)
+	}
+	if h.followed && !h.whole {
+		return time.Time{}, false
+	}
+	return local, true
+}
+
+// OwnStampTimeAt returns the server-domain timestamp for an own mutation that
+// completed at local (with optional observed post-mutation server ctime).
+// Fails closed in the same pre-sync, stale, or drifted states as ServerTimeAt.
+func (s *Store) OwnStampTimeAt(local time.Time, observedCtimeNs int64) (time.Time, bool) {
+	if s == nil {
+		return local, true
+	}
+	h := &s.heard
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.serverDomain || h.clock.synced || h.earlierServer {
+		ns, ok := h.ownStampTimeLocked(local, h.nowLocked(), observedCtimeNs)
+		if !ok {
+			return time.Time{}, false
+		}
+		return time.Unix(0, ns), true
+	}
+	if h.followed && !h.whole {
+		return time.Time{}, false
+	}
+	ns := local.UnixNano()
+	if observedCtimeNs > ns && observedCtimeNs-ns <= int64(time.Second) {
+		return time.Unix(0, observedCtimeNs), true
 	}
 	return local, true
 }
@@ -815,7 +987,7 @@ func (s *Store) HeardUntil(inode uint64, since time.Time) time.Time {
 	}
 	at = max(at, h.own[inode])
 	if h.serverDomain || h.clock.synced || h.earlierServer {
-		srvSince, ok := h.toServerLocked(since, now, false)
+		srvSince, ok := h.toServerUpperLocked(since, now, false)
 		if !ok {
 			// Cannot safely convert local since: return at, which is already in server
 			// time (or neverHeard).

@@ -492,7 +492,7 @@ func (h *JuiceMountHandler) afterFailedRename(oldpath, newpath string, source, d
 		return false
 	}
 	endedNs := int64(1)
-	if now, ok := h.ownTime(time.Now()); ok {
+	if now, ok := h.ownTimeUpper(time.Now()); ok {
 		endedNs = max(now.UnixNano(), 1)
 	}
 	file.Places, file.To, file.EndedNs = []string{oldpath, newpath}, newpath, endedNs

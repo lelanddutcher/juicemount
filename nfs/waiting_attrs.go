@@ -550,7 +550,11 @@ func (d *Drainer) compareAttrs(rt drainRoute, name string, w metadata.WaitingAtt
 			return w, err
 		}
 		if known {
-			d.ns.noteVerifiedOwnAttr(now.inode)
+			var postCtimeNs int64
+			if row != nil {
+				postCtimeNs = d.ns.postOwnAttrCtime(name, now.inode, row.Size, now.mtime)
+			}
+			d.ns.noteVerifiedOwnAttrAt(now.inode, postCtimeNs)
 		}
 	}
 	if !modeNow {

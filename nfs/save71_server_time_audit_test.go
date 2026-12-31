@@ -357,3 +357,87 @@ func TestChangedHereAdvancesTrackedAtPastOwnDateCtimeUnderRTT(t *testing.T) {
 		}
 	})
 }
+
+// Regression test: when Redis TIME has non-zero RTT (e.g. 20ms, making the
+// conservative lower bound lag true server time by 20ms), our own upload,
+// setDate, chmod, and immediate offline save must NOT produce false conflicts,
+// while a teammate's edit made right after our setDate MUST still be caught
+// (zero future-window leak from observed postCtimeNs).
+func TestOwnMutationsHaveNoFalseConflictAndCatchPeerEditUnderRTT(t *testing.T) {
+	t.Run("own_date_then_immediate_offline_save_no_false_conflict", func(t *testing.T) {
+		eachEngine(t, func(t *testing.T, a *offlineApp) {
+			a.follows()
+			t1 := time.Now()
+			if !a.store.NoteServerTime(t1.Add(-20*time.Millisecond), t1.Add(-20*time.Millisecond), t1) {
+				t.Fatal("NoteServerTime failed")
+			}
+			a.onServer("/x", stayOld)
+			a.known("x")
+			a.setDate("x", time.Now().Add(-time.Hour).Truncate(time.Second))
+			// Go offline immediately (within the 20ms RTT window) and save over x.
+			saveOfflineByRename(a, stayNew)
+			thirdAlone(t, a, stayNew)
+		})
+	})
+
+	t.Run("own_chmod_then_restart_no_false_conflict", func(t *testing.T) {
+		eachEngine(t, func(t *testing.T, a *offlineApp) {
+			a.follows()
+			t1 := time.Now()
+			if !a.store.NoteServerTime(t1.Add(-20*time.Millisecond), t1.Add(-20*time.Millisecond), t1) {
+				t.Fatal("NoteServerTime failed")
+			}
+			a.store.NoteHeard(t1.Add(-11 * time.Second))
+			a.openOld("x")
+			a.chmod("x", 0o600)
+			orderlyRestartForAttrTest(a)
+			a.follows()
+			t2 := time.Now()
+			if !a.store.NoteServerTime(t2.Add(-20*time.Millisecond), t2.Add(-20*time.Millisecond), t2) {
+				t.Fatal("NoteServerTime after restart failed")
+			}
+			if st, _ := a.c.lookup("/x"); st != stOK {
+				t.Fatal(st)
+			}
+			saveOverHeldOpenFile(a, stayNew)
+			thirdAlone(t, a, stayNew)
+		})
+	})
+
+	t.Run("peer_edit_after_own_date_still_caught_under_large_rtt", func(t *testing.T) {
+		eachEngine(t, func(t *testing.T, a *offlineApp) {
+			a.follows()
+			// 200ms RTT: observed postCtimeNs must stamp exact server ctime
+			// (not +200ms into the future) so a peer edit 5ms later is caught.
+			t1 := time.Now()
+			if !a.store.NoteServerTime(t1.Add(-200*time.Millisecond), t1.Add(-200*time.Millisecond), t1) {
+				t.Fatal("NoteServerTime failed")
+			}
+			a.onServer("/x", stayOld)
+			a.known("x")
+			a.setDate("x", time.Now().Add(-time.Hour).Truncate(time.Second))
+			time.Sleep(5 * time.Millisecond)
+			peer := patternedPayload(len(stayOld), 61)
+			peerEditInPlace(t, a, "x", peer, true)
+			saveOfflineByRename(a, stayNew)
+			assertServerHasBytes(t, a, peer)
+		})
+	})
+
+	t.Run("own_stamp_rejects_future_observed_ctime", func(t *testing.T) {
+		a := startOfflineApp(t)
+		a.follows()
+		t1 := time.Now()
+		if !a.store.NoteServerTime(t1.Add(-20*time.Millisecond), t1.Add(-20*time.Millisecond), t1) {
+			t.Fatal("NoteServerTime failed")
+		}
+		farFuture := t1.Add(10 * time.Second).UnixNano()
+		stamped, ok := a.store.OwnStampTimeAt(t1, farFuture)
+		if !ok {
+			t.Fatal("OwnStampTimeAt returned ok=false on synced anchor")
+		}
+		if stamped.After(t1.Add(time.Second)) {
+			t.Fatalf("OwnStampTimeAt trusted far-future ctime: got %v (t1=%v)", stamped, t1)
+		}
+	})
+}
