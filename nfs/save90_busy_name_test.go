@@ -477,6 +477,10 @@ func TestEditFileTempRemovedWhenBusyNameFrees(t *testing.T) {
 	t.Run("permanent_error_does_not_leak_retry_goroutine", func(t *testing.T) {
 		jfs, _, _, _ := newSpoolWiredHandlerNoDrain(t)
 		h := jfs.handler
+		// Isolate from process-global pin.OfflineEnded() set by earlier offline tests
+		// in the same package run so op.failedAt = now - 2*settleGrace is not masked
+		// by a recent linkBack grace window.
+		h.namespace.linkBack = func() time.Time { return time.Time{} }
 		if err := jfs.MkdirAll("dir", 0o755); err != nil {
 			t.Fatal(err)
 		}
