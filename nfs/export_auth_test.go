@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"slices"
+	"strings"
 	"testing"
 
 	nfsc "github.com/willscott/go-nfs-client/nfs"
@@ -91,8 +92,10 @@ func TestBothKindsOfCredentialDoTheSameWork(t *testing.T) {
 			if got, _ := a.serverFile("b.txt"); !bytes.Equal(got, body) {
 				t.Errorf("the server has %d bytes of the file", len(got))
 			}
-			if err := v.Remove("b.txt"); err != nil {
-				t.Fatalf("REMOVE: %v", err)
+			// Retry NFS3ERR_JUKEBOX via m.remove in case settleAttr from the
+			// SETATTR above still holds b.txt in h.namespace right after drain.
+			if st := m.remove("/b.txt"); st != stOK {
+				t.Fatalf("REMOVE: %d\n%s", st, strings.Join(m.log, "\n"))
 			}
 			a.allSent(map[string][]byte{})
 		})
