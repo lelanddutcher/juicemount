@@ -418,11 +418,11 @@ func (t *drainTarget) abandon() {
 	}
 }
 
-// Test seams. Production uses the platform no-replace rename.
+// Test seams. Production uses the platform root-pinned rename.
 var (
-	drainRenameNoReplace = renameStreamNoReplace
+	drainRenameNoReplace = defaultDrainRenameNoReplace
 	// drainRenameReplace is the replacing install of a "replace" row.
-	drainRenameReplace = os.Rename
+	drainRenameReplace = defaultMountRename
 	// drainPreReplaceHook runs inside the install lease, after the claim
 	// recheck and before the destination identity check. Test-only.
 	drainPreReplaceHook func(dest string)
@@ -1182,6 +1182,7 @@ func (d *Drainer) installNewName(rt drainRoute, row *metadata.SpoolRow, stage *d
 	var preClaim metadata.SpoolBase
 	staged := false
 	var over uint64 // the file this install takes the name from
+	var replaced replacedTarget
 	if stage.replace == nil {
 		// A new name: claim the complete, synced stage BEFORE the rename,
 		// persisted. The rename can land on the server and still report an
@@ -1209,10 +1210,11 @@ func (d *Drainer) installNewName(rt drainRoute, row *metadata.SpoolRow, stage *d
 		if drainPreReplaceHook != nil {
 			drainPreReplaceHook(dest)
 		}
-		matches, lerr, rerr := d.replaceAtName(rt, stage, dest)
+		matches, rep, lerr, rerr := d.replaceAtName(rt, stage, dest)
 		switch {
 		case lerr == nil && matches:
 			over = stage.replace.ino
+			replaced = rep
 			err = rerr
 		case lerr == nil && d.sentFileGrew(rt, row, dest):
 			finish()
@@ -1264,6 +1266,11 @@ func (d *Drainer) installNewName(rt drainRoute, row *metadata.SpoolRow, stage *d
 		}
 		installed = true
 		finish()
+		if over != 0 {
+			replaced.nfsPath = row.NFSPath
+			replaced.dest = dest
+			d.watchReplacedInode(replaced)
+		}
 		return true
 	}
 	if !errors.Is(err, os.ErrExist) {

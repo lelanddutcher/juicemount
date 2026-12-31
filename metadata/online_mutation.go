@@ -360,9 +360,9 @@ func (s *Store) CompleteOnlineMutationDated(m OnlineMutation, mtime time.Time, e
 	if storeID != m.StoreID {
 		return nil, ErrMirrorConflict
 	}
-	res, err := tx.Exec(`UPDATE entries SET size=?,mtime=?,mtime_nsec=?,revision=revision+1
+	res, err := tx.Exec(`UPDATE entries SET size=?,mtime=?,mtime_nsec=?,ctime_ns=?,revision=revision+1
  WHERE path=? AND incarnation=? AND revision=? AND size=? AND is_dir=0`,
-		m.TargetEOF, mtime.Unix(), nsecSQL(mtime, exact), m.Path, m.Incarnation, m.Revision, m.OldEOF)
+		m.TargetEOF, mtime.Unix(), nsecSQL(mtime, exact), time.Now().UnixNano(), m.Path, m.Incarnation, m.Revision, m.OldEOF)
 	if err != nil {
 		return nil, err
 	}

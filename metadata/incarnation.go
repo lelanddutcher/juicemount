@@ -55,8 +55,9 @@ var ErrMirrorConflict = errors.New("mirror observation no longer current")
 // same-type update. An explicit delete/recreate always gets a fresh identity.
 // This does not make an unversioned external observation safe against races.
 const incarnationUpsertSQL = `INSERT OR REPLACE INTO entries
- (path, name, parent_path, is_dir, size, mtime, inode, mode, local_only, mtime_nsec, incarnation, revision)
+ (path, name, parent_path, is_dir, size, mtime, inode, mode, local_only, mtime_nsec, ctime_ns, incarnation, revision)
  VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+ COALESCE(?, (SELECT ctime_ns FROM entries WHERE path=? AND inode=? AND is_dir=? AND size=? AND mtime=? AND ((? IS NULL AND ? = 0) OR (? IS NOT NULL AND mtime_nsec IS ?)) AND ctime_ns >= ?)),
  COALESCE((SELECT incarnation FROM entries WHERE path=? AND inode=? AND is_dir=?), lower(hex(randomblob(16)))),
  COALESCE((SELECT revision+1 FROM entries WHERE path=?), 1))`
 
@@ -88,6 +89,11 @@ func initIncarnationSchema(db *sql.DB) error {
 	rows.Close()
 	if !columns["mtime_nsec"] {
 		if _, err := tx.Exec(`ALTER TABLE entries ADD COLUMN mtime_nsec INTEGER CHECK(mtime_nsec BETWEEN 0 AND 999999999)`); err != nil {
+			return err
+		}
+	}
+	if !columns["ctime_ns"] {
+		if _, err := tx.Exec(`ALTER TABLE entries ADD COLUMN ctime_ns INTEGER`); err != nil {
 			return err
 		}
 	}
@@ -128,8 +134,15 @@ type versionQuerier interface {
 
 func loadEntryVersion(q versionQuerier, e *Entry) error {
 	e.Version = MirrorToken{Path: e.Path}
-	return q.QueryRow(`SELECT incarnation, revision FROM entries WHERE path=?`, e.Path).
-		Scan(&e.Version.Incarnation, &e.Version.Revision)
+	var ctimeNs sql.NullInt64
+	if err := q.QueryRow(`SELECT incarnation, revision, ctime_ns FROM entries WHERE path=?`, e.Path).
+		Scan(&e.Version.Incarnation, &e.Version.Revision, &ctimeNs); err != nil {
+		return err
+	}
+	if e.Ctime.IsZero() {
+		e.restoreCtime(ctimeNs)
+	}
+	return nil
 }
 
 func captureToken(q versionQuerier, name string) (MirrorToken, error) {
@@ -247,6 +260,7 @@ func (s *Store) publishEntryLocked(e *Entry) {
 	s.markCachePublicationLocked(e)
 	s.pathCache[e.Path] = e
 	s.addToChildrenIdx(e)
+	s.noteDirMutatedLocked(parentKeyOf(e.Path))
 }
 
 // PublishExpected updates exactly the observed row (or creates the observed
@@ -418,8 +432,8 @@ func (s *Store) SetSizeExactExpected(expected MirrorToken, size int64, mtime tim
 		return nil, err
 	}
 	defer tx.Rollback()
-	result, err := tx.Exec(`UPDATE entries SET size=?, mtime=?, mtime_nsec=NULL, revision=revision+1
- WHERE path=? AND incarnation=? AND revision=?`, size, mtime.Unix(), expected.Path, expected.Incarnation, expected.Revision)
+	result, err := tx.Exec(`UPDATE entries SET size=?, mtime=?, mtime_nsec=NULL, ctime_ns=?, revision=revision+1
+ WHERE path=? AND incarnation=? AND revision=?`, size, mtime.Unix(), time.Now().UnixNano(), expected.Path, expected.Incarnation, expected.Revision)
 	if err != nil {
 		return nil, err
 	}
@@ -488,5 +502,6 @@ func (s *Store) DeleteExpected(expected MirrorToken) (MirrorToken, error) {
 		delete(s.pathCache, expected.Path)
 	}
 	delete(s.dirVisibilityMtime, expected.Path)
+	s.notePathDeletedLocked(expected.Path)
 	return absent, nil
 }

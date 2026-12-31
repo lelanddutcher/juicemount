@@ -118,6 +118,10 @@ type Unit struct {
 	// inodeMark, set by the proxy, returns the highest inode number handed
 	// out before the proxy began recording batches (InodeMarkKey).
 	inodeMark func() (uint64, error)
+	// ownsPendingDel, set by the proxy, reports whether this unit's principal
+	// committed an admitted DEL i<n> + ZADD delfiles for inode n and has not
+	// yet dropped its delfiles tracking entry.
+	ownsPendingDel func(n uint64) bool
 	// upstreamID returns the CLIENT ID of the connection's upstream Redis
 	// connection (0 = not known yet). Its reply precedes every later reply on
 	// that connection, so it is known once beforeSide has returned.

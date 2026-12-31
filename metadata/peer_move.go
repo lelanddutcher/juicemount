@@ -268,6 +268,7 @@ func (s *Store) moveSubtreeChunk(m *subtreeMove, pending func(string) bool) (end
 		}
 		if pending != nil && pending(e.Path) {
 			m.saves[e.Path] = struct{}{}
+			s.noteSavedOver(e)
 		}
 		// A save stays even if its upload has ended since the last pass: the
 		// volume has it under the old name.
@@ -355,6 +356,7 @@ func (s *Store) moveSubtreeChunk(m *subtreeMove, pending func(string) bool) (end
 		if s.dropCachedLocked(e.Path) != nil && s.pathCache[at.Path] == nil {
 			s.publishEntryLocked(at)
 		}
+		s.notePathDeletedLocked(e.Path)
 	}
 	for _, e := range moved {
 		to := dest(e.Path)
@@ -362,10 +364,12 @@ func (s *Store) moveSubtreeChunk(m *subtreeMove, pending func(string) bool) (end
 			s.dirVisibilityMtime[to] = seen
 		}
 		ram := s.dropCachedLocked(e.Path)
+		s.notePathDeletedLocked(e.Path)
 		if e.IsDir {
 			m.dirs = append(m.dirs, to)
 		}
 		if ram == nil {
+			s.noteDirMutatedLocked(parentKeyOf(to))
 			continue // evicted: the row stays in SQLite only
 		}
 		n := e
@@ -656,7 +660,8 @@ func (rc *RedisClient) startFolderMoveLocked(m *subtreeMove, front bool) {
 // stepFolderMoveLocked runs one chunk and reports the end of the move.
 func (rc *RedisClient) stepFolderMoveLocked(m *subtreeMove) bool {
 	defer rc.folderMoves.steps.Add(1)
-	end, err := rc.store.moveSubtreeChunk(m, rc.loadSpoolGuard())
+	pending := rc.keptOrUploadingFunc()
+	end, err := rc.store.moveSubtreeChunk(m, pending)
 	// Folder reads in flight resolved a path this chunk may have moved.
 	rc.publicationGeneration++
 	if err == nil && !end {
@@ -670,7 +675,7 @@ func (rc *RedisClient) stepFolderMoveLocked(m *subtreeMove) bool {
 		return false
 	}
 	if err == nil {
-		err = rc.store.keepFoldersOf(m, rc.loadSpoolGuard())
+		err = rc.store.keepFoldersOf(m, pending)
 	}
 	if err != nil {
 		jmlog.Warn("folder rename by another client: not fully applied; a full SCAN repairs it",
@@ -825,6 +830,10 @@ func (rc *RedisClient) requeueFolderOf(p string) bool {
 	return e != nil && e.IsDir && rc.requeueDir(e.Inode)
 }
 
+// OwnerOf returns the live row that holds inode, or nil. Displaced inodes in
+// the inode index point to their successor's row and do not match here.
+func (s *Store) OwnerOf(inode uint64) *Entry { return s.ownerOf(inode) }
+
 // ownerOf returns the live row that holds inode, or nil. The inode index also
 // maps displaced inodes to their successor's row; those do not hold it.
 func (s *Store) ownerOf(inode uint64) *Entry {
@@ -921,6 +930,10 @@ func (s *Store) rowsBelow(dir string) bool {
 	var one int
 	return s.db.QueryRow(`SELECT 1 FROM entries WHERE path>? AND path<? LIMIT 1`, dir+"/", dir+"0").Scan(&one) == nil
 }
+
+// IsSyntheticInode reports whether inode is a local temporary inode that has
+// not been assigned by the backend volume.
+func IsSyntheticInode(inode uint64) bool { return syntheticInode(inode) }
 
 // syntheticInode reports a temporary inode: one this or another client gave a
 // name whose JuiceFS inode it did not know yet.

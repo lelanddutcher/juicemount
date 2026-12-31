@@ -75,16 +75,21 @@ type DateTeller interface {
 
 // Heard is what clients know of a file. The zero value says nothing.
 type Heard struct {
-	Size int64
-	Date time.Time
+	Size  int64
+	Date  time.Time
+	Ctime time.Time
 }
 
 func (h Heard) wcc() *FileCacheAttribute {
 	if h.Date.IsZero() {
 		return nil
 	}
-	at := ToNFSTime(h.Date)
-	return &FileCacheAttribute{Filesize: uint64(h.Size), Mtime: at, Ctime: at}
+	mt := ToNFSTime(h.Date)
+	ct := mt
+	if !h.Ctime.IsZero() && h.Ctime.UnixNano() > 0 {
+		ct = ToNFSTime(h.Ctime)
+	}
+	return &FileCacheAttribute{Filesize: uint64(h.Size), Mtime: mt, Ctime: ct}
 }
 
 // WriteGatherer is a WriteOrderer in which the WRITE that has the turn can take

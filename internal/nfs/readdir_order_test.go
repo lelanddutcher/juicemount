@@ -7,11 +7,11 @@ import (
 	"testing"
 )
 
-func TestReaddirPairsAppleDoubleAfterPrincipal(t *testing.T) {
+func TestReaddirPairsAppleDoubleBeforePrincipal(t *testing.T) {
 	t.Setenv("JM_READDIR_PAIR_APPLEDOUBLE", "1")
 	names := []string{"z.mov", "._a.mov", "a.mov", ".DS_Store", "._z.mov", "middle", "._orphan"}
 	sort.Slice(names, func(i, j int) bool { return readdirEntryLess(names[i], names[j]) })
-	want := []string{".DS_Store", "a.mov", "._a.mov", "middle", "._orphan", "z.mov", "._z.mov"}
+	want := []string{".DS_Store", "._a.mov", "a.mov", "middle", "._orphan", "._z.mov", "z.mov"}
 	if strings.Join(names, "\n") != strings.Join(want, "\n") {
 		t.Fatalf("paired order = %q, want %q", names, want)
 	}
@@ -29,7 +29,7 @@ func TestReaddirAppleDoublePairingRollback(t *testing.T) {
 
 func TestOrderReadDirEntriesPairsSortedAndUnsortedInput(t *testing.T) {
 	t.Setenv("JM_READDIR_PAIR_APPLEDOUBLE", "1")
-	want := []string{".DS_Store", "a.mov", "._a.mov", "middle", "._orphan", "z.mov", "._z.mov"}
+	want := []string{".DS_Store", "._a.mov", "a.mov", "middle", "._orphan", "._z.mov", "z.mov"}
 	for _, names := range [][]string{
 		{".DS_Store", "._a.mov", "._orphan", "._z.mov", "a.mov", "middle", "z.mov"},
 		{"z.mov", "._a.mov", "a.mov", ".DS_Store", "._z.mov", "middle", "._orphan"},
@@ -46,6 +46,33 @@ func TestOrderReadDirEntriesPairsSortedAndUnsortedInput(t *testing.T) {
 		if strings.Join(got, "\n") != strings.Join(want, "\n") {
 			t.Fatalf("linear paired order = %q, want %q", got, want)
 		}
+	}
+}
+
+func TestReaddirSidecarBeforePrincipalPreventsRecursiveDeleteENOENT(t *testing.T) {
+	t.Setenv("JM_READDIR_PAIR_APPLEDOUBLE", "1")
+	names := []string{"clip.mov", "._clip.mov", "sub", "._sub", "plain.txt", "._orphan"}
+	entries := make([]os.FileInfo, 0, len(names))
+	live := make(map[string]bool, len(names))
+	for _, name := range names {
+		entries = append(entries, &mockFileInfo{name: name})
+		live[name] = true
+	}
+	orderReadDirEntries(entries)
+
+	// Model macOS XNU vn_unlink/vn_rmdir: deleting principal "x" auto-deletes "._x".
+	for _, entry := range entries {
+		name := entry.Name()
+		if !live[name] {
+			t.Fatalf("recursive delete hit ENOENT on %q (already auto-removed with principal)", name)
+		}
+		delete(live, name)
+		if !strings.HasPrefix(name, "._") {
+			delete(live, "._"+name)
+		}
+	}
+	if len(live) != 0 {
+		t.Fatalf("unremoved entries remain: %v", live)
 	}
 }
 

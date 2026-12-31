@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/lelanddutcher/juicemount/internal/mountbroker"
@@ -19,6 +20,94 @@ import (
 	"github.com/lelanddutcher/juicemount/internal/unmountd/client"
 	"golang.org/x/sys/unix"
 )
+
+// UnmountRefusedError reports that detaching the owned NFS mount failed
+// (for example, macOS returned EBUSY because another program holds an open
+// file on the volume) and preserves any holder/blocker details reported by
+// the unmount helper.
+type UnmountRefusedError struct {
+	DetachErr error
+	HelperErr error
+	State     string
+	Reason    string
+	Holders   []client.Holder
+	Busy      bool
+}
+
+// HolderNames returns the deduplicated display names of processes holding
+// files open on the volume, falling back to "pid N" when a name is empty.
+func (e *UnmountRefusedError) HolderNames() []string {
+	if e == nil || len(e.Holders) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(e.Holders))
+	names := make([]string, 0, len(e.Holders))
+	for _, h := range e.Holders {
+		name := strings.TrimSpace(h.Name)
+		if name == "" && h.PID > 0 {
+			name = fmt.Sprintf("pid %d", h.PID)
+		}
+		if name == "" {
+			continue
+		}
+		if _, dup := seen[name]; dup {
+			continue
+		}
+		seen[name] = struct{}{}
+		names = append(names, name)
+	}
+	return names
+}
+
+func (e *UnmountRefusedError) Error() string {
+	if e == nil {
+		return ""
+	}
+	names := e.HolderNames()
+	var detail string
+	switch {
+	case e.DetachErr != nil && e.HelperErr != nil:
+		detail = fmt.Sprintf("%v; unmount helper: %v", e.DetachErr, e.HelperErr)
+	case e.DetachErr != nil:
+		detail = e.DetachErr.Error()
+	case e.HelperErr != nil:
+		detail = "unmount helper: " + e.HelperErr.Error()
+	default:
+		detail = "unmount refused"
+	}
+	if len(names) > 0 {
+		return fmt.Sprintf("volume is busy (open files in %s): %s", strings.Join(names, ", "), detail)
+	}
+	if e.Busy {
+		return fmt.Sprintf("volume is busy: %s", detail)
+	}
+	return detail
+}
+
+func (e *UnmountRefusedError) Unwrap() []error {
+	if e == nil {
+		return nil
+	}
+	var errs []error
+	if e.DetachErr != nil {
+		errs = append(errs, e.DetachErr)
+	}
+	if e.HelperErr != nil {
+		errs = append(errs, e.HelperErr)
+	}
+	return errs
+}
+
+func isBusyDetachError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, syscall.EBUSY) || errors.Is(err, unix.EBUSY) || errors.Is(err, client.ErrPending) {
+		return true
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "retained for retry") || strings.Contains(msg, "resource busy") || strings.Contains(msg, "busy")
+}
 
 // Controller belongs to exactly one journal operation and one original mount
 // child. Publish it before Start. Failure never authorizes discarding it.
@@ -604,8 +693,16 @@ func (c *Controller) Stop(ctx context.Context, timeout time.Duration) error {
 	if c == nil {
 		return nil
 	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	deadline := time.Now().Add(timeout)
-	if err := c.lock(timeout); err != nil {
+	if ctxDeadline, ok := ctx.Deadline(); ok && ctxDeadline.Before(deadline) {
+		deadline = ctxDeadline
+	}
+	stopCtx, cancel := context.WithDeadline(ctx, deadline)
+	defer cancel()
+	if err := c.lock(time.Until(deadline)); err != nil {
 		return err
 	}
 	defer c.unlock()
@@ -622,7 +719,7 @@ func (c *Controller) Stop(ctx context.Context, timeout time.Duration) error {
 	if job != nil {
 		select {
 		case <-job:
-		case <-time.After(time.Until(deadline)):
+		case <-stopCtx.Done():
 			return errors.New("NFS creation job still active")
 		}
 	}
@@ -660,7 +757,7 @@ func (c *Controller) Stop(ctx context.Context, timeout time.Duration) error {
 				return fmt.Errorf("NFS directory provision outcome remains uncertain: %w", err)
 			}
 		}
-		fresh, err := c.observe(ctx)
+		fresh, err := c.observe(stopCtx)
 		if err != nil {
 			return err
 		}
@@ -674,7 +771,7 @@ func (c *Controller) Stop(ctx context.Context, timeout time.Duration) error {
 		if row != nil {
 			return errors.New("NFS mount exists without original command")
 		}
-		if err := c.creator.Retire(ctx, *r, func() error { return nil }); err != nil {
+		if err := c.creator.Retire(stopCtx, *r, func() error { return nil }); err != nil {
 			return err
 		}
 		c.mu.Lock()
@@ -684,10 +781,10 @@ func (c *Controller) Stop(ctx context.Context, timeout time.Duration) error {
 	}
 	select {
 	case <-done:
-	case <-time.After(time.Until(deadline)):
+	case <-stopCtx.Done():
 		return errors.New("original mount_nfs child still live")
 	}
-	fresh, err := c.observe(ctx)
+	fresh, err := c.observe(stopCtx)
 	if err != nil {
 		return err
 	}
@@ -739,14 +836,30 @@ func (c *Controller) Stop(ctx context.Context, timeout time.Duration) error {
 				wait = time.Duration(client.MaxRetireWait) * time.Millisecond
 			}
 			if wait <= 0 {
-				return detachErr
+				return &UnmountRefusedError{
+					DetachErr: detachErr,
+					Busy:      isBusyDetachError(detachErr),
+				}
 			}
-			hctx, cancel := context.WithTimeout(ctx, wait+time.Second)
-			_, herr := c.RetireWithHelper(hctx, client.RetireRequest{Liveness: client.LivenessAlive}, wait)
-			cancel()
+			hctx, hcancel := context.WithTimeout(stopCtx, wait+time.Second)
+			out, herr := c.RetireWithHelper(hctx, client.RetireRequest{Liveness: client.LivenessAlive}, wait)
+			hcancel()
 			if herr != nil {
 				c.CancelHelperRetire()
-				return fmt.Errorf("%w; unmount helper: %v", detachErr, herr)
+				holders := append([]client.Holder(nil), out.Holders...)
+				busy := isBusyDetachError(detachErr) ||
+					isBusyDetachError(herr) ||
+					len(holders) > 0 ||
+					strings.EqualFold(out.State, "BACKOFF") ||
+					strings.EqualFold(out.State, "BUSY")
+				return &UnmountRefusedError{
+					DetachErr: detachErr,
+					HelperErr: herr,
+					State:     out.State,
+					Reason:    out.Reason,
+					Holders:   holders,
+					Busy:      busy,
+				}
 			}
 			proof = c.helperProof()
 			c.mu.Lock()
@@ -777,7 +890,7 @@ func (c *Controller) Stop(ctx context.Context, timeout time.Duration) error {
 		if !s.Detached() && proof == nil {
 			return errors.New("NFS custodian not detached")
 		}
-		absent, err := c.observe(ctx)
+		absent, err := c.observe(stopCtx)
 		if err != nil {
 			return err
 		}
@@ -820,7 +933,7 @@ func (c *Controller) Stop(ctx context.Context, timeout time.Duration) error {
 					return errors.New("original foreground mount failure proof lost")
 				}
 			}
-			independent, err := c.observe(ctx)
+			independent, err := c.observe(stopCtx)
 			if err != nil || independent.Version != 1 || independent.BootID != r.BootID || independent.Entries == nil {
 				return errors.New("independent NFS absence snapshot unavailable")
 			}
@@ -832,9 +945,9 @@ func (c *Controller) Stop(ctx context.Context, timeout time.Duration) error {
 		return nil
 	}
 	if proof != nil {
-		err = c.creator.RetireWithHelperProof(ctx, *r, *proof, settle)
+		err = c.creator.RetireWithHelperProof(stopCtx, *r, *proof, settle)
 	} else {
-		err = c.creator.Retire(ctx, *r, settle)
+		err = c.creator.Retire(stopCtx, *r, settle)
 	}
 	if err != nil {
 		return err
@@ -842,7 +955,11 @@ func (c *Controller) Stop(ctx context.Context, timeout time.Duration) error {
 	c.mu.Lock()
 	c.retired = true
 	c.mu.Unlock()
-	c.finishHelperReceipt(2 * time.Second)
+	finishWait := time.Until(deadline)
+	if finishWait > 2*time.Second {
+		finishWait = 2 * time.Second
+	}
+	c.finishHelperReceipt(finishWait)
 	return nil
 }
 
@@ -1198,7 +1315,7 @@ func (c *Controller) finishHelperReceipt(wait time.Duration) {
 	if lease == nil {
 		return
 	}
-	if proof == nil && h != nil && op != "" {
+	if proof == nil && wait > 0 && h != nil && op != "" {
 		ctx, cancel := context.WithTimeout(context.Background(), wait+time.Second)
 		out, err := h.Retire(ctx, op, client.RetireRequest{Liveness: client.LivenessAlive}, wait)
 		cancel()
@@ -1234,6 +1351,14 @@ func (c *Controller) abandonKeeper(s *Session, timeout time.Duration) error {
 	c.mu.Lock()
 	c.abandonedKeeper = true
 	c.mu.Unlock()
+	if timeout <= 0 {
+		select {
+		case <-s.waitDone:
+			return nil
+		default:
+			return errors.New("NFS custodian not joined after helper retirement")
+		}
+	}
 	t := time.NewTimer(timeout)
 	defer t.Stop()
 	select {
