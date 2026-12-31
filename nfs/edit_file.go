@@ -37,10 +37,11 @@ var errFolderMoved = fmt.Errorf("its folder is not there any more: %w", os.ErrNo
 
 // fileEdits are the edits under way.
 type fileEdits struct {
-	names [64]sync.Mutex // one edit of a file ends before the next one of it looks at it
-	mu    sync.Mutex
-	ended bool // the file server stops: no edit begins, and those under way end
-	busy  sync.WaitGroup
+	names  [64]sync.Mutex // one edit of a file ends before the next one of it looks at it
+	mu     sync.Mutex
+	ended  bool // the file server stops: no edit begins, and those under way end
+	stopCh chan struct{}
+	busy   sync.WaitGroup
 }
 
 func (e *fileEdits) of(name string) *sync.Mutex {
@@ -65,10 +66,32 @@ func (e *fileEdits) stopping() bool {
 	return e.ended
 }
 
+func (e *fileEdits) stopped() <-chan struct{} {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.stopCh == nil {
+		e.stopCh = make(chan struct{})
+		if e.ended {
+			close(e.stopCh)
+		}
+	}
+	return e.stopCh
+}
+
 // stop ends the edits. Each one stops asking again, and takes its temporary file away.
 func (e *fileEdits) stop() <-chan struct{} {
 	e.mu.Lock()
 	e.ended = true
+	if e.stopCh == nil {
+		e.stopCh = make(chan struct{})
+		close(e.stopCh)
+	} else {
+		select {
+		case <-e.stopCh:
+		default:
+			close(e.stopCh)
+		}
+	}
 	e.mu.Unlock()
 	done := make(chan struct{})
 	go func() { e.busy.Wait(); close(done) }()
@@ -100,14 +123,14 @@ func (h *JuiceMountHandler) EditFile(names []string, limit int64, edit func(old 
 		names[i] = strings.TrimPrefix(path.Clean("/"+n), "/")
 	}
 	if !h.edits.begin() {
-		return errFUSETimeout
+		return busyNamespace{msg: "nfs: server is stopping"}
 	}
 	defer h.edits.busy.Done()
 	lock := h.edits.of(names[0])
 	lock.Lock()
 	defer lock.Unlock()
 	if h.edits.stopping() {
-		return errFUSETimeout
+		return busyNamespace{msg: "nfs: server is stopping"}
 	}
 	e := fileEdit{jfs: &juiceFS{handler: h}, until: time.Now().Add(editFor), limit: limit, folder: folderOf(names[0])}
 
@@ -367,7 +390,7 @@ func (e fileEdit) replace(names []string, seen fileSeen, text []byte) error {
 	number := uint64(0)
 	err := e.replaceBy(path.Join(e.folder, name), &number, names, seen, text)
 	// Also when the create failed: it can have made the file.
-	if err == nil || e.drop(path.Join(e.folder, name), number) {
+	if err == nil || e.drop(path.Join(e.folder, name), name, number) {
 		h.unmarkEdit(name)
 	}
 	return err
@@ -451,25 +474,156 @@ func (e fileEdit) replaceBy(tmp string, number *uint64, names []string, seen fil
 	}
 }
 
-// drop removes the temporary file, also when its folder has another name now. false: it
-// stays.
-func (e fileEdit) drop(tmp string, number uint64) bool {
-	h := e.jfs.handler
-	if row := h.store.LookupByInode(number); number != 0 && row != nil && path.Base(row.Path) == path.Base(tmp) {
-		tmp = row.Path
+// Bounds for temporary-file cleanup after an abandoned edit. Vars so tests can
+// tighten them when exercising background retries.
+var (
+	editDropSyncLimit   = time.Second
+	editDropRetryMin    = 50 * time.Millisecond
+	editDropRetryMax    = 5 * time.Second
+	editDropRetryBudget = 5 * time.Minute
+)
+
+func editDropRetryable(err error) bool {
+	return comeAgain(err) || errors.Is(err, nfslib.ErrNameBusy)
+}
+
+func (h *JuiceMountHandler) resolveEditTemp(tmp string, number *uint64) string {
+	if *number == 0 {
+		if row := h.store.LookupByPath(tmp); row != nil {
+			*number = row.Inode
+		}
 	}
+	if *number != 0 {
+		if row := h.store.LookupByInode(*number); row != nil && path.Base(row.Path) == path.Base(tmp) {
+			return row.Path
+		}
+	}
+	return tmp
+}
+
+// drop removes the temporary file, also when its folder has another name now.
+// If the name stays busy past editDropSyncLimit while the server is running,
+// drop hands removal to a background retry so the file and its edit mark are
+// cleaned up as soon as the name frees. Permanent errors give up without
+// spawning a retry goroutine. false: the edit mark stays until background
+// retry or next start removes the file.
+func (e fileEdit) drop(tmp, name string, number uint64) bool {
+	h := e.jfs.handler
+	deadline := time.Now().Add(editDropSyncLimit)
 	// Any error can end by itself: a name is held for a moment after a change that failed.
 	// About a second in all, also while the server stops.
 	for wait := 20 * time.Millisecond; ; wait *= 2 {
-		err := e.jfs.Remove(tmp)
+		cur := h.resolveEditTemp(tmp, &number)
+		err := e.jfs.Remove(cur)
 		if err == nil || errors.Is(err, os.ErrNotExist) {
 			return true
 		}
-		if wait > time.Second {
-			jmlog.Warn("the temporary file of an edit stays until the next start", "path", tmp, "error", err.Error())
+		if !editDropRetryable(err) {
+			jmlog.Warn("the temporary file of an edit stays until the next start", "path", cur, "error", err.Error())
 			return false
 		}
-		time.Sleep(wait)
+		if time.Now().After(deadline) {
+			if h.startDropRetry(cur, name, number, err) {
+				return false
+			}
+			jmlog.Warn("the temporary file of an edit stays until the next start", "path", cur, "error", err.Error())
+			return false
+		}
+		sleep := wait
+		if rem := time.Until(deadline); rem > 0 && sleep > rem {
+			sleep = rem
+		}
+		time.Sleep(sleep)
+	}
+}
+
+func (h *JuiceMountHandler) startDropRetry(tmp, name string, number uint64, lastErr error) bool {
+	if !editDropRetryable(lastErr) || !h.edits.begin() {
+		return false
+	}
+	jmlog.Info("temporary file of an edit is busy; retrying removal when free", "path", tmp, "error", lastErr.Error())
+	go func() {
+		defer h.edits.busy.Done()
+		h.retryDropEdit(tmp, name, number)
+	}()
+	return true
+}
+
+func (h *JuiceMountHandler) retryDropEdit(tmp, name string, number uint64) {
+	jfs := &juiceFS{handler: h}
+	stopCh := h.edits.stopped()
+	pause := editDropRetryMin
+	retryDeadline := time.Now().Add(editDropRetryBudget)
+	for {
+		// Subscribe before Remove so a concurrent release cannot miss a wakeup.
+		changed, quit := h.namespace.changes()
+		cur := h.resolveEditTemp(tmp, &number)
+		err := jfs.Remove(cur)
+		if err == nil || errors.Is(err, os.ErrNotExist) {
+			h.unmarkEdit(name)
+			jmlog.Info("removed temporary file of an edit after retry", "path", cur)
+			return
+		}
+		if !editDropRetryable(err) || h.edits.stopping() || time.Now().After(retryDeadline) || !h.waitEditDropRetry(cur, err, changed, quit, stopCh, &pause) {
+			jmlog.Warn("the temporary file of an edit stays until the next start", "path", cur, "error", err.Error())
+			return
+		}
+	}
+}
+
+func (h *JuiceMountHandler) waitEditDropRetry(cur string, err error, changed, quit, stopCh <-chan struct{}, pause *time.Duration) bool {
+	timer := time.NewTimer(*pause)
+	defer timer.Stop()
+	// Only fast-wake on global namespace.changes() when cur itself is held;
+	// otherwise (active cap, movesFirst, heldUploads, awaitShown, timeout) use
+	// exponential timer backoff so unrelated volume traffic cannot busy-spin.
+	curHeld := false
+	if errors.Is(err, nfslib.ErrNameBusy) {
+		curHeld, _ = h.namespace.held(cleanNamespaceName(cur), false)
+	}
+	if !curHeld {
+		select {
+		case <-stopCh:
+			return false
+		case <-quit:
+			return false
+		case <-timer.C:
+			*pause = min(2**pause, editDropRetryMax)
+			return true
+		}
+	}
+	for {
+		select {
+		case <-stopCh:
+			return false
+		case <-quit:
+			return false
+		case <-timer.C:
+			*pause = min(2**pause, editDropRetryMax)
+			return true
+		case <-changed:
+			// Subscribe before checking held so a release right after held() cannot be missed.
+			nextChanged, nextQuit := h.namespace.changes()
+			if held, _ := h.namespace.held(cleanNamespaceName(cur), false); !held {
+				*pause = editDropRetryMin
+				return true
+			}
+			changed, quit = nextChanged, nextQuit
+			pace := time.NewTimer(min(*pause, 100*time.Millisecond))
+			select {
+			case <-stopCh:
+				pace.Stop()
+				return false
+			case <-quit:
+				pace.Stop()
+				return false
+			case <-timer.C:
+				pace.Stop()
+				*pause = min(2**pause, editDropRetryMax)
+				return true
+			case <-pace.C:
+			}
+		}
 	}
 }
 

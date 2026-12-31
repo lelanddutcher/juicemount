@@ -195,8 +195,10 @@ func (c *namespaceCoordinator) busy(name string, shown bool) error {
 	return &busyName{owner: c, name: name, shown: shown}
 }
 
-func (b *busyName) Error() string        { return "nfs: another request changes " + b.name }
-func (b *busyName) Is(target error) bool { return target == errFUSETimeout }
+func (b *busyName) Error() string { return "nfs: another request changes " + b.name }
+func (b *busyName) Is(target error) bool {
+	return target == errFUSETimeout || target == nfslib.ErrNameBusy
+}
 
 func (b *busyName) AwaitName(ctx context.Context) (done func(), err error) {
 	turns := b.owner.turns

@@ -2285,8 +2285,13 @@ func (rc *RedisClient) applyFeedEventLocked(evt MetadataEvent, generation uint64
 			}
 		}
 		// A save that waits here makes the name again. The folder is read
-		// instead: that keeps the saves and drops the rest.
-		if rc.saveAtOrBelow(evt.Path, delIsDir) {
+		// instead: that keeps the saves and drops the rest. Also watch every
+		// pending save at or below evt.Path so both the child folder and the
+		// deleted path's parent are re-read once the upload finishes (FILES-7).
+		if pending := rc.pendingSavesAtOrBelow(evt.Path, delIsDir); len(pending) > 0 {
+			for _, p := range pending {
+				rc.readAfterSaveTarget(p, evt.Path)
+			}
 			rc.requeueFolderOf(evt.Path)
 			return
 		}
@@ -3574,10 +3579,11 @@ func (rc *RedisClient) syncMetadataLocked() (err error) {
 	if err != nil {
 		return fmt.Errorf("all paths: %w", err)
 	}
-	// AllPaths leaves out what is marked local only. A "._" file that the server
-	// lost before a listing showed it still has that mark (ghost_sidecar.go).
+	// AllPaths leaves out what is marked local only. An uploaded regular file
+	// (including a "._" sidecar) that the server lost before a listing showed
+	// it still carries that mark (ghost_sidecar.go, FILES-7).
 	for _, e := range localOnly {
-		if AppleDouble(e.Path) && !e.IsDir && rc.sidecarMayGo(e) {
+		if rc.localFileMayGo(e) {
 			existingPaths[e.Path] = struct{}{}
 		}
 	}
@@ -3635,10 +3641,11 @@ func (rc *RedisClient) syncMetadataLocked() (err error) {
 	if !skipIncrement {
 		for p, count := range rc.pruneAbsent {
 			if count >= PruneThreshold {
-				// A "._" file goes under the conditions of ghost_sidecar.go; an
-				// unchanged Store since the SCAN began shows that its row did
-				// not change (ScanDeletePathsBatch).
-				if AppleDouble(p) && !rc.sidecarMayGo(rc.store.LookupByPath(p)) {
+				// A "._" regular file or uploaded LocalOnly regular file goes under the
+				// conditions of ghost_sidecar.go / FILES-7; an unchanged Store
+				// since the SCAN began shows its row did not change. Non-LocalOnly
+				// "._" directories and symlinks are pruned normally by the ladder.
+				if e := rc.store.LookupByPath(p); e != nil && ((AppleDouble(p) && !e.IsDir && e.Mode.IsRegular()) || e.LocalOnly) && !rc.localFileMayGo(e) {
 					delete(rc.pruneAbsent, p)
 					continue
 				}

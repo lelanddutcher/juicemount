@@ -252,7 +252,11 @@ func writeOnce(ctx context.Context, w *response, fs billy.Filesystem, fullPath s
 			recordJukebox(inflightOpName(w.req))
 			return 0, unstable, &NFSStatusError{NFSStatusJukebox, err}
 		}
-		Log.Errorf("write OpenFile failed: path=%s off=%d err=%v", fullPath, req.Offset, err)
+		if errors.Is(err, ErrNameBusy) {
+			Log.Infof("WRITE %q open deferred (busy): %v", fullPath, err)
+		} else {
+			Log.Errorf("write OpenFile failed: path=%s off=%d err=%v", fullPath, req.Offset, err)
+		}
 		return 0, unstable, nfsStatusErrorFrom(err)
 	}
 	end := req.Count

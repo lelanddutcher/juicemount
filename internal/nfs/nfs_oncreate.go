@@ -162,9 +162,12 @@ func onCreate(ctx context.Context, w *response, userHandle Handler) error {
 		}
 	}
 	if err != nil {
-		if errors.Is(err, os.ErrExist) {
+		switch {
+		case errors.Is(err, os.ErrExist):
 			Log.Debugf("CREATE %q: %v", newFilePath, err)
-		} else {
+		case errors.Is(err, ErrNameBusy):
+			Log.Infof("CREATE %q deferred (busy): %v", newFilePath, err)
+		default:
 			Log.Errorf("Error Creating %q: %v", newFilePath, err)
 		}
 		// A CREATE against a full write spool (nfs.ErrSpoolFull wraps
@@ -180,7 +183,11 @@ func onCreate(ctx context.Context, w *response, userHandle Handler) error {
 		return writeRefusalStatus(err, NFSStatusAccess)
 	}
 	if err := file.Close(); err != nil {
-		Log.Errorf("Error Creating %q: %v", newFilePath, err)
+		if errors.Is(err, ErrNameBusy) {
+			Log.Infof("CREATE %q close deferred (busy): %v", newFilePath, err)
+		} else {
+			Log.Errorf("Error Creating %q: %v", newFilePath, err)
+		}
 		return writeRefusalStatus(err, NFSStatusAccess)
 	}
 

@@ -1299,6 +1299,7 @@ const unsentSaveLook = time.Second
 type unsentRows struct {
 	mu          sync.Mutex
 	paths       map[string]struct{}
+	targets     map[string]map[string]struct{} // pending file path -> extra paths to defer when done
 	alsoDirs    map[string]map[uint64]struct{} // owner save path -> extra dir inodes to re-read when owner finishes
 	alsoParents map[string]map[string]struct{} // owner save path -> extra parent paths to re-read when dir inode was unknown
 	next        *time.Timer                    // the next look; nil when none is due
@@ -1319,6 +1320,26 @@ func (u *unsentRows) stop() {
 
 func (rc *RedisClient) readAfterSave(p string) {
 	rc.readAfterSaveAlso(p, "", 0)
+}
+
+func (rc *RedisClient) readAfterSaveTarget(pendingPath, deferTarget string) {
+	u := &rc.unsentRows
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	if u.paths == nil {
+		u.paths = make(map[string]struct{})
+	}
+	u.paths[pendingPath] = struct{}{}
+	if deferTarget != "" && deferTarget != pendingPath {
+		if u.targets == nil {
+			u.targets = make(map[string]map[string]struct{})
+		}
+		if u.targets[pendingPath] == nil {
+			u.targets[pendingPath] = make(map[string]struct{})
+		}
+		u.targets[pendingPath][deferTarget] = struct{}{}
+	}
+	rc.armUnsentRowsLocked()
 }
 
 func (rc *RedisClient) readAfterSaveAlso(owner, droppedPath string, droppedDirInode uint64) {
@@ -1378,7 +1399,12 @@ func (rc *RedisClient) lookAtUnsentRows() {
 	for p := range u.paths {
 		if uploads == nil || !uploads(p) {
 			delete(u.paths, p)
+			extra := u.targets[p]
+			delete(u.targets, p)
 			rc.deferOwnedPath(p)
+			for t := range extra {
+				rc.deferOwnedPath(t)
+			}
 			for d := range u.alsoDirs[p] {
 				rc.deferOwnedDir(d)
 			}
