@@ -464,7 +464,7 @@ func (h *JuiceMountHandler) replacementOf(row *metadata.Entry, name string, caus
 	if errors.As(cause, &replaced) {
 		attr = replaced.attr
 	} else if fi, ok := h.lstatRel(metrics.FUSESrcForeground, name, wait); ok && fi != nil {
-		attr = EngineAttr{Ino: statInode(fi), Mode: fi.Mode(), Size: fi.Size(), Mtime: fi.ModTime()}
+		attr = EngineAttr{Ino: statInode(fi), Mode: fi.Mode(), Size: fi.Size(), Mtime: fi.ModTime(), Ctime: fileInfoCtime(fi)}
 	}
 	if attr.Ino == 0 || attr.Ino == row.Inode || !attr.Mode.IsRegular() {
 		return EngineAttr{}, false
@@ -560,6 +560,7 @@ func (h *JuiceMountHandler) adoptReplacement(row *metadata.Entry, name string, a
 	}
 	e := metadata.MakeEntry(name, false, attr.Size, attr.Mtime, attr.Ino)
 	e.MtimeNsecKnown = true
+	e.Ctime = attr.Ctime
 	h.store.YieldInode(e, 1)
 	h.store.NotifyContentInvalidated(name, false)
 	var err error
@@ -602,6 +603,7 @@ func entryOf(name string, fi os.FileInfo) *metadata.Entry {
 		inode = metadata.NewSyntheticInode()
 	}
 	e := metadata.MakeEntry(name, fi.IsDir(), fi.Size(), fi.ModTime(), inode)
+	e.Ctime = fileInfoCtime(fi)
 	e.Mode = fi.Mode() // an executable stays one
 	return e
 }

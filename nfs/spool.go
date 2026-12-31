@@ -888,6 +888,7 @@ func (s *SpoolStore) newEntryLocked(nfsPath string, base metadata.SpoolBase, epo
 	entry.writing.Store(true)
 	entry.lastWrite.Store(time.Now())
 	entry.readDateLocked()
+	entry.noteChange(entry.ModTime())
 	s.index.Insert(nfsPath, entry)
 	return entry, nil
 }
@@ -1052,6 +1053,7 @@ func (s *SpoolStore) OpenWriteSeeded(nfsPath string, seed []byte) (*SpoolEntry, 
 		entry.writing.Store(true)
 		entry.lastWrite.Store(time.Now())
 		entry.readDateLocked()
+		entry.noteChange(entry.ModTime())
 		s.index.Insert(nfsPath, entry)
 		shard.Unlock()
 		return entry, nil
@@ -3212,8 +3214,12 @@ type SpoolEntry struct {
 	lastWrite moment
 
 	// date is the save's date, the one its local copy has (save_date.go). nil:
-	// not read yet. wanted is one that the local copy cannot take.
+	// not read yet. wanted is one that the local copy cannot take. ctime is the
+	// inode status change time (UnixNano; 0 = unset), moved on create, SETATTR,
+	// chmod, and truncate so an old preserved mtime never makes a fresh save look
+	// stale to macOS XNU.
 	date, wanted atomic.Pointer[time.Time]
+	ctime        atomic.Int64
 	still        atomic.Pointer[time.Time] // what clients hear instead (ShownDate)
 	dateNow      bool                      // the next WRITE moves it at once; guarded by mu, as is
 	dateOwed     bool                      // it had to move, and could not (tellDateLocked)
@@ -3736,7 +3742,7 @@ func (e *SpoolEntry) writeAt(p []byte, off int64, place callerPlace, from writeS
 	if n > 0 {
 		e.noteFreshLocked(off, p[:n])
 		end := off + int64(n)
-		before = nfslib.Heard{Size: e.writtenEnd, Date: e.ShownDate()}
+		before = nfslib.Heard{Size: e.writtenEnd, Date: e.ShownDate(), Ctime: e.ChangeTime()}
 		e.still.Store(&before.Date) // before the date moves
 		e.readDateLocked()
 		e.tellDateLocked(max(end, e.writtenEnd), newest)
@@ -3959,6 +3965,7 @@ func (e *SpoolEntry) Truncate(size int64) (retErr error) {
 	// finalize between a client's ftruncate and its first WRITE.
 	e.lastWrite.Store(time.Now())
 	e.readDateLocked()
+	e.noteChange(time.Now())
 	e.still.Store(nil)
 	return nil
 }

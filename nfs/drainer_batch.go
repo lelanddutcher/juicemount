@@ -77,6 +77,7 @@ type pendingDrain struct {
 	dest            string          // observed FUSE destination; never deletion authority
 	n               int64           // bytes copied (== row.Size; verified before enqueue)
 	mtime           time.Time       // the date of the server's file
+	ctime           time.Time       // the status change time of the server's file
 	exact           bool            // the server has mtime to the nanosecond
 	asked           time.Time       // the date that gave mtime, when macFUSE cut it
 	fd              *os.File        // retained original destination description; final close precedes cleanup
@@ -530,7 +531,7 @@ func (d *Drainer) commitItem(p pendingDrain) metadata.DrainCommitItem {
 }
 
 func itemsForPending(p pendingDrain) metadata.DrainCommitItem {
-	return metadata.DrainCommitItem{SpoolID: p.row.ID, NFSPath: p.row.NFSPath, SpoolFile: p.row.SpoolFile, Size: p.row.Size, Mtime: p.mtime, MtimeExact: p.exact, BackingIdentity: p.backingIdentity, SHA256: p.row.SHA256}
+	return metadata.DrainCommitItem{SpoolID: p.row.ID, NFSPath: p.row.NFSPath, SpoolFile: p.row.SpoolFile, Size: p.row.Size, Mtime: p.mtime, MtimeExact: p.exact, Ctime: p.ctime, BackingIdentity: p.backingIdentity, SHA256: p.row.SHA256}
 }
 
 // Completion errors are not file-copy failures. The local source stays under a

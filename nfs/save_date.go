@@ -14,6 +14,7 @@ import (
 	"github.com/lelanddutcher/juicemount/internal/jmlog"
 	"github.com/lelanddutcher/juicemount/internal/metrics"
 	nfslib "github.com/lelanddutcher/juicemount/internal/nfs"
+	nfsfile "github.com/lelanddutcher/juicemount/internal/nfs/file"
 )
 
 // ONE DATE PER SAVE.
@@ -39,6 +40,48 @@ func (e *SpoolEntry) ModTime() time.Time {
 		return *at
 	}
 	return e.LastWrite()
+}
+
+// ChangeTime is the inode status change time of the waiting save. Unlike
+// ModTime, setting a historical timestamp moves ChangeTime forward to now so
+// macOS XNU never mistakes a freshly copied AppleDouble sidecar for a stale
+// orphan. While ShownDate is held still during streaming writes, ChangeTime
+// stays stable too.
+func (e *SpoolEntry) ChangeTime() time.Time {
+	shown := e.ShownDate()
+	ct := e.ctime.Load()
+	if ct == 0 {
+		return shown
+	}
+	t := time.Unix(0, ct)
+	if shown.After(t) {
+		return shown
+	}
+	return t
+}
+
+func (e *SpoolEntry) noteChange(at time.Time) {
+	if at.IsZero() {
+		at = time.Now()
+	}
+	e.ctime.Store(at.UnixNano())
+}
+
+// fileInfoCtime extracts a distinct inode ctime from fi when available, or
+// returns the zero time if fi carries no ctime.
+func fileInfoCtime(fi os.FileInfo) time.Time {
+	if fi == nil {
+		return time.Time{}
+	}
+	if ct, ok := fi.(nfslib.ChangeTimeInfo); ok {
+		if t := ct.ChangeTime(); !t.IsZero() {
+			return t
+		}
+	}
+	if info := nfsfile.GetInfo(fi); info != nil && !info.Ctime.IsZero() {
+		return info.Ctime
+	}
+	return time.Time{}
 }
 
 // What a client hears about the date of a save (ShownDate) is ModTime, but it moves in the
@@ -146,6 +189,7 @@ func (e *SpoolEntry) keepDateLocked() {
 func (e *SpoolEntry) restoreDate() {
 	if fi, err := os.Lstat(e.spoolFile); err == nil {
 		e.noteDate(fi.ModTime())
+		e.noteChange(fileInfoCtime(fi))
 	}
 }
 
@@ -163,6 +207,7 @@ func (e *SpoolEntry) setDate(t time.Time, writingOnly bool) (done bool, err erro
 		// of the app before that loses it.
 		e.wanted.Store(&t)
 		e.still.Store(nil)
+		e.noteChange(time.Now())
 		return true, nil
 	}
 	if e.file != nil {
@@ -172,6 +217,7 @@ func (e *SpoolEntry) setDate(t time.Time, writingOnly bool) (done bool, err erro
 	}
 	if err == nil {
 		e.noteDate(t)
+		e.noteChange(time.Now())
 		e.still.Store(nil)
 		e.noteDateLocked(t)
 		e.who.signed = time.Now()
@@ -457,14 +503,19 @@ func datable(mode os.FileMode, dir bool) bool { return mode.IsRegular() && !dir 
 // dateFile gives f the date at and returns the one that it has then: macFUSE can
 // cut it, and a date is called known only when the server has it.
 func dateFile(f *os.File, at time.Time) (time.Time, error) {
+	mtime, _, err := dateFileTimes(f, at)
+	return mtime, err
+}
+
+func dateFileTimes(f *os.File, at time.Time) (mtime, ctime time.Time, err error) {
 	if err := replacementFDSetMtime(int(f.Fd()), at.UnixNano()); err != nil {
-		return time.Time{}, err
+		return time.Time{}, time.Time{}, err
 	}
 	fi, err := testDateRead(f)
 	if err != nil {
-		return time.Time{}, err
+		return time.Time{}, time.Time{}, err
 	}
-	return fi.ModTime(), nil
+	return fi.ModTime(), fileInfoCtime(fi), nil
 }
 
 var testDateRead = (*os.File).Stat // replaced by tests
@@ -489,8 +540,13 @@ func (h *JuiceMountHandler) engineChtimes(ctx context.Context, me MetaEngine, we
 }
 
 func engineDate(ctx context.Context, we WriteEngine, ref NodeRef, at time.Time) (time.Time, error) {
+	mtime, _, err := engineDateTimes(ctx, we, ref, at)
+	return mtime, err
+}
+
+func engineDateTimes(ctx context.Context, we WriteEngine, ref NodeRef, at time.Time) (time.Time, time.Time, error) {
 	a, err := we.SetAttr(ctx, ref, EngineSetAttr{Set: wire.SetAttrAtime | wire.SetAttrMtime, Atime: at, Mtime: at})
-	return a.Mtime, err
+	return a.Mtime, a.Ctime, err
 }
 
 func (f *engineEffectFile) SetMtime(at time.Time) (time.Time, error) {
@@ -499,23 +555,34 @@ func (f *engineEffectFile) SetMtime(at time.Time) (time.Time, error) {
 	return engineDate(ctx, f.rt.we, f.ref, at)
 }
 
+func (f *engineEffectFile) SetMtimeTimes(at time.Time) (mtime, ctime time.Time, err error) {
+	ctx, cancel := writeCtx()
+	defer cancel()
+	return engineDateTimes(ctx, f.rt.we, f.ref, at)
+}
+
 // dateUploaded gives the uploaded file the date of its save, through the
 // descriptor f that wrote it, or by its number over the engine. It returns the
 // date that the file has then.
 func (d *Drainer) dateUploaded(rt drainRoute, f *os.File, name string, inode uint64, at time.Time) (time.Time, error) {
+	mtime, _, err := d.dateUploadedTimes(rt, f, name, inode, at)
+	return mtime, err
+}
+
+func (d *Drainer) dateUploadedTimes(rt drainRoute, f *os.File, name string, inode uint64, at time.Time) (time.Time, time.Time, error) {
 	if testBeforeDate != nil {
 		testBeforeDate(name)
 	}
 	if f != nil {
-		return dateFile(f, at)
+		return dateFileTimes(f, at)
 	}
 	rel, err := d.engineRel(name)
 	if err != nil {
-		return time.Time{}, syscall.EINVAL
+		return time.Time{}, time.Time{}, syscall.EINVAL
 	}
 	ctx, cancel := writeCtx()
 	defer cancel()
-	return engineDate(ctx, rt.we, NodeRef{Ino: inode, RelPath: rel}, at)
+	return engineDateTimes(ctx, rt.we, NodeRef{Ino: inode, RelPath: rel}, at)
 }
 
 // waitingFileInfo is a save that waits for its upload, in a listing. row is the
@@ -524,6 +591,15 @@ func (d *Drainer) dateUploaded(rt drainRoute, f *os.File, name string, inode uin
 type waitingFileInfo struct {
 	os.FileInfo
 	row time.Time
+}
+
+func (w waitingFileInfo) ChangeTime() time.Time {
+	if ct, ok := w.FileInfo.(nfslib.ChangeTimeInfo); ok {
+		if t := ct.ChangeTime(); !t.IsZero() {
+			return t
+		}
+	}
+	return w.ModTime()
 }
 
 // settleDate runs at the end of an upload, while the drainer owns the name: an
@@ -543,13 +619,22 @@ func (d *Drainer) settleDate(p *pendingDrain) {
 		}
 	}
 	mark(want)
-	var got time.Time
+	var got, gotCtime time.Time
 	var err error
 	switch {
 	case p.fd != nil:
-		got, err = dateFile(p.fd, want)
+		got, gotCtime, err = dateFileTimes(p.fd, want)
 	case p.engFD != nil:
-		got, err = p.engFD.SetMtime(want)
+		if setter, ok := p.engFD.(interface {
+			SetMtimeTimes(time.Time) (time.Time, time.Time, error)
+		}); ok {
+			got, gotCtime, err = setter.SetMtimeTimes(want)
+		} else {
+			got, err = p.engFD.SetMtime(want)
+			if err == nil {
+				gotCtime = time.Now()
+			}
+		}
 	default:
 		return
 	}
@@ -561,4 +646,7 @@ func (d *Drainer) settleDate(p *pendingDrain) {
 		mark(got)
 	}
 	p.mtime, p.exact = got, true
+	if !gotCtime.IsZero() {
+		p.ctime = gotCtime
+	}
 }

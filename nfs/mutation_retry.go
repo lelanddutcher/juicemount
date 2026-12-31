@@ -257,12 +257,18 @@ func (jfs *juiceFS) renameOnce(oldpath, newpath string, op *namespaceOperation) 
 		_, err := jfs.Lstat(oldpath)
 		return err
 	}
-	return jfs.replayOrRun(op, jfs.mutationKey("rename", oldpath, newpath), nil, func() error {
+	key := jfs.mutationKey("rename", oldpath, newpath)
+	var armed sidecarReplayProtect
+	err := jfs.replayOrRun(op, key, func() bool {
+		armed = jfs.handler.rearmSidecarGuardOnReplay(key, oldpath, newpath, jfs.retryPrincipal)
+		return true
+	}, func() error {
 		source := jfs.handler.store.LookupByPath(strings.TrimPrefix(oldpath, "/"))
 		waits := source != nil && source.IsDir && jfs.waitsHere(oldpath) // rename flushes for a single save
 		if err := jfs.rename(oldpath, newpath, op); err != nil {
 			return err
 		}
+		armed = jfs.handler.noteRenameForSidecarGuard(oldpath, newpath, jfs.retryPrincipal)
 		jfs.flushNames(waits || jfs.handler.spool.Load().waitsForServer(cleanNamespaceName(newpath)), newpath)
 		jfs.handler.clearExclusiveCreate(oldpath)
 		jfs.handler.clearExclusiveCreate(newpath)
@@ -273,6 +279,18 @@ func (jfs *juiceFS) renameOnce(oldpath, newpath string, op *namespaceOperation) 
 		jfs.handler.movedHere(oldpath, newpath, now)
 		return nil
 	})
+	if err != nil {
+		return err
+	}
+	if armed.active() && op.completed != nil {
+		prev := op.completed
+		saved := armed
+		op.completed = func() {
+			prev()
+			jfs.handler.rememberSidecarGuardForReplay(key, saved)
+		}
+	}
+	return nil
 }
 
 // removeOnce is remove with replay of a late success. proc is "remove" or
