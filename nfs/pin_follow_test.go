@@ -158,6 +158,31 @@ func setRedisDirAttrWithNlink(t *testing.T, x *boundCacheFixture, inode, parent 
 	}
 }
 
+// startPinGuardLoopAndWaitStartup launches PinGuardLoop and waits for its
+// initial startup pass (reconcileRenamedPins + GuardPins + provePaths) to
+// read proofs before the caller begins mutating Redis/FUSE/mirror state.
+// Without this barrier, a slow runner can execute the startup GuardPins pass
+// after os.Rename/HDel and before renameDirInMirror, demoting Ready pins when
+// PullPending is intentionally not running.
+func startPinGuardLoopAndWaitStartup(t *testing.T, x *boundCacheFixture, pf *pin.Prefetcher) {
+	t.Helper()
+	b := x.jfs.handler.cacheBinding.Load()
+	origReadProofs := b.readProofs
+	startupDone := make(chan struct{})
+	var startupOnce sync.Once
+	b.readProofs = func(ctx context.Context, uuid string, q []metadata.PathProofRequest) ([]metadata.PathProofResult, error) {
+		ans, err := origReadProofs(ctx, uuid, q)
+		startupOnce.Do(func() { close(startupDone) })
+		return ans, err
+	}
+	pf.Go(func() { pf.PinGuardLoop(pf.Context(), time.Hour) })
+	select {
+	case <-startupDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("PinGuardLoop initial pass did not finish")
+	}
+}
+
 // A pinned folder renamed by a teammate stays pinned and Ready under its new
 // name without any click, without re-downloading/re-hashing bytes, and remains
 // readable offline both immediately and after an offline restart.
@@ -187,21 +212,7 @@ func TestPinnedFolderFollowsTeammateRenameStaysReady(t *testing.T) {
 	// Start PinGuardLoop (note: PullPending is NOT even started, proving
 	// fast-reprove restores Ready without re-reading or re-hashing bytes) and
 	// wait for its initial startup pass to settle into the event select loop.
-	b := x.jfs.handler.cacheBinding.Load()
-	origReadProofs := b.readProofs
-	startupDone := make(chan struct{})
-	var startupOnce sync.Once
-	b.readProofs = func(ctx context.Context, uuid string, q []metadata.PathProofRequest) ([]metadata.PathProofResult, error) {
-		ans, err := origReadProofs(ctx, uuid, q)
-		startupOnce.Do(func() { close(startupDone) })
-		return ans, err
-	}
-	pf.Go(func() { pf.PinGuardLoop(pf.Context(), time.Hour) })
-	select {
-	case <-startupDone:
-	case <-time.After(5 * time.Second):
-		t.Fatal("PinGuardLoop initial pass did not finish")
-	}
+	startPinGuardLoopAndWaitStartup(t, x, pf)
 
 	// Teammate renames "media" (inode 2) -> "media-renamed" (inode 2) on Redis,
 	// FUSE backing, and mirror (via real peer_move ShowFolderAt -> SetOnPeerSubtreeMoved).
@@ -321,7 +332,7 @@ func TestPinnedFolderFollowsAncestorRename(t *testing.T) {
 	_, _ = addExtraPinnedFile(t, x, "clients/acme/shoot", 12, "hero.mov", 91, body)
 
 	pins, pf, _, _ := pinFolderAndWaitReady(t, x, "/volume/clients/acme/shoot", "/volume/clients/acme/shoot/hero.mov")
-	pf.Go(func() { pf.PinGuardLoop(pf.Context(), time.Hour) })
+	startPinGuardLoopAndWaitStartup(t, x, pf)
 
 	// Teammate renames ancestor "clients" (10) -> "archive" (10).
 	setRedisEdge(t, x, 1, "archive", meta.TypeDirectory, 10)
@@ -357,7 +368,7 @@ func TestPinnedFolderFollowsSubfolderRename(t *testing.T) {
 	_, _ = addExtraPinnedFile(t, x, "media/day1", 21, "roll.mov", 92, body)
 
 	pins, pf, _, _ := pinFolderAndWaitReady(t, x, "/volume/media", "/volume/media/day1/roll.mov")
-	pf.Go(func() { pf.PinGuardLoop(pf.Context(), time.Hour) })
+	startPinGuardLoopAndWaitStartup(t, x, pf)
 
 	setRedisEdge(t, x, 2, "day1-selects", meta.TypeDirectory, 21)
 	if err := x.rdb.HDel(context.Background(), "d2", "day1").Err(); err != nil {

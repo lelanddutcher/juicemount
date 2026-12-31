@@ -23,9 +23,11 @@ type DrainCommitItem struct {
 	// verified by the drainer). Published MAX-only into entries.size.
 	Size int64
 	// Mtime is the date of the uploaded file. MtimeExact: the server has it to
-	// the nanosecond, so the row may call it known.
+	// the nanosecond, so the row may call it known. Ctime is the server inode
+	// status change time after upload (zero defaults to time.Now at commit).
 	Mtime           time.Time
 	MtimeExact      bool
+	Ctime           time.Time
 	BackingIdentity string
 	// Inode is the save's own number, which its handles carry (0: not known).
 	// The mirror row can have another: a folder read during the wait brings
@@ -76,6 +78,7 @@ type DrainCommitResult struct {
 	Mode            fs.FileMode
 	Size            int64
 	Mtime           time.Time
+	Ctime           time.Time
 	BackingIdentity string
 }
 
@@ -217,14 +220,22 @@ func (s *Store) completeDrains(items []DrainCommitItem, exactSize bool) ([]Drain
 	if err != nil {
 		return nil, fmt.Errorf("batch drain complete: %w", err)
 	}
+	nowCtime := time.Now()
+	itemCtime := func(it DrainCommitItem) time.Time {
+		if !it.Ctime.IsZero() {
+			return it.Ctime
+		}
+		return nowCtime
+	}
 	for i, it := range items {
 		if !results[i].Done || (!exactSize && it.Size == 0) {
 			continue
 		}
-		query := `UPDATE entries SET size = MAX(size, ?), mtime = ?, mtime_nsec = ? WHERE path = ?`
-		args := []any{it.Size, it.Mtime.Unix(), nsecSQL(it.Mtime, it.MtimeExact), it.NFSPath}
+		ct := itemCtime(it)
+		query := `UPDATE entries SET size = MAX(size, ?), mtime = ?, mtime_nsec = ?, ctime_ns = ? WHERE path = ?`
+		args := []any{it.Size, it.Mtime.Unix(), nsecSQL(it.Mtime, it.MtimeExact), ct.UnixNano(), it.NFSPath}
 		if exactSize {
-			query = `UPDATE entries SET inode = ?, size = ?, mtime = ?, mtime_nsec = ? WHERE path = ? AND incarnation=? AND revision=? AND inode=?`
+			query = `UPDATE entries SET inode = ?, size = ?, mtime = ?, mtime_nsec = ?, ctime_ns = ? WHERE path = ? AND incarnation=? AND revision=? AND inode=?`
 			pre := preimages[it.NFSPath]
 			args = append([]any{int64(inodes[it.NFSPath])}, args...)
 			args = append(args, pre.Version.Incarnation, pre.Version.Revision, int64(pre.Inode))
@@ -266,7 +277,7 @@ func (s *Store) completeDrains(items []DrainCommitItem, exactSize bool) ([]Drain
 			return nil, ErrMirrorConflict
 		}
 		results[i].Published, results[i].Inode, results[i].Mode = e.Version, e.Inode, e.Mode
-		results[i].Size, results[i].Mtime = e.Size, e.Mtime
+		results[i].Size, results[i].Mtime, results[i].Ctime = e.Size, e.Mtime, e.Ctime
 		results[i].BackingIdentity = it.BackingIdentity
 	}
 
@@ -338,7 +349,7 @@ func (s *Store) completeDrains(items []DrainCommitItem, exactSize bool) ([]Drain
 		if ok && exactSize && e.Inode != inodes[it.NFSPath] {
 			// Another inode is another row: the old number leads to the new one.
 			at := e.snapshot()
-			at.Inode, at.Size, at.Mtime, at.MtimeNsecKnown = inodes[it.NFSPath], it.Size, results[i].Mtime, it.MtimeExact
+			at.Inode, at.Size, at.Mtime, at.MtimeNsecKnown, at.Ctime = inodes[it.NFSPath], it.Size, results[i].Mtime, it.MtimeExact, results[i].Ctime
 			at.Version = results[i].Published
 			at.ResetGetAttrCache()
 			s.publishEntryLocked(at)
@@ -352,8 +363,10 @@ func (s *Store) completeDrains(items []DrainCommitItem, exactSize bool) ([]Drain
 			s.subtreeResizeLocked(e, oldSize)
 			if exactSize {
 				e.Mtime = results[i].Mtime
+				e.Ctime = results[i].Ctime
 			} else {
 				e.Mtime = it.Mtime
+				e.Ctime = itemCtime(it)
 			}
 			e.MtimeNsecKnown = it.MtimeExact
 			e.ObservedAt = time.Now().UnixNano()

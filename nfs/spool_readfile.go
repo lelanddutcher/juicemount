@@ -237,6 +237,7 @@ type spoolFileInfo struct {
 	name    string
 	size    int64
 	mtime   time.Time
+	ctime   time.Time
 	inode   uint64
 	mode    os.FileMode
 	hasMode bool
@@ -250,8 +251,9 @@ func (i *spoolFileInfo) Mode() os.FileMode {
 	}
 	return 0o644
 }
-func (i *spoolFileInfo) ModTime() time.Time { return i.mtime }
-func (i *spoolFileInfo) IsDir() bool        { return false }
+func (i *spoolFileInfo) ModTime() time.Time    { return i.mtime }
+func (i *spoolFileInfo) ChangeTime() time.Time { return i.ctime }
+func (i *spoolFileInfo) IsDir() bool           { return false }
 
 // withMode attaches the mirror row's permission bits to a waiting save's
 // FileInfo (including 0000, which hasMode distinguishes from an unset struct).
@@ -331,6 +333,7 @@ func spoolFileInfoForEntry(base string, e *SpoolEntry) *spoolFileInfo {
 		// the unfilled region hold/JUKEBOX or read zeros correctly, no truncation.
 		size:  e.WrittenEnd(),
 		mtime: e.ShownDate(),
+		ctime: e.ChangeTime(),
 		inode: e.Inode(),
 	}
 }

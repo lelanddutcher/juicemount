@@ -250,6 +250,7 @@ func (s *Store) renameMirrorParent(oldDir, newDir string, source, destination, d
 			delete(s.pathCache, old)
 		}
 		delete(s.dirVisibilityMtime, old)
+		s.notePathDeletedLocked(old)
 	}
 	for _, e := range moved {
 		s.publishEntryLocked(e)
@@ -527,6 +528,7 @@ func (s *Store) publishMirrorRotate(plan *mirrorRotatePlan) {
 			delete(s.pathCache, p)
 		}
 		delete(s.dirVisibilityMtime, p)
+		s.notePathDeletedLocked(p)
 	}
 	for _, m := range plan.moved {
 		removeCache(m.oldPath)

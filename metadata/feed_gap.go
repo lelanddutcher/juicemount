@@ -1133,7 +1133,11 @@ func describeFeedEnd(err error) string {
 // without the mark an own save would look like another client's and get a new
 // date.
 func (rc *RedisClient) scannedRows(entries []*Entry) []*Entry {
-	entries = rc.leaveUnsentSaves(entries)
+	return rc.scannedRowsObserved(entries, nil)
+}
+
+func (rc *RedisClient) scannedRowsObserved(entries []*Entry, unsentBefore map[string]struct{}) []*Entry {
+	entries = rc.leaveUnsentSavesObserved(entries, unsentBefore, 0)
 	for _, e := range entries {
 		if !e.IsDir {
 			e.span = &attrSpan{sig: unknownSig}
@@ -1155,18 +1159,124 @@ func (rc *RedisClient) scannedRows(entries []*Entry) []*Entry {
 // server keeps a teammate's version when the upload is given up, or when it
 // goes to a file of another name.
 func (rc *RedisClient) leaveUnsentSaves(entries []*Entry) []*Entry {
-	if rc.loadUploadProbe() == nil {
+	return rc.leaveUnsentSavesObserved(entries, nil, 0)
+}
+
+// endedSaveFileRefreshMax caps per-call individual file attr deferrals for
+// saves that ended mid-read. Above this cap (or once the deferral queue holds
+// endedSaveQueueFileCap files), refreshes coalesce to deduplicated folder reads
+// so large upload batches never trip attrBurstCeiling into a full SCAN.
+const (
+	endedSaveFileRefreshMax = sliceAskMax
+	endedSaveQueueFileCap   = attrBurstCeiling / 2
+)
+
+// leaveUnsentSavesObserved also filters out entries whose save finished while
+// this listing was being read from Redis (unsentBefore) so stale pre-upload
+// server attrs never overwrite a freshly-completed save, and guards against
+// real-inode collisions with an unsent save at another path.
+func (rc *RedisClient) leaveUnsentSavesObserved(entries []*Entry, unsentBefore map[string]struct{}, dirInode uint64) []*Entry {
+	if rc.loadUploadProbe() == nil && len(unsentBefore) == 0 {
 		return entries
+	}
+	var (
+		endedFiles     []uint64
+		endedFilePaths []string
+		endedDirs      map[string]struct{}
+		needDir        bool
+		coalesced      bool
+		existingFiles  int
+	)
+	if len(unsentBefore) > 0 {
+		existingFiles = rc.ownedDeferrals.fileCount()
+		if existingFiles >= endedSaveQueueFileCap {
+			coalesced = true
+		}
+	}
+	addEndedParent := func(p string) {
+		if dirInode != 0 {
+			needDir = true
+			return
+		}
+		if endedDirs == nil {
+			endedDirs = make(map[string]struct{})
+		}
+		endedDirs[path.Dir(p)] = struct{}{}
 	}
 	kept := entries[:0]
 	for _, e := range entries {
-		if !e.IsDir && rc.unsentRow(e.Path) {
-			rc.readAfterSave(e.Path)
-			continue
+		if !e.IsDir {
+			if rc.unsentRow(e.Path) {
+				rc.readAfterSave(e.Path)
+				continue
+			}
+			if _, wasUnsent := unsentBefore[e.Path]; wasUnsent && rc.store.LookupByPath(e.Path) != nil {
+				if !coalesced && rc.canRefreshEndedFile(e) {
+					if len(endedFiles) < endedSaveFileRefreshMax && existingFiles+len(endedFiles) < endedSaveQueueFileCap {
+						endedFiles = append(endedFiles, e.Inode)
+						if dirInode == 0 {
+							endedFilePaths = append(endedFilePaths, e.Path)
+						}
+					} else {
+						coalesced = true
+						if dirInode != 0 {
+							needDir = true
+						} else {
+							for _, ep := range endedFilePaths {
+								addEndedParent(ep)
+							}
+							addEndedParent(e.Path)
+						}
+						endedFiles = nil
+						endedFilePaths = nil
+					}
+				} else {
+					addEndedParent(e.Path)
+				}
+				continue
+			}
+			if owner := rc.unsentOwnerByInode(e.Inode, e.Path); owner != "" {
+				rc.readAfterSaveAlso(owner, e.Path, dirInode)
+				continue
+			}
 		}
 		kept = append(kept, e)
 	}
+	for _, ino := range endedFiles {
+		rc.deferOwnedFile(ino)
+	}
+	if needDir {
+		rc.deferOwnedDir(dirInode)
+	}
+	for parent := range endedDirs {
+		rc.deferOwnedParent(parent)
+	}
 	return kept
+}
+
+// unsentOwnerByInode reports the path of an unsent save that holds real inode
+// at a different path than entryPath, or "". Synthetic inodes (created by
+// saveHolds for the server's former version under a renamed folder) return "".
+func (rc *RedisClient) unsentOwnerByInode(inode uint64, entryPath string) string {
+	if inode <= 1 || syntheticInode(inode) || rc.store == nil {
+		return ""
+	}
+	owner := rc.store.ownerOf(inode)
+	if owner == nil || owner.IsDir || owner.Path == entryPath {
+		return ""
+	}
+	if rc.unsentRow(owner.Path) {
+		return owner.Path
+	}
+	return ""
+}
+
+// canRefreshEndedFile reports whether a file whose upload ended mid-read can
+// be refreshed via a single-file attr fetch (avoiding extra folder re-reads on
+// busy/large directories) rather than re-reading its folder.
+func (rc *RedisClient) canRefreshEndedFile(e *Entry) bool {
+	at := rc.store.LookupByPath(e.Path)
+	return rc.attrRequeue.Load() != nil && at != nil && !at.IsDir && at.Inode == e.Inode && !at.LocalOnly && !syntheticInode(e.Inode)
 }
 
 // unsentRow reports a row that shows a save of this Mac which waits for its
@@ -1187,11 +1297,13 @@ const unsentSaveLook = time.Second
 
 // unsentRows are the files that leaveUnsentSaves left alone.
 type unsentRows struct {
-	mu    sync.Mutex
-	paths map[string]struct{}
-	next  *time.Timer   // the next look; nil when none is due
-	every time.Duration // a test's unsentSaveLook; set before the client starts
-	over  bool          // the client has stopped: no more looks
+	mu          sync.Mutex
+	paths       map[string]struct{}
+	alsoDirs    map[string]map[uint64]struct{} // owner save path -> extra dir inodes to re-read when owner finishes
+	alsoParents map[string]map[string]struct{} // owner save path -> extra parent paths to re-read when dir inode was unknown
+	next        *time.Timer                    // the next look; nil when none is due
+	every       time.Duration                  // a test's unsentSaveLook; set before the client starts
+	over        bool                           // the client has stopped: no more looks
 }
 
 // stop ends the looks. One that has begun is over when stop returns.
@@ -1206,13 +1318,45 @@ func (u *unsentRows) stop() {
 }
 
 func (rc *RedisClient) readAfterSave(p string) {
+	rc.readAfterSaveAlso(p, "", 0)
+}
+
+func (rc *RedisClient) readAfterSaveAlso(owner, droppedPath string, droppedDirInode uint64) {
+	var extraParent string
+	if droppedDirInode == 0 && droppedPath != "" {
+		parent := path.Dir(droppedPath)
+		if parent == "." || parent == "/" || parent == "" {
+			droppedDirInode = 1
+		} else if pe := rc.store.LookupByPath(parent); pe != nil && pe.IsDir && pe.Inode != 0 {
+			droppedDirInode = pe.Inode
+		} else if parent != path.Dir(owner) {
+			extraParent = parent
+		}
+	}
 	u := &rc.unsentRows
 	u.mu.Lock()
 	defer u.mu.Unlock()
 	if u.paths == nil {
 		u.paths = make(map[string]struct{})
 	}
-	u.paths[p] = struct{}{}
+	u.paths[owner] = struct{}{}
+	if droppedDirInode != 0 {
+		if u.alsoDirs == nil {
+			u.alsoDirs = make(map[string]map[uint64]struct{})
+		}
+		if u.alsoDirs[owner] == nil {
+			u.alsoDirs[owner] = make(map[uint64]struct{})
+		}
+		u.alsoDirs[owner][droppedDirInode] = struct{}{}
+	} else if extraParent != "" {
+		if u.alsoParents == nil {
+			u.alsoParents = make(map[string]map[string]struct{})
+		}
+		if u.alsoParents[owner] == nil {
+			u.alsoParents[owner] = make(map[string]struct{})
+		}
+		u.alsoParents[owner][extraParent] = struct{}{}
+	}
 	rc.armUnsentRowsLocked()
 }
 
@@ -1235,6 +1379,14 @@ func (rc *RedisClient) lookAtUnsentRows() {
 		if uploads == nil || !uploads(p) {
 			delete(u.paths, p)
 			rc.deferOwnedPath(p)
+			for d := range u.alsoDirs[p] {
+				rc.deferOwnedDir(d)
+			}
+			delete(u.alsoDirs, p)
+			for parent := range u.alsoParents[p] {
+				rc.deferOwnedParent(parent)
+			}
+			delete(u.alsoParents, p)
 		}
 	}
 	rc.armUnsentRowsLocked()

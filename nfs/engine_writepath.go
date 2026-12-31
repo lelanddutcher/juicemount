@@ -179,8 +179,8 @@ func (h *JuiceMountHandler) writeParent(ctx context.Context, me MetaEngine, rel 
 
 // Calls that go through the mount. Tests put a mount there that does not answer.
 var (
-	mountRename, mountRemove, mountOpen = os.Rename, os.Remove, os.OpenFile
-	mountMkdirAll, mountSymlink         = os.MkdirAll, os.Symlink
+	mountRename, mountRemove, mountOpen = defaultMountRename, defaultMountRemove, os.OpenFile
+	mountMkdirAll, mountSymlink         = defaultMountMkdirAll, defaultMountSymlink
 )
 
 // fsRename is os.Rename of two volume paths.
@@ -261,7 +261,16 @@ func (e *renameEnds) look() (os.FileInfo, error) {
 
 func (e *renameEnds) rename(flags uint32) error {
 	if e.we == nil {
-		from, to := path.Join(e.h.fusePath, e.from), path.Join(e.h.fusePath, e.to)
+		fromRel, err := writeRel(e.from, false)
+		if err != nil {
+			return &os.LinkError{Op: "rename", Old: path.Join(e.h.fusePath, e.from), New: path.Join(e.h.fusePath, e.to), Err: err}
+		}
+		toRel, err := writeRel(e.to, false)
+		if err != nil {
+			return &os.LinkError{Op: "rename", Old: path.Join(e.h.fusePath, e.from), New: path.Join(e.h.fusePath, e.to), Err: err}
+		}
+		ensurePinnedRoot(e.h.fusePath)
+		from, to := path.Join(e.h.fusePath, fromRel), path.Join(e.h.fusePath, toRel)
 		if flags == wire.RenameFlagNoReplace {
 			return drainRenameNoReplace(from, to)
 		}
@@ -334,7 +343,12 @@ func (h *JuiceMountHandler) fsRemove(rel string) error { return h.fsRemoveOver(r
 func (h *JuiceMountHandler) fsRemoveOver(rel string, over *metadata.FileNow) error {
 	me, we := h.writeRoute()
 	if we == nil {
-		full := path.Join(h.fusePath, rel)
+		clean, err := writeRel(rel, false)
+		if err != nil {
+			return &os.PathError{Op: "remove", Path: path.Join(h.fusePath, rel), Err: err}
+		}
+		ensurePinnedRoot(h.fusePath)
+		full := path.Join(h.fusePath, clean)
 		if over == nil {
 			return mountRemove(full)
 		}
@@ -345,7 +359,7 @@ func (h *JuiceMountHandler) fsRemoveOver(rel string, over *metadata.FileNow) err
 			}
 			return mountRemove(full)
 		}
-		parent, ok := h.folderNumber(path.Dir(rel))
+		parent, ok := h.folderNumber(path.Dir(clean))
 		if !ok {
 			uncheckedDelete(rel, "the server's number of the folder is not known")
 			return fallback()
@@ -353,7 +367,7 @@ func (h *JuiceMountHandler) fsRemoveOver(rel string, over *metadata.FileNow) err
 		ctx, cancel := foregroundCtx()
 		defer cancel()
 		return whenFree(ctx, func() error {
-			return h.unlinkOver(parent, path.Base(rel), *over, fallback)
+			return h.unlinkOver(parent, path.Base(clean), *over, fallback)
 		})
 	}
 	ctx, cancel := foregroundCtx()
@@ -383,7 +397,16 @@ func (h *JuiceMountHandler) fsRemoveOver(rel string, over *metadata.FileNow) err
 func (h *JuiceMountHandler) fsMkdirAll(rel string, perm os.FileMode) error {
 	me, we := h.writeRoute()
 	if we == nil {
-		return mountMkdirAll(path.Join(h.fusePath, rel), perm)
+		clean := ""
+		if rel != "" && rel != "." && rel != "/" {
+			var err error
+			clean, err = writeRel(rel, true)
+			if err != nil {
+				return &os.PathError{Op: "mkdir", Path: path.Join(h.fusePath, rel), Err: err}
+			}
+		}
+		ensurePinnedRoot(h.fusePath)
+		return mountMkdirAll(path.Join(h.fusePath, clean), perm)
 	}
 	ctx, cancel := foregroundCtx()
 	defer cancel()
@@ -430,7 +453,12 @@ func (h *JuiceMountHandler) engineMkdirAll(ctx context.Context, me MetaEngine, w
 func (h *JuiceMountHandler) fsSymlink(target, rel string) error {
 	me, we := h.writeRoute()
 	if we == nil {
-		return mountSymlink(target, path.Join(h.fusePath, rel))
+		clean, err := writeRel(rel, false)
+		if err != nil {
+			return &os.LinkError{Op: "symlink", Old: target, New: path.Join(h.fusePath, rel), Err: err}
+		}
+		ensurePinnedRoot(h.fusePath)
+		return mountSymlink(target, path.Join(h.fusePath, clean))
 	}
 	ctx, cancel := foregroundCtx()
 	defer cancel()
@@ -578,6 +606,9 @@ func (d *Drainer) nsLstat(r drainRoute, rel string) (os.FileInfo, error) {
 
 func (d *Drainer) nsMkdir(r drainRoute, rel string, perm os.FileMode) error {
 	if r.we == nil {
+		if d.fuseRoot != "" {
+			return pinnedMkdir(d.fuseRoot, rel, perm)
+		}
 		return os.Mkdir(filepath.Join(d.fuseRoot, rel), perm)
 	}
 	ctx, cancel := writeCtx()
@@ -591,6 +622,9 @@ func (d *Drainer) nsMkdir(r drainRoute, rel string, perm os.FileMode) error {
 
 func (d *Drainer) nsMkdirAll(r drainRoute, rel string, perm os.FileMode) error {
 	if r.we == nil {
+		if d.fuseRoot != "" {
+			return pinnedMkdirAll(d.fuseRoot, rel, perm)
+		}
 		return os.MkdirAll(filepath.Join(d.fuseRoot, rel), perm)
 	}
 	if rel == "." || rel == "" {
@@ -603,6 +637,9 @@ func (d *Drainer) nsMkdirAll(r drainRoute, rel string, perm os.FileMode) error {
 
 func (d *Drainer) nsSymlink(r drainRoute, target, rel string) error {
 	if r.we == nil {
+		if d.fuseRoot != "" {
+			return pinnedSymlink(d.fuseRoot, target, rel)
+		}
 		return os.Symlink(target, filepath.Join(d.fuseRoot, rel))
 	}
 	ctx, cancel := writeCtx()
@@ -691,8 +728,7 @@ func (d *Drainer) nsSymlinkInFolder(r drainRoute, target, rel string, wantParent
 		return false, actual, nil
 	}
 
-	parentPath := filepath.Join(d.fuseRoot, dir)
-	dirfd, err := unix.Open(parentPath, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+	dirfd, pst, _, err := openPinnedDir(d.fuseRoot, dir)
 	if err != nil {
 		if missing(err) || errors.Is(err, syscall.ENOTDIR) {
 			return true, "", nil
@@ -700,27 +736,23 @@ func (d *Drainer) nsSymlinkInFolder(r drainRoute, target, rel string, wantParent
 		return false, "", err
 	}
 	defer unix.Close(dirfd)
-	var pst unix.Stat_t
-	if err := unix.Fstat(dirfd, &pst); err != nil {
-		return false, "", err
-	}
 	if uint64(pst.Ino) != wantParent { //nolint:unconvert // int types differ on Darwin
 		return true, "", nil
 	}
 	if serr := unix.Symlinkat(target, dirfd, base); serr != nil && !errors.Is(serr, syscall.EEXIST) {
-		if fi, s2 := os.Stat(parentPath); s2 != nil || !fi.IsDir() || statInode(fi) != wantParent {
+		if !pinnedDirHasInode(d.fuseRoot, dir, wantParent) {
 			return true, "", nil
 		}
 		return false, "", serr
 	}
 	actual, rerr := readlinkAt(dirfd, base)
 	if rerr != nil {
-		if fi, s2 := os.Stat(parentPath); s2 != nil || !fi.IsDir() || statInode(fi) != wantParent {
+		if !pinnedDirHasInode(d.fuseRoot, dir, wantParent) {
 			return true, "", nil
 		}
 		return false, "", rerr
 	}
-	if fi, s2 := os.Stat(parentPath); s2 != nil || !fi.IsDir() || statInode(fi) != wantParent {
+	if !pinnedDirHasInode(d.fuseRoot, dir, wantParent) {
 		return true, "", nil
 	}
 	return false, actual, nil

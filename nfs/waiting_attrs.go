@@ -193,6 +193,9 @@ func (h *JuiceMountHandler) dateLater(row *metadata.Entry, at time.Time, was int
 	if err != nil {
 		return err
 	}
+	if row.IsDir {
+		h.store.ClearDirectoryVisibilityMtime(row.Path)
+	}
 	if offline { // nothing else flushes it, and it can wait for days
 		if err := testFlushLog(h.store); err != nil {
 			jmlog.Warn("a date that waits is not on disk; a power cut now can lose it", "path", row.Path, "error", err.Error())
@@ -627,15 +630,16 @@ func (d *Drainer) giveDate(op *namespaceOperation, name string, w metadata.Waiti
 	return d.ns.dateFolder(name, w.Inode, at)
 }
 
-// dateFolder dates the server's folder at name if it is the one that is meant. The feed
-// brings the date into the mirror, as any other client's.
+// dateFolder dates the server's folder at name if it is the one that is meant,
+// and persists the resulting mtime into the mirror row so GETATTR keeps the
+// date once waiting_attrs clears.
 func (h *JuiceMountHandler) dateFolder(name string, inode uint64, at time.Time) error {
 	row := h.store.LookupByPath(name)
 	me, we := h.writeRoute()
 	if we == nil && h.fusePath == "" {
 		return nil
 	}
-	_, err := h.dateOnServer(me, we, name, at, true, func(there uint64) error {
+	got, err := h.dateOnServer(me, we, name, at, true, func(there uint64) error {
 		if there == inode || syntheticInode(inode) && row != nil && there == row.Inode {
 			return nil
 		}
@@ -644,5 +648,21 @@ func (h *JuiceMountHandler) dateFolder(name string, inode uint64, at time.Time) 
 	if errors.Is(err, os.ErrNotExist) && row == nil {
 		return &attrsGone{"the folder was deleted"}
 	}
-	return h.classifyBlipError(err)
+	if err = h.classifyBlipError(err); err != nil {
+		return err
+	}
+	storeInode := inode
+	if syntheticInode(inode) {
+		if row == nil {
+			return nil
+		}
+		storeInode = row.Inode
+	}
+	if got.IsZero() {
+		got = at
+	}
+	if serr := h.store.SetOwnDirMtime(storeInode, name, got); serr != nil {
+		jmlog.Warn("the date of a folder was set on the server but not stored in the mirror", "path", name, "error", serr.Error())
+	}
+	return nil
 }

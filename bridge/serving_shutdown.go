@@ -106,6 +106,9 @@ func recoverServingShutdownOwner() (*ownerFacade, error) {
 	if err != nil {
 		return nil, fmt.Errorf("shutdown original owner inspection unavailable: %w", err)
 	}
+	f.mu.Lock()
+	f.claimed = r
+	f.mu.Unlock()
 	var stopID string
 	for _, op := range r.Operations {
 		if op.Method != "stop" {
