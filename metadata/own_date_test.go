@@ -61,6 +61,97 @@ func TestSetOwnMtime(t *testing.T) {
 	_ = s.Close()
 }
 
+// The end of an upload gives the row the volume's inode after SETATTR read its
+// local number. The date still goes to that file, and never to another one.
+func TestSetOwnMtimeAfterTheRowTookTheVolumeInode(t *testing.T) {
+	s, err := Open(filepath.Join(t.TempDir(), "meta.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	local, was := uint64(localInode|7), time.Unix(100, 1)
+	if err := s.Insert(MakeEntry("f", false, 5, was, local)); err != nil {
+		t.Fatal(err)
+	}
+	s.NoteFileInode("f", local, 9)
+	if err := s.Insert(MakeEntry("f", false, 5, was, 9)); err != nil { // the upload ends
+		t.Fatal(err)
+	}
+	if err := s.SetOwnMtime("f", localInode|8, time.Unix(1, 1)); err != nil { // another file
+		t.Fatal(err)
+	}
+	if got := s.LookupByPath("f"); got == nil || !got.Mtime.Equal(was) {
+		t.Fatalf("another file's date reached the row: %+v", got)
+	}
+	want := time.Unix(50, 123456789)
+	if err := s.SetOwnMtime("f", local, want); err != nil {
+		t.Fatal(err)
+	}
+	if got := s.LookupByPath("f"); got == nil || got.Inode != 9 || !got.Mtime.Equal(want) || !got.MtimeNsecKnown {
+		t.Errorf("the row is %+v, want inode 9 with the date %v", got, want)
+	}
+}
+
+// The file was uploaded twice and moved away, and its former version is restored
+// at the name with the first inode. A late date for the file leaves that one alone.
+func TestSetOwnMtimeLeavesARestoredFormerVersion(t *testing.T) {
+	s, err := Open(filepath.Join(t.TempDir(), "meta.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	local, was := uint64(localInode|7), time.Unix(100, 1)
+	if err := s.Insert(MakeEntry("x", false, 5, was, local)); err != nil { // moved from f
+		t.Fatal(err)
+	}
+	s.NoteFileInode("x", local, 9)
+	s.NoteFileInode("x", local, 10)
+	if err := s.Insert(MakeEntry("f", false, 5, was, 9)); err != nil { // the former version
+		t.Fatal(err)
+	}
+	if err := s.SetOwnMtime("f", local, time.Unix(50, 0)); err != nil {
+		t.Fatal(err)
+	}
+	if got := s.LookupByPath("f"); got == nil || got.Inode != 9 || !got.Mtime.Equal(was) {
+		t.Errorf("the restored version is %+v, want inode 9 with the date %v", got, was)
+	}
+	var mtime int64
+	if err := s.db.QueryRow(`SELECT mtime FROM entries WHERE path='f'`).Scan(&mtime); err != nil || mtime != was.Unix() {
+		t.Errorf("SQLite has the date %d (%v), want %d", mtime, err, was.Unix())
+	}
+}
+
+// SETATTR read inode 9 of the restored former version. Then that version moved
+// away and the file's present inode 10 came to the name. The late date stays off 10.
+func TestSetOwnMtimeOfAVolumeInodeFollowsNoLaterOne(t *testing.T) {
+	s, err := Open(filepath.Join(t.TempDir(), "meta.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	local, was := uint64(localInode|7), time.Unix(100, 1)
+	if err := s.Insert(MakeEntry("x", false, 5, was, local)); err != nil {
+		t.Fatal(err)
+	}
+	s.NoteFileInode("x", local, 9)
+	s.NoteFileInode("x", local, 10)
+	for _, e := range []*Entry{MakeEntry("former", false, 5, was, 9), MakeEntry("f", false, 5, was, 10)} {
+		if err := s.Insert(e); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := s.SetOwnMtime("f", 9, time.Unix(50, 0)); err != nil {
+		t.Fatal(err)
+	}
+	var mtime int64
+	if err := s.db.QueryRow(`SELECT mtime FROM entries WHERE path='f'`).Scan(&mtime); err != nil || mtime != was.Unix() {
+		t.Errorf("SQLite has the date %d (%v), want %d", mtime, err, was.Unix())
+	}
+	if got := s.LookupByPath("f"); got == nil || got.Inode != 10 || !got.Mtime.Equal(was) {
+		t.Errorf("the file is %+v, want inode 10 with the date %v", got, was)
+	}
+}
+
 // A folder reconcile records a file without its slice signature. The attr push
 // that follows completes it, so a teammate's rename is not a late commit; a
 // commit after the reconcile still is one.

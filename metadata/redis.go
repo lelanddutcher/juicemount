@@ -161,6 +161,11 @@ type RedisClient struct {
 	// pruneAbsent single-writer invariant and avoiding two concurrent full SCANs.
 	syncMu sync.Mutex
 
+	// showMu lets one ShowFolderAt or ShowFoldersAt change the mirror at a time.
+	// Two drain workers of one swapped pair would otherwise park and move the
+	// same folders under each other's temporary names.
+	showMu sync.Mutex
+
 	mu                sync.RWMutex
 	lastSyncDuration  time.Duration
 	lastSyncTime      time.Time

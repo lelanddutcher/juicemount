@@ -1367,6 +1367,12 @@ func (rc *RedisClient) nameInFolder(ctx context.Context, parent, inode uint64) (
 // was renamed gets its present name, with everything in it, in the way of a feed event. It
 // reports whether the mirror has the folder there now.
 func (rc *RedisClient) ShowFolderAt(p FolderPlace) bool {
+	rc.showMu.Lock()
+	defer rc.showMu.Unlock()
+	return rc.showFolderAt(p)
+}
+
+func (rc *RedisClient) showFolderAt(p FolderPlace) bool {
 	for i, step := range p.steps {
 		at := rc.store.ownerOf(step.inode)
 		if at != nil && at.Path == step.path {
@@ -1396,6 +1402,8 @@ func (rc *RedisClient) ShowFolderAt(p FolderPlace) bool {
 // participating folder out to a temporary name first so swapped folders do not overwrite
 // each other in the mirror.
 func (rc *RedisClient) ShowFoldersAt(places []FolderPlace) bool {
+	rc.showMu.Lock()
+	defer rc.showMu.Unlock()
 	inodes := make(map[uint64]bool, len(places))
 	for _, p := range places {
 		for _, step := range p.steps {
@@ -1425,7 +1433,7 @@ func (rc *RedisClient) ShowFoldersAt(places []FolderPlace) bool {
 	}
 	all := true
 	for _, p := range places {
-		if !rc.ShowFolderAt(p) {
+		if !rc.showFolderAt(p) {
 			all = false
 		}
 	}

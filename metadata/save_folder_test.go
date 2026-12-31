@@ -9,7 +9,9 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -197,6 +199,61 @@ func TestWhereAFolderIs(t *testing.T) {
 	if _, err := r.rc.WhereIsFolder(ctx, 13); !errors.Is(err, lost) {
 		t.Errorf("no answer: %v", err)
 	}
+}
+
+// Both drain workers of a swapped pair show the swap at once. The mirror ends with
+// each folder at its place, and no folder stays under a temporary name.
+func TestTwoShowsOfOneSwap(t *testing.T) {
+	store, _ := newFolderStore(t)
+	r := newPeerRig(t, store)
+	for _, e := range []*Entry{MakeEntry("in", true, 0, peerMtime, 10), MakeEntry("in/f", false, 4, peerMtime, 11),
+		MakeEntry("out", true, 0, peerMtime, 20), MakeEntry("out/f", false, 5, peerMtime, 21)} {
+		r.put(t, e)
+	}
+	r.list(1, "out", 10, true, 0) // a teammate swapped the two
+	r.list(1, "in", 20, true, 0)
+	r.list(10, "f", 11, false, 4)
+	r.list(20, "f", 21, false, 5)
+	places := make([]FolderPlace, 2)
+	for i, ino := range []uint64{10, 20} {
+		at, err := r.rc.WhereIsFolder(context.Background(), ino)
+		if err != nil {
+			t.Fatal(err)
+		}
+		places[i] = at
+	}
+	// The second show starts once the first parked a folder. It must not change
+	// the mirror before the first ends: their temporary names would cross.
+	inMirror := func() (n int) {
+		buf := make([]byte, 1<<20)
+		for _, g := range strings.Split(string(buf[:runtime.Stack(buf, true)]), "\n\n") {
+			if strings.Contains(g, ").ShowFoldersAt(") && strings.Contains(g, ").applyEvent(") {
+				n++
+			}
+		}
+		return n
+	}
+	var wg sync.WaitGroup
+	var once sync.Once
+	store.SetOnPeerSubtreeMoved(func(_, newDir string) {
+		once.Do(func() {
+			if !strings.HasPrefix(newDir, ".jm-swap-") || inMirror() != 1 {
+				t.Fatalf("the probe does not see the first show parking a folder (%q)", newDir)
+			}
+			wg.Go(func() { r.rc.ShowFoldersAt([]FolderPlace{places[1], places[0]}) })
+			for end := time.Now().Add(300 * time.Millisecond); time.Now().Before(end); time.Sleep(5 * time.Millisecond) {
+				if inMirror() > 1 {
+					t.Error("the second show changes the mirror while the first is showing")
+					return
+				}
+			}
+		})
+	})
+	r.rc.ShowFoldersAt(places)
+	wg.Wait()
+	r.want(t, ".", "in", "out")
+	r.wantHandle(t, 11, "out/f", 4)
+	r.wantHandle(t, 21, "in/f", 5)
 }
 
 // The save expects in the renamed folder the same file as before, in every detail.
