@@ -2131,7 +2131,7 @@ func (rc *RedisClient) scopedPruneOwned(parentPath string, freshNames map[string
 	}
 
 	var candidates []string // internal paths to delete
-	lostSidecars := make(map[string]bool)
+	lostLocal := make(map[string]bool)
 	candidateEntries := make(map[string]*Entry)
 	for _, ch := range children {
 		if _, present := freshNames[ch.Name]; present {
@@ -2145,19 +2145,22 @@ func (rc *RedisClient) scopedPruneOwned(parentPath string, freshNames map[string
 		// later entries made valid files disappear between close and reopen in
 		// the live multi-track FUSE workflow. LocalOnly is the authoritative
 		// publication-gap guard; explicit local Remove already deletes the row.
+		//
+		// Once a file's upload has completed (spool guard no longer keeps the
+		// name) and the row has not changed since before HGETALL was asked,
+		// absence from the server means a peer deleted it before any listing
+		// cleared LocalOnly (FILES-7, same proof as ghost_sidecar.go).
 		sidecar := AppleDouble(ch.Name) && !ch.IsDir
-		if ch.LocalOnly && !sidecar {
-			continue
-		}
-		// A "._" row goes like any other, on stronger proof (ghost_sidecar.go).
-		// This also keeps the row of a save that is on its way: dropped, it left
-		// macOS with a STALE handle in the middle of a copy ("._dir8" in the
-		// release battery).
 		if sidecar {
 			if before, had := from[ch.Path]; !had || before != ch.Version || !rc.sidecarMayGo(ch) {
 				continue
 			}
-			lostSidecars[ch.Path] = true
+			lostLocal[ch.Path] = true
+		} else if ch.LocalOnly {
+			if before, had := from[ch.Path]; !had || before != ch.Version || !rc.localFileMayGo(ch) {
+				continue
+			}
+			lostLocal[ch.Path] = true
 		} else if from != nil {
 			if before, had := from[ch.Path]; !had || before != ch.Version {
 				continue
@@ -2400,9 +2403,18 @@ func (rc *RedisClient) scopedPruneOwned(parentPath string, freshNames map[string
 			if isOwned {
 				ownedSpared = true
 			}
-			localOnly := e.LocalOnly && !lostSidecars[e.Path]
+			localOnly := e.LocalOnly && !lostLocal[e.Path]
 			if !localOnly && !isPinned && !isSpoolPending && !isOwned {
 				continue
+			}
+			// A deleted folder may still hold an uploaded LocalOnly regular file
+			// whose own folder has not been reconciled yet (lostLocal only covers
+			// direct children of parentPath). Requeue that file's parent folder
+			// and this parent so the child is proven-gone under its own pre-read
+			// version snapshot and the empty folder is pruned on the next pass.
+			if localOnly && !isPinned && !isSpoolPending && !isOwned && rc.localFileMayGo(e) {
+				rc.deferOwnedPath(e.Path)
+				ownedSpared = true
 			}
 			spared++
 			for p := e.Path; ; p = parentKeyOf(p) {

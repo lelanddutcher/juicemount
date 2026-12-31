@@ -137,6 +137,13 @@ CREATE TABLE IF NOT EXISTS set_aside_files (
     reason      TEXT NOT NULL,
     created_at  INTEGER NOT NULL
 );
+-- Local spool copies whose rows were replaced by an atomic RenameOver and are
+-- awaiting unlink after the WAL flush (SAVE-81). Recorded in the same SQLite
+-- transaction as RenameOver so RecoverOnBoot can remove proven-replaced copies
+-- without deleting unrecorded user saves.
+CREATE TABLE IF NOT EXISTS spool_replaced_files (
+    spool_file  TEXT PRIMARY KEY
+);
 -- Moves of local copies to a folder of the user (spool_takeout.go).
 CREATE TABLE IF NOT EXISTS spool_takeouts (
     source      TEXT PRIMARY KEY,

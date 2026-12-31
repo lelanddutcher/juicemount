@@ -1617,12 +1617,26 @@ func (s *SpoolStore) RecoverOnBoot(ctx context.Context) (RecoveryReport, error) 
 		}
 	}
 
+	// Local copies proven replaced by a committed RenameOver whose process stopped
+	// between WAL flush and unlink (SAVE-81). Only files absent from both
+	// expectedFiles and kept are eligible for removal here.
+	replacedList, err := s.meta.ListReplacedSpoolFiles()
+	if err != nil {
+		return report, fmt.Errorf("recover: %w", err)
+	}
+	replacedSet := make(map[string]bool, len(replacedList))
+	for _, f := range replacedList {
+		replacedSet[f] = true
+	}
+
 	// Scan the files dir. We deliberately do NOT recurse — the
 	// quarantine subdir (sibling under spool_root) is left alone, and
 	// the files dir is flat.
 	filesDir := filepath.Join(s.root, SpoolFilesSubdir)
 	actualFiles := make(map[string]bool)
 	var unowned []metadata.SetAsideFile
+	var clearReplaced []string
+	var forgetAside []string
 	if dirents, err := os.ReadDir(filesDir); err == nil {
 		for _, d := range dirents {
 			if err := ctx.Err(); err != nil {
@@ -1631,6 +1645,23 @@ func (s *SpoolStore) RecoverOnBoot(ctx context.Context) (RecoveryReport, error) 
 			full := filepath.Join(filesDir, d.Name())
 			if _, ok := expectedFiles[full]; !ok {
 				if osLitter[d.Name()] || kept[full] {
+					continue
+				}
+				if replacedSet[full] {
+					info, infoErr := d.Info()
+					_, isPrivate := s.privateSpoolLeaf(full)
+					if isPrivate && infoErr == nil && info.Mode().IsRegular() {
+						if rmErr := os.Remove(full); rmErr == nil || os.IsNotExist(rmErr) {
+							report.OrphanFilesDeleted++
+							clearReplaced = append(clearReplaced, full)
+							forgetAside = append(forgetAside, full)
+							s.frontEnded(full)
+							jmlog.Info("spool recover: removed copy of save replaced before stop", "file", d.Name())
+							continue
+						}
+					}
+					unowned = append(unowned, asideFile(full, full, named[full], "An earlier save, replaced just before the stop, could not be removed."))
+					report.SetAside++
 					continue
 				}
 				// Spool names are one-way hashes, so the volume path is unknown,
@@ -1671,6 +1702,26 @@ func (s *SpoolStore) RecoverOnBoot(ctx context.Context) (RecoveryReport, error) 
 
 	if err := s.recordAside(unowned...); err != nil {
 		return report, fmt.Errorf("recover: %w", err)
+	}
+	for _, f := range forgetAside {
+		if err := s.meta.ForgetSetAsideFile(f); err != nil {
+			log.Printf("spool recover: forget replaced set-aside %s: %v", f, err)
+		}
+	}
+	for f := range replacedSet {
+		if _, inExpected := expectedFiles[f]; inExpected || kept[f] {
+			// File is actively referenced; never unlink it, and drop the stale marker.
+			clearReplaced = append(clearReplaced, f)
+			continue
+		}
+		if _, statErr := os.Lstat(f); os.IsNotExist(statErr) {
+			clearReplaced = append(clearReplaced, f)
+		}
+	}
+	if len(clearReplaced) > 0 {
+		if err := s.meta.ClearReplacedSpoolFiles(clearReplaced); err != nil {
+			log.Printf("spool recover: clear replaced markers: %v", err)
+		}
 	}
 
 	// Reset only after every unindexed private file has been ruled out.
@@ -2606,7 +2657,25 @@ func (s *SpoolStore) renameOver(oldPath, newPath string, known *knownFile) (move
 	}
 	// The new save has the name already. In the other order, a program that opens the
 	// file meanwhile finds no save, and the volume has no such file yet.
-	had, remove = s.canceled(newPath, replaced, rows, rows)
+	had, baseRemove := s.canceled(newPath, replaced, rows, rows)
+	remove = func() error {
+		rmErr := baseRemove()
+		var cleared []string
+		for _, r := range rows {
+			if r.SpoolFile == "" {
+				continue
+			}
+			if _, statErr := os.Lstat(r.SpoolFile); os.IsNotExist(statErr) {
+				cleared = append(cleared, r.SpoolFile)
+			}
+		}
+		if len(cleared) > 0 {
+			if cerr := s.meta.ClearReplacedSpoolFiles(cleared); cerr != nil {
+				log.Printf("spool: clear replaced markers: %v", cerr)
+			}
+		}
+		return rmErr
+	}
 	// NOTE (2026-08-03): we deliberately do NOT wake the drainer here, and
 	// return the need-to-signal to the caller instead.
 	//

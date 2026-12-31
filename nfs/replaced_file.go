@@ -58,7 +58,7 @@ func (e *replacedNodeError) Is(target error) bool { return target == syscall.EST
 // os.ErrNotExist when the volume says that the file is gone, and cause when
 // nobody can tell.
 func (h *JuiceMountHandler) reopenReplaced(inode uint64, name string, cause error) (row *metadata.Entry, lease *readHandleLease, err error) {
-	settled := h.settling.settle(settleKey(inode, name), func(wait time.Duration) bool {
+	settled := h.settling.settle(settleKey(h.store.VolumeInodeOf(inode), name), func(wait time.Duration) bool {
 		row, lease, err = h.tryReopen(inode, name, &cause, wait)
 		return !errors.Is(err, errFileReplaced)
 	})
@@ -210,11 +210,16 @@ func (h *JuiceMountHandler) rowOfHandle(handle, file uint64) *metadata.Entry {
 	return h.store.LookupByInode(file)
 }
 
-// rowOf is the row that holds inode, at whatever path, or else the row at name.
+// rowOf is the row that holds inode (or its non-apart volume inode when inode
+// is synthetic and that volume row is not a waiting SavedOver save), at
+// whatever path, or else the row at name.
 func (h *JuiceMountHandler) rowOf(inode uint64, name string) *metadata.Entry {
-	if inode != 0 && !syntheticInode(inode) {
-		if e := h.store.LookupByInode(inode); e != nil && e.Inode == inode {
-			return e
+	if inode != 0 {
+		if e := h.store.LookupByInode(inode); e != nil {
+			file := h.store.VolumeInodeOf(inode)
+			if e.Inode == inode || (file != 0 && !syntheticInode(file) && e.Inode == file && !h.store.SavedOver(file, e.Path)) {
+				return e
+			}
 		}
 	}
 	return h.store.LookupByPath(name)
@@ -247,13 +252,14 @@ func (h *JuiceMountHandler) volumeHas(inode uint64, name string, wait time.Durat
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), wait)
 	defer cancel()
-	if inode != 0 && !syntheticInode(inode) {
-		there, parent, err := rc.OnVolume(ctx, inode)
-		if err != nil && !h.endedInodes.has(inode) {
+	file := h.fileOf(inode)
+	if file != 0 && !syntheticInode(file) {
+		there, parent, err := rc.OnVolume(ctx, file)
+		if err != nil && !h.endedInodes.has(file) {
 			return fileThere // do not drop what the volume may have
 		}
 		if there {
-			rc.RereadFile(ctx, inode, parent, name)
+			rc.RereadFile(ctx, file, parent, name)
 			return fileThere
 		}
 	}

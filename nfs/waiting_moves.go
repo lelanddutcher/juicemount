@@ -804,7 +804,7 @@ func (h *JuiceMountHandler) movesFirst(names ...string) error {
 		return &os.PathError{Op: "change", Path: names[0], Err: syscall.EIO}
 	}
 	spool.SignalReady()
-	return errFUSETimeout
+	return busyNamespace{msg: "nfs: waiting for pending move on " + cleanNamespaceName(names[0])}
 }
 
 // afterMoves is movesFirst for a rename or delete of a program, and waits here for that
