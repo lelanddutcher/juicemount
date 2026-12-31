@@ -453,6 +453,12 @@ END;
 	if _, err := db.Exec(fileConflictsSchema); err != nil {
 		return fmt.Errorf("init spool schema (file conflicts): %w", err)
 	}
+	if _, err := db.Exec(assertionMergesSchema); err != nil {
+		return fmt.Errorf("init spool schema (assertion merges): %w", err)
+	}
+	if _, err := db.Exec(`ALTER TABLE spool_assertion_merges ADD COLUMN expected_sha256 BLOB`); err != nil && !strings.Contains(err.Error(), "duplicate column") {
+		return fmt.Errorf("init spool schema (assertion merges expected_sha256 migration): %w", err)
+	}
 	// An older app does not know this table. It then shows each file under the name
 	// that the server has, and a save at that name becomes a conflict copy.
 	if _, err := db.Exec(waitingMovesSchema); err != nil {
@@ -460,6 +466,9 @@ END;
 	}
 	if _, err := db.Exec(`ALTER TABLE waiting_moves ADD COLUMN kept TEXT NOT NULL DEFAULT '[]'`); err != nil && !strings.Contains(err.Error(), "duplicate column") {
 		return fmt.Errorf("init spool schema (waiting moves migration): %w", err)
+	}
+	if _, err := db.Exec(`ALTER TABLE waiting_moves ADD COLUMN is_dir INTEGER NOT NULL DEFAULT 0`); err != nil && !strings.Contains(err.Error(), "duplicate column") {
+		return fmt.Errorf("init spool schema (waiting moves is_dir migration): %w", err)
 	}
 	// An older app does not know this table either. The server's file then keeps both names.
 	if _, err := db.Exec(hiddenHoldsSchema); err != nil {

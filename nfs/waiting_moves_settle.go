@@ -279,7 +279,7 @@ func (d *Drainer) doesNotCome(m metadata.WaitingMove) (err error) {
 
 // wasReplacedBy reports that o goes away only because m was moved over it.
 func wasReplacedBy(o, m metadata.WaitingMove) bool {
-	return o.To == "" && m.To != "" && o.File.Ino != m.File.Ino && slices.Contains(serverNames(o), m.To)
+	return !o.IsDir && o.To == "" && m.To != "" && o.File.Ino != m.File.Ino && slices.Contains(serverNames(o), m.To)
 }
 
 // keepName ends the record of a file that stays where it is on the server. When it can
@@ -371,6 +371,53 @@ func (d *Drainer) settleMove(rt drainRoute, ino uint64, sentWait map[string]bool
 	if !ok {
 		return nil
 	}
+	if m.IsDir {
+		if m.To != "" {
+			// Restoring a stepped-aside folder back to m.Home (goesBack): never
+			// block restoration on child waiting moves.
+			return d.settleFile(rt, ino, false)
+		}
+		// Wait for any begun uploads or child moves inside this folder before
+		// checking emptiness and removing it on the server (SAVE-75).
+		dirNames := serverNames(m)
+		for p := range sentWait {
+			for _, dir := range dirNames {
+				if p == dir || strings.HasPrefix(p, dir+"/") {
+					return errSentBusy
+				}
+			}
+		}
+		var childInos []uint64
+		d.spool.eachMove(func(o metadata.WaitingMove) bool {
+			if o.File.Ino == ino {
+				return true
+			}
+			for _, dir := range dirNames {
+				prefix := dir + "/"
+				if strings.HasPrefix(o.To, prefix) || slices.ContainsFunc(serverNames(o), func(p string) bool { return strings.HasPrefix(p, prefix) }) {
+					childInos = append(childInos, o.File.Ino)
+					break
+				}
+			}
+			return true
+		})
+		slices.Sort(childInos)
+		for _, child := range childInos {
+			if slices.Contains(before, child) || len(before) > 64 {
+				return errSentBusy
+			}
+			if err := d.settleMove(rt, child, sentWait, append(before, ino)); err != nil {
+				return err
+			}
+			if _, waits := d.spool.moveOf(child); waits {
+				return errSentBusy
+			}
+		}
+		if m, ok = d.spool.moveOf(ino); !ok {
+			return nil
+		}
+		return d.settleFile(rt, ino, false)
+	}
 	if by, ok := d.spool.replacedBy(m); m.To == "" && ok && !slices.Contains(before, by.File.Ino) {
 		// It goes away only for the other one, and after that one has its name.
 		if err := d.settleMove(rt, by.File.Ino, sentWait, append(before, ino)); err != nil {
@@ -392,7 +439,7 @@ func (d *Drainer) settleMove(rt drainRoute, ino uint64, sentWait map[string]bool
 		switch {
 		case n > 8:
 			return errSentBusy
-		case other.To == "":
+		case other.To == "" && !other.IsDir:
 			// It has its name in between until this one is there. When this one does not
 			// come, it goes back (doesNotCome).
 			if err := d.settleFile(rt, first, true); err != nil {
@@ -462,6 +509,10 @@ func (d *Drainer) settleStep(rt drainRoute, ino uint64, leave bool) (again bool,
 	switch {
 	case f.other != "":
 		return true, d.returnOther(rt, m, f.other)
+	case f.at != "" && m.IsDir && m.To != "":
+		return d.settleRestoreDir(rt, f)
+	case f.at != "" && m.IsDir:
+		return d.settleDeleteDir(rt, f)
 	case f.at != "" && m.To != "":
 		d.lookBeforeOwnChange(m.File.Ino, &f.st)
 		return d.settleRenamed(rt, f, leave)
@@ -507,13 +558,21 @@ func (d *Drainer) findMoved(rt drainRoute, m metadata.WaitingMove) (f foundMove,
 	if m.To != "" && !slices.Contains(names, m.To) {
 		names = append(names, m.To)
 	}
+	wantType := uint32(unix.S_IFREG)
+	if m.IsDir {
+		wantType = unix.S_IFDIR
+	}
 	for _, name := range names {
 		st, err := settleLook(d, rt, name)
 		switch {
 		case errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ENOTDIR):
 		case err != nil:
 			return f, err
-		case uint64(st.Ino) == m.File.Ino && st.Mode&unix.S_IFMT == unix.S_IFREG: //nolint:unconvert // int types differ on Darwin
+		case uint64(st.Ino) == m.File.Ino && uint32(st.Mode&unix.S_IFMT) == wantType: //nolint:unconvert // int types differ on Darwin
+			if m.IsDir {
+				f.at, f.st, f.known = name, st, true
+				return f, nil
+			}
 			f.at, f.st, f.known = name, st, isAsKnown(m, name, &st)
 			// Not by its former name: that can have a newer version meanwhile.
 			if m.To == "" && d.spool.conflicts.unreadAt(m.File.Ino, m.Places) {
@@ -577,10 +636,16 @@ func (d *Drainer) renameFound(rt drainRoute, f *foundMove, to string) (same bool
 	} else if err != nil {
 		return false, err
 	}
-	if now.Ino != f.st.Ino || now.Mode&unix.S_IFMT != unix.S_IFREG {
+	wantType := uint32(unix.S_IFREG)
+	if m.IsDir {
+		wantType = unix.S_IFDIR
+	}
+	if now.Ino != f.st.Ino || uint32(now.Mode&unix.S_IFMT) != wantType { //nolint:unconvert // int types differ on Darwin
 		return false, nil
 	}
-	f.known = f.known && now.Size == f.st.Size && now.Mtim.Nano() == f.st.Mtim.Nano() && m.EndedNs > 1 && now.Ctim.Nano() <= m.EndedNs
+	if !m.IsDir {
+		f.known = f.known && now.Size == f.st.Size && now.Mtim.Nano() == f.st.Mtim.Nano() && m.EndedNs > 1 && now.Ctim.Nano() <= m.EndedNs
+	}
 	f.at, f.st = to, now
 	if !ours {
 		return true, nil
@@ -937,9 +1002,83 @@ func (d *Drainer) settleRenamed(rt drainRoute, f foundMove, leave bool) (again b
 
 func (d *Drainer) noteOwn(name string) { d.ns.store.NoteOwnWrite(name) }
 
+// settleRestoreDir brings a stepped-aside folder back to its former name (m.Home)
+// after giveUpMove or checkMoves decided not to delete it (SAVE-75).
+func (d *Drainer) settleRestoreDir(rt drainRoute, f foundMove) (again bool, _ error) {
+	kept, err := d.goHome(rt, &f)
+	if err != nil {
+		return false, err
+	}
+	if err := d.endMove(f.WaitingMove, 0); err != nil {
+		return false, err
+	}
+	d.showServer(f.WaitingMove, kept)
+	if rc := d.ns.redisClient.Load(); rc != nil {
+		rc.RereadFolder(kept)
+	}
+	jmlog.Info("offline change: folder restored to its former name on the server", "path", kept)
+	return false, nil
+}
+
+// settleDeleteDir removes an empty folder that this Mac itself created and
+// removed offline (SAVE-75). It checks that the exact folder inode is still
+// empty on the server, steps it aside to close any name-swap TOCTOU window,
+// and calls rmdir. If a teammate added anything to the folder, it is restored
+// to its original name and kept.
+func (d *Drainer) settleDeleteDir(rt drainRoute, f foundMove) (again bool, _ error) {
+	restore := func() (bool, error) {
+		kept, err := d.goHome(rt, &f)
+		if err != nil {
+			return false, err
+		}
+		jmlog.Warn("an empty folder that was removed offline is not empty on the server; it stays", "path", kept)
+		if err := d.endMove(f.WaitingMove, 0); err != nil {
+			return false, err
+		}
+		d.showServer(f.WaitingMove, kept)
+		if rc := d.ns.redisClient.Load(); rc != nil {
+			rc.RereadFolder(kept)
+		}
+		return false, nil
+	}
+	ents, err := settleReadDir(d, rt, f.at)
+	switch {
+	case errors.Is(err, os.ErrNotExist):
+		if err := d.endMove(f.WaitingMove, 0); err != nil {
+			return false, err
+		}
+		d.showServer(f.WaitingMove)
+		return false, nil
+	case errors.Is(err, syscall.ENOTDIR):
+		return true, nil
+	case err != nil:
+		return false, err
+	case len(ents) > 0:
+		return restore()
+	}
+	if same, err := d.stepAside(rt, &f, true); err != nil || !same {
+		return err == nil, err
+	}
+	err = settleRmdir(d, rt, f.at)
+	if errors.Is(err, syscall.ENOTEMPTY) || errors.Is(err, syscall.EEXIST) {
+		return restore()
+	}
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return false, err
+	}
+	if err := d.endMove(f.WaitingMove, 0); err != nil {
+		return false, err
+	}
+	d.ns.publishEvent(metadata.MetadataEvent{Op: "delete", Path: f.Home, Inode: f.File.Ino, IsDir: true})
+	jmlog.Info("offline change: empty folder deleted on the server too", "path", f.Home)
+	return false, nil
+}
+
 // The calls to the server of a settle. Tests act between them.
 var (
-	settleLook   = (*Drainer).lookNow
-	settleRename = (*Drainer).nsRename
-	settleUnlink = (*Drainer).nsUnlink
+	settleLook    = (*Drainer).lookNow
+	settleRename  = (*Drainer).nsRename
+	settleUnlink  = (*Drainer).nsUnlink
+	settleRmdir   = (*Drainer).nsRmdir
+	settleReadDir = (*Drainer).nsReadDir
 )

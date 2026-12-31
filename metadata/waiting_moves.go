@@ -41,6 +41,9 @@ type WaitingMove struct {
 	// Kept are the local copies of the saves that the file replaced on this Mac before
 	// their upload (kept_saves.go).
 	Kept []string
+	// IsDir marks an empty folder that this Mac created and removed offline (To == "").
+	// The server removes it only if the same folder inode is still empty there.
+	IsDir bool
 }
 
 const waitingMovesSchema = `
@@ -56,13 +59,14 @@ CREATE TABLE IF NOT EXISTS waiting_moves (
     moved_ns    INTEGER NOT NULL,
     home        TEXT NOT NULL,
     created_at  INTEGER NOT NULL,
-    kept        TEXT NOT NULL DEFAULT '[]'
+    kept        TEXT NOT NULL DEFAULT '[]',
+    is_dir      INTEGER NOT NULL DEFAULT 0
 );
 `
 
 // WaitingMoves returns every record, the oldest first.
 func (s *SpoolStore) WaitingMoves() (out []WaitingMove, _ error) {
-	rows, err := s.db.Query(`SELECT inode, shown, places, to_name, mtime_ns, ctime_ns, size, ended_ns, moved_ns, home, kept FROM waiting_moves ORDER BY created_at, inode`)
+	rows, err := s.db.Query(`SELECT inode, shown, places, to_name, mtime_ns, ctime_ns, size, ended_ns, moved_ns, home, kept, is_dir FROM waiting_moves ORDER BY created_at, inode`)
 	if err != nil {
 		return nil, fmt.Errorf("waiting moves: %w", err)
 	}
@@ -70,11 +74,13 @@ func (s *SpoolStore) WaitingMoves() (out []WaitingMove, _ error) {
 	for rows.Next() {
 		m := WaitingMove{File: SpoolBase{Kind: SpoolBaseReplace}}
 		var ino int64
+		var isDir int
 		var places, kept string
 		if err := rows.Scan(&ino, &m.Shown, &places, &m.To, &m.File.MtimeNs, &m.File.CtimeNs, &m.File.Len,
-			&m.EndedNs, &m.MovedNs, &m.Home, &kept); err != nil {
+			&m.EndedNs, &m.MovedNs, &m.Home, &kept, &isDir); err != nil {
 			return nil, fmt.Errorf("waiting moves: %w", err)
 		}
+		m.IsDir = isDir != 0
 		if err := json.Unmarshal([]byte(places), &m.Places); err != nil {
 			return nil, fmt.Errorf("waiting move of %q: %w", m.Shown, err)
 		}
@@ -100,7 +106,7 @@ func (s *SpoolStore) PutWaitingMoves(put []WaitingMove, drop ...uint64) error {
 			}
 		}
 		for _, m := range put {
-			if m.File.Ino == 0 || m.File.Ino > 1<<62 || len(m.Places) == 0 {
+			if m.File.Ino == 0 || m.File.Ino > 1<<62 || len(m.Places) == 0 || (m.IsDir && m.To != "" && (m.Home == "" || m.To != m.Home)) {
 				return fmt.Errorf("%q: %w", m.Shown, errors.New("the file on the server is not known"))
 			}
 			places, err := json.Marshal(m.Places)
@@ -111,12 +117,16 @@ func (s *SpoolStore) PutWaitingMoves(put []WaitingMove, drop ...uint64) error {
 			if err != nil {
 				return err
 			}
-			if _, err := tx.Exec(`INSERT INTO waiting_moves(inode, shown, places, to_name, mtime_ns, ctime_ns, size, ended_ns, moved_ns, home, created_at, kept)
- VALUES(?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(inode) DO UPDATE SET shown=excluded.shown, places=excluded.places, to_name=excluded.to_name,
+			isDir := 0
+			if m.IsDir {
+				isDir = 1
+			}
+			if _, err := tx.Exec(`INSERT INTO waiting_moves(inode, shown, places, to_name, mtime_ns, ctime_ns, size, ended_ns, moved_ns, home, created_at, kept, is_dir)
+ VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(inode) DO UPDATE SET shown=excluded.shown, places=excluded.places, to_name=excluded.to_name,
  mtime_ns=excluded.mtime_ns, ctime_ns=excluded.ctime_ns, size=excluded.size, ended_ns=excluded.ended_ns, moved_ns=excluded.moved_ns,
- home=excluded.home, kept=excluded.kept`,
+ home=excluded.home, kept=excluded.kept, is_dir=excluded.is_dir`,
 				int64(m.File.Ino), m.Shown, string(places), m.To, m.File.MtimeNs, m.File.CtimeNs, m.File.Len,
-				m.EndedNs, m.MovedNs, m.Home, time.Now().UnixNano(), string(kept)); err != nil {
+				m.EndedNs, m.MovedNs, m.Home, time.Now().UnixNano(), string(kept), isDir); err != nil {
 				return err
 			}
 		}

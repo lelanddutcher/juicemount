@@ -53,6 +53,9 @@ func (d *Drainer) saveBeside(rt drainRoute, row *metadata.SpoolRow, stage *drain
 	if gone, _ := d.uploadFollows(rt, row, stage); gone {
 		return // the other file is in another folder, which has the old name of ours
 	}
+	if d.mergeAssertionConflict(rt, row, stage, dest, why) {
+		return
+	}
 	moved := d.moveSaveBeside(rt, row, stage, dest, why)
 	if moved == 0 {
 		return
@@ -361,7 +364,11 @@ func (h *JuiceMountHandler) moveRowOver(from, to string, ends bool) (err error) 
 // showServersFile makes the row of name the file that the server has there now. The
 // kernel can still know the one before, so its answer alone is not enough.
 func (h *JuiceMountHandler) showServersFile(d *Drainer, rt drainRoute, name, dest string) error {
-	if h.waitsHere(name) {
+	return h.showServersFileIgnoring(d, rt, name, dest, 0)
+}
+
+func (h *JuiceMountHandler) showServersFileIgnoring(d *Drainer, rt drainRoute, name, dest string, ignoreSpoolID int64) error {
+	if h.waitsHereExcept(name, ignoreSpoolID) {
 		return h.settleName(name) // a newer save of this Mac
 	}
 	if err := h.journalHolds(name); err != nil {
@@ -380,6 +387,11 @@ func (h *JuiceMountHandler) showServersFile(d *Drainer, rt drainRoute, name, des
 	e.MtimeNsecKnown = true
 	e.Mode = os.FileMode(st.Mode & 0o777)   //nolint:unconvert // int types differ on Darwin
 	h.store.YieldInode(e, uint64(st.Nlink)) //nolint:unconvert // int types differ on Darwin
+	if ignoreSpoolID != 0 {
+		// waitsHereExcept already proved no other local save waits at name; do not
+		// let the outgoing spool row stamp LocalOnly onto the adopted server row.
+		e.LocalOnly = false
+	}
 	h.store.NotifyContentInvalidated(name, false)
 	// The file can have the length and the date of the one that was shown here. Nothing
 	// else then says that the bytes kept of it are old. The mount can keep them from a
@@ -395,7 +407,7 @@ func (h *JuiceMountHandler) showServersFile(d *Drainer, rt drainRoute, name, des
 		h.store.NoteFileHeard(e.Inode, asked)
 	}
 	h.store.NotifyPathInvalidated(name, false)
-	if rc := h.redisClient.Load(); rc != nil {
+	if rc := h.redisClient.Load(); rc != nil && ignoreSpoolID == 0 {
 		rc.RereadFolder(path.Dir(name)) // the kernel's word on the mode can be old
 	}
 	return nil

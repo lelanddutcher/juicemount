@@ -140,6 +140,9 @@ func (s *SpoolStore) AdmitLegacyActive(c SpoolContinuationSnapshot, admit func()
 	if !now.Legacy {
 		return ErrSpoolContinuationConflict
 	}
+	if _, err := s.db.Exec(`DELETE FROM spool_assertion_merges WHERE spool_id=?`, c.SpoolID); err != nil {
+		return fmt.Errorf("assertion merge %d clear on legacy active write: %w", c.SpoolID, err)
+	}
 	admit()
 	return nil
 }
@@ -169,6 +172,9 @@ func (s *SpoolStore) AdmitBoundActive(c SpoolContinuationSnapshot, admit func())
 	}
 	if err := s.checkContinuationRAM(c); err != nil {
 		return err
+	}
+	if _, err := s.db.Exec(`DELETE FROM spool_assertion_merges WHERE spool_id=?`, c.SpoolID); err != nil {
+		return fmt.Errorf("assertion merge %d clear on bound active write: %w", c.SpoolID, err)
 	}
 	admit()
 	return nil
@@ -237,6 +243,9 @@ func (s *SpoolStore) ReopenBoundReady(c SpoolContinuationSnapshot, admit func())
 	}
 	if n != 1 {
 		return false, ErrSpoolContinuationConflict
+	}
+	if _, err := tx.Exec(`DELETE FROM spool_assertion_merges WHERE spool_id=?`, c.SpoolID); err != nil {
+		return false, fmt.Errorf("assertion merge %d clear on bound ready reopen: %w", c.SpoolID, err)
 	}
 	commitStarted = true
 	if err := tx.Commit(); err != nil {

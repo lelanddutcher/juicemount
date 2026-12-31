@@ -23,20 +23,24 @@ func TestWaitingMoveRecord(t *testing.T) {
 	want()
 	x := WaitingMove{File: oldFile(77), Shown: "x", Places: []string{"x"}, To: "x.old"}
 	y := WaitingMove{File: oldFile(78), Shown: "y", Places: []string{"y", "a, \"b\""}, To: ""}
-	if err := spool.PutWaitingMoves([]WaitingMove{x, y}); err != nil {
+	d := WaitingMove{File: oldFile(80), Shown: "tmp.sb-1", Places: []string{"tmp.sb-1"}, To: "", IsDir: true}
+	dBack := WaitingMove{File: oldFile(82), Shown: "tmp.sb-2", Places: []string{".nfs.aside"}, Home: "tmp.sb-2", To: "tmp.sb-2", IsDir: true}
+	if err := spool.PutWaitingMoves([]WaitingMove{x, y, d, dBack}); err != nil {
 		t.Fatal(err)
 	}
-	want(x, y)
+	want(x, y, d, dBack)
 	x.To, x.Places = "z", []string{"x", "x.old"}
-	if err := spool.PutWaitingMoves([]WaitingMove{x}, 78); err != nil {
+	if err := spool.PutWaitingMoves([]WaitingMove{x}, 78, 80, 82); err != nil {
 		t.Fatal(err)
 	}
 	want(x)
 	// One bad record writes nothing.
 	for name, bad := range map[string]WaitingMove{
-		"no number":             {File: oldFile(0), Shown: "n", Places: []string{"n"}},
-		"this Mac's own number": {File: oldFile(1<<63 | 5), Shown: "n", Places: []string{"n"}},
-		"no name":               {File: oldFile(79), Shown: "n"},
+		"no number":               {File: oldFile(0), Shown: "n", Places: []string{"n"}},
+		"this Mac's own number":   {File: oldFile(1<<63 | 5), Shown: "n", Places: []string{"n"}},
+		"no name":                 {File: oldFile(79), Shown: "n"},
+		"dir with target no home": {File: oldFile(81), Shown: "d", Places: []string{"d"}, To: "e", IsDir: true},
+		"dir with non-home to":    {File: oldFile(83), Shown: "d", Places: []string{".nfs.a"}, Home: "d", To: "e", IsDir: true},
 	} {
 		if err := spool.PutWaitingMoves([]WaitingMove{y, bad}, 77); err == nil {
 			t.Errorf("%s: written", name)

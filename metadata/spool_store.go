@@ -315,6 +315,9 @@ func (s *SpoolStore) ReopenReady(id int64) (bool, error) {
 	if err := s.noteReplacingSave(tx, id, id); err != nil {
 		return false, err
 	}
+	if _, err := tx.Exec(`DELETE FROM spool_assertion_merges WHERE spool_id=?`, id); err != nil {
+		return false, fmt.Errorf("spool reopen ready %d clear assertion merge: %w", id, err)
+	}
 	if err := tx.Commit(); err != nil {
 		return false, fmt.Errorf("spool reopen ready %d: %w", id, err)
 	}
@@ -508,6 +511,12 @@ func deleteActiveRows(tx *sql.Tx, nfsPath string) error {
 	 WHERE nfs_path=? AND retired_by=0 AND id<(SELECT MAX(id) FROM spool_entries
 	 WHERE nfs_path=? AND drain_state IN ('writing','ready','draining'))`, nfsPath, nfsPath, nfsPath); err != nil {
 		return fmt.Errorf("spool delete-active retire history %q: %w", nfsPath, err)
+	}
+	if _, err := tx.Exec(
+		`DELETE FROM spool_assertion_merges WHERE spool_id IN (SELECT id FROM spool_entries WHERE nfs_path=? AND drain_state IN ('writing','ready','draining'))`,
+		nfsPath,
+	); err != nil {
+		return fmt.Errorf("spool delete-active-by-path clear assertion merges %q: %w", nfsPath, err)
 	}
 	if _, err := tx.Exec(
 		`DELETE FROM spool_entries WHERE nfs_path=? AND drain_state IN ('writing','ready','draining')`,
@@ -879,6 +888,17 @@ func (s *SpoolStore) migrateActive(oldPath, newPath string, only int64, resolve 
 		}
 		if err := setFolderTx(tx, m.NewID, m.NewPath, folder, ancestors); err != nil {
 			return nil, err
+		}
+		// Preserve assertion merge intent only when a parent folder was renamed;
+		// renaming the sidecar itself (or moving it to a conflict copy) drops it.
+		if r.NFSPath == oldPath || only != 0 {
+			if _, err := tx.Exec(`DELETE FROM spool_assertion_merges WHERE spool_id=?`, r.ID); err != nil {
+				return nil, err
+			}
+		} else if m.NewID != r.ID {
+			if _, err := tx.Exec(`UPDATE spool_assertion_merges SET spool_id=? WHERE spool_id=?`, m.NewID, r.ID); err != nil {
+				return nil, err
+			}
 		}
 		out = append(out, m)
 	}
@@ -1611,6 +1631,9 @@ func (s *SpoolStore) Delete(id int64) error {
 	if err := rejectCompletionHold(s.db, id); err != nil {
 		return err
 	}
+	if _, err := s.db.Exec(`DELETE FROM spool_assertion_merges WHERE spool_id=?`, id); err != nil {
+		return fmt.Errorf("spool delete assertion merge %d: %w", id, err)
+	}
 	if _, err := s.db.Exec(`DELETE FROM spool_entries WHERE id=?`, id); err != nil {
 		return fmt.Errorf("spool delete %d: %w", id, err)
 	}
@@ -1653,6 +1676,7 @@ func (s *SpoolStore) DeleteDone(cutoff time.Time) (int64, error) {
 		return 0, fmt.Errorf("spool delete done: %w", err)
 	}
 	n, _ := res.RowsAffected()
+	_, _ = s.db.Exec(`DELETE FROM spool_assertion_merges WHERE spool_id NOT IN (SELECT id FROM spool_entries WHERE drain_state IN ('writing','ready','draining'))`)
 	return n, nil
 }
 
@@ -2509,7 +2533,7 @@ func (s *SpoolStore) HoldRowsCopiedFromOtherMac() (int64, error) {
 	defer s.writeMu.Unlock()
 	// The other Mac looks after the files that its uploads left on the server, and
 	// after the names that it changed without a link.
-	for _, table := range []string{"spool_sent_files", "waiting_moves", "hidden_holds", "spool_fronts"} {
+	for _, table := range []string{"spool_sent_files", "waiting_moves", "hidden_holds", "spool_fronts", "spool_assertion_merges"} {
 		if _, err := s.db.Exec(`DELETE FROM ` + table); err != nil {
 			return 0, fmt.Errorf("spool clone hold: %w", err)
 		}

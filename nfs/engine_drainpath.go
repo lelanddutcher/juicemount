@@ -137,6 +137,31 @@ func (d *Drainer) nsUnlink(r drainRoute, rel string) error {
 	return r.we.Unlink(ctx, parent, base)
 }
 
+func (d *Drainer) nsRmdir(r drainRoute, rel string) error {
+	if !r.active() {
+		if d != nil && d.fuseRoot != "" {
+			cleanRel, err := d.engineRel(rel)
+			if err != nil {
+				return &os.PathError{Op: "rmdir", Path: d.backendPath(rel), Err: err}
+			}
+			ensurePinnedRoot(d.fuseRoot)
+			return mountRmdir(filepath.Join(d.fuseRoot, cleanRel))
+		}
+		return mountRmdir(d.backendPath(rel))
+	}
+	ctx, cancel := writeCtx()
+	defer cancel()
+	rel, err := d.engineRel(rel)
+	if err != nil {
+		return syscall.EINVAL
+	}
+	parent, base, err := d.ns.writeParent(ctx, r.me, rel)
+	if err != nil {
+		return err
+	}
+	return r.we.Rmdir(ctx, parent, base)
+}
+
 // underRoot reports whether name already starts with the mount root, by a
 // raw prefix test: filepath.Rel/Clean would hide a ".." or a trailing "/".
 func (d *Drainer) underRoot(name string) (string, bool) {

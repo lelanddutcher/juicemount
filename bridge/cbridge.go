@@ -2611,6 +2611,7 @@ func nfsServerStartSerialized(configJSON *C.char, recovery *servingDesiredRecord
 						globalSpool = spool
 						globalDrainer = drainer
 						globalDrainerAtomic.Store(drainer)
+						drainer.SetOnAssertionMerged(syncMergedAssertionSidecar)
 						spool.SetOpenFiles(openFilesOfVolume)
 						srv.Handler().SetSpool(spool, drainer)
 						// QA-30 Layer D: spare live spool paths from reconcile prune.
@@ -8119,7 +8120,16 @@ func handleAssertionsPost(w http.ResponseWriter, r *http.Request) {
 		if !derivatives.IsHashAssetKey(fileKey) {
 			fileKey = "" // not hashed: the file's place is the binding (contract §2)
 		}
-		err := srv.Handler().EditFile(farm.AssertionSidecarNames(mediaRel), maxSidecarBytes, func(old []byte) (text []byte, err error) {
+		mergeOp := metadata.AssertionMergeOp{
+			AssetKey:      fileKey,
+			MediaFilename: mediaName,
+			Namespace:     req.Namespace,
+			Key:           req.Key,
+			ValueJSON:     valueJSON,
+			AssertedBy:    req.AssertedBy,
+			AssertedAt:    req.AssertedAt,
+		}
+		err := srv.Handler().EditAssertionFile(farm.AssertionSidecarNames(mediaRel), maxSidecarBytes, mergeOp, func(old []byte) (text []byte, err error) {
 			text, sidecarRes, err = farm.EditAssertionSidecar(old, fileKey, mediaName, incoming)
 			return text, err
 		})
@@ -8155,6 +8165,64 @@ func handleAssertionsPost(w http.ResponseWriter, r *http.Request) {
 		"asset_key", assetKey, "namespace", req.Namespace, "key", req.Key,
 		"accepted", out.Accepted, "sidecar", sidecarWritten)
 	writeContractJSON(w, out)
+}
+
+// syncMergedAssertionSidecar refreshes the rebuildable Tier-B assertions index
+// after an upload conflict merge absorbs a teammate's assertions (or adopts a
+// teammate's newer LWW winner).
+func syncMergedAssertionSidecar(nfsPath, fallbackAssetKey string, body []byte) {
+	globalMu.Lock()
+	ds := globalDerivStore
+	store := globalStore
+	globalMu.Unlock()
+	if ds == nil || len(body) == 0 {
+		return
+	}
+	var sc struct {
+		AssetKey   string `json:"asset_key"`
+		Assertions []struct {
+			Namespace  string          `json:"namespace"`
+			Key        string          `json:"key"`
+			Value      json.RawMessage `json:"value"`
+			AssertedBy string          `json:"asserted_by"`
+			AssertedAt string          `json:"asserted_at"`
+		} `json:"assertions"`
+	}
+	if err := json.Unmarshal(body, &sc); err != nil || len(sc.Assertions) == 0 {
+		return
+	}
+	mediaRel, _, ok := farm.AssertionSidecarMedia(nfsPath)
+	assetKey := sc.AssetKey
+	var inode uint64
+	if ok && store != nil {
+		if e := store.LookupByPath(mediaRel); e != nil {
+			inode = e.Inode
+			if assetKey == "" {
+				if k, err := ds.AssetKeyForInode(volumeInode(inode)); err == nil {
+					assetKey = k
+				}
+			}
+		}
+	}
+	if assetKey == "" {
+		assetKey = fallbackAssetKey
+	}
+	if assetKey == "" && ok {
+		assetKey = derivatives.PathAssetKey(mediaRel)
+	}
+	if assetKey == "" {
+		return
+	}
+	for _, a := range sc.Assertions {
+		if a.Namespace == "" || a.Key == "" || a.AssertedBy == "" || a.AssertedAt == "" {
+			continue
+		}
+		val := strings.TrimSpace(string(a.Value))
+		if val == "" {
+			val = "null"
+		}
+		_, _ = ds.AssertLWW(assetKey, a.Namespace, a.Key, val, a.AssertedBy, a.AssertedAt, inode)
+	}
 }
 
 func handleCacheStatusHTTP(w http.ResponseWriter, r *http.Request) {

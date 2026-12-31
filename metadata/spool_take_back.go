@@ -56,6 +56,9 @@ func (s *SpoolStore) TakeBackDraining(id int64) (newID int64, _ error) {
 	if _, err := tx.Exec(`UPDATE file_conflicts SET row_id=? WHERE row_id=?`, newID, id); err != nil {
 		return 0, fmt.Errorf("spool take back %d: %w", id, err)
 	}
+	if _, err := tx.Exec(`DELETE FROM spool_assertion_merges WHERE spool_id=?`, id); err != nil {
+		return 0, fmt.Errorf("spool take back %d clear assertion merge: %w", id, err)
+	}
 	if err := tx.Commit(); err != nil {
 		return 0, fmt.Errorf("spool take back %d: %w", id, err)
 	}

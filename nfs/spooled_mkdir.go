@@ -913,6 +913,10 @@ func (d *Drainer) materializeDir(p metadata.PendingDir) bool {
 		d.scheduleDelayedWake(200 * time.Millisecond)
 		return false // the new folder moves the date of its own one, as an upload does
 	}
+	if d.spool.dirWaitBlocks(p.Path) {
+		d.scheduleDelayedWake(100 * time.Millisecond)
+		return false // a waiting move or offline folder delete still occupies this name on the server
+	}
 	var op *namespaceOperation
 	// Shallow: a client may keep creating entries inside the folder (local
 	// while it is pending) during the server round trip.
@@ -1191,14 +1195,19 @@ func (d *Drainer) materializeDirOwned(rt drainRoute, p metadata.PendingDir, op *
 				return rerr
 			}
 			d.dirAmbiguous.Delete(p.ID)
+			if realIno != 0 && !syntheticInode(realIno) &&
+				((!syntheticInode(p.Inode) && realIno == p.Inode) || (!syntheticInode(row) && realIno == row)) {
+				d.spool.noteOwnDir(realIno)
+			}
 			if d.onDirMaterialized != nil {
 				d.onDirMaterialized(p.Path, realIno)
 			}
 			return nil
 		}
 	}
-	realIno, ours := p.Inode, true
+	realIno, ours, createdByUs := p.Inode, true, true
 	if errors.Is(err, os.ErrExist) || errors.Is(err, syscall.EEXIST) {
+		createdByUs = false
 		if cur.Folder != 0 && !d.spool.pendingAncestor(p.Path) {
 			if dir := path.Dir(p.Path); dir != "." && dir != "" {
 				res, ierr := d.nsInspectExistingDirInFolder(rt, p.Path, cur.Folder, mode, cur.Tried)
@@ -1218,6 +1227,7 @@ func (d *Drainer) materializeDirOwned(rt drainRoute, p metadata.PendingDir, op *
 					}
 					maybe := cur.Tried && madeWith(res.mode.Perm(), mode.Perm())
 					ours = realIno == p.Inode || realIno == row || maybe
+					createdByUs = (!syntheticInode(p.Inode) && realIno == p.Inode) || (!syntheticInode(row) && realIno == row)
 					jmlog.Info("folder already existed on the volume; using it", "path", p.Path,
 						"same_inode", ours)
 					err = nil
@@ -1226,6 +1236,7 @@ func (d *Drainer) materializeDirOwned(rt drainRoute, p metadata.PendingDir, op *
 		}
 	}
 	if errors.Is(err, os.ErrExist) || errors.Is(err, syscall.EEXIST) {
+		createdByUs = false
 		fi, lerr := d.nsLstat(rt, p.Path)
 		if lerr != nil {
 			return lerr
@@ -1247,6 +1258,7 @@ func (d *Drainer) materializeDirOwned(rt drainRoute, p metadata.PendingDir, op *
 				return err
 			}
 		}
+		createdByUs = (!syntheticInode(p.Inode) && realIno == p.Inode) || (!syntheticInode(row) && realIno == row)
 		jmlog.Info("folder already existed on the volume; using it", "path", p.Path,
 			"same_inode", ours)
 		err = nil
@@ -1303,6 +1315,9 @@ func (d *Drainer) materializeDirOwned(rt drainRoute, p metadata.PendingDir, op *
 		return err
 	}
 	d.dirAmbiguous.Delete(p.ID)
+	if createdByUs && realIno != 0 && !syntheticInode(realIno) {
+		d.spool.noteOwnDir(realIno)
+	}
 	if d.onDirMaterialized != nil {
 		d.onDirMaterialized(p.Path, realIno)
 	}
