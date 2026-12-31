@@ -118,7 +118,7 @@ func TestLinkIsBackWhenTheCallEnds(t *testing.T) {
 		}
 		a.hang = 1200 * time.Millisecond
 		for _, change := range []moveStep{stepMove("x", "y"), stepRemove("z"), stepMove("s.tmp", "s")} {
-			calls, back := a.calls.Load(), make(chan struct{})
+			calls, asked, back := a.calls.Load(), a.asked.Load(), make(chan struct{})
 			a.link(false)
 			time.AfterFunc(200*time.Millisecond, func() { pin.SetOffline(true) })
 			time.AfterFunc(time.Second, func() { a.link(true); pin.SetOffline(false); close(back) })
@@ -127,7 +127,9 @@ func TestLinkIsBackWhenTheCallEnds(t *testing.T) {
 				t.Errorf("%s: %s", change.what, strings.Join(a.c.log, "\n"))
 			}
 			<-back
-			local := a.cl == nil && change.what == stepMove("s.tmp", "s").what // the mount has nothing to change yet
+			// Moving an unuploaded save (s.tmp -> s) inspects the server via Lookup/Lstat
+			// (a.asked) before issuing Rename (a.calls) on both FUSE and direct engines.
+			local := change.what == stepMove("s.tmp", "s").what && a.asked.Load() > asked
 			if a.calls.Load() == calls && !local {
 				t.Errorf("%s: nothing was on its way when the link died", change.what)
 			}
