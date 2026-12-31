@@ -1027,6 +1027,7 @@ func NewHandler(store *metadata.Store, fusePath string, opts ...HandlerOption) *
 		previewOptIn = []bool{ho.nativePreviewWarm}
 	}
 	fdPool := NewFDPool()
+	registerPinnedRoot(fusePath)
 	export, kept, died := newExportIdentityWithName(rand.Reader, ho.exportName), false, false
 	if store != nil && ho.exportStateDir != "" && keepExportEnabled() {
 		export, kept, died = loadOrMintExport(ho.exportStateDir,
@@ -2623,6 +2624,7 @@ func (h *JuiceMountHandler) stopHandlerWithDeadline(deadline time.Duration) bool
 		_ = h.engine.Close()
 	}
 	h.endExport()
+	unregisterPinnedRoot(h.fusePath)
 	h.stopDone = true
 	return true
 }

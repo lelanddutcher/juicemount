@@ -206,11 +206,13 @@ type Drainer struct {
 	ns          *JuiceMountHandler
 	symlinkWake atomic.Bool
 	// Rights and dates that wait (waiting_attrs.go).
-	settlingAttrs  atomic.Bool
-	attrsNotBefore atomic.Int64
-	attrsRetry     dirRetryBackoff
-	makingFolders  atomic.Bool // spooled_mkdir.go
-	oneFolder      sync.Mutex  // see mkdirReserved
+	settlingAttrs   atomic.Bool
+	attrsNotBefore  atomic.Int64
+	attrsRetry      dirRetryBackoff
+	makingFolders   atomic.Bool // spooled_mkdir.go
+	oneFolder       sync.Mutex  // see mkdirReserved
+	pinnedRootReg   bool
+	pinnedUnregOnce sync.Once
 
 	// onSidecarSkip is retained for compatibility with diagnostic fixtures.
 	// Completion never invokes the former unqualified elision hook.
@@ -455,6 +457,10 @@ func NewDrainer(spool *SpoolStore, cfg DrainerConfig) (*Drainer, error) {
 	}
 	spool.fronts.dirty.Store(true) // of an earlier process
 	spool.fronts.drainer.Store(d)
+	if d.fuseRoot != "" {
+		registerPinnedRoot(d.fuseRoot)
+		d.pinnedRootReg = true
+	}
 	return d, nil
 }
 
@@ -597,6 +603,7 @@ func (d *Drainer) Stop(deadline time.Duration) bool {
 
 	select {
 	case <-d.shutdownDone:
+		d.unregisterPinnedRoot()
 		return true
 	default:
 	}
@@ -608,10 +615,18 @@ func (d *Drainer) Stop(deadline time.Duration) bool {
 	defer timer.Stop()
 	select {
 	case <-d.shutdownDone:
+		d.unregisterPinnedRoot()
 		return true
 	case <-timer.C:
 		return false
 	}
+}
+
+func (d *Drainer) unregisterPinnedRoot() {
+	if !d.pinnedRootReg {
+		return
+	}
+	d.pinnedUnregOnce.Do(func() { unregisterPinnedRoot(d.fuseRoot) })
 }
 
 func (d *Drainer) awaitShutdown() {

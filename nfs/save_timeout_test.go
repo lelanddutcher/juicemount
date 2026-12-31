@@ -55,7 +55,10 @@ func startTimeoutAppOn(t *testing.T, dir string, eng Engine) *timeoutApp {
 
 func startTimeoutAppWith(t *testing.T, dir string, eng Engine, cfg Config) *timeoutApp {
 	t.Helper()
-	nas := filepath.Join(dir, "nas")
+	nas := cfg.FUSEPath
+	if nas == "" {
+		nas = filepath.Join(dir, "nas")
+	}
 	if err := os.MkdirAll(nas, 0o755); err != nil {
 		t.Fatal(err)
 	}
