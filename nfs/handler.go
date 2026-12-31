@@ -6110,6 +6110,7 @@ func (jfs *juiceFS) rename(oldpath, newpath string, op *namespaceOperation) erro
 		}
 		if n > 0 && oldpath != newpath && !isSillyRenameTarget(newpath) && (oldEntry == nil || !oldEntry.IsDir) {
 			defer func() {
+				spool.confirmFastRenameIfTracked(newpath)
 				spool.whoWake()
 				spool.scheduleRenameSweep(renameFinalizeIdle + 5*time.Millisecond)
 			}()

@@ -4084,10 +4084,10 @@ func isSillyRenameTarget(name string) bool {
 }
 
 // markRenamedLocked records a rename into newPath. Only saves renamed while no
-// open writer is observed holding them qualify for SPEED-5 fast finalize; when
-// open-file tracking monitors the save (>= 1 MiB), it must already have
-// observed the writer close before the rename with no newer writes.
-// The caller holds e.mu.
+// open writer holds them qualify for SPEED-5 fast finalize; when open-file
+// tracking monitors the save (>= 1 MiB), fastRename stays false until
+// confirmFastRenameIfTracked verifies synchronously during RENAME that no
+// writer reopened the file. The caller holds e.mu.
 func (e *SpoolEntry) markRenamedLocked(ownRename bool, newPath string) {
 	if isSillyRenameTarget(newPath) {
 		e.rec.renamed = false
@@ -4097,15 +4097,7 @@ func (e *SpoolEntry) markRenamedLocked(ownRename bool, newPath string) {
 	if ownRename || path.Base(e.nfsPath) != path.Base(newPath) {
 		e.rec.renamed = true
 		e.who.signed = time.Now()
-		if e.whoTrackingLocked() {
-			closedBeforeRename := len(e.who.holders) == 0 &&
-				!e.who.seen.IsZero() && e.who.ofClose && !e.who.left.IsZero() &&
-				!e.who.seen.After(e.who.left) && !e.who.told.After(e.who.left) &&
-				!e.who.wrote.After(e.who.looked) && e.coveredLocked()
-			e.rec.fastRename = closedBeforeRename
-			return
-		}
-		e.rec.fastRename = true
+		e.rec.fastRename = !e.whoTrackingLocked()
 	}
 }
 

@@ -1183,6 +1183,85 @@ func (s *SpoolStore) whoForgetOtherMount(saves []*SpoolEntry, mount whoMount) {
 	}
 }
 
+// confirmFastRenameIfTracked checks synchronously, before RENAME returns to the
+// NFS client, that no program holds a tracked (>= 1 MiB) save open. A program
+// that closed, reopened, and renamed before an async walk would otherwise leave
+// a stale w.ofClose observation and fast-finalize if it closed again shortly
+// after RENAME (e.g. with late WRITEs still buffered in the kernel).
+func (s *SpoolStore) confirmFastRenameIfTracked(newPath string) {
+	if s == nil {
+		return
+	}
+	ask := s.who.ask.Load()
+	if ask == nil {
+		return
+	}
+	e, ok := s.LookupActive(newPath)
+	if !ok {
+		return
+	}
+	e.mu.RLock()
+	candidate := !e.closed && e.whoTrackingLocked() && e.rec.renamed && !e.rec.fastRename &&
+		!isSillyRenameTarget(e.nfsPath) && (e.committed || e.writtenEnd == 0) && e.wrongEnds == 0 &&
+		len(e.who.holders) == 0 && !e.who.seen.IsZero() && e.who.ofClose && !e.who.left.IsZero() &&
+		!e.who.seen.After(e.who.left) && !e.who.told.After(e.who.left) &&
+		!e.who.wrote.After(e.who.looked) && e.coveredLocked()
+	e.mu.RUnlock()
+	if !candidate {
+		return
+	}
+	files := (*ask)()
+	if files == nil {
+		return
+	}
+	mountBefore := s.mountOf(files)
+	type walkRes struct {
+		look openfiles.Look
+		took time.Duration
+		err  error
+	}
+	ch := make(chan walkRes, 1)
+	go func() {
+		look, err := files.Writers()
+		took := look.Took
+		if took <= 0 {
+			took = time.Since(look.Began)
+		}
+		ch <- walkRes{look: look, took: took, err: err}
+	}()
+	wait := min(whoCommitWait, 200*time.Millisecond)
+	select {
+	case res := <-ch:
+		if res.err != nil {
+			if errors.Is(res.err, openfiles.ErrNoVolume) {
+				s.whoNoVolume([]*SpoolEntry{e})
+			}
+			return
+		}
+		mountAfter := s.mountOf(files)
+		if mountAfter != mountBefore {
+			s.whoForgetOtherMount([]*SpoolEntry{e}, mountAfter)
+			return
+		}
+		s.whoHeard([]*SpoolEntry{e}, res.look, res.took, mountBefore)
+		if !res.look.Whole || res.took > whoLookLimit {
+			return
+		}
+		e.mu.Lock()
+		if !e.closed && e.rec.renamed && !isSillyRenameTarget(e.nfsPath) &&
+			len(e.who.holders) == 0 && !e.who.seen.IsZero() && e.who.ofClose &&
+			!e.who.left.IsZero() && e.who.signed.After(e.who.left) &&
+			!e.who.seen.After(e.who.left) && !e.who.told.After(e.who.left) &&
+			!e.who.wrote.After(res.look.Began) && e.who.looked.After(e.who.signed) &&
+			!e.who.maybe.After(e.who.signed) && e.coveredLocked() {
+			e.rec.fastRename = true
+		}
+		e.mu.Unlock()
+	case <-time.After(wait):
+		// Walk did not finish within bound: fail closed (fastRename stays false).
+	}
+}
+
 // whoNoAnswer: the volume is not there, or the kernel does not say. The next question
 // waits, each time twice as long.
 func (s *SpoolStore) whoNoAnswer(now time.Time) time.Duration {

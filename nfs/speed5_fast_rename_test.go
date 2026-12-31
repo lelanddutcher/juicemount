@@ -518,3 +518,52 @@ func TestSpeed5RemountWalkDoesNotFastFinalizeReopenedSave(t *testing.T) {
 		}
 	})
 }
+
+// SPEED-5 + SAVE-69 close-reopen-rename-close regression: if a writer closes a
+// >= 1 MiB file, reopens it, renames it, and immediately closes it again with
+// late WRITEs still in flight, RENAME must detect the open writer before
+// returning so fastRename stays false and the full whoSettle window holds.
+func TestSpeed5CloseReopenRenameThenCloseDoesNotFastFinalize(t *testing.T) {
+	eachPauseApp(t, func(t *testing.T, a *offlineApp) {
+		k := a.withKernel()
+		a.spool.who.settle.Store(int64(smallSpoolFinalizeIdle))
+
+		body := patternedPayload(2<<20, 79)
+		fh, e, p := a.begun(k, "reopen.tmp", body[:len(body)/2])
+		p.closes()
+		if a.c.commit(fh) != stOK {
+			t.Fatalf("commit reopen.tmp: %v", a.c.log)
+		}
+		// Reopen, rename while open, then immediately close (simulating late-write close).
+		p2 := k.opens(a.fileOf(fh))
+		if !a.c.rename("/reopen.tmp", "/reopen.bin") {
+			t.Fatalf("rename reopen.tmp: %v", a.c.log)
+		}
+		e.mu.RLock()
+		fastAfterRename := e.rec.fastRename
+		holdersAfterRename := len(e.who.holders)
+		e.mu.RUnlock()
+		if fastAfterRename || holdersAfterRename == 0 {
+			t.Fatalf("rename missed reopened writer: fastRename=%v holders=%d", fastAfterRename, holdersAfterRename)
+		}
+		p2.closes()
+		time.Sleep(renameFinalizeIdle + 200*time.Millisecond)
+		a.spool.sweepOnce(usualIdle)
+		if e.IsClosed() {
+			t.Fatal("SAVE-69 violation: close-reopen-rename-close finalized inside whoSettle window")
+		}
+		if _, there := a.atName("reopen.bin"); there {
+			t.Fatal("SAVE-69 violation: half file appeared on server during late-write close window")
+		}
+		a.put(fh, len(body)/2, body[len(body)/2:])
+		a.spool.who.settle.Store(int64(testSettle))
+		if a.c.commit(fh) != stOK {
+			t.Fatalf("final commit reopen.bin: %v", a.c.log)
+		}
+		endsSoon(t, e, "reopen.bin after final close")
+		untilTrue(t, "reopen.bin reaches server whole", func() bool {
+			got, ok := a.atName("reopen.bin")
+			return ok && bytes.Equal(got, body)
+		})
+	})
+}
