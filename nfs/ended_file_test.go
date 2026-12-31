@@ -108,8 +108,8 @@ func TestWriteOfAnUnknownFileEnds(t *testing.T) {
 	if _, err := v.writeThrough(handle, "OLD!"); writeAnswer(err) != "try later" {
 		t.Fatalf("the first write got %q", writeAnswer(err))
 	}
-	if _, _, err := v.h.fromHandle(handle, metadata.WaitRead); err != nil {
-		t.Errorf("a read got %v, want the file that has the name", err)
+	if _, _, err := v.h.fromHandle(handle, metadata.WaitRead); !errors.Is(err, errBackendBlip) {
+		t.Errorf("a read got %v, want the retryable status", err)
 	}
 	v.h.settling.mu.Lock()
 	for _, f := range v.h.settling.files {
