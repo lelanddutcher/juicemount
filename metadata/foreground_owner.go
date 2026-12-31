@@ -74,9 +74,9 @@ func (s *Store) InsertFromFeed(e *Entry) (bool, error) {
 		s.writeMu.Unlock()
 		return false, nil
 	}
-	s.yieldInode(e) // a save of this client can hold it (saved_names.go)
+	idChanges := s.yieldInodeCollect(e) // a save of this client can hold it (saved_names.go)
 	s.InsertToCache(e)
-	err := s.insertWriteLocked(e)
+	err := s.insertWriteLockedWithIdentities(e, idChanges)
 	s.writeMu.Unlock()
 	if err == nil {
 		s.wakeFTSCompactor()

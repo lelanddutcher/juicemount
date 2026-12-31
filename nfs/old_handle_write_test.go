@@ -109,11 +109,16 @@ type oldHandleCase struct {
 
 // keep holds the file that has the name now, so that the disk below the test
 // does not give its inode to a later file. JuiceFS never uses one again.
+// An open descriptor keeps the inode pinned without bumping st.Ctim or st.Nlink
+// behind JuiceMount's back (an unannounced os.Link looks like an unheard peer
+// change to asKnown).
 func (x *oldHandleCase) keep() {
 	x.Helper()
-	if err := os.Link(x.p.volume(x.name), filepath.Join(x.p.dir, fmt.Sprintf("kept-%s-%d", path.Base(x.name), time.Now().UnixNano()))); err != nil {
+	f, err := os.Open(x.p.volume(x.name))
+	if err != nil {
 		x.Fatal(err)
 	}
+	x.p.t.Cleanup(func() { _ = f.Close() })
 }
 
 // fed waits until the mirror has the volume's file at name, through the feeds.

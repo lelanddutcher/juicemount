@@ -281,11 +281,18 @@ func (s *Store) completeDrains(items []DrainCommitItem, exactSize bool) ([]Drain
 		results[i].BackingIdentity = it.BackingIdentity
 	}
 
-	s.logUploads(items, results)
+	uploadChanges := s.logUploads(items, results)
+	nextIDCount, err := s.persistAndMaybePruneFileIdentitiesTx(tx, uploadChanges)
+	if err != nil {
+		return nil, fmt.Errorf("batch drain complete file identities: %w", err)
+	}
 	if err := tx.Commit(); err != nil {
 		return nil, fmt.Errorf("batch drain complete commit: %w", err)
 	}
 	committed = true
+	if len(uploadChanges) > 0 {
+		s.fileIdentitiesCount = nextIDCount
+	}
 	for i := range results {
 		if results[i].Done {
 			results[i].CompletionID = completionIDs[i]

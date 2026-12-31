@@ -19,6 +19,7 @@ import (
 	"github.com/lelanddutcher/juicemount/internal/metrics"
 	nfslib "github.com/lelanddutcher/juicemount/internal/nfs"
 	nfsfile "github.com/lelanddutcher/juicemount/internal/nfs/file"
+	"github.com/lelanddutcher/juicemount/metadata"
 )
 
 // ONE DATE PER SAVE.
@@ -371,18 +372,19 @@ func (h *JuiceMountHandler) setServerDate(op *namespaceOperation, rel string, mt
 		file = row.Inode
 	}
 	listed := false // the row is of the file that gets the date
+	var preMark metadata.OwnMtimeMark
 	before := func(inode uint64) error {
 		if err := (&juiceFS{handler: h, file: file}).checkOpened(rel, inode); err != nil {
 			return err
 		}
 		if listed = h.store.SameFile(row.Inode, inode); listed {
 			// Marked first: the feed can bring the change before this returns.
-			h.store.NoteOwnContent(rel, row.Size, mtime)
+			preMark = h.store.NoteOwnMtime(rel, row.Size, mtime)
 		}
 		return nil
 	}
 	known := h.asKnown(rel, row) // before the change: is the file what this Mac knows?
-	got, err := h.dateOnServer(me, we, rel, mtime, false, before)
+	got, gotCtime, err := h.dateOnServerObserved(me, we, rel, mtime, false, before)
 	var refused *nfslib.NFSStatusError
 	if errors.As(err, &refused) {
 		return err // checkOpened: the handle's file is gone
@@ -408,11 +410,13 @@ func (h *JuiceMountHandler) setServerDate(op *namespaceOperation, rel string, mt
 	if !listed {
 		return nil // the feed brings the row of this file
 	}
+	var verifiedCtime time.Time
 	if known {
 		ino := h.numberOnServer(row)
 		h.noteVerifiedOwnAttrAt(ino, h.postOwnAttrCtime(rel, ino, row.Size, got.UnixNano()))
+		verifiedCtime = gotCtime
 	}
-	if err := h.store.SetOwnMtime(rel, row.Inode, got); err != nil {
+	if err := h.store.SetOwnMtimeObserved(rel, row.Inode, got, verifiedCtime, preMark); err != nil {
 		return err
 	}
 	h.used.retag(rel, h.fileOf(row.Inode), row.Size, got.UnixNano())
@@ -423,18 +427,22 @@ func (h *JuiceMountHandler) setServerDate(op *namespaceOperation, rel string, mt
 // dateOnServer gives the file or folder at rel the date at, if before accepts its
 // number, and returns the date that it has then.
 func (h *JuiceMountHandler) dateOnServer(me MetaEngine, we WriteEngine, rel string, at time.Time, dir bool, before func(inode uint64) error) (time.Time, error) {
+	got, _, err := h.dateOnServerObserved(me, we, rel, at, dir, before)
+	return got, err
+}
+
+func (h *JuiceMountHandler) dateOnServerObserved(me MetaEngine, we WriteEngine, rel string, at time.Time, dir bool, before func(inode uint64) error) (mtime, ctime time.Time, err error) {
 	if we != nil {
 		ctx, cancel := foregroundCtx()
 		defer cancel()
-		var got time.Time
 		err := whenFree(ctx, func() (err error) {
-			got, err = h.engineChtimes(ctx, me, we, rel, at, dir, before)
+			mtime, ctime, err = h.engineChtimesObserved(ctx, me, we, rel, at, dir, before)
 			return foregroundErr(err)
 		})
 		if errors.Is(err, syscall.ESTALE) {
 			err = errFileReplaced // since the look at its number: the next try decides
 		}
-		return got, err
+		return mtime, ctime, err
 	}
 	start := time.Now()
 	timer := time.NewTimer(mutationOpTimeout())
@@ -443,16 +451,16 @@ func (h *JuiceMountHandler) dateOnServer(me MetaEngine, we WriteEngine, rel stri
 	if !ok {
 		metrics.Default().ObserveFUSECall(metrics.FUSESrcForeground, metrics.FUSEOpChmod, metrics.FUSEGateNFSLstat,
 			0, wait, time.Since(start), metrics.FUSEOutcomeGateTimeout)
-		return time.Time{}, errFUSETimeout
+		return time.Time{}, time.Time{}, errFUSETimeout
 	}
 	defer func() { <-nfsLstatGate }()
 	cleanRel := strings.TrimPrefix(path.Clean("/"+rel), "/")
 	// For the volume root (cleanRel == ""), its parent directory lives on the
 	// host outside the FUSE mount, so only FD-pinned updates may run.
-	got, err := dateOpenedNode(path.Join(h.fusePath, cleanRel), at, dir, cleanRel != "", before)
+	mtime, ctime, err = dateOpenedNodeObserved(path.Join(h.fusePath, cleanRel), at, dir, cleanRel != "", before)
 	metrics.Default().ObserveFUSECall(metrics.FUSESrcForeground, metrics.FUSEOpChmod, metrics.FUSEGateNFSLstat,
 		depth, wait, time.Since(start), metrics.FUSEOutcomeOK)
-	return got, err
+	return mtime, ctime, err
 }
 
 // checkOpened is the rule for a change through jfs's handle when the file at
@@ -478,6 +486,15 @@ func dateOpenedFile(name string, at time.Time, dir bool, before func(inode uint6
 }
 
 func dateOpenedNode(name string, at time.Time, dir, allowParentFallback bool, before func(inode uint64) error) (time.Time, error) {
+	got, _, err := dateOpenedNodeObserved(name, at, dir, allowParentFallback, before)
+	return got, err
+}
+
+func dateOpenedFileObserved(name string, at time.Time, dir bool, before func(inode uint64) error) (mtime, ctime time.Time, err error) {
+	return dateOpenedNodeObserved(name, at, dir, true, before)
+}
+
+func dateOpenedNodeObserved(name string, at time.Time, dir, allowParentFallback bool, before func(inode uint64) error) (mtime, ctime time.Time, err error) {
 	const flags = syscall.O_NOFOLLOW | syscall.O_NONBLOCK
 	f, err := os.OpenFile(name, os.O_RDONLY|flags, 0)
 	if !dir && errors.Is(err, os.ErrPermission) {
@@ -491,26 +508,27 @@ func dateOpenedNode(name string, at time.Time, dir, allowParentFallback bool, be
 				}
 			}
 		}
-		return time.Time{}, err
+		return time.Time{}, time.Time{}, err
 	}
 	defer f.Close()
 	fi, err := f.Stat()
 	if err != nil {
-		return time.Time{}, err
+		return time.Time{}, time.Time{}, err
 	}
 	if err := before(testOpenedInode(name, fi)); err != nil {
-		return time.Time{}, err
+		return time.Time{}, time.Time{}, err
 	}
 	if !datable(fi.Mode(), dir) {
-		return time.Time{}, syscall.ESTALE
+		return time.Time{}, time.Time{}, syscall.ESTALE
 	}
 	if testBeforeDate != nil {
 		testBeforeDate(name)
 	}
 	if dir {
-		return dateDir(f, name, fi, at, allowParentFallback)
+		got, err := dateDir(f, name, fi, at, allowParentFallback)
+		return got, time.Time{}, err
 	}
-	return dateFile(f, at)
+	return dateFileObserved(f, at)
 }
 
 func datable(mode os.FileMode, dir bool) bool { return mode.IsRegular() && !dir || mode.IsDir() && dir }
@@ -518,11 +536,15 @@ func datable(mode os.FileMode, dir bool) bool { return mode.IsRegular() && !dir 
 // dateFile gives f the date at and returns the one that it has then: macFUSE can
 // cut it, and a date is called known only when the server has it.
 func dateFile(f *os.File, at time.Time) (time.Time, error) {
-	mtime, _, err := dateFileTimes(f, at)
-	return mtime, err
+	got, _, err := dateFileObserved(f, at)
+	return got, err
 }
 
 func dateFileTimes(f *os.File, at time.Time) (mtime, ctime time.Time, err error) {
+	return dateFileObserved(f, at)
+}
+
+func dateFileObserved(f *os.File, at time.Time) (mtime, ctime time.Time, err error) {
 	if err := replacementFDSetMtime(int(f.Fd()), at.UnixNano()); err != nil {
 		return time.Time{}, time.Time{}, err
 	}
@@ -530,7 +552,13 @@ func dateFileTimes(f *os.File, at time.Time) (mtime, ctime time.Time, err error)
 	if err != nil {
 		return time.Time{}, time.Time{}, err
 	}
-	return fi.ModTime(), fileInfoCtime(fi), nil
+	var st unix.Stat_t
+	if kernelFstat(int(f.Fd()), &st) == nil {
+		ctime = time.Unix(0, st.Ctim.Nano())
+	} else {
+		ctime = fileInfoCtime(fi)
+	}
+	return fi.ModTime(), ctime, nil
 }
 
 // errDirMtimeUnchanged is returned when every directory mtime syscall returned
@@ -647,28 +675,37 @@ var testDateRead = (*os.File).Stat // replaced by tests
 // engineChtimes is dateOpenedFile over the engine, which changes a file by its
 // number and answers with the date that the file has then.
 func (h *JuiceMountHandler) engineChtimes(ctx context.Context, me MetaEngine, we WriteEngine, rel string, at time.Time, dir bool, before func(inode uint64) error) (time.Time, error) {
+	got, _, err := h.engineChtimesObserved(ctx, me, we, rel, at, dir, before)
+	return got, err
+}
+
+func (h *JuiceMountHandler) engineChtimesObserved(ctx context.Context, me MetaEngine, we WriteEngine, rel string, at time.Time, dir bool, before func(inode uint64) error) (mtime, ctime time.Time, err error) {
 	a, ref, err := h.metaResolve(ctx, me, rel, false)
 	if err != nil {
-		return time.Time{}, err
+		return time.Time{}, time.Time{}, err
 	}
 	if err := before(ref.Ino); err != nil {
-		return time.Time{}, err
+		return time.Time{}, time.Time{}, err
 	}
 	if !datable(a.Mode, dir) {
-		return time.Time{}, syscall.ESTALE
+		return time.Time{}, time.Time{}, syscall.ESTALE
 	}
 	if testBeforeDate != nil {
 		testBeforeDate(rel)
 	}
-	return engineDate(ctx, we, ref, at)
+	return engineDateObserved(ctx, we, ref, at)
 }
 
 func engineDate(ctx context.Context, we WriteEngine, ref NodeRef, at time.Time) (time.Time, error) {
-	mtime, _, err := engineDateTimes(ctx, we, ref, at)
-	return mtime, err
+	got, _, err := engineDateObserved(ctx, we, ref, at)
+	return got, err
 }
 
 func engineDateTimes(ctx context.Context, we WriteEngine, ref NodeRef, at time.Time) (time.Time, time.Time, error) {
+	return engineDateObserved(ctx, we, ref, at)
+}
+
+func engineDateObserved(ctx context.Context, we WriteEngine, ref NodeRef, at time.Time) (mtime, ctime time.Time, err error) {
 	a, err := we.SetAttr(ctx, ref, EngineSetAttr{Set: wire.SetAttrAtime | wire.SetAttrMtime, Atime: at, Mtime: at})
 	return a.Mtime, a.Ctime, err
 }
