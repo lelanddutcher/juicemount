@@ -630,6 +630,13 @@ func (s *SpoolStore) Index() *SpoolIndex { return s.index }
 // one spool file. A closed save goes on, also when its upload has begun
 // (take_back.go): the caller owns the name.
 func (s *SpoolStore) OpenWrite(nfsPath string) (*SpoolEntry, error) {
+	entry, _, err := s.openWriteCreated(nfsPath)
+	return entry, err
+}
+
+// openWriteCreated is OpenWrite that also reports whether a fresh spool entry
+// was created (created=true) versus reusing an existing active/closed entry.
+func (s *SpoolStore) openWriteCreated(nfsPath string) (*SpoolEntry, bool, error) {
 	// waited counts the rare wait for a closed save that cannot go on at this moment
 	// (waitForEnd). A second save beside it would race two uploads to one name.
 	var waited time.Duration
@@ -655,16 +662,16 @@ func (s *SpoolStore) OpenWrite(nfsPath string) (*SpoolEntry, error) {
 
 	for {
 		if s.closed.Load() {
-			return nil, fmt.Errorf("spool: store is closed")
+			return nil, false, fmt.Errorf("spool: store is closed")
 		}
 		shard.Lock()
 		if s.closed.Load() {
 			shard.Unlock()
-			return nil, fmt.Errorf("spool: store is closed")
+			return nil, false, fmt.Errorf("spool: store is closed")
 		}
 		if s.hasPendingBoundContinuationPath(nfsPath) {
 			shard.Unlock()
-			return nil, &metadata.PendingSpoolContinuation{Cause: metadata.ErrSpoolContinuationConflict}
+			return nil, false, &metadata.PendingSpoolContinuation{Cause: metadata.ErrSpoolContinuationConflict}
 		}
 
 		if existing, ok := s.index.Lookup(nfsPath); ok {
@@ -672,18 +679,18 @@ func (s *SpoolStore) OpenWrite(nfsPath string) (*SpoolEntry, error) {
 			if existing.replacement != nil {
 				existing.mu.Unlock()
 				shard.Unlock()
-				return nil, fmt.Errorf("accepted replacement requires a fresh temp save: %w", metadata.ErrMirrorConflict)
+				return nil, false, fmt.Errorf("accepted replacement requires a fresh temp save: %w", metadata.ErrMirrorConflict)
 			}
 			if s.hasPendingBoundContinuation(existing.id) {
 				existing.mu.Unlock()
 				shard.Unlock()
-				return nil, &metadata.PendingSpoolContinuation{Cause: metadata.ErrSpoolContinuationConflict}
+				return nil, false, &metadata.PendingSpoolContinuation{Cause: metadata.ErrSpoolContinuationConflict}
 			}
 			continuation, inspectErr := s.meta.InspectSpoolContinuation(existing.id, existing.nfsPath, existing.spoolFile)
 			if inspectErr != nil {
 				existing.mu.Unlock()
 				shard.Unlock()
-				return nil, inspectErr
+				return nil, false, inspectErr
 			}
 			if !existing.closed {
 				// Active writing entry: a per-RPC reopen during the same
@@ -705,9 +712,9 @@ func (s *SpoolStore) OpenWrite(nfsPath string) (*SpoolEntry, error) {
 				existing.mu.Unlock()
 				shard.Unlock()
 				if admitErr != nil {
-					return nil, admitErr
+					return nil, false, admitErr
 				}
-				return existing, nil
+				return existing, false, nil
 			}
 
 			// The save seemed to have ended, and a WRITE comes for it. It goes on, also
@@ -719,7 +726,7 @@ func (s *SpoolStore) OpenWrite(nfsPath string) (*SpoolEntry, error) {
 				existing.mu.Unlock()
 				shard.Unlock()
 				if err != nil {
-					return nil, err
+					return nil, false, err
 				}
 				if goesOn {
 					// Before the WRITE is answered: with the old row a power cut would
@@ -729,11 +736,11 @@ func (s *SpoolStore) OpenWrite(nfsPath string) (*SpoolEntry, error) {
 							jmlog.Warn("the database's log could not be flushed; a power cut now can set aside a save that goes on", "path", nfsPath, "error", err.Error())
 						}
 					}
-					return existing, nil
+					return existing, false, nil
 				}
 				sawClosed = true
 				if !s.waitForEnd(nfsPath, busyID, &waited) {
-					return nil, ErrSpoolBusy
+					return nil, false, ErrSpoolBusy
 				}
 				continue
 			}
@@ -742,7 +749,7 @@ func (s *SpoolStore) OpenWrite(nfsPath string) (*SpoolEntry, error) {
 				if openErr != nil {
 					existing.mu.Unlock()
 					shard.Unlock()
-					return nil, openErr
+					return nil, false, openErr
 				}
 				transition := s.boundReadyTransition
 				if transition == nil {
@@ -758,12 +765,12 @@ func (s *SpoolStore) OpenWrite(nfsPath string) (*SpoolEntry, error) {
 					}
 					existing.mu.Unlock()
 					shard.Unlock()
-					return nil, reopenErr
+					return nil, false, reopenErr
 				}
 				if reopened {
 					existing.mu.Unlock()
 					shard.Unlock()
-					return existing, nil
+					return existing, false, nil
 				}
 				_ = f.Close()
 			}
@@ -776,7 +783,7 @@ func (s *SpoolStore) OpenWrite(nfsPath string) (*SpoolEntry, error) {
 			existing.mu.Unlock()
 			shard.Unlock()
 			if !s.waitForEnd(nfsPath, busyID, &waited) {
-				return nil, ErrSpoolBusy
+				return nil, false, ErrSpoolBusy
 			}
 			continue
 		}
@@ -793,7 +800,7 @@ func (s *SpoolStore) OpenWrite(nfsPath string) (*SpoolEntry, error) {
 			shard.Unlock()
 			jmlog.Info("spool: OpenWrite reopen after drain-evict — deferring to in-place FUSE path (no destructive fresh entry)",
 				"path", nfsPath, "waited_ms", waited.Milliseconds())
-			return nil, ErrSpoolBusy
+			return nil, false, ErrSpoolBusy
 		}
 
 		// No entry for this path — create a fresh one under the path shard.
@@ -806,14 +813,14 @@ func (s *SpoolStore) OpenWrite(nfsPath string) (*SpoolEntry, error) {
 		if ec := s.effectiveCapacity(); ec > 0 && s.used.Load() >= ec {
 			shard.Unlock()
 			if err := s.waitForHeadroom(nfsPath); err != nil {
-				return nil, err
+				return nil, false, err
 			}
 			continue
 		}
 
 		entry, err := s.newEntryLocked(nfsPath, probedBase, probedEpoch, false, false)
 		shard.Unlock()
-		return entry, err
+		return entry, err == nil, err
 	}
 }
 
@@ -889,6 +896,14 @@ func (s *SpoolStore) newEntryLocked(nfsPath string, base metadata.SpoolBase, epo
 	entry.lastWrite.Store(time.Now())
 	entry.readDateLocked()
 	entry.noteChange(entry.ModTime())
+	// Assign the inode before entering the index so a concurrent LOOKUP/ToHandle
+	// in the middle of CREATE gets the same inode-bound handle as CREATE rather
+	// than a path handle (REVIEW-197 F3).
+	if h := s.handler.Load(); h != nil {
+		if ino := h.inodeForNewSave(nfsPath); ino != 0 {
+			entry.SetInode(ino)
+		}
+	}
 	s.index.Insert(nfsPath, entry)
 	return entry, nil
 }
@@ -1054,6 +1069,11 @@ func (s *SpoolStore) OpenWriteSeeded(nfsPath string, seed []byte) (*SpoolEntry, 
 		entry.lastWrite.Store(time.Now())
 		entry.readDateLocked()
 		entry.noteChange(entry.ModTime())
+		if h := s.handler.Load(); h != nil {
+			if ino := h.inodeForNewSave(nfsPath); ino != 0 {
+				entry.SetInode(ino)
+			}
+		}
 		s.index.Insert(nfsPath, entry)
 		shard.Unlock()
 		return entry, nil
@@ -1965,8 +1985,19 @@ func (s *SpoolStore) RecoverOnBoot(ctx context.Context) (RecoveryReport, error) 
 			// a receipt nothing proves that removal is safe: keep the bytes.
 			if fileExists && completing[r.ID] {
 				s.countLocal(r.SpoolFile, r.Size)
+			} else if completing[r.ID] {
+				// Local file was already unlinked before the hold delete failed
+				// or the process stopped: nothing was counted in s.used, so keep
+				// post-boot cleanup from subtracting r.Size from other queued files.
+				s.markUncountedLocal(r.SpoolFile)
 			} else if fileExists {
-				if _, err := s.setAsideFile(r.SpoolFile, r.NFSPath, "This file was uploaded, but this Mac has no receipt for it, so this copy was not deleted."); err != nil {
+				reason := "This file was uploaded, but this Mac has no receipt for it, so this copy was not deleted."
+				if prev, ok, err := s.meta.SetAsideFileByPath(r.SpoolFile); err != nil {
+					return report, fmt.Errorf("recover: %w", err)
+				} else if ok && prev.Reason != "" {
+					reason, _, _ = strings.Cut(prev.Reason, " It is kept at ")
+				}
+				if _, err := s.setAsideFile(r.SpoolFile, r.NFSPath, reason); err != nil {
 					return report, fmt.Errorf("recover: %w", err)
 				}
 				report.SetAside++
@@ -2460,7 +2491,7 @@ func (s *SpoolStore) completeAcknowledged(item metadata.DrainCommitItem, result 
 	if s.hasPendingBoundContinuation(item.SpoolID) || s.hasPendingBoundContinuationPath(item.NFSPath) {
 		return &metadata.PendingSpoolContinuation{Cause: metadata.ErrSpoolContinuationConflict}
 	}
-	return s.meta.CleanupDrainCompletion(item, result, func() error {
+	if err = s.meta.CleanupDrainCompletion(item, result, func() error {
 		e, ok := s.index.Lookup(item.NFSPath)
 		evicted := ok && e.ID() == item.SpoolID && s.index.DeleteIfMatches(item.NFSPath, e)
 		if evicted {
@@ -2475,12 +2506,19 @@ func (s *SpoolStore) completeAcknowledged(item metadata.DrainCommitItem, result 
 			}
 			return fmt.Errorf("retain completion after source cleanup failure: %w", err)
 		}
-		s.releaseLocal(item.SpoolFile, item.Size)
-		nfslib.NoteDrainProgress()
-		s.roomMoves()
-		s.recordDrainDone(item.SpoolID, item.NFSPath, item.SpoolFile, item.Size)
 		return nil
-	})
+	}); err != nil {
+		return err
+	}
+	// Release capacity and record completion only after the SQL hold deletion
+	// commits: CleanupDrainCompletion succeeds at most once per receipt, so a
+	// failed SQL delete followed by a retry never double-frees spool capacity.
+	s.releaseLocal(item.SpoolFile, item.Size)
+	s.forgetLocal(item.SpoolFile)
+	nfslib.NoteDrainProgress()
+	s.roomMoves()
+	s.recordDrainDone(item.SpoolID, item.NFSPath, item.SpoolFile, item.Size)
+	return nil
 }
 
 // CancelForDelete cancels any in-flight spool entry for nfsPath so a pending

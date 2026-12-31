@@ -403,6 +403,20 @@ func (s *SpoolStore) countLocal(file string, size int64) {
 	s.used.Add(size)
 }
 
+// markUncountedLocal records that file is not counted in s.used (e.g. a held
+// DrainDone row whose local copy was already unlinked before a restart) so a
+// subsequent releaseLocal releases 0 bytes instead of subtracting from other
+// queued saves.
+func (s *SpoolStore) markUncountedLocal(file string) {
+	s.copies.mu.Lock()
+	if c := s.copies.byFile[file]; c != nil {
+		c.counted = false
+	} else {
+		s.addLocalLocked(file, &localCopy{counted: false})
+	}
+	s.copies.mu.Unlock()
+}
+
 // forgetLocal: the copy is gone.
 func (s *SpoolStore) forgetLocal(file string) {
 	s.copies.mu.Lock()

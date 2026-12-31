@@ -186,6 +186,23 @@ func (s *SpoolStore) ListSetAsideFiles(limit int) ([]SetAsideFile, error) {
 	return out, rows.Err()
 }
 
+// SetAsideFileByPath returns any existing set_aside_files record for file so
+// boot recovery preserves a previously recorded reason instead of overwriting it.
+func (s *SpoolStore) SetAsideFileByPath(file string) (SetAsideFile, bool, error) {
+	var f SetAsideFile
+	var at int64
+	err := s.db.QueryRow(`SELECT path,file,size,reason,created_at FROM set_aside_files WHERE file=?`, file).
+		Scan(&f.Path, &f.File, &f.Size, &f.Reason, &at)
+	if errors.Is(err, sql.ErrNoRows) {
+		return SetAsideFile{}, false, nil
+	}
+	if err != nil {
+		return SetAsideFile{}, false, fmt.Errorf("lookup set-aside file %s: %w", file, err)
+	}
+	f.At = time.Unix(at, 0)
+	return f, true, nil
+}
+
 // HeldCompletions returns the done rows whose last upload step (attributes,
 // removal of the local copy) did not finish.
 func (s *SpoolStore) HeldCompletions() ([]int64, error) {

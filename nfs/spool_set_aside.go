@@ -1,12 +1,15 @@
 package nfs
 
 import (
+	"context"
 	"database/sql"
 	"errors"
 	"fmt"
 	"log"
 	"os"
 	"path/filepath"
+	"strings"
+	"syscall"
 	"time"
 
 	"golang.org/x/sys/unix"
@@ -149,15 +152,52 @@ func (s *SpoolStore) setAsideViews(resp *SpoolStatusResponse, ageOf func(time.Ti
 // file" for a moment after a publish. Other failures do not count.
 const heldCompletionLooks = 3
 
+// heldCompletionLimit is the maximum retry count for a failing last-step
+// effect or local-file cleanup before settling the completion hold cleanly.
+func (d *Drainer) heldCompletionLimit() int {
+	if d.maxAttempts > 0 {
+		return d.maxAttempts
+	}
+	return 5
+}
+
+// heldCompletionTransient reports errors caused by temporary connectivity,
+// mount identity, lock contention, or transient I/O/space conditions that
+// should keep retrying without consuming the permanent-failure ceiling.
+func heldCompletionTransient(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, pin.ErrFUSEIdentityGate) ||
+		errors.Is(err, pin.ErrOfflineNotAvailable) ||
+		errors.Is(err, errFUSETimeout) ||
+		errors.Is(err, errBackendBlip) ||
+		errors.Is(err, context.DeadlineExceeded) ||
+		errors.Is(err, os.ErrDeadlineExceeded) ||
+		errors.Is(err, syscall.EAGAIN) ||
+		errors.Is(err, syscall.EBUSY) ||
+		errors.Is(err, syscall.EINTR) ||
+		errors.Is(err, syscall.ETIMEDOUT) ||
+		errors.Is(err, syscall.EIO) ||
+		errors.Is(err, syscall.ENOSPC) {
+		return true
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "sqlite_busy") ||
+		strings.Contains(msg, "database is locked") ||
+		strings.Contains(msg, "database table is locked")
+}
+
 var errServerCopyNotSeen = errors.New("the server does not show the uploaded file")
 
 // heldCompletion is an upload whose last step failed. The bytes were copied
 // and checked; the retry never sends them again unless the row was not done.
 type heldCompletion struct {
-	cause error
-	tries int
-	looks int // answers that did not show the uploaded file
-	due   time.Time
+	cause     error
+	tries     int
+	permTries int // non-transient failures counted toward heldCompletionLimit
+	looks     int // answers that did not show the uploaded file
+	due       time.Time
 
 	// main is the file that an uploaded "._" file belongs to, as it was when
 	// the "._" file was last known to be on the server (sidecar_restore.go).
@@ -210,6 +250,9 @@ func (d *Drainer) retryCompletionLater(id int64, cause error) {
 		attempts = h.looks
 	default:
 		h.tries++
+		if !heldCompletionTransient(cause) {
+			h.permTries++
+		}
 		attempts = h.tries
 	}
 	h.cause, h.due = cause, time.Now().Add(d.backoffDuration(attempts))
@@ -382,29 +425,59 @@ func (d *Drainer) finishHeldCompletion(rt drainRoute, id int64, h heldCompletion
 				return true, err
 			}
 			if !moved {
-				return true, fmt.Errorf("%q waits for a folder for its local copy", row.NFSPath)
+				if h.permTries < d.heldCompletionLimit() {
+					return true, fmt.Errorf("%q waits for a folder for its local copy", row.NFSPath)
+				}
+				// setAsideFile already recorded the local copy in set_aside_files at
+				// its current path; stop retrying forever and settle the hold while
+				// leaving the local bytes untouched in place.
+				jmlog.Warn("drain: local copy could not move to quarantine; keeping it in place and listing it",
+					"path", row.NFSPath, "spool_id", row.ID, "file", row.SpoolFile, "tries", h.tries, "perm_tries", h.permTries)
 			}
 		} else if !os.IsNotExist(err) {
 			return true, err
 		}
 		current = false
 	}
+	needsSettle := !proven || followed
 	if current && d.onDrainEffects != nil {
 		if err := d.repeatDrainEffects(rt, item, result, dest, uint64(st.Ino)); err != nil {
-			return true, err
+			if !heldCompletionTransient(err) && h.permTries >= d.heldCompletionLimit() {
+				jmlog.Warn("drain: last upload step could not apply attributes; settling completion",
+					"path", row.NFSPath, "spool_id", row.ID, "tries", h.tries, "perm_tries", h.permTries, "error", err.Error())
+				needsSettle = true
+			} else {
+				return true, err
+			}
 		}
 	}
 	save, waits := d.spool.index.Lookup(row.NFSPath)
-	if err := d.spool.completeAcknowledged(item, result, func() error {
+	var removeErr error
+	cleanupErr := d.spool.completeAcknowledged(item, result, func() error {
 		if !proven && !parts {
-			return nil // the local copy is in quarantine/; nothing here may be removed
+			return nil // the local copy is in quarantine/ or kept in place; nothing here may be removed
 		}
 		if err := os.Remove(item.SpoolFile); err != nil && !os.IsNotExist(err) {
+			removeErr = err
 			return err
 		}
 		return nil
-	}); err != nil {
-		return true, err
+	})
+	if cleanupErr != nil {
+		if removeErr != nil && !heldCompletionTransient(removeErr) && h.permTries >= d.heldCompletionLimit() {
+			if recErr := d.spool.recordAside(asideFile(item.SpoolFile, item.SpoolFile, row.NFSPath,
+				"This file was uploaded, but this Mac could not remove its local copy.")); recErr != nil {
+				return true, recErr
+			}
+			jmlog.Warn("drain: local copy of uploaded file could not be removed; listing it and settling completion",
+				"path", row.NFSPath, "spool_id", row.ID, "file", item.SpoolFile, "tries", h.tries, "perm_tries", h.permTries, "error", removeErr.Error())
+			needsSettle = true
+			if err := d.spool.completeAcknowledged(item, result, func() error { return nil }); err != nil {
+				return true, err
+			}
+		} else {
+			return true, cleanupErr
+		}
 	}
 	if d.ns != nil {
 		// As applyLegacyDrainEffects, which did not run when it is this row's
@@ -420,7 +493,7 @@ func (d *Drainer) finishHeldCompletion(rt drainRoute, id int64, h heldCompletion
 			jmlog.Warn("the date of a held upload was not set", "path", row.NFSPath, "error", err.Error())
 		}
 	}
-	if (!proven || followed) && d.ns != nil {
+	if needsSettle && d.ns != nil {
 		// This Mac listed the file it uploaded. Show what the server has.
 		if err := d.ns.settleName(row.NFSPath); err != nil {
 			jmlog.Info("the listing of a set-aside or moved file is not corrected yet", "path", row.NFSPath, "error", err.Error())
