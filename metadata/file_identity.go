@@ -392,13 +392,27 @@ func (s *Store) FileOnVolume(inode uint64) (uint64, bool) {
 // volumeInodeOf is FileOnVolume for a number that is not apart. The row with the
 // volume's inode can be a save's then, and the number never means that.
 func (s *Store) volumeInodeOf(inode uint64) uint64 {
+	now, _, _ := s.supersededInodeOf(inode)
+	return now
+}
+
+// supersededInodeOf returns the current volume inode for a non-apart inode along
+// with its born local shown handle, if any. When born && shown != inode and a
+// live row exists under shown or now, ShownInode hands out inode itself for a
+// distinct row at inode (such as a refused offline move restored to its former path).
+func (s *Store) supersededInodeOf(inode uint64) (now, shown uint64, born bool) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	if _, apart := s.fileInodes.apart[inode]; apart {
-		return inode
+		return inode, 0, false
 	}
-	now, _ := s.fileInodes.onVolume(inode)
-	return now
+	id, known := s.fileInodes.of(inode)
+	if !known {
+		return inode, 0, false
+	}
+	now = s.fileInodes.now(id)
+	shown, born = s.fileInodes.shown[id]
+	return now, shown, born
 }
 
 // SetClientsKept records that this start serves the NFS export of the start

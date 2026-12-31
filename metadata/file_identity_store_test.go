@@ -668,3 +668,50 @@ func TestFileIdentitiesConcurrentYieldAndNoteFileOrderSafe(t *testing.T) {
 		}
 	}
 }
+
+// SAVE-14: when a file born under a local synthetic handle (shown[former]=syn)
+// is superseded by a new volume inode while its row still holds syn (or now),
+// ShownInode hands out former directly for a separate row restored at former
+// (e.g. after a refused offline move), and LookupByInode(former) must resolve
+// that restored row instead of returning nil (ESTALE) or misdirecting to the save.
+func TestFileIdentitiesLookupByInodeResolvesRestoredRowBesideBornSyntheticShown(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "mirror.db")
+	s, err := Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	syn := NewSyntheticInode()
+	if err := s.Insert(MakeEntry("x", false, 10, time.Now(), syn)); err != nil {
+		t.Fatal(err)
+	}
+	// File born locally as syn, uploaded as formerInode, then an in-place save at x
+	// uploads as uploadedInode while x still keeps its synthetic inode syn.
+	s.NoteFileInode("x", syn, formerInode)
+	s.NoteFileInode("x", syn, uploadedInode)
+	// Refused offline move restores f directly at formerInode.
+	if err := s.Insert(MakeEntry("f", false, 5000, time.Now(), formerInode)); err != nil {
+		t.Fatal(err)
+	}
+	check := func(when string, st *Store) {
+		t.Helper()
+		if got := st.ShownInode(formerInode); got != formerInode {
+			t.Fatalf("%s: ShownInode(%d) = %x, want %x", when, formerInode, got, formerInode)
+		}
+		if e := st.LookupByInode(formerInode); e == nil || e.Path != "f" || e.Size != 5000 {
+			t.Fatalf("%s: LookupByInode(%d) = %+v, want f (5000)", when, formerInode, e)
+		}
+		if e := st.LookupByInode(syn); e == nil || e.Path != "x" || e.Size != 10 {
+			t.Fatalf("%s: LookupByInode(%x) = %+v, want x (10)", when, syn, e)
+		}
+	}
+	check("before restart", s)
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	s2, err := Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s2.Close()
+	check("after restart", s2)
+}

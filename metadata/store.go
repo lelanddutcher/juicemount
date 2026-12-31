@@ -1906,7 +1906,17 @@ func (s *Store) evictPathOrphanLocked(old, new *Entry) {
 // complete; JM_DURABLE_SERVE_FALLBACK=0 restores strict RAM-only misses.
 func (s *Store) LookupByInode(inode uint64) *Entry {
 	if !syntheticInode(inode) {
-		if now := s.volumeInodeOf(inode); now != inode {
+		if now, shown, born := s.supersededInodeOf(inode); now != inode {
+			// When the file was born under a synthetic shown handle that still
+			// has a live row (under shown or now), ShownInode hands out inode
+			// itself for a distinct row sitting directly at inode (e.g. a refused
+			// offline move restored to its original name). Resolve that row
+			// directly so its own handle does not go STALE or misdirect.
+			if born && shown != inode && (s.lookupByOneInode(shown) != nil || s.lookupByOneInode(now) != nil) {
+				if e := s.lookupByOneInode(inode); e != nil {
+					return e
+				}
+			}
 			if e := s.lookupByOneInode(now); e != nil {
 				return e
 			}
