@@ -100,10 +100,15 @@ func (s *Store) SetOwnMtimeObserved(entryPath string, inode uint64, mtime, ctime
 	return nil
 }
 
-// numberAtNameOf returns the inode of the file row at entryPath when it is the
-// volume's inode that inode's file has now, or 0. A former inode of the file is
-// not enough: a restored version of the file can hold it. The caller holds writeMu.
+// numberAtNameOf returns the inode of the file row at entryPath when inode is
+// the file's local number and the row has the volume's inode that the file has
+// now, or 0. A former inode of the file is not enough: a restored version of the
+// file can hold it. A volume inode is never followed to a later one: it can be
+// that restored version's own. The caller holds writeMu.
 func (s *Store) numberAtNameOf(entryPath string, inode uint64) uint64 {
+	if inode&localInode == 0 {
+		return 0
+	}
 	var raw int64
 	if err := s.db.QueryRow(`SELECT inode FROM entries WHERE path=? AND is_dir=0`, entryPath).Scan(&raw); err != nil {
 		return 0
