@@ -92,6 +92,35 @@ func TestSetOwnMtimeAfterTheRowTookTheVolumeInode(t *testing.T) {
 	}
 }
 
+// The file was uploaded twice and moved away, and its former version is restored
+// at the name with the first inode. A late date for the file leaves that one alone.
+func TestSetOwnMtimeLeavesARestoredFormerVersion(t *testing.T) {
+	s, err := Open(filepath.Join(t.TempDir(), "meta.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	local, was := uint64(localInode|7), time.Unix(100, 1)
+	if err := s.Insert(MakeEntry("x", false, 5, was, local)); err != nil { // moved from f
+		t.Fatal(err)
+	}
+	s.NoteFileInode("x", local, 9)
+	s.NoteFileInode("x", local, 10)
+	if err := s.Insert(MakeEntry("f", false, 5, was, 9)); err != nil { // the former version
+		t.Fatal(err)
+	}
+	if err := s.SetOwnMtime("f", local, time.Unix(50, 0)); err != nil {
+		t.Fatal(err)
+	}
+	if got := s.LookupByPath("f"); got == nil || got.Inode != 9 || !got.Mtime.Equal(was) {
+		t.Errorf("the restored version is %+v, want inode 9 with the date %v", got, was)
+	}
+	var mtime int64
+	if err := s.db.QueryRow(`SELECT mtime FROM entries WHERE path='f'`).Scan(&mtime); err != nil || mtime != was.Unix() {
+		t.Errorf("SQLite has the date %d (%v), want %d", mtime, err, was.Unix())
+	}
+}
+
 // A folder reconcile records a file without its slice signature. The attr push
 // that follows completes it, so a teammate's rename is not a late commit; a
 // commit after the reconcile still is one.

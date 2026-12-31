@@ -100,20 +100,24 @@ func (s *Store) SetOwnMtimeObserved(entryPath string, inode uint64, mtime, ctime
 	return nil
 }
 
-// numberAtNameOf returns the inode of the file row at entryPath when it is
-// another number of inode's file, or 0. The caller holds writeMu.
+// numberAtNameOf returns the inode of the file row at entryPath when it is the
+// volume's inode that inode's file has now, or 0. A former inode of the file is
+// not enough: a restored version of the file can hold it. The caller holds writeMu.
 func (s *Store) numberAtNameOf(entryPath string, inode uint64) uint64 {
 	var raw int64
 	if err := s.db.QueryRow(`SELECT inode FROM entries WHERE path=? AND is_dir=0`, entryPath).Scan(&raw); err != nil {
 		return 0
 	}
-	now := uint64(raw) //nolint:gosec // the bits of the column
+	at := uint64(raw) //nolint:gosec // the bits of the column
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	if now == inode || !s.sameFileLocked(inode, now) {
+	if _, apart := s.fileInodes.apart[inode]; apart {
+		return 0 // the row with its volume's inode is another file's
+	}
+	if file, known := s.fileInodes.of(inode); !known || at == inode || at != s.fileInodes.now(file) {
 		return 0
 	}
-	return now
+	return at
 }
 
 // SetOwnDirMtime records the date that an application of this client set on
