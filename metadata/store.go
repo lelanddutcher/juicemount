@@ -2017,6 +2017,13 @@ func (s *Store) LookupCachedFileIdentity(name string) (CachedFileIdentity, bool)
 	return CachedFileIdentity{e.Path, e.Inode, e.Size, e.Mtime.UnixNano(), e.Version, e.cacheIdentity}, true
 }
 
+func dirVisibilityKey(dirPath string) string {
+	if dirPath == "" || dirPath == "/" {
+		return "."
+	}
+	return dirPath
+}
+
 // NoteDirectoryChanged advances the local visibility generation for dirPath.
 // It is intentionally memory-only: the canonical JuiceFS mtime remains the
 // authority persisted in SQLite, while this overlay exists solely to make the
@@ -2024,23 +2031,44 @@ func (s *Store) LookupCachedFileIdentity(name string) (CachedFileIdentity, bool)
 // change. Nanosecond monotonicity handles multiple mutations in one filesystem
 // mtime second without drifting the durable metadata or generating WAL traffic.
 func (s *Store) NoteDirectoryChanged(dirPath string) {
-	if dirPath == "" || dirPath == "/" {
-		dirPath = "."
-	}
+	dirPath = dirVisibilityKey(dirPath)
 	now := time.Now()
 
 	s.cachePublicationMu.Lock()
 	defer s.cachePublicationMu.Unlock()
 	s.mu.Lock()
-	if e := s.pathCache[dirPath]; e != nil && e.Mtime.After(now) {
-		now = e.Mtime
+	if e := s.pathCache[dirPath]; e != nil {
+		if !now.After(e.Mtime) {
+			now = e.Mtime.Add(time.Nanosecond)
+		}
+		if at, ct, waits := s.ShownDateWithChange(e.Inode); waits {
+			if !now.After(ct) {
+				now = ct.Add(time.Nanosecond)
+			}
+			if !now.After(at) {
+				now = at.Add(time.Nanosecond)
+			}
+		}
+		// A directory GETATTR body serialized before this event contains the old
+		// mtime. Detach it so the next request serializes the visibility overlay.
+		e.ResetGetAttrCache()
 	}
 	if previous := s.dirVisibilityMtime[dirPath]; !now.After(previous) {
 		now = previous.Add(time.Nanosecond)
 	}
 	s.dirVisibilityMtime[dirPath] = now
-	// A directory GETATTR body serialized before this event contains the old
-	// mtime. Detach it so the next request serializes the visibility overlay.
+	s.mu.Unlock()
+}
+
+// ClearDirectoryVisibilityMtime removes any memory-only visibility override for
+// dirPath and detaches its cached GETATTR body so an explicit directory Chtimes
+// is not shadowed by an earlier NoteDirectoryChanged.
+func (s *Store) ClearDirectoryVisibilityMtime(dirPath string) {
+	dirPath = dirVisibilityKey(dirPath)
+	s.cachePublicationMu.Lock()
+	defer s.cachePublicationMu.Unlock()
+	s.mu.Lock()
+	delete(s.dirVisibilityMtime, dirPath)
 	if e := s.pathCache[dirPath]; e != nil {
 		e.ResetGetAttrCache()
 	}
@@ -2051,9 +2079,7 @@ func (s *Store) NoteDirectoryChanged(dirPath string) {
 // a directory: canonical metadata unless a newer push-driven visibility
 // generation exists. It performs no I/O and is safe on the per-RPC hot path.
 func (s *Store) DirectoryVisibilityMtime(dirPath string, canonical time.Time) time.Time {
-	if dirPath == "" || dirPath == "/" {
-		dirPath = "."
-	}
+	dirPath = dirVisibilityKey(dirPath)
 	s.mu.RLock()
 	visible := s.dirVisibilityMtime[dirPath]
 	s.mu.RUnlock()
@@ -2745,6 +2771,9 @@ func (s *Store) bulkInsertBatchWithFence(batch []*Entry, incremental bool, expec
 	}
 	if err := tx.Commit(); err != nil {
 		return StoreEpoch{}, fmt.Errorf("commit: %w", err)
+	}
+	for i, e := range snapshots {
+		batch[i].inodeYielded = e.Inode != batch[i].Inode
 	}
 	// Directory invalidation is whole-tree and needs no old inode. Defer its
 	// legacy callback until the SQL transaction is closed, so a callback that

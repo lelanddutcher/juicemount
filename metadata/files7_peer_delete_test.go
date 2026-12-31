@@ -66,7 +66,7 @@ func TestScopedPruneRemovesUploadedLocalOnlyRegularFile(t *testing.T) {
 	checkLeft := func(when string, want ...string) {
 		t.Helper()
 		token := rc.scanToken()
-		if _, err := rc.scopedPruneOwned("in", listing, &token, from); err != nil {
+		if _, _, err := rc.scopedPruneOwned("in", listing, &token, from); err != nil {
 			t.Fatal(err)
 		}
 		kids, err := store.ListChildren("in")
@@ -167,7 +167,7 @@ func TestRegularUploadsThatEndUnderAnOldListingKeepTheirRows(t *testing.T) {
 			underOldListing += len(server) - len(listing)
 			mu.Unlock()
 			token := rc.scanToken()
-			if _, err := rc.scopedPruneOwned(dir, listing, &token, from); err != nil && !errors.Is(err, ErrMirrorConflict) {
+			if _, _, err := rc.scopedPruneOwned(dir, listing, &token, from); err != nil && !errors.Is(err, ErrMirrorConflict) {
 				t.Fatal(err)
 			}
 		}

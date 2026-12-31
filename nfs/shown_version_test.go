@@ -103,6 +103,9 @@ func otherRights(t *testing.T) func(x *boundCacheFixture, dest string) {
 		if err := os.Chmod(dest, 0o640); err != nil {
 			t.Fatal(err)
 		}
+		// Ensure NoteHeard's timestamp lies strictly past APFS nanosecond st.Ctim
+		// on macOS, where time.Now() wall clock is quantized to whole microseconds.
+		time.Sleep(time.Millisecond)
 		x.store.NoteHeard(time.Now())
 	}
 }

@@ -19,19 +19,19 @@ import (
 
 // ReconcileAncestors invokes the production root and media Redis reconciliation
 // path. Its return alone is insufficient: it can log and skip an inner dir
-// failure, so both visibility generations must advance in this test.
+// failure, so both directory reconciliations must advance the publication
+// generation in this test (an unchanged reconcile intentionally avoids
+// bumping directory visibility mtime so explicit folder mtimes are preserved).
 func reconcileOwnedPinAncestors(t *testing.T, x *boundCacheFixture) {
 	t.Helper()
-	rootBefore := x.store.DirectoryVisibilityMtime(".", time.Time{})
-	mediaBefore := x.store.DirectoryVisibilityMtime("media", time.Time{})
+	genBefore := x.rc.PublicationGeneration()
 	if err := x.rc.ReconcileAncestors("media/clip.mov"); err != nil {
 		t.Fatal(err)
 	}
-	rootAfter := x.store.DirectoryVisibilityMtime(".", time.Time{})
-	mediaAfter := x.store.DirectoryVisibilityMtime("media", time.Time{})
-	if !rootAfter.After(rootBefore) || !mediaAfter.After(mediaBefore) {
-		t.Fatalf("real root/media reconcile not observed: root %v -> %v, media %v -> %v",
-			rootBefore, rootAfter, mediaBefore, mediaAfter)
+	genAfter := x.rc.PublicationGeneration()
+	if genAfter < genBefore+2 {
+		t.Fatalf("real root/media reconcile not observed: publicationGeneration %d -> %d (want >= +2)",
+			genBefore, genAfter)
 	}
 }
 
