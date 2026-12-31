@@ -330,5 +330,5 @@ func (r *Reader) publishAsked(q *mappingQuestion, list []SliceInfo, attr Residen
 		}
 		r.inodeEpoch[q.Key.inode]++
 	}
-	return r.publishMappingLocked(q.Key.inode, key, list, attr, at), nil
+	return r.publishMappingLockedWithTouch(q.Key.inode, key, list, attr, at, wanted), nil
 }

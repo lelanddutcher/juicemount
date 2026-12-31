@@ -27,8 +27,10 @@ import (
 // the loaded round begins at once, and not four round trips later, while the
 // server commits the round before.
 //
-//   - One round uploads at a time. Two uploads side by side would end together,
-//     and the link would wait for both commits.
+//   - On a fast link one round uploads at a time and finishes quickly. When an
+//     upload runs longer than roundsParallelAfter with a round smaller than one
+//     JuiceFS block (4 MiB), staggered parallel uploads (up to roundsUploadMax)
+//     keep a high-RTT, short-queue link saturated while another round commits.
 //   - The next round is loaded before its turn, because the helper asks the
 //     server for the number of a new piece, one round trip. A link that carries
 //     nothing for that long begins slowly again (TCP).
@@ -77,14 +79,41 @@ var inRounds atomic.Bool
 func init() { inRounds.Store(true) }
 
 const (
-	// roundsAtOnce: one round uploads while the server commits the one before.
-	// One more can be loaded.
-	roundsAtOnce = 2
+	// roundsAtOnce bounds rounds in flight (uploading + committing) at once:
+	// up to roundsUploadMax can upload side by side while one more commits, so
+	// a committing round never stalls the upload connections.
+	roundsAtOnce    = 4
+	roundsUploadMax = 3
+	// roundsBlockSize matches JuiceFS's 4 MiB object block size: a single round
+	// at or above this already opens multiple parallel HTTP PUTs in the helper.
+	roundsBlockSize = 4 << 20
+	// roundsThirdMinBytes keeps slices large enough on very slow links to avoid
+	// hitting JuiceFS's 100-slice compaction threshold per 64 MiB chunk.
+	roundsThirdMinBytes = 768 << 10
 	// writerOfAnUpload: JuiceFS treats a writer that has sent as much as a large
 	// upload, which waits for a link that is gone and does not end (jmWorthKeeping).
 	// A change in place must end.
 	writerOfAnUpload = 64 << 20
 )
+
+// roundsParallelAfter is how long an upload runs before another loaded round
+// starts uploading beside it. Fast LAN rounds finish before this and stay on
+// one connection; on a slow high-RTT link with a short router queue, staggered
+// extra connections open to fill the link without synchronizing into lockstep.
+var roundsParallelAfter = 200 * time.Millisecond
+
+// targetUploads is how many rounds may upload concurrently for the current
+// round bound and held server lanes.
+func targetUploads(bound int64, lanes int) int {
+	if bound >= roundsBlockSize || lanes < 2 {
+		return 1
+	}
+	want := 2
+	if bound >= roundsThirdMinBytes && lanes >= 3 {
+		want = roundsUploadMax
+	}
+	return min(want, lanes)
+}
 
 // roundsMostBytes bounds one turn. The round that begins below it can still be of
 // gatherMostBytes, and the two together stay under writerOfAnUpload.
@@ -92,22 +121,23 @@ var roundsMostBytes int64 = 48 << 20
 
 // writeRound is the WRITEs that go to the server together.
 type writeRound struct {
-	no    int
-	with  []*continuationWaiter // without the WRITE that has the turn
-	parts []*gatherPart
-	bytes int64
-	full  bool // more waited than the bound let in
-	since time.Time
-	mark  uint64
-	sent  chan struct{} // closed when its blocks are uploaded, or will not be
-	kept  chan roundEnd
-	// uploaded: the turn has seen sent.
+	no     int
+	with   []*continuationWaiter // without the WRITE that has the turn
+	parts  []*gatherPart
+	bytes  int64
+	full   bool // more waited than the bound let in
+	since  time.Time
+	sentAt time.Time // set before sending on uploadedCh / r.kept
+	mark   uint64
+	kept   chan roundEnd
+	// uploaded: the turn has seen sent (owned by the writeRounds loop).
 	uploaded bool
 }
 
 type roundEnd struct {
-	a   EngineMetaAttr
-	err error
+	a      EngineMetaAttr
+	err    error
+	keptAt time.Time
 }
 
 // goesInRounds reports whether the operation of f can have more rounds than one.
@@ -201,13 +231,19 @@ func (f *writeFile) writeRounds(op *namespaceOperation, m metadata.OnlineMutatio
 	var waiting []*writeRound
 	var loaded *writeRound
 	limit := roundsFor
+	uploadedCh := make(chan *writeRound, roundsAtOnce+4)
+	uploading := 0
+	var lastUpload time.Time
 	start := func(r *writeRound) {
-		r.sent, r.kept = make(chan struct{}), make(chan roundEnd, 1)
+		r.kept = make(chan roundEnd, 1)
+		uploading++
+		lastUpload = time.Now()
 		go func() {
 			_ = in.sent(ctx, h, r.mark) // kept tells an error
-			close(r.sent)
+			r.sentAt = time.Now()
+			uploadedCh <- r
 			a, err := in.kept(ctx, h, r.mark, m.TargetEOF)
-			r.kept <- roundEnd{a, err}
+			r.kept <- roundEnd{a: a, err: err, keptAt: time.Now()}
 		}()
 		waiting = append(waiting, r)
 	}
@@ -232,25 +268,38 @@ func (f *writeFile) writeRounds(op *namespaceOperation, m metadata.OnlineMutatio
 	}
 	fits := func(other *gatherPart) bool { return other.file == f.file && other.end() <= m.TargetEOF }
 	var last EngineMetaAttr // what the look of the last good round saw
+	var prevKept time.Time
 	sent, rounds := first.bytes, 1
+	yielded := false
 	for {
-		var newest *writeRound
-		if len(waiting) > 0 {
-			if newest = waiting[len(waiting)-1]; !newest.uploaded {
-				select {
-				case <-newest.sent:
-					newest.uploaded = true
-				default:
+	drainUploaded:
+		for {
+			select {
+			case u := <-uploadedCh:
+				if !u.uploaded {
+					u.uploaded = true
+					uploading--
 				}
+			default:
+				break drainUploaded
 			}
 		}
 		if loaded != nil && failed != math.MaxInt {
 			gate.settle(lead.name, loaded.with, false, refused(why))
 			loaded = nil
 		}
+		if in.waits.Load() > 0 {
+			yielded = true
+			for in.waits.Load() > 0 && lanes > max(len(waiting), 1) {
+				<-in.lanes
+				lanes--
+			}
+		}
 		room := len(waiting) < roundsAtOnce && ctx.Err() == nil
-		if loaded != nil && room && (newest == nil || newest.uploaded) {
-			// The link is free: the upload of the loaded round begins.
+		wantUploads := targetUploads(pace.most(), lanes)
+		canUpload := uploading == 0 || (uploading < wantUploads && time.Since(lastUpload) >= roundsParallelAfter)
+		if loaded != nil && room && len(waiting) < lanes && canUpload {
+			// Upload slot open: start uploading the loaded round.
 			r := loaded
 			loaded = nil
 			mark, err := in.mark(ctx, h)
@@ -263,18 +312,23 @@ func (f *writeFile) writeRounds(op *namespaceOperation, m metadata.OnlineMutatio
 			start(r)
 			continue
 		}
-		if loaded == nil && room && failed == math.MaxInt && sent < roundsMostBytes && time.Since(from) < limit && in.waits.Load() == 0 {
-			// The next WRITEs of the line.
-			if lanes < roundsAtOnce {
+		if !yielded && loaded == nil && room && failed == math.MaxInt && sent < roundsMostBytes && time.Since(from) < limit && in.waits.Load() == 0 {
+			// The next WRITEs of the line. Acquire another lane if one is free so
+			// multiple rounds can upload and commit concurrently without taking
+			// lanes needed by other files.
+			needLanes := min(max(len(waiting)+1, 2), roundsAtOnce)
+		acquireLanes:
+			for lanes < needLanes {
 				select {
 				case in.lanes <- struct{}{}:
 					lanes++
 				default:
+					break acquireLanes
 				}
 			}
 			var with []*continuationWaiter
 			var full bool
-			if lanes == roundsAtOnce {
+			if lanes >= 2 && len(waiting) < lanes {
 				with, full, _ = gate.claim(lead.name, fits, pace.most(), gatherMostParts, true)
 			}
 			if len(with) > 0 {
@@ -306,17 +360,38 @@ func (f *writeFile) writeRounds(op *namespaceOperation, m metadata.OnlineMutatio
 			}
 			break // nobody is on the way, and nobody to take along
 		}
-		var uploaded <-chan struct{}
-		if !newest.uploaded {
-			uploaded = newest.sent
+		var stagger <-chan time.Time
+		var staggerTimer *time.Timer
+		if loaded != nil && room && len(waiting) < lanes && failed == math.MaxInt && uploading > 0 && uploading < wantUploads {
+			wait := roundsParallelAfter - time.Since(lastUpload)
+			if wait <= 0 {
+				wait = time.Nanosecond
+			}
+			staggerTimer = time.NewTimer(wait)
+			stagger = staggerTimer.C
 		}
 		r := waiting[0]
 		var end roundEnd
 		select {
-		case <-uploaded:
-			newest.uploaded = true
+		case u := <-uploadedCh:
+			if staggerTimer != nil {
+				staggerTimer.Stop()
+			}
+			if !u.uploaded {
+				u.uploaded = true
+				uploading--
+			}
+			continue
+		case <-stagger:
 			continue
 		case end = <-r.kept:
+			if staggerTimer != nil {
+				staggerTimer.Stop()
+			}
+		}
+		if !r.uploaded {
+			r.uploaded = true
+			uploading--
 		}
 		waiting = waiting[1:]
 		if end.err != nil {
@@ -325,7 +400,20 @@ func (f *writeFile) writeRounds(op *namespaceOperation, m metadata.OnlineMutatio
 		done := r.no < failed
 		if done {
 			last = end.a
-			took := time.Since(r.since)
+			keptAt := end.keptAt
+			if keptAt.IsZero() {
+				keptAt = time.Now()
+			}
+			took := keptAt.Sub(r.since)
+			if !prevKept.IsZero() && !r.sentAt.IsZero() && prevKept.After(r.sentAt) {
+				// Exclude FIFO commit-queue wait behind the preceding round so a
+				// pipelined or small tail round is measured on its own upload
+				// and commit time.
+				if queueWait := prevKept.Sub(r.sentAt); queueWait < took {
+					took -= queueWait
+				}
+			}
+			prevKept = keptAt
 			pace.note(r.bytes, took, r.full)
 			logGathered(f.name, len(r.parts), r.bytes, took, pace.most())
 		}

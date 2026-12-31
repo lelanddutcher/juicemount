@@ -403,6 +403,7 @@ func (s *SpoolStore) reopenSave(r *metadata.SpoolRow) (_ *SpoolEntry, reason str
 	e.rec.reopened, e.rec.reopenedAt = kept, time.Now()
 	e.lastWrite.Store(time.Now())
 	e.noteDate(date)
+	e.noteChange(fileInfoCtime(fi))
 	keep = true
 	jmlog.Info("spool: a save that was open when the app stopped is open again",
 		"path", r.NFSPath, "entry_id", r.ID, "size", e.writtenEnd, "has_record", e.rec.has,

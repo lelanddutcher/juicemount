@@ -74,24 +74,40 @@ const lookNowTimeout = drainBaseProbeTimeout
 // lookNow returns the file at name as the server has it now. Only an existing
 // regular file costs the round trip.
 func (d *Drainer) lookNow(rt drainRoute, name string) (unix.Stat_t, error) {
+	st, _, err := d.lookNowWithParent(rt, name)
+	return st, err
+}
+
+// lookNowWithParent is lookNow, also returning the parent folder inode that
+// Redis (or the local test directory) resolved for name.
+func (d *Drainer) lookNowWithParent(rt drainRoute, name string) (unix.Stat_t, uint64, error) {
 	st, err := d.nsLstatUnix(rt, name)
 	if err != nil || rt.active() || st.Mode&unix.S_IFMT != unix.S_IFREG {
-		return st, err
+		return st, 0, err
 	}
-	return d.askServer(name, st)
+	return d.askServerWithParent(name, st)
 }
 
 // askServer puts what Redis has at name into st, the kernel's answer.
 func (d *Drainer) askServer(name string, st unix.Stat_t) (unix.Stat_t, error) {
+	st, _, err := d.askServerWithParent(name, st)
+	return st, err
+}
+
+func (d *Drainer) askServerWithParent(name string, st unix.Stat_t) (unix.Stat_t, uint64, error) {
 	if d.ns == nil || d.ns.redisClient.Load() == nil {
-		return st, nil // a folder that stands for the volume (tests)
+		var dst unix.Stat_t
+		if err := kernelLstat(filepath.Dir(d.backendPath(name)), &dst); err == nil {
+			return st, uint64(dst.Ino), nil //nolint:unconvert // int types differ on Darwin
+		}
+		return st, 0, nil // a folder that stands for the volume (tests)
 	}
-	now, err := d.fileInRedis(name, uint64(st.Ino)) //nolint:unconvert // int types differ on Darwin
+	now, parentIno, err := d.fileInRedisWithParent(name, uint64(st.Ino)) //nolint:unconvert // int types differ on Darwin
 	if err != nil {
-		return st, err
+		return st, 0, err
 	}
 	setStat(&st, now)
-	return st, nil
+	return st, parentIno, nil
 }
 
 func setStat(st *unix.Stat_t, now metadata.FileNow) {
@@ -119,14 +135,19 @@ func (d *Drainer) kernelFolder(name string) (uint64, error) {
 // for it is nearly always the same. It is asked for at once, so that the kernel's,
 // which can take a round trip of its own, costs no time.
 func (d *Drainer) fileInRedis(name string, inode uint64) (metadata.FileNow, error) {
+	now, _, err := d.fileInRedisWithParent(name, inode)
+	return now, err
+}
+
+func (d *Drainer) fileInRedisWithParent(name string, inode uint64) (metadata.FileNow, uint64, error) {
 	rc := d.ns.redisClient.Load()
 	rel, err := d.engineRel(name)
 	if err != nil {
-		return metadata.FileNow{}, err
+		return metadata.FileNow{}, 0, err
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), max(lookNowTimeout, mutationOpTimeout()))
 	defer cancel()
-	ask := func(folder uint64) (metadata.FileNow, error) {
+	ask := func(folder uint64) (metadata.FileNow, uint64, error) {
 		now, err := redisFileAt(rc, ctx, folder, path.Base(rel), inode)
 		switch {
 		case err == nil, errors.Is(err, os.ErrNotExist), errors.Is(err, metadata.ErrMirrorConflict):
@@ -135,7 +156,7 @@ func (d *Drainer) fileInRedis(name string, inode uint64) (metadata.FileNow, erro
 		default:
 			err = fmt.Errorf("%w (%w)", errServerSilent, err)
 		}
-		return now, err
+		return now, folder, err
 	}
 	dir := path.Clean(path.Dir(rel))
 	listed, err := rc.FolderInode(dir)
@@ -143,24 +164,25 @@ func (d *Drainer) fileInRedis(name string, inode uint64) (metadata.FileNow, erro
 		return ask(listed)
 	}
 	type answer struct {
-		now metadata.FileNow
-		err error
+		now    metadata.FileNow
+		folder uint64
+		err    error
 	}
 	early := make(chan answer, 1)
 	if err == nil {
 		go func() {
-			now, err := ask(listed)
-			early <- answer{now, err}
+			now, folder, err := ask(listed)
+			early <- answer{now, folder, err}
 		}()
 	}
 	there, ferr := d.kernelFolder(name)
 	if err == nil {
 		if a := <-early; ferr == nil && there == listed {
-			return a.now, a.err
+			return a.now, a.folder, a.err
 		}
 	}
 	if ferr != nil {
-		return metadata.FileNow{}, ferr
+		return metadata.FileNow{}, 0, ferr
 	}
 	return ask(there)
 }
@@ -170,52 +192,81 @@ func (d *Drainer) fileInRedis(name string, inode uint64) (metadata.FileNow, erro
 // set when the look has no answer; nothing is renamed then. juicefs compares once
 // more inside the rename (rename_expect.go), and when it finds another file than
 // the look did, the look is made again.
-func (d *Drainer) replaceAtName(rt drainRoute, stage *drainStage, dest string) (matches bool, lookErr, err error) {
+//
+// Once the first look observes a matching file, its exact (inode, size, mtime,
+// ctime) is pinned across any retry after EBUSY: if a teammate modified the
+// file between the look and the rename (even with the same size and mtime,
+// changing only ctime while stage.replace.ctimeNs == 0), the retry refuses to
+// overwrite it and returns matches=false so the save goes beside it.
+func (d *Drainer) replaceAtName(rt drainRoute, stage *drainStage, dest string) (matches bool, replaced replacedTarget, lookErr, err error) {
+	var pinned *metadata.FileNow
 	for looks := 0; looks <= drainLooksLimit; looks++ {
-		matches, lookErr, err = d.replaceOnce(rt, stage, dest)
+		matches, replaced, lookErr, err = d.replaceOnce(rt, stage, dest, pinned)
 		if !matches || !nameTaken(err) {
 			if errors.Is(err, errExpectNotSaid) {
-				return false, err, nil
+				return false, replacedTarget{}, err, nil
 			}
-			return matches, lookErr, err
+			return matches, replaced, lookErr, err
+		}
+		if pinned == nil {
+			first := replaced.old
+			pinned = &first
 		}
 	}
-	return false, errDestinationChanging, nil
+	return false, replacedTarget{}, errDestinationChanging, nil
 }
 
 // A teammate can swap the folder between the look and the rename. Through the
 // mount the rename then finds no stage in the new folder, and fails. Without a
 // mount the two ends of a rename are resolved one after the other, so the folder
 // is resolved once, for the look and for both ends.
-func (d *Drainer) replaceOnce(rt drainRoute, stage *drainStage, dest string) (matches bool, lookErr, err error) {
+func (d *Drainer) replaceOnce(rt drainRoute, stage *drainStage, dest string, pinned *metadata.FileNow) (matches bool, replaced replacedTarget, lookErr, err error) {
 	if !rt.active() {
-		st, err := d.lookNow(rt, dest)
+		st, parentIno, err := d.lookNowWithParent(rt, dest)
 		if err != nil || !stage.replace.matches(&st) {
-			return false, err, nil
+			return false, replacedTarget{}, err, nil
 		}
-		return true, nil, d.ns.renameOver(stage.ino, fileNow(&st), func() error { return d.nsRename(rt, stage.path, dest, 0) })
+		over := fileNow(&st)
+		if pinned != nil && !sameObservedFile(*pinned, over) {
+			return false, replacedTarget{}, nil, nil
+		}
+		destName := filepath.Base(dest)
+		if rel, rerr := d.engineRel(dest); rerr == nil {
+			destName = path.Base(rel)
+		}
+		rep := replacedTarget{parentIno: parentIno, destName: destName, old: over}
+		return true, rep, nil, d.ns.renameOver(stage.ino, over, func() error { return d.nsRename(rt, stage.path, dest, 0) })
 	}
 	rel, err := d.engineRel(dest)
 	if err != nil {
-		return false, syscall.EINVAL, nil
+		return false, replacedTarget{}, syscall.EINVAL, nil
 	}
 	ctx, cancel := writeCtx()
 	defer cancel()
 	folder, name, err := d.ns.writeParent(ctx, rt.me, rel)
 	if err != nil {
-		return false, err, nil
+		return false, replacedTarget{}, err, nil
 	}
 	a, err := rt.me.Lookup(ctx, folder, name)
 	if err != nil {
-		return false, err, nil
+		return false, replacedTarget{}, err, nil
 	}
 	st := engineUnixStat(a)
 	if !stage.replace.matches(&st) {
-		return false, nil, nil
+		return false, replacedTarget{}, nil, nil
 	}
-	return true, nil, d.ns.renameOver(stage.ino, fileNow(&st), func() error {
+	over := fileNow(&st)
+	if pinned != nil && !sameObservedFile(*pinned, over) {
+		return false, replacedTarget{}, nil, nil
+	}
+	rep := replacedTarget{parentIno: folder.Ino, destName: name, old: over}
+	return true, rep, nil, d.ns.renameOver(stage.ino, over, func() error {
 		return rt.we.Rename(ctx, folder, path.Base(stage.path), folder, name, 0)
 	})
+}
+
+func sameObservedFile(a, b metadata.FileNow) bool {
+	return a.Inode == b.Inode && a.Size == b.Size && a.MtimeNs == b.MtimeNs && a.CtimeNs == b.CtimeNs
 }
 
 // sameFile reports whether two looks found one file that did not change in

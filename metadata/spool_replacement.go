@@ -456,6 +456,7 @@ func (s *Store) AcceptSpoolReplacement(w SpoolReplacementWitness, verifySource f
 		}
 		delete(s.pathCache, old.Path)
 	}
+	s.notePathDeletedLocked(w.Source.Path)
 	s.publishEntryLocked(source)
 	s.recomputeSubtreeAggregatesLocked()
 	s.mu.Unlock()

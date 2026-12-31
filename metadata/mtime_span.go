@@ -768,6 +768,16 @@ func (a *attrObservations) evictLocked() {
 // attrObservation is what the last publication from Redis saw of inode.
 func (s *Store) attrObservation(inode uint64) (attrObs, bool) { return s.attrObs.get(inode) }
 
+// ObservedCtime reports the last ctime recorded by Redis metadata publications for inode
+// when its recorded mtime matches mtimeNS and its ctime is known.
+func (s *Store) ObservedCtime(inode uint64, mtimeNS int64) (int64, bool) {
+	obs, ok := s.attrObs.get(inode)
+	if !ok || obs.ctimeUnknown || obs.mtimeNS != mtimeNS {
+		return 0, false
+	}
+	return obs.ctimeNS, true
+}
+
 // attrSpan is what a Redis publication read of a file besides its mtime and
 // size: ctime is zero when not read (a SCAN reads mtime and size only).
 // lateCommit: the attr push saw another client's commit under the same
@@ -779,9 +789,12 @@ type attrSpan struct {
 	own        bool   // the Mac's own bytes (own_marks.go)
 	echoGen    uint64 // the inode's echo mark when the row was judged (own_marks.go)
 	// from is the mirror row's version before Redis was read (zero: no row).
-	// fenced: refuse this row if the mirror has moved on (overtaken).
-	from   MirrorToken
-	fenced bool
+	// fenced: refuse this row if the mirror has moved on (overtaken), or if
+	// deleteFenced is set and the path was deleted after deleteFence.
+	from         MirrorToken
+	fenced       bool
+	deleteFenced bool
+	deleteFence  uint64
 	// again is the Store's answer: read this one file again. The row was
 	// overtaken, or it landed and does not settle the size (onFreshSize).
 	again  bool
@@ -793,8 +806,13 @@ type attrSpan struct {
 // own write, so it must be read again. Versions decide, not dates: a date
 // comes from another host's clock, or from a tool that keeps an old one.
 func (e *Entry) overtaken(version MirrorToken, inode uint64, size int64) bool {
-	return e.span != nil && e.span.fenced && !e.IsDir && e.span.from != version &&
-		(e.Inode != inode || e.Size != size)
+	if e.span == nil || !e.span.fenced || e.span.from == version {
+		return false
+	}
+	if e.IsDir {
+		return e.Inode != inode
+	}
+	return e.Inode != inode || e.Size != size
 }
 
 // undoesOwnDate reports that this client dated the file while e was read from Redis

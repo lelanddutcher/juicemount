@@ -34,8 +34,9 @@ func (s *Store) noteOwnDate(old *Entry, inode uint64, size int64, date time.Time
 func (s *Store) SetOwnMtime(entryPath string, inode uint64, mtime time.Time) error {
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
-	res, err := s.db.Exec(`UPDATE entries SET mtime=?, mtime_nsec=? WHERE path=? AND inode=? AND is_dir=0`,
-		mtime.Unix(), mtime.Nanosecond(), entryPath, int64(inode))
+	ctime := time.Now()
+	res, err := s.db.Exec(`UPDATE entries SET mtime=?, mtime_nsec=?, ctime_ns=? WHERE path=? AND inode=? AND is_dir=0`,
+		mtime.Unix(), mtime.Nanosecond(), ctime.UnixNano(), entryPath, int64(inode))
 	if err != nil {
 		return fmt.Errorf("set the date of %q: %w", entryPath, err)
 	}
@@ -51,11 +52,13 @@ func (s *Store) SetOwnMtime(entryPath string, inode uint64, mtime time.Time) err
 		}
 		s.noteOwnDate(e, inode, e.Size, mtime)
 		e.Mtime, e.MtimeNsecKnown = mtime, true
+		e.Ctime = ctime
 		e.ResetGetAttrCache()
 		if !e.Version.IsZero() {
 			e.Version.Revision++
 		}
 	}
+	s.noteDirMutatedLocked(parentKeyOf(entryPath))
 	return nil
 }
 

@@ -106,7 +106,7 @@ func newReplacementRuntimeWithBirth(t *testing.T, x *boundCacheFixture, objectRo
 	proxy, err := respproxy.New(respproxy.Config{
 		Upstream: u.Host, UpstreamUser: u.User.Username(), UpstreamPassword: password,
 		Principals: principals, Mode: respproxy.ModeEnforce, VolumeDB: 3, AllowedDBs: []int{3},
-		Singleton: true, StageBirth: birth, ModePoll: time.Hour, Logf: t.Logf,
+		Singleton: true, SingletonTTL: 10 * time.Second, StageBirth: birth, ModePoll: time.Hour, Logf: t.Logf,
 	})
 	if err != nil {
 		t.Fatal(err)

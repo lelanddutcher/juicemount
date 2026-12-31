@@ -16,6 +16,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 	"unicode"
@@ -216,6 +217,7 @@ type Supervisor struct {
 	stopCh    chan struct{}
 	done      chan struct{}
 	stopOne   sync.Once
+	fastStop  atomic.Bool     // offline/forced stop: use bounded fast child shutdown
 	how       string          // how the last child was stopped
 	prepared  *preparedLaunch // from StartDirect, for the first launch
 
@@ -734,6 +736,15 @@ func (s *Supervisor) WaitReady(ctx context.Context) (Status, error) {
 		case <-ctx.Done():
 			return st, ctx.Err()
 		}
+	}
+}
+
+// SetFastStop asks Stop to bound helper shutdown to a short offline window
+// (2 s instead of the online 30 s flush bound) because there is no reachable
+// server to flush to.
+func (s *Supervisor) SetFastStop(on bool) {
+	if s != nil {
+		s.fastStop.Store(on)
 	}
 }
 
@@ -1311,8 +1322,13 @@ func (s *Supervisor) retire(c *child) {
 func (s *Supervisor) shutdownChild(c *child) {
 	s.clearCurrent(c)
 	how := "shutdown"
-	deadline := time.Now().Add(s.cfg.StopBound)
-	answered := c.client.Shutdown(min(5*time.Second, s.cfg.StopBound)) == nil
+	bound := s.cfg.StopBound
+	fast := s.fastStop.Load()
+	if fast && bound > failedShutdownGrace {
+		bound = failedShutdownGrace
+	}
+	deadline := time.Now().Add(bound)
+	answered := c.client.Shutdown(min(5*time.Second, bound)) == nil
 	c.client.Close()
 	c.pipeW.Close() // end of file: the helper stops even if it missed the message
 	directRW := s.cfg.Direct && !s.cfg.ReadOnly
@@ -1320,11 +1336,11 @@ func (s *Supervisor) shutdownChild(c *child) {
 		how = "pipe"
 		signalGroup(c.pid, syscall.SIGCONT)
 		_ = c.cmd.Process.Signal(syscall.SIGCONT)
-		if directRW {
+		if directRW && !fast {
 			how = "term"
 			signalGroup(c.pid, syscall.SIGTERM)
 			_ = c.cmd.Process.Signal(syscall.SIGTERM)
-			deadline = time.Now().Add(s.cfg.StopBound)
+			deadline = time.Now().Add(bound)
 		} else if until := time.Until(deadline); until > failedShutdownGrace {
 			deadline = time.Now().Add(failedShutdownGrace)
 		}
@@ -1332,7 +1348,7 @@ func (s *Supervisor) shutdownChild(c *child) {
 	select {
 	case <-c.exited:
 		drainGroupAfterExit(c.pid, processGroupDrainBound)
-	case <-time.After(time.Until(deadline)):
+	case <-time.After(max(time.Until(deadline), 0)):
 		if !answered {
 			how = "kill"
 			killAndDrainChild(c, processGroupDrainBound)
@@ -1343,10 +1359,14 @@ func (s *Supervisor) shutdownChild(c *child) {
 		_ = c.cmd.Process.Signal(syscall.SIGCONT)
 		signalGroup(c.pid, syscall.SIGTERM)
 		_ = c.cmd.Process.Signal(syscall.SIGTERM)
+		termWait := 2 * time.Second
+		if fast && termWait > bound {
+			termWait = bound
+		}
 		select {
 		case <-c.exited:
 			drainGroupAfterExit(c.pid, processGroupDrainBound)
-		case <-time.After(2 * time.Second):
+		case <-time.After(termWait):
 			how = "kill"
 			killAndDrainChild(c, processGroupDrainBound)
 		}

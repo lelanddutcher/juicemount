@@ -47,23 +47,25 @@ const (
 
 // inPlaceDate is one file. shown and at are equal when no date waits.
 type inPlaceDate struct {
-	shown  time.Time // what clients hear
-	at     time.Time // the server's, of the last change here: the date of the row
-	from   time.Time // the date of the row before that change
-	before time.Time // the bytes under this date and this client's own are those of shown
-	size   int64     // of the file then
-	own    bool      // this holds for the date that waits too
-	run    ownRun    // the changes up to at; the zero value: not known
-	moved  time.Time // when shown moved last
-	ended  time.Time // when the last change ended
+	shown       time.Time // what clients hear
+	shownCtime  time.Time // ctime held alongside shown while waiting (zero = use live row)
+	at          time.Time // the server's, of the last change here: the date of the row
+	from        time.Time // the date of the row before that change
+	before      time.Time // the bytes under this date and this client's own are those of shown
+	beforeCtime time.Time // ctime paired with before in WCC pre_op_attr
+	size        int64     // of the file then
+	own         bool      // this holds for the date that waits too
+	run         ownRun    // the changes up to at; the zero value: not known
+	moved       time.Time // when shown moved last
+	ended       time.Time // when the last change ended
 }
 
 func (f *inPlaceDate) waits() bool { return !f.shown.Equal(f.at) }
 
 // show ends the wait. before: the date that the client may take the new one for its own
 // after, or none.
-func (f *inPlaceDate) show(before time.Time) {
-	f.shown, f.before, f.moved = f.at, before, time.Now()
+func (f *inPlaceDate) show(before, beforeCtime time.Time) {
+	f.shown, f.shownCtime, f.before, f.beforeCtime, f.moved = f.at, time.Time{}, before, beforeCtime, time.Now()
 }
 
 type inPlaceDates struct {
@@ -81,14 +83,17 @@ func (d *inPlaceDates) changed(row *metadata.Entry, at, from time.Time, run ownR
 	defer d.mu.Unlock()
 	f := d.files[row.Inode]
 	heard := row.NFSMtime()
+	heardCtime := row.FileInfo().ChangeTime()
 	known := f != nil && row.Mtime.Equal(f.at) && heard.Equal(f.at) // clients heard no other date meanwhile
 	if !known {
 		if len(d.files) >= inPlaceDatesMax || d.files == nil {
 			d.files = make(map[uint64]*inPlaceDate)
 		}
-		f = &inPlaceDate{shown: heard, at: heard}
+		f = &inPlaceDate{shown: heard, shownCtime: heardCtime, at: heard}
 		d.files[row.Inode] = f
 		d.any.Store(true)
+	} else if !f.waits() {
+		f.shownCtime = heardCtime
 	}
 	own := run.born || run.sameAs(f.run) || run.known() && f.run.known() && run.start == f.run.end
 	still := own
@@ -98,9 +103,12 @@ func (d *inPlaceDates) changed(row *metadata.Entry, at, from time.Time, run ownR
 		still = time.Since(f.moved) < dateEvery
 	case f.run.known():
 	default:
-		// The first change here. The file had the date that clients know. When its last
-		// change is old, the wait for the end of the write hides nothing that is new.
-		still = row.MtimeNsecKnown && heard.UnixNano() == run.start.mtime && from.Sub(time.Unix(0, run.start.ctime)) > lateChange
+		// The first change here. The file had the date that clients know. Either juicefs
+		// proved the exact (mtime, ctime) seen when opening/listing matches what the
+		// first transaction replaced (patch 0060), or its last change is old enough that
+		// waiting for the end of the write hides nothing new.
+		still = row.MtimeNsecKnown && heard.UnixNano() == run.start.mtime &&
+			(run.seen || from.Sub(time.Unix(0, run.start.ctime)) > lateChange)
 	}
 	if !f.waits() {
 		f.size, f.own = row.Size, true
@@ -123,7 +131,7 @@ func (d *inPlaceDates) changed(row *metadata.Entry, at, from time.Time, run ownR
 		case !ok:
 			delete(d.files, row.Inode)
 		case cut || !still:
-			f.show(time.Time{})
+			f.show(time.Time{}, time.Time{})
 		}
 	}, run.known() && !still
 }
@@ -147,20 +155,32 @@ func (d *inPlaceDates) forget(inode uint64) {
 
 // shownDate is the date of row that clients hear.
 func (h *JuiceMountHandler) shownDate(row *metadata.Entry) time.Time {
+	mt, _, _ := h.shownDates(row)
+	return mt
+}
+
+// shownDates returns the (mtime, ctime) clients hear for row, and whether
+// inPlaceDates is actively holding them still during an in-place write burst.
+func (h *JuiceMountHandler) shownDates(row *metadata.Entry) (mtime, ctime time.Time, frozen bool) {
 	d := &h.inPlaceDates
 	if !d.any.Load() || row.IsDir {
-		return row.NFSMtime()
+		return row.NFSMtime(), row.NFSCtime(), false
 	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	f := d.ofLocked(row)
 	if f == nil || !f.waits() {
-		return row.NFSMtime()
+		return row.NFSMtime(), row.NFSCtime(), false
 	}
 	if row.Mtime.Equal(f.at) && time.Since(f.ended) > quietFor && !h.writeTurns.busy(row.Path) {
-		f.show(time.Time{}) // no COMMIT came
+		f.show(time.Time{}, time.Time{}) // no COMMIT came
+		return row.NFSMtime(), row.NFSCtime(), false
 	}
-	return f.shown
+	ct := f.shownCtime
+	if ct.IsZero() {
+		ct = f.shown
+	}
+	return f.shown, ct, true
 }
 
 // TellDate implements internal/nfs.DateTeller.
@@ -184,15 +204,15 @@ func (jfs *juiceFS) TellDate(filename string, durable bool, newest func() bool) 
 		more := h.writeTurns.writeWaits(name)
 		switch {
 		case f.own && (!more || time.Since(f.moved) >= dateEvery) && newest():
-			f.show(f.shown)
+			f.show(f.shown, f.shownCtime)
 		case durable && !more:
-			f.show(time.Time{}) // the end of a save, as a COMMIT
+			f.show(time.Time{}, time.Time{}) // the end of a save, as a COMMIT
 		}
 	}
 	if f.waits() || f.before.IsZero() {
 		return before, now
 	}
-	return nfslib.Heard{Size: f.size, Date: f.before}, f.shown
+	return nfslib.Heard{Size: f.size, Date: f.before, Ctime: f.beforeCtime}, f.shown
 }
 
 // endInPlaceDate: a COMMIT can be the end of a save, and the program remembers the date
@@ -209,6 +229,6 @@ func (h *JuiceMountHandler) endInPlaceDate(name string) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	if f := d.ofLocked(row); f != nil && row.Mtime.Equal(f.at) && f.waits() {
-		f.show(time.Time{})
+		f.show(time.Time{}, time.Time{})
 	}
 }

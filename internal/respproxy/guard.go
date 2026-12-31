@@ -231,20 +231,18 @@ type Guard struct {
 	// redis.go:3030/:3325). In memory only: after a proxy restart the drop
 	// is refused and the bg principal's slice cleanup removes the entry.
 	zeroRefs map[string]zeroRef
-	// pendingDel: delfiles members ("<ino>:<len>") a principal queued in an
-	// admitted unlink / close-of-unlinked-file txn. juicefs then deletes
-	// the data itself and drops the entry with a BARE ZREM delfiles
-	// (redis.go doDeleteFileData_ :3201), reached from tryDeleteFileData
-	// (base.go:2422), whose concurrency is the fixed maxDeleting channel
-	// (base.go:290), NOT --max-deletes, so --no-bgjob --max-deletes 0 do not
-	// skip it. Admitting exactly the entry the same principal queued is the
-	// "own record" rule (lane L3 finding, 2026-10-06). In memory only:
-	// after a proxy restart the ZREM is refused and the bg principal's
-	// cleanupDeletedFiles removes the entry.
-	pendingDel map[string]string
-	counters   CounterReader
-	ctrCache   map[string]*counterCache
-	rate       map[string]*rateWindow // principal|counter -> net delta this window
+	// pendingDel tracks per-principal delfiles members ("<ino>:<len>") and
+	// deleted inodes (DEL/UNLINK i<ino> + ZADD delfiles) queued in admitted
+	// transactions. Scoped per principal with a per-principal FIFO cap and TTL
+	// so one principal cannot evict another principal's active cleanup
+	// ownership and orphaned entries expire automatically.
+	pendingDel    map[string]*principalPendingDel
+	pendingDelCap int           // per-principal cap; 0 uses defaultPendingDelPerPrincipal
+	pendingDelTTL time.Duration // entry TTL; 0 uses defaultPendingDelTTL
+	now           func() time.Time
+	counters      CounterReader
+	ctrCache      map[string]*counterCache
+	rate          map[string]*rateWindow // principal|counter -> net delta this window
 
 	// dropped: sliceRef fields a principal's COMMITTED txn decremented below
 	// zero (the EXEC reply showed the HINCRBY result < 0): juicefs then
@@ -264,6 +262,9 @@ type Guard struct {
 	afterSideRead func()
 	// logf, when set, reports writes admitted on a fallback.
 	logf func(format string, args ...any)
+
+	maxTxnReads      int
+	maxTxnHeavyReads int
 }
 
 // NewGuard returns a guard. chunks may be nil (then compaction-style
@@ -273,7 +274,7 @@ func NewGuard(sessions SessionStore, chunks ChunkReader) *Guard {
 		sessions = NewMemSessionStore()
 	}
 	return &Guard{sessions: sessions, chunks: chunks, slices: &MemSliceStore{}, inodes: &MemSliceStore{}, zeroRefs: map[string]zeroRef{},
-		pendingDel: map[string]string{}, ctrCache: map[string]*counterCache{}, rate: map[string]*rateWindow{},
+		pendingDel: map[string]*principalPendingDel{}, ctrCache: map[string]*counterCache{}, rate: map[string]*rateWindow{},
 		dropped: map[string]string{}}
 }
 
@@ -293,6 +294,7 @@ type guardEffect struct {
 	delKey      string   // delfiles member
 	delAdd      bool
 	delOwn      string
+	delIno      uint64 // inode whose i<ino> was deleted with ZADD delfiles (or removed with ZREM)
 }
 
 // Commit applies the effects of an admitted unit.
@@ -301,6 +303,9 @@ func (g *Guard) Commit(effects []guardEffect) {
 		return
 	}
 	var rel []uint64
+	now := g.nowTime()
+	capPer := g.pendingDelLimit()
+	ttl := g.pendingDelExpiry()
 	g.mu.Lock()
 	if len(g.zeroRefs) > 100000 {
 		g.zeroRefs = map[string]zeroRef{}
@@ -314,12 +319,19 @@ func (g *Guard) Commit(effects []guardEffect) {
 		}
 		switch {
 		case e.delKey != "" && e.delAdd:
-			if len(g.pendingDel) > 1000000 {
-				g.pendingDel = map[string]string{}
+			pd := g.pendingDel[e.delOwn]
+			if pd == nil {
+				pd = newPrincipalPendingDel()
+				g.pendingDel[e.delOwn] = pd
 			}
-			g.pendingDel[e.delKey] = e.delOwn
+			pd.add(e.delKey, e.delIno, now, capPer, ttl)
 		case e.delKey != "":
-			delete(g.pendingDel, e.delKey)
+			if pd := g.pendingDel[e.delOwn]; pd != nil {
+				pd.remove(e.delKey, e.delIno)
+				if pd.empty() {
+					delete(g.pendingDel, e.delOwn)
+				}
+			}
 		}
 		rel = append(rel, e.release...)
 		for _, f := range e.dropDone {
@@ -342,6 +354,9 @@ func (g *Guard) Commit(effects []guardEffect) {
 // Reads, transaction control, pub/sub and connection commands do not
 // (step 0); CONFIG GET does, because it can reveal secrets.
 func needsGate(c Command) bool {
+	if c.Costly != "" {
+		return true
+	}
 	switch c.Class {
 	case ClassRead, ClassTxn, ClassPubSub, ClassConn:
 		return false
@@ -584,8 +599,39 @@ func (g *Guard) Check(p Principal, u *Unit) (*Denial, []guardEffect) {
 	u.RefInodes = u.RefInodes[:0]
 
 	// Step 1: the command gate.
+	maxReads := g.maxTxnReads
+	if maxReads <= 0 {
+		maxReads = defaultMaxTxnReads
+	}
+	maxHeavy := g.maxTxnHeavyReads
+	if maxHeavy <= 0 {
+		maxHeavy = defaultMaxTxnHeavyReads
+	}
+	var txnReads, txnHeavyReads int
 	for i, c := range u.Cmds {
 		name := c.Info.Name
+		if !admin {
+			if c.Info.Costly != "" {
+				return deny(ReasonAdminOnly, c.Info.Costly), nil
+			}
+			if u.Kind == UnitTxn {
+				if why := txnReadDisallowed(name, c.Info.Script); why != "" {
+					return deny(ReasonAdminOnly, why), nil
+				}
+				if c.Info.Class == ClassRead {
+					txnReads++
+					if isHeavyRead(name, c.Info.Script) {
+						txnHeavyReads++
+						if txnHeavyReads > maxHeavy {
+							return deny(ReasonAdminOnly, "too many heavy reads inside MULTI"), nil
+						}
+					}
+					if txnReads > maxReads {
+						return deny(ReasonAdminOnly, "too many reads inside MULTI"), nil
+					}
+				}
+			}
+		}
 		switch c.Info.Class {
 		case ClassRead, ClassTxn, ClassPubSub, ClassConn:
 			continue
@@ -865,6 +911,12 @@ func hasDBOption(args [][]byte) bool {
 func (g *Guard) anchorCleanup(u *Unit, sc *sliceScope) ([]guardEffect, *Denial) {
 	touched := sc.touched
 	resolve := sc.resolve
+	delInos := map[uint64]bool{}
+	for _, w := range u.Writes {
+		if w.Key.Shape == ShapeInode && (u.Cmds[w.Cmd].Info.Name == "DEL" || u.Cmds[w.Cmd].Info.Name == "UNLINK") {
+			delInos[w.Key.Ino] = true
+		}
+	}
 	refs := map[uint64]bool{}
 	var effects []guardEffect
 	for i := range u.Writes {
@@ -886,8 +938,12 @@ func (g *Guard) anchorCleanup(u *Unit, sc *sliceScope) ([]guardEffect, *Denial) 
 				refs[ino] = true
 			}
 			if w.Key.Shape == "delfiles" && c.Info.Name == "ZADD" {
-				for i := 3; i < len(c.Args); i += 2 {
-					effects = append(effects, guardEffect{delKey: string(c.Args[i]), delAdd: true})
+				for idx, ino := range members {
+					var delIno uint64
+					if delInos[ino] {
+						delIno = ino
+					}
+					effects = append(effects, guardEffect{delKey: string(c.Args[3+idx*2]), delAdd: true, delIno: delIno})
 				}
 			}
 		case "sliceRef":
@@ -1053,16 +1109,203 @@ func (g *Guard) ownDelfilesDrop(p Principal, c Cmd) ([]guardEffect, *Denial) {
 	if len(c.Args) < 3 {
 		return nil, deny(ReasonBGOnly, "ZREM delfiles")
 	}
+	now := g.nowTime()
+	ttl := g.pendingDelExpiry()
 	var effects []guardEffect
 	g.mu.Lock()
 	defer g.mu.Unlock()
+	pd := g.pendingDel[p.Name]
 	for _, m := range c.Args[2:] {
-		if g.pendingDel[string(m)] != p.Name {
+		if pd == nil || !pd.hasKey(string(m), now, ttl) {
+			if pd != nil && pd.empty() {
+				delete(g.pendingDel, p.Name)
+			}
 			return nil, deny(ReasonBGOnly, "delfiles entry "+sanitizeToken(string(m))+" was not queued by this principal")
 		}
-		effects = append(effects, guardEffect{delKey: string(m)})
+		var delIno uint64
+		raw := m
+		if idx := bytes.IndexByte(raw, ':'); idx > 0 {
+			raw = raw[:idx]
+		}
+		if n, ok := digits(string(raw)); ok {
+			delIno = n
+		}
+		effects = append(effects, guardEffect{delKey: string(m), delOwn: p.Name, delIno: delIno})
 	}
 	return effects, nil
+}
+
+// ownsPendingDel reports whether owner committed an admitted txn that both
+// deleted i<ino> and queued ino in delfiles, and has not yet completed its
+// delfiles ZREM (or expired).
+func (g *Guard) ownsPendingDel(owner string, ino uint64) bool {
+	if owner == "" || ino == 0 {
+		return false
+	}
+	now := g.nowTime()
+	ttl := g.pendingDelExpiry()
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	pd := g.pendingDel[owner]
+	if pd == nil {
+		return false
+	}
+	ok := pd.hasIno(ino, now, ttl)
+	if pd.empty() {
+		delete(g.pendingDel, owner)
+	}
+	return ok
+}
+
+const (
+	defaultPendingDelPerPrincipal = 16384
+	defaultPendingDelTTL          = 30 * time.Minute
+)
+
+func (g *Guard) nowTime() time.Time {
+	if g.now != nil {
+		return g.now()
+	}
+	return time.Now()
+}
+
+func (g *Guard) pendingDelLimit() int {
+	if g.pendingDelCap > 0 {
+		return g.pendingDelCap
+	}
+	return defaultPendingDelPerPrincipal
+}
+
+func (g *Guard) pendingDelExpiry() time.Duration {
+	if g.pendingDelTTL > 0 {
+		return g.pendingDelTTL
+	}
+	return defaultPendingDelTTL
+}
+
+type pendingDelStamp struct {
+	at  time.Time
+	seq uint64
+}
+
+type pendingDelRec struct {
+	key string
+	ino uint64
+	at  time.Time
+	seq uint64
+}
+
+type principalPendingDel struct {
+	seq   uint64
+	order []pendingDelRec
+	head  int
+	byKey map[string]pendingDelStamp
+	byIno map[uint64]pendingDelStamp
+}
+
+func newPrincipalPendingDel() *principalPendingDel {
+	return &principalPendingDel{
+		byKey: map[string]pendingDelStamp{},
+		byIno: map[uint64]pendingDelStamp{},
+	}
+}
+
+func (p *principalPendingDel) empty() bool { return len(p.byKey) == 0 && len(p.byIno) == 0 }
+
+func (p *principalPendingDel) prune(now time.Time, ttl time.Duration) {
+	for p.head < len(p.order) {
+		rec := p.order[p.head]
+		st, ok := p.byKey[rec.key]
+		if !ok || st.seq != rec.seq {
+			p.head++
+			continue
+		}
+		if now.Sub(rec.at) <= ttl {
+			break
+		}
+		delete(p.byKey, rec.key)
+		if rec.ino != 0 {
+			if ist, iok := p.byIno[rec.ino]; iok && ist.seq == rec.seq {
+				delete(p.byIno, rec.ino)
+			}
+		}
+		p.head++
+	}
+	p.compact(0)
+}
+
+func (p *principalPendingDel) compact(capLimit int) {
+	if p.head > 0 && (p.head >= len(p.order)/2 || p.head >= 1024) {
+		p.order = append([]pendingDelRec(nil), p.order[p.head:]...)
+		p.head = 0
+	}
+	if capLimit > 0 && len(p.order)-p.head > capLimit*2 {
+		live := make([]pendingDelRec, 0, len(p.byKey))
+		for _, rec := range p.order[p.head:] {
+			if st, ok := p.byKey[rec.key]; ok && st.seq == rec.seq {
+				live = append(live, rec)
+			}
+		}
+		p.order = live
+		p.head = 0
+	}
+}
+
+func (p *principalPendingDel) add(key string, ino uint64, now time.Time, capLimit int, ttl time.Duration) {
+	p.prune(now, ttl)
+	if _, exists := p.byKey[key]; !exists {
+		for len(p.byKey) >= capLimit && p.head < len(p.order) {
+			rec := p.order[p.head]
+			p.head++
+			if st, ok := p.byKey[rec.key]; ok && st.seq == rec.seq {
+				delete(p.byKey, rec.key)
+				if rec.ino != 0 {
+					if ist, iok := p.byIno[rec.ino]; iok && ist.seq == rec.seq {
+						delete(p.byIno, rec.ino)
+					}
+				}
+			}
+		}
+	}
+	p.seq++
+	st := pendingDelStamp{at: now, seq: p.seq}
+	p.byKey[key] = st
+	if ino != 0 {
+		p.byIno[ino] = st
+	}
+	p.order = append(p.order, pendingDelRec{key: key, ino: ino, at: now, seq: p.seq})
+	p.compact(capLimit)
+}
+
+func (p *principalPendingDel) remove(key string, ino uint64) {
+	delete(p.byKey, key)
+	if ino != 0 {
+		delete(p.byIno, ino)
+	}
+}
+
+func (p *principalPendingDel) hasKey(key string, now time.Time, ttl time.Duration) bool {
+	st, ok := p.byKey[key]
+	if !ok {
+		return false
+	}
+	if now.Sub(st.at) > ttl {
+		p.prune(now, ttl)
+		return false
+	}
+	return true
+}
+
+func (p *principalPendingDel) hasIno(ino uint64, now time.Time, ttl time.Duration) bool {
+	st, ok := p.byIno[ino]
+	if !ok {
+		return false
+	}
+	if now.Sub(st.at) > ttl {
+		p.prune(now, ttl)
+		return false
+	}
+	return true
 }
 
 // sliceScope is what one unit says about slices: which slices it pushes

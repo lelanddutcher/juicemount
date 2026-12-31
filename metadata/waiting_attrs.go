@@ -163,10 +163,11 @@ func (s *Store) ChangeWaitingAttrs(inode uint64, change func(w *WaitingAttrs)) e
 }
 
 // ShownDateWithChange returns the date that a program here gave the file or
-// folder of inode while it waits, together with when that date was recorded.
-// The row keeps the server's: a save over a file is compared with that one,
-// and a directory's visibility overlay only supersedes a waiting date when a
-// membership change happens after changedAt.
+// folder of inode while it waits, together with when that date was recorded
+// so NFS ctime stays fresh when backdated and a directory's visibility overlay
+// only supersedes a waiting date when a membership change happens after
+// changedAt. The row keeps the server's date so a save over a file is compared
+// with that one.
 func (s *Store) ShownDateWithChange(inode uint64) (mtime, changedAt time.Time, ok bool) {
 	w, ok := s.WaitingAttrsOf(inode)
 	if !ok || !w.SetsDate {
