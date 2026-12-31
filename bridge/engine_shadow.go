@@ -303,13 +303,29 @@ func attachEngineDirectReach() {
 // stopEngineShadow stops the helpers (each bounded by the supervisor's 30 s
 // stop bound plus SIGTERM and SIGKILL) and forgets them.
 func stopEngineShadow() {
+	stopEngineShadowWithFast(false)
+}
+
+// stopEngineShadowWithFast stops engine helpers, using the short offline bound
+// when fast is true (no reachable server to flush to).
+func stopEngineShadowWithFast(fast bool) {
 	globalMu.Lock()
 	s, d := globalEngine, globalDirectEngine
 	globalEngine, globalDirectEngine, globalDirectConfig = nil, nil, nil
 	globalMu.Unlock()
 	engineReach.Store(nil)
+	if fast {
+		s.SetFastStop(true)
+		d.SetFastStop(true)
+	}
 	enginehost.StopShadow(s)
 	enginehost.StopShadow(d)
+}
+
+func hasEngineHelper() bool {
+	globalMu.Lock()
+	defer globalMu.Unlock()
+	return globalEngine != nil || globalDirectEngine != nil
 }
 
 func prepareEngineDoor(cfg ServerConfig) *enginehost.Door {

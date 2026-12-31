@@ -33,11 +33,19 @@ type MetaEngine interface {
 
 var _, _ MetaEngine = (*FUSEEngine)(nil), (*HybridEngine)(nil)
 
-// EngineMetaAttr is EngineAttr plus the owner, link count and more times.
+// EngineMetaAttr is EngineAttr plus the owner, link count and access time.
 type EngineMetaAttr struct {
 	EngineAttr
 	Uid, Gid, Nlink uint32
-	Atime, Ctime    time.Time
+	Atime           time.Time
+}
+
+func unixTimespecNonZero(ts unix.Timespec) time.Time {
+	sec, nsec := ts.Unix()
+	if sec <= 0 && nsec <= 0 {
+		return time.Time{}
+	}
+	return time.Unix(sec, nsec)
 }
 
 // EngineDirEntry is one directory entry; Attr is set only for a plus listing.
@@ -106,9 +114,9 @@ func (e *FUSEEngine) lstatMeta(ctx context.Context, full string) (EngineMetaAttr
 	}
 	a := EngineMetaAttr{
 		EngineAttr: EngineAttr{Ino: uint64(st.Ino), Dev: uint64(st.Dev), Mode: fuseFileMode(uint32(st.Mode)), //nolint:unconvert // int32 on Darwin
-			Size: st.Size, Mtime: time.Unix(st.Mtim.Unix())},
+			Size: st.Size, Mtime: time.Unix(st.Mtim.Unix()), Ctime: unixTimespecNonZero(st.Ctim)},
 		Uid: uint32(st.Uid), Gid: uint32(st.Gid), Nlink: uint32(st.Nlink), //nolint:unconvert // uint16 on Darwin
-		Atime: time.Unix(st.Atim.Unix()), Ctime: time.Unix(st.Ctim.Unix()),
+		Atime: time.Unix(st.Atim.Unix()),
 	}
 	if err := pin.FUSEIdentityCheckDev(a.Dev); err != nil {
 		return EngineMetaAttr{}, err
@@ -295,8 +303,11 @@ func wireTypeToFileMode(t uint8) fs.FileMode {
 }
 
 func wireAttrToEngineMetaAttr(a wire.Attr) EngineMetaAttr {
-	return EngineMetaAttr{EngineAttr: wireAttrToEngineAttr(a), Uid: a.Uid, Gid: a.Gid, Nlink: a.Nlink,
-		Atime: time.Unix(0, a.Atime), Ctime: time.Unix(0, a.Ctime)}
+	var atime time.Time
+	if a.Atime > 0 {
+		atime = time.Unix(0, a.Atime)
+	}
+	return EngineMetaAttr{EngineAttr: wireAttrToEngineAttr(a), Uid: a.Uid, Gid: a.Gid, Nlink: a.Nlink, Atime: atime}
 }
 
 // metaEnd: the error ending a failed door call (a helper answer, an ended ctx); nil: the FUSE answers.

@@ -257,9 +257,10 @@ func (jfs *juiceFS) WriteAlone() bool {
 // gatherPace bounds the bytes of one operation so that it takes about gatherAim
 // on the link as it is.
 type gatherPace struct {
-	mu   sync.Mutex
-	room int64     // 0: gatherFirstBytes
-	last time.Time // when it was measured last
+	mu        sync.Mutex
+	room      int64     // 0: gatherFirstBytes
+	last      time.Time // when it was measured last
+	smallSlow int       // consecutive slow non-full operations smaller than room
 }
 
 func (p *gatherPace) most() int64 {
@@ -277,15 +278,18 @@ func (p *gatherPace) roomLocked() int64 {
 		return gatherFirstBytes
 	}
 	if !p.last.IsZero() && time.Since(p.last) > gatherForget {
+		p.smallSlow = 0
 		return min(p.room, gatherFirstBytes)
 	}
 	return p.room
 }
 
-// note takes the measure of one operation that worked. One that took too long
-// makes the bound smaller. The bound grows only when more WRITEs waited than it
-// let in, and then to twice at most: a small operation says little about a
-// large one, because each one has the same round trips.
+// note takes the measure of one operation that worked. A full operation that
+// took too long makes the bound smaller. A small non-full operation (bytes <
+// room) carries fixed round-trip and commit overhead and says little about a
+// full one, so a single slow small operation does not shrink the bound; only
+// repeated slow small operations decay it toward gatherLeastBytes. The bound
+// grows only when more WRITEs waited than it let in, and then to twice at most.
 func (p *gatherPace) note(bytes int64, took time.Duration, full bool) {
 	if bytes <= 0 || took <= 0 {
 		return
@@ -297,9 +301,27 @@ func (p *gatherPace) note(bytes int64, took time.Duration, full bool) {
 	fit := int64(float64(bytes) * float64(gatherAim) / float64(took))
 	switch {
 	case took > gatherAim:
-		room = min(room, fit)
+		if !full && bytes < room {
+			p.smallSlow++
+			if p.smallSlow >= 2 {
+				scaled := int64(float64(room) * float64(gatherAim) / float64(took))
+				floor := room * 3 / 4
+				if took >= 2*gatherAim {
+					floor = room / 2
+				}
+				room = min(room, max(scaled, floor))
+			}
+		} else {
+			p.smallSlow = 0
+			room = min(room, fit)
+		}
 	case full:
+		p.smallSlow = 0
 		room = min(max(fit, room), 2*room)
+	default:
+		if bytes >= gatherLeastBytes {
+			p.smallSlow = 0
+		}
 	}
 	p.room = min(max(room, gatherLeastBytes), gatherMostBytes)
 }

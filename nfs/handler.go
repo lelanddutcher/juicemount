@@ -84,6 +84,7 @@ type JuiceMountHandler struct {
 	goneInodes         inodeSet                             // files that left the volume (replaced_file.go)
 	endedInodes        inodeSet                             // files whose name this client took away (noteEnded)
 	ghostFolders       lookedForGhosts                      // folders read again for their "._" files (ghost_sidecar.go)
+	sidecarRename      sidecarRenameGuard                   // preserves "._" moved ahead of its principal (sidecar_rename_guard.go)
 	testRenameObserved func()                               // before a rename captures the rows it read
 	testUploadedLook   func()                               // before uploadedAt asks the volume
 	pinStore           atomic.Pointer[pin.Store]            // optional; gates reads when offline mode is on
@@ -1027,6 +1028,7 @@ func NewHandler(store *metadata.Store, fusePath string, opts ...HandlerOption) *
 		previewOptIn = []bool{ho.nativePreviewWarm}
 	}
 	fdPool := NewFDPool()
+	registerPinnedRoot(fusePath)
 	export, kept, died := newExportIdentityWithName(rand.Reader, ho.exportName), false, false
 	if store != nil && ho.exportStateDir != "" && keepExportEnabled() {
 		export, kept, died = loadOrMintExport(ho.exportStateDir,
@@ -2483,11 +2485,47 @@ func (h *JuiceMountHandler) evictStalePrefetched(ttl time.Duration) {
 // spool, and the spool's index/db are still needed during the drainer
 // drain-window. Old fdPool and verifierStop sweep after that.
 func (h *JuiceMountHandler) StopHandler() bool {
-	return h.stopHandlerWithDeadline(stopHandlerDeadline)
+	return h.StopHandlerWithDeadline(stopHandlerDeadline)
 }
 
-// stopHandlerDeadline bounds each StopHandler join stage.
+// StopHandlerWithDeadline bounds the entire StopHandler sequence within a
+// single shared deadline so offline teardown cannot multiply timeouts across
+// stages.
+func (h *JuiceMountHandler) StopHandlerWithDeadline(deadline time.Duration) bool {
+	return h.stopHandlerWithDeadline(deadline)
+}
+
+// stopHandlerDeadline bounds StopHandler as a single shared budget across all
+// join stages.
 const stopHandlerDeadline = 30 * time.Second
+
+func waitStopChannelUntil(ch <-chan struct{}, end time.Time) bool {
+	select {
+	case <-ch:
+		return true
+	default:
+	}
+	rem := time.Until(end)
+	if rem <= 0 {
+		return false
+	}
+	timer := time.NewTimer(rem)
+	defer timer.Stop()
+	select {
+	case <-ch:
+		return true
+	case <-timer.C:
+		return false
+	}
+}
+
+func stopRemaining(end time.Time) time.Duration {
+	rem := time.Until(end)
+	if rem < 0 {
+		return 0
+	}
+	return rem
+}
 
 func (h *JuiceMountHandler) stopHandlerWithDeadline(deadline time.Duration) bool {
 	h.stopMu.Lock()
@@ -2496,6 +2534,7 @@ func (h *JuiceMountHandler) stopHandlerWithDeadline(deadline time.Duration) bool
 		return true
 	}
 	h.endHiddenAll()
+	end := time.Now().Add(deadline)
 	previewDone := h.readahead.beginPreviewStop()
 	metadataDone := h.beginMetadataPreparationStop()
 	cacheDone := h.beginBoundCacheStop()
@@ -2506,42 +2545,30 @@ func (h *JuiceMountHandler) stopHandlerWithDeadline(deadline time.Duration) bool
 	if h.farStop != nil {
 		h.farStopOnce.Do(func() { close(h.farStop) })
 	}
-	select {
-	case <-h.edits.stop(): // each edit takes its temporary file away, which is a change of names
-	case <-time.After(deadline):
+	if !waitStopChannelUntil(h.edits.stop(), end) { // each edit takes its temporary file away, which is a change of names
 		return false
 	}
-	if !h.namespace.stop(deadline) {
+	if !h.namespace.stop(stopRemaining(end)) {
 		return false
 	}
-	if !h.continuations.stop(deadline) || !h.writeTurns.stop(deadline) {
+	if !h.continuations.stop(stopRemaining(end)) || !h.writeTurns.stop(stopRemaining(end)) {
 		return false
 	}
-	select {
-	case <-previewDone:
-	case <-time.After(deadline):
+	if !waitStopChannelUntil(previewDone, end) {
 		// Retain spool, FD pool, session, and store while source/proof owns them.
 		return false
 	}
-	select {
-	case <-metadataDone:
-	case <-time.After(deadline):
+	if !waitStopChannelUntil(metadataDone, end) {
 		// The original descriptor/Reader call still owns handler dependencies.
 		return false
 	}
-	select {
-	case <-cacheDone:
-	case <-time.After(deadline):
+	if !waitStopChannelUntil(cacheDone, end) {
 		return false
 	}
-	select {
-	case <-demandDone:
-	case <-time.After(deadline):
+	if !waitStopChannelUntil(demandDone, end) {
 		return false
 	}
-	select {
-	case <-refreshDone:
-	case <-time.After(deadline):
+	if !waitStopChannelUntil(refreshDone, end) {
 		// A refresh can still be publishing to the mirror. Keep every backing
 		// resource alive and retain closed admission until a later retry.
 		return false
@@ -2562,23 +2589,21 @@ func (h *JuiceMountHandler) stopHandlerWithDeadline(deadline time.Duration) bool
 	spool := h.spool.Load()
 	h.spoolLifecycleMu.Unlock()
 	if sweeperDone != nil {
-		select {
-		case <-sweeperDone:
-			h.spoolLifecycleMu.Lock()
-			h.spoolSweeperStop = nil
-			h.spoolSweeperDone = nil
-			h.spoolLifecycleMu.Unlock()
-		case <-time.After(deadline):
+		if !waitStopChannelUntil(sweeperDone, end) {
 			return false
 		}
+		h.spoolLifecycleMu.Lock()
+		h.spoolSweeperStop = nil
+		h.spoolSweeperDone = nil
+		h.spoolLifecycleMu.Unlock()
 	}
 	if drainer != nil {
-		if !drainer.Stop(deadline) {
+		if !drainer.Stop(stopRemaining(end)) {
 			return false
 		}
 	}
 	if spool != nil {
-		if !h.stopSpoolFinalization(spool, deadline) {
+		if !h.stopSpoolFinalization(spool, stopRemaining(end)) {
 			return false
 		}
 		spool.Stop()
@@ -2600,6 +2625,7 @@ func (h *JuiceMountHandler) stopHandlerWithDeadline(deadline time.Duration) bool
 		_ = h.engine.Close()
 	}
 	h.endExport()
+	unregisterPinnedRoot(h.fusePath)
 	h.stopDone = true
 	return true
 }
@@ -3298,8 +3324,9 @@ func splitPath(p string) []string {
 type juiceFS struct {
 	handler *JuiceMountHandler
 	// file is the inode of the handle this value serves, if that is a file's
-	// (FromHandle); 0 for a request by name through a folder's handle. Reads
-	// follow the name. A write must reach that file only.
+	// (FromHandle); 0 for a request by name through a folder's handle. Both
+	// reads and writes through a file handle must reach that file (or its own
+	// same-file/saved-over successor), never a different file that replaced it.
 	file uint64
 	// write is what the request writes, nil when it is not a WRITE.
 	write *byteRange
@@ -3453,13 +3480,17 @@ func (jfs *juiceFS) entryToFileInfo(e *metadata.Entry) os.FileInfo {
 		mtime := jfs.handler.store.DirectoryVisibilityMtime(e.Path, e.Mtime)
 		return e.FileInfoWithModTime(mtime)
 	}
-	if at, waits := jfs.handler.store.ShownDate(e.Inode); waits {
+	if at, ct, waits := jfs.handler.store.ShownDateWithChange(e.Inode); waits {
 		clone := *e
+		if ct.After(clone.Ctime) {
+			clone.Ctime = ct
+		}
 		clone.ResetGetAttrCache()
 		return clone.FileInfoWithModTime(at).WithNumber(jfs.number(e.Inode))
 	}
-	if at := jfs.handler.shownDate(e); !at.Equal(e.NFSMtime()) {
+	if at, ct, frozen := jfs.handler.shownDates(e); frozen || !at.Equal(e.NFSMtime()) {
 		clone := *e
+		clone.Ctime = ct
 		clone.ResetGetAttrCache()
 		return clone.FileInfoWithModTime(at).WithNumber(jfs.number(e.Inode))
 	}
@@ -3885,6 +3916,7 @@ func (jfs *juiceFS) ReadDir(dirname string) ([]os.FileInfo, error) {
 		return nil, err
 	}
 	jfs.handler.freshFolder(dir, true) // a teammate's change that is not read (fresh_folder.go)
+	jfs.handler.noteReadDirForSidecarGuard(dir)
 	for range 2 {
 		mark := store.MovesEnded()
 		infos, err := jfs.readDir(dirname)
@@ -3962,7 +3994,7 @@ func (jfs *juiceFS) readDir(dirname string) ([]os.FileInfo, error) {
 				// LookupShown: in the middle of a rename the former save keeps the name (spool_index.go).
 				if active, ok := spool.index.LookupShown(e.Path); ok {
 					saved := *e
-					saved.Size, saved.Mtime = active.WrittenEnd(), active.ShownDate()
+					saved.Size, saved.Mtime, saved.Ctime = active.WrittenEnd(), active.ShownDate(), active.ChangeTime()
 					saved.ResetGetAttrCache()
 					if inode := jfs.handler.ownInode(e.Path); inode != 0 {
 						saved.Inode = inode // its handle's, not the replaced file's
@@ -4894,11 +4926,14 @@ func (jfs *juiceFS) openFileExpected(op *namespaceOperation, filename string, fl
 	// back to SQLite after RAM eviction) and before the offline cache probe.
 	if !isWrite {
 		if shot := jfs.handler.beginSidecarSnapshotRead(filename); shot != nil {
+			if err := jfs.handler.staleReadError(jfs.file, shot.snapshot.Inode, filename); err != nil {
+				return nil, err
+			}
 			info := shot.fileInfo()
 			info.inode = jfs.number(info.inode)
 			return &cachedFile{
 				snapshotProof: shot, name: filename, handler: jfs.handler,
-				cachedInfo: info, inode: shot.snapshot.Inode,
+				cachedInfo: info, inode: shot.snapshot.Inode, handleIno: jfs.file,
 				entryInode: shot.snapshot.Inode, entryMtimeNs: shot.snapshot.MtimeNS, entryMtimeExact: true,
 				fileSize: shot.snapshot.Size,
 			}, nil
@@ -4977,6 +5012,9 @@ func (jfs *juiceFS) openFileExpected(op *namespaceOperation, filename string, fl
 
 	// For read-only opens, try to use fd pool + cache reader
 	if !isWrite && e != nil {
+		if err := jfs.handler.staleReadError(jfs.file, e.Inode, e.Path); err != nil {
+			return nil, err
+		}
 		fusePath := jfs.fullPath(filename)
 		newCachedFile := func(lease *readHandleLease) *cachedFile {
 			if hook := jfs.handler.testCacheBeforeIdentity; hook != nil {
@@ -5009,6 +5047,7 @@ func (jfs *juiceFS) openFileExpected(op *namespaceOperation, filename string, fl
 					}
 				}
 			}
+			shownMtime, shownCtime, _ := jfs.handler.shownDates(e)
 			return &cachedFile{
 				cacheIdentityConflict: conflict,
 				cacheIdentity:         identity,
@@ -5021,6 +5060,7 @@ func (jfs *juiceFS) openFileExpected(op *namespaceOperation, filename string, fl
 				readahead:             jfs.handler.readahead,
 				memBuf:                jfs.handler.memBuf,
 				inode:                 jfs.handler.contentInode(e),
+				handleIno:             jfs.file,
 				entryInode:            e.Inode,
 				entryMtimeNs:          e.Mtime.UnixNano(),
 				entryMtimeExact:       e.MtimeNsecKnown,
@@ -5034,7 +5074,8 @@ func (jfs *juiceFS) openFileExpected(op *namespaceOperation, filename string, fl
 					name:  e.Name,
 					size:  e.Size,
 					mode:  e.Mode,
-					mtime: jfs.handler.shownDate(e),
+					mtime: shownMtime,
+					ctime: shownCtime,
 					isDir: e.IsDir,
 					inode: jfs.number(e.Inode),
 				},
@@ -5068,6 +5109,10 @@ func (jfs *juiceFS) openFileExpected(op *namespaceOperation, filename string, fl
 		if errors.Is(err, syscall.ESTALE) {
 			var row *metadata.Entry
 			if row, lease, err = jfs.handler.reopenReplaced(e.Inode, filename, err); err == nil {
+				if serr := jfs.handler.staleReadError(jfs.file, row.Inode, row.Path); serr != nil {
+					lease.Release()
+					return nil, serr
+				}
 				if row.Path != filename {
 					lease.Release()
 					return jfs.OpenFile(row.Path, flag, perm)
@@ -5384,6 +5429,17 @@ func (jfs *juiceFS) openFileExpected(op *namespaceOperation, filename string, fl
 	if err != nil {
 		return nil, err
 	}
+	if jfs.file != 0 && !syntheticInode(jfs.handler.fileOf(jfs.file)) && !isSidecarName(path.Base(filename)) {
+		info, serr := boundedDescriptorStatFromSource(metrics.FUSESrcForeground, f, fuseStatTimeout())
+		if serr != nil {
+			_ = f.Close()
+			return nil, serr
+		}
+		if serr := jfs.handler.staleReadError(jfs.file, statInode(info), filename); serr != nil {
+			_ = f.Close()
+			return nil, serr
+		}
+	}
 	// Carry forward the same pin snapshot we computed at the top of OpenFile.
 	// Writes don't gate (writes are always allowed); reads through this
 	// branch (e == nil, no metadata cache) pick up the same offline policy
@@ -5400,14 +5456,18 @@ func (jfs *juiceFS) openUnmirroredRead(filename, fullPath string, pinned bool) (
 	if err != nil {
 		return nil, err
 	}
+	if err := h.staleReadError(jfs.file, lease.Ino(), filename); err != nil {
+		lease.Release()
+		return nil, err
+	}
 	info, err := leaseStat(metrics.FUSESrcForeground, lease, fuseStatTimeout())
 	if err != nil {
 		lease.Release()
 		return nil, err
 	}
-	snap := &snapshotFileInfo{name: path.Base(filename), size: info.Size(), mode: info.Mode(), mtime: info.ModTime(), inode: jfs.number(lease.Ino())}
+	snap := &snapshotFileInfo{name: path.Base(filename), size: info.Size(), mode: info.Mode(), mtime: info.ModTime(), ctime: fileInfoCtime(info), inode: jfs.number(lease.Ino())}
 	return &cachedFile{name: filename, lease: lease, reads: h.reads, fusePath: fullPath, handler: h, inode: lease.Ino(),
-		entryInode: lease.Ino(), entryMtimeNs: info.ModTime().UnixNano(), entryMtimeExact: true,
+		handleIno: jfs.file, entryInode: lease.Ino(), entryMtimeNs: info.ModTime().UnixNano(), entryMtimeExact: true,
 		fileSize: snap.size, pinned: pinned, cachedInfo: snap}, nil
 }
 
@@ -5561,6 +5621,7 @@ func (jfs *juiceFS) create(filename string, how nfslib.CreateHow, op *namespaceO
 		}
 		if !live || existing == nil || existing.Inode != sentry.Inode() {
 			e := metadata.MakeEntry(filename, false, 0, now, sentry.Inode())
+			e.Ctime = now
 			e.LocalOnly = true
 			op.checkpoint("publish", filename)
 			if err := jfs.handler.store.Insert(e); err != nil {
@@ -6644,6 +6705,10 @@ func (jfs *juiceFS) remove(filename string, rmdir bool, op *namespaceOperation) 
 	if err := jfs.removeKind(filename, rmdir); err != nil {
 		return err
 	}
+	if !rmdir && jfs.handler.preserveMovedSidecarOnRemove(filename, jfs.retryPrincipal) {
+		jfs.handler.store.NoteDirectoryChanged(path.Dir(filename))
+		return nil
+	}
 	save, offline := jfs.handler.localSave(filename), pin.IsOffline()
 	skipBackendRemove := save.onlyHere(offline)
 	_, moved := jfs.handler.movedForASave(filename)
@@ -6769,6 +6834,7 @@ func (jfs *juiceFS) remove(filename string, rmdir bool, op *namespaceOperation) 
 			return err
 		}
 	}
+	jfs.handler.noteRemoveForSidecarGuard(filename)
 	jfs.handler.dropAttrs(e) // they were for this one, not for the next one with its name
 
 	// The backing name is gone: a folder later created here starts with no
@@ -7261,6 +7327,13 @@ func (jc *juiceChange) Chmod(name string, mode os.FileMode) error {
 			}
 		}
 		err = h.store.UpdateMode(rel, mode)
+		if err == nil {
+			if spool := h.spool.Load(); spool != nil {
+				if save, ok := spool.LookupActive(rel); ok {
+					save.noteChange(time.Now())
+				}
+			}
+		}
 		var held *metadata.PendingDrainCompletion // heldUploads has the answer
 		if errors.Is(err, metadata.ErrMirrorConflict) && !errors.As(err, &held) {
 			err = errFUSETimeout
@@ -7476,6 +7549,7 @@ type cachedFile struct {
 	readahead             *ReadaheadManager
 	memBuf                *MemoryBuffer
 	inode                 uint64
+	handleIno             uint64 // handle inode from FromHandle (0 when opened by path)
 	entryInode            uint64 // mirror row inode before contentInode masking
 	entryMtimeNs          int64
 	entryMtimeExact       bool
@@ -7727,18 +7801,22 @@ func leaseStat(src metrics.FUSESource, l *readHandleLease, bound time.Duration) 
 		}
 		return nil, err
 	}
-	return &snapshotFileInfo{size: a.Size, mode: a.Mode, mtime: a.Mtime, isDir: a.Mode.IsDir(), inode: a.Ino}, nil
+	return &snapshotFileInfo{size: a.Size, mode: a.Mode, mtime: a.Mtime, ctime: a.Ctime, isDir: a.Mode.IsDir(), inode: a.Ino}, nil
 }
 
 // boundedFUSELeaseReadAt is boundedFUSEFileReadAt over a lease. It keeps its
 // own reference for as long as the pread runs; the caller keeps theirs.
 func boundedFUSELeaseReadAt(l *readHandleLease, p []byte, off int64, bound time.Duration) (int, error) {
+	return boundedLeaseReadAt(true, l, p, off, bound)
+}
+
+func boundedLeaseReadAt(gated bool, l *readHandleLease, p []byte, off int64, bound time.Duration) (int, error) {
 	rl := l.Retain()
 	if rl == nil {
 		return 0, os.ErrClosed
 	}
 	read, unused := leasedRead(rl)
-	n, err, _ := boundedFUSEReadCall(read, p, off, bound, nil, nil)
+	n, err, _ := boundedReadCall(gated, read, p, off, bound, nil, nil)
 	unused()
 	return n, err
 }
@@ -7748,7 +7826,7 @@ func boundedFUSELeaseReadAt(l *readHandleLease, p []byte, off int64, bound time.
 // goroutine that may outlive the RPC: a timed-out pread retains its private
 // buffer and its data-gate slot until the kernel call really returns.
 func boundedFUSEFileReadAt(fd *os.File, p []byte, off int64, bound time.Duration) (int, error) {
-	n, err, _ := boundedFUSEReadCall(fd.ReadAt, p, off, bound, nil, nil)
+	n, err, _ := boundedReadCall(true, fd.ReadAt, p, off, bound, nil, nil)
 	return n, err
 }
 
@@ -7758,6 +7836,15 @@ func boundedFUSEFileReadAt(fd *os.File, p []byte, off int64, bound time.Duration
 // private buffer, so the client's JUKEBOX retry can join it. refused reports
 // that the data gate was full and no pread started.
 func boundedFUSEReadCall(read func([]byte, int64) (int, error), p []byte, off int64, bound time.Duration, demand *demandGate, key *pendingReadKey) (n int, err error, refused bool) {
+	return boundedReadCall(true, read, p, off, bound, demand, key)
+}
+
+// boundedReadCall runs one bounded read. When gated is true (the read touches
+// the hidden macFUSE mount), it acquires the 16-slot macFUSE data gate first;
+// when gated is false (DirectEngine / door read without macFUSE), it skips the
+// macFUSE kext gate so cold bursts are bounded by the helper's own read lanes
+// and fuseReadTimeout rather than the 16-slot FUSE ceiling.
+func boundedReadCall(gated bool, read func([]byte, int64) (int, error), p []byte, off int64, bound time.Duration, demand *demandGate, key *pendingReadKey) (n int, err error, refused bool) {
 	var epoch uint64
 	if key != nil {
 		epoch = pendingFUSEReadResults.epoch(key.ino, key.name) // before the pread starts
@@ -7772,15 +7859,36 @@ func boundedFUSEReadCall(read func([]byte, int64) (int, error), p []byte, off in
 		readTimeline("rt fuse pread arrive", "id", id, "path", key.name, "offset", off, "len", len(p),
 			"gate_total", total, "gate_background", bg, "demand_inflight", foregroundDemand.inflight())
 	}
-	releaseData, dataOK := acquireFUSEData()
-	if !dataOK {
-		noteFUSEDataRefused()
-		if trace {
-			total, bg := fuseGateCounts()
-			readTimeline("rt fuse pread refused", "id", id, "path", key.name, "offset", off,
-				"wait_ms", time.Since(arrive).Milliseconds(), "gate_total", total, "gate_background", bg)
+	callStart := time.Now()
+	releaseData := func() {}
+	readBound := bound
+	if gated {
+		var dataOK bool
+		releaseData, dataOK = acquireFUSEDataBounded(bound)
+		if !dataOK {
+			noteFUSEDataRefused()
+			if trace {
+				total, bg := fuseGateCounts()
+				readTimeline("rt fuse pread refused", "id", id, "path", key.name, "offset", off,
+					"wait_ms", time.Since(arrive).Milliseconds(), "gate_total", total, "gate_background", bg)
+			}
+			return 0, errFUSETimeout, true
 		}
-		return 0, errFUSETimeout, true
+		if bound > 0 {
+			readBound = bound - time.Since(callStart)
+			if readBound <= 0 {
+				if fuseDataGateEnabled {
+					cancelFUSEDataSlot()
+				}
+				noteFUSEDataRefused()
+				if trace {
+					total, bg := fuseGateCounts()
+					readTimeline("rt fuse pread refused", "id", id, "path", key.name, "offset", off,
+						"wait_ms", time.Since(arrive).Milliseconds(), "gate_total", total, "gate_background", bg)
+				}
+				return 0, errFUSETimeout, true
+			}
+		}
 	}
 	preadStart := time.Now()
 	if trace {
@@ -7792,7 +7900,7 @@ func boundedFUSEReadCall(read func([]byte, int64) (int, error), p []byte, off in
 		endDemand = demand.begin()
 	}
 	tmp := offlineReadBuf(len(p))
-	n, err, done, late := readAtCallBoundedLate(read, tmp, off, bound, func() {
+	n, err, done, late := readAtCallBoundedLate(read, tmp, off, readBound, func() {
 		releaseData()
 		endDemand()
 		if trace {
@@ -7824,13 +7932,17 @@ func boundedFUSEReadCall(read func([]byte, int64) (int, error), p []byte, off in
 	return n, err, false
 }
 
+func (f *cachedFile) readUsesFUSEGate(l *readHandleLease) bool {
+	return f.handler.engineUsesFUSE() || (l != nil && unwrapFuseHandle(l.Handle()) != nil)
+}
+
 func (f *cachedFile) boundedFUSEReadAt(p []byte, off int64) (int, error) {
 	l, err := f.retainLease()
 	if err != nil {
 		return 0, err
 	}
 	read, unused := leasedRead(l)
-	n, err := joinOrReadFUSE(read, f.pendingReadKey(l, off, len(p)), f.name, p, off, fuseReadTimeout())
+	n, err := joinOrRead(f.readUsesFUSEGate(l), read, f.pendingReadKey(l, off, len(p)), f.name, p, off, fuseReadTimeout())
 	unused()
 	return n, err
 }
@@ -7855,6 +7967,10 @@ func (f *cachedFile) pendingReadKey(l *readHandleLease, off int64, n int) *pendi
 // (pendingFUSEReads.join) and starts no new pread; otherwise it reads through
 // boundedFUSEReadCall, counted as a demand read. A nil key never joins.
 func joinOrReadFUSE(read func([]byte, int64) (int, error), key *pendingReadKey, name string, p []byte, off int64, bound time.Duration) (int, error) {
+	return joinOrRead(true, read, key, name, p, off, bound)
+}
+
+func joinOrRead(gated bool, read func([]byte, int64) (int, error), key *pendingReadKey, name string, p []byte, off int64, bound time.Duration) (int, error) {
 	if key != nil && !pendingReadJoinEnabled() {
 		key = nil
 	}
@@ -7878,7 +7994,7 @@ func joinOrReadFUSE(read func([]byte, int64) (int, error), key *pendingReadKey, 
 			return n, err
 		}
 	}
-	n, err, refused := boundedFUSEReadCall(read, p, off, bound, foregroundDemand, key)
+	n, err, refused := boundedReadCall(gated, read, p, off, bound, foregroundDemand, key)
 	if errors.Is(err, errFUSETimeout) {
 		reason := "timed out"
 		if refused {
@@ -7898,15 +8014,17 @@ type snapshotFileInfo struct {
 	size  int64
 	mode  os.FileMode
 	mtime time.Time
+	ctime time.Time
 	isDir bool
 	inode uint64
 }
 
-func (s *snapshotFileInfo) Name() string       { return s.name }
-func (s *snapshotFileInfo) Size() int64        { return s.size }
-func (s *snapshotFileInfo) Mode() os.FileMode  { return s.mode }
-func (s *snapshotFileInfo) ModTime() time.Time { return s.mtime }
-func (s *snapshotFileInfo) IsDir() bool        { return s.isDir }
+func (s *snapshotFileInfo) Name() string          { return s.name }
+func (s *snapshotFileInfo) Size() int64           { return s.size }
+func (s *snapshotFileInfo) Mode() os.FileMode     { return s.mode }
+func (s *snapshotFileInfo) ModTime() time.Time    { return s.mtime }
+func (s *snapshotFileInfo) ChangeTime() time.Time { return s.ctime }
+func (s *snapshotFileInfo) IsDir() bool           { return s.isDir }
 func (s *snapshotFileInfo) Sys() any {
 	return &syscall.Stat_t{
 		Ino:   s.inode,
@@ -9257,6 +9375,7 @@ func (r *rootDirInfo) ModTime() time.Time {
 	}
 	return rootMtime
 }
+func (r *rootDirInfo) ChangeTime() time.Time { return r.ModTime() }
 func (r *rootDirInfo) IsDir() bool { return true }
 func (r *rootDirInfo) Sys() any {
 	return &syscall.Stat_t{

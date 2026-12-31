@@ -149,7 +149,7 @@ func (f *cachedFile) readLegacySidecarUpgrade(proof *sidecarReadProof, p []byte)
 	}
 	defer l.Release()
 	body := make([]byte, proof.identity.Size+1)
-	n, err := boundedFUSELeaseReadAt(l, body, 0, fuseReadTimeout())
+	n, err := boundedLeaseReadAt(f.readUsesFUSEGate(l), l, body, 0, fuseReadTimeout())
 	if int64(n) != proof.identity.Size || !errors.Is(err, io.EOF) {
 		return 0, nil, false
 	}

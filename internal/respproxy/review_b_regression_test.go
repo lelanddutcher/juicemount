@@ -242,10 +242,26 @@ func TestReviewBConnectionCaps(t *testing.T) {
 		_, err := c.Read(make([]byte, 1))
 		return err == io.EOF
 	}
-	idle, _ := net.Dial("tcp", tp.addr) // holds the one auth slot
-	defer idle.Close()
-	time.Sleep(50 * time.Millisecond)
-	waiter := tp.raw(t) // queued behind idle
+	// Pause the first active AUTH inside beforeCommit so it holds the one
+	// per-IP auth slot while waiter queues behind it.
+	inAuth := make(chan struct{}, 1)
+	releaseAuth := make(chan struct{})
+	var pauseOnce sync.Once
+	tp.Auth.beforeCommit = func() {
+		pauseOnce.Do(func() {
+			inAuth <- struct{}{}
+			<-releaseAuth
+		})
+	}
+	holder := tp.raw(t)
+	holderDone := make(chan Value, 1)
+	go func() { holderDone <- holder.do("AUTH", "mac2", passOf("mac2")) }()
+	select {
+	case <-inAuth:
+	case <-time.After(3 * time.Second):
+		t.Fatal("holder AUTH never entered authenticator")
+	}
+	waiter := tp.raw(t) // queued behind holder
 	full, _ := net.Dial("tcp", tp.addr)
 	defer full.Close()
 	if !closedSoon(full) {
@@ -258,7 +274,16 @@ func TestReviewBConnectionCaps(t *testing.T) {
 		t.Fatal("queued connection authenticated while the slot was held")
 	case <-time.After(300 * time.Millisecond):
 	}
-	idle.Close() // frees the slot
+	close(releaseAuth) // frees the slot
+	select {
+	case v := <-holderDone:
+		if string(v.Str) != "OK" {
+			t.Fatalf("holder AUTH: %s", show(v))
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("holder AUTH never finished")
+	}
+	holder.c.Close()
 	select {
 	case v := <-done:
 		if string(v.Str) != "OK" {

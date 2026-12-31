@@ -277,6 +277,13 @@ func TestPeerEditNeverPairsOldBytesWithNewAttributes(t *testing.T) {
 // append also the size. Nanoseconds matter: two saves in one second differ.
 func TestPeerEditChangesNFSAttributes(t *testing.T) {
 	jfs, store, _, file := peerEditHarness(t, true)
+	// Populate initial Ctime on the entry (the production case after create/drain/reconcile)
+	// so the test guards against frozen ctime_ns across peer edits.
+	initRow := store.LookupByPath(file)
+	initRow.Ctime = initRow.Mtime
+	if err := store.Insert(initRow); err != nil {
+		t.Fatal(err)
+	}
 	attr := func() *nfslib.FileAttribute {
 		info, err := jfs.Stat(file)
 		if err != nil {
@@ -293,8 +300,8 @@ func TestPeerEditChangesNFSAttributes(t *testing.T) {
 	}
 	peerEdit(t, store, file, int64(a0.Filesize)+1<<20, m1.Add(time.Millisecond))
 	a2 := attr()
-	if a2.Filesize != a0.Filesize+1<<20 || a2.Mtime == a1.Mtime {
-		t.Fatalf("append: size %d, mtime %v", a2.Filesize, a2.Mtime)
+	if a2.Filesize != a0.Filesize+1<<20 || a2.Mtime == a1.Mtime || a2.Ctime == a1.Ctime {
+		t.Fatalf("append: size %d, mtime %v -> %v, ctime %v -> %v", a2.Filesize, a1.Mtime, a2.Mtime, a1.Ctime, a2.Ctime)
 	}
 }
 

@@ -29,6 +29,7 @@ package respproxy
 
 import (
 	"bytes"
+	"math"
 	"strconv"
 	"strings"
 )
@@ -53,16 +54,27 @@ type dentryOp struct {
 	trash bool   // dir is a trash directory
 }
 
+// parentOp is one write on a hard-link parent-count hash p<ino>.
+type parentOp struct {
+	delAll bool   // DEL / UNLINK of the whole p<ino> hash
+	dir    uint64 // field (directory inode) written
+	incr   bool   // true for HINCRBY with delta; false for HSET/HDEL/other
+	delta  int64  // HINCRBY delta
+	why    string
+}
+
 type unitFacts struct {
 	dentries []dentryOp
 	edges    []unitEdge
 	// inodes whose own keys the unit writes (i, c, x, s, p, lockf, lockp),
 	// plus inodes named by cleanup records (delfiles/detachedNodes members,
 	// Unit.RefInodes). why[n] names the first such write (logs).
-	inodes  []uint64
-	why     map[uint64]string
-	setAttr map[uint64]attrInfo // SET i<n> values in this unit
-	links   map[uint64][]uint64 // p<n> fields (link parents) written
+	inodes      []uint64
+	why         map[uint64]string
+	setAttr     map[uint64]attrInfo   // SET i<n> values in this unit
+	nonSetInode map[uint64]string     // non-SET/SETNX write on i<n> (DEL, UNLINK, EXPIRE, RENAME, ...)
+	links       map[uint64][]uint64   // p<n> fields (link parents) written
+	parents     map[uint64][]parentOp // p<n> writes, checked against trash parents
 	// trashKey: the unit writes a trash inode's own key (not a dentry).
 	trashKey string
 	// dirStat: directory inodes named by dir-stat / quota hash fields.
@@ -238,7 +250,7 @@ func absentChunkCleanup(u *Unit, n uint64) bool {
 // analyzeUnit builds the facts of u from u.Project and the argv of their
 // commands, without side reads.
 func analyzeUnit(u *Unit) *unitFacts {
-	f := &unitFacts{why: map[uint64]string{}, setAttr: map[uint64]attrInfo{}, links: map[uint64][]uint64{}}
+	f := &unitFacts{why: map[uint64]string{}, setAttr: map[uint64]attrInfo{}, nonSetInode: map[uint64]string{}, links: map[uint64][]uint64{}, parents: map[uint64][]parentOp{}}
 	touched := map[uint64]bool{}
 	touch := func(n uint64) {
 		if !touched[n] {
@@ -297,17 +309,59 @@ func analyzeUnit(u *Unit) *unitFacts {
 				continue
 			}
 			addInode(n, why)
-			if w.Key.Shape == ShapeInode && (c.Info.Name == "SET" || c.Info.Name == "SETNX") && len(c.Args) >= 3 {
-				if a, ok := parseAttr(c.Args[2]); ok {
-					f.setAttr[n] = a
-				} else {
-					f.unresolvable = append(f.unresolvable, why+": unparsable attr")
+			if w.Key.Shape == ShapeInode {
+				if (c.Info.Name == "SET" || c.Info.Name == "SETNX") && len(c.Args) >= 3 {
+					if a, ok := parseAttr(c.Args[2]); ok {
+						f.setAttr[n] = a
+					} else {
+						f.unresolvable = append(f.unresolvable, why+": unparsable attr")
+					}
+					if len(c.Args) != 3 && f.nonSetInode[n] == "" {
+						f.nonSetInode[n] = why
+					}
+				} else if f.nonSetInode[n] == "" {
+					f.nonSetInode[n] = why
 				}
 			}
-			if w.Key.Shape == ShapeParent && len(c.Args) >= 3 {
-				if p, ok := digits(string(c.Args[2])); ok {
-					f.links[n] = append(f.links[n], p)
-					touch(p)
+			if w.Key.Shape == ShapeParent {
+				switch c.Info.Name {
+				case "DEL", "UNLINK":
+					f.parents[n] = append(f.parents[n], parentOp{delAll: true, why: why})
+				case "HINCRBY":
+					if len(c.Args) == 4 {
+						if p, ok := digits(string(c.Args[2])); ok {
+							delta, okd := RedisInt(c.Args[3])
+							f.links[n] = append(f.links[n], p)
+							touch(p)
+							f.parents[n] = append(f.parents[n], parentOp{dir: p, incr: okd, delta: delta, why: why})
+						} else {
+							f.parents[n] = append(f.parents[n], parentOp{delAll: true, why: why})
+						}
+					} else {
+						f.parents[n] = append(f.parents[n], parentOp{delAll: true, why: why})
+					}
+				case "HSET", "HMSET", "HSETNX":
+					for i := 2; i < len(c.Args); i += 2 {
+						if p, ok := digits(string(c.Args[i])); ok {
+							f.links[n] = append(f.links[n], p)
+							touch(p)
+							f.parents[n] = append(f.parents[n], parentOp{dir: p, why: why})
+						} else {
+							f.parents[n] = append(f.parents[n], parentOp{delAll: true, why: why})
+						}
+					}
+				case "HDEL":
+					for _, a := range c.Args[2:] {
+						if p, ok := digits(string(a)); ok {
+							f.links[n] = append(f.links[n], p)
+							touch(p)
+							f.parents[n] = append(f.parents[n], parentOp{dir: p, why: why})
+						} else {
+							f.parents[n] = append(f.parents[n], parentOp{delAll: true, why: why})
+						}
+					}
+				default:
+					f.parents[n] = append(f.parents[n], parentOp{delAll: true, why: why})
 				}
 			}
 		case "dirstat", "quota":
@@ -512,7 +566,8 @@ func (e *LeaseEngine) placeUnit(p Principal, u *Unit, f *unitFacts, mode placeMo
 	// set already names the same inode (a hard link trashed again under the
 	// same name). Every trashed inode keeps its entry until bg's cleanup or
 	// a restore removes it.
-	for _, op := range f.dentries {
+	trashExisted := map[int]bool{}
+	for i, op := range f.dentries {
 		if !op.trash || op.del {
 			continue
 		}
@@ -527,6 +582,9 @@ func (e *LeaseEngine) placeUnit(p Principal, u *Unit, f *unitFacts, mode placeMo
 			if d := refuse(&Denial{Reason: ReasonBGOnly, Detail: "trash entry " + strconv.Quote(op.name) + " replaces the entry for inode " + inoStr(cur)}); d != nil {
 				return nil, d
 			}
+		}
+		if ok {
+			trashExisted[i] = true
 		}
 	}
 	// An existing inode set over another entry replaces that entry (rename
@@ -603,7 +661,15 @@ func (e *LeaseEngine) placeUnit(p Principal, u *Unit, f *unitFacts, mode placeMo
 		}
 		newHere := nonTrash(placed[n])
 		if !pl.exists {
-			if bypass && len(f.dentries) == 0 && len(f.setAttr) == 0 && len(placed[n]) == 0 &&
+			// When a principal removes a file without trash (e.g. farm replacing
+			// a derivative or any un-trashed unlink), its admitted unlink/rename
+			// txn already deleted i<n> and queued delfiles before deleteChunk
+			// removes c<n>_<idx> and decrements sliceRef. Allow that exact
+			// deletion-only chunk cleanup txn for the principal that owns the
+			// pending delfiles record, while still refusing absent inodes for
+			// all other principals and arbitrary keys.
+			ownAbsent := u.Kind == UnitTxn && u.ownsPendingDel != nil && u.ownsPendingDel(n)
+			if (bypass || ownAbsent) && len(f.dentries) == 0 && len(f.setAttr) == 0 && len(placed[n]) == 0 &&
 				f.trashKey == "" && absentChunkCleanup(u, n) {
 				continue
 			}
@@ -647,11 +713,29 @@ func (e *LeaseEngine) placeUnit(p Principal, u *Unit, f *unitFacts, mode placeMo
 			}
 			continue
 		}
+		// A hard-linked file whose earlier link was moved into the trash still
+		// lives outside the trash via its remaining link(s) (p<n> holds both
+		// the live parent(s) and the trash directory). Writes to it are
+		// anchored to every live parent below, while trash-only inodes (no
+		// live link left) remain bg-only outside a restore.
+		liveOutsideTrash := false
+		if !pl.isDir && pl.parent == 0 {
+			for _, l := range sl {
+				if l.kind != nsTrash {
+					liveOutsideTrash = true
+					break
+				}
+			}
+		}
+		hasTrashParent := false
 		for i, l := range sl {
 			if l.kind == nsTrash {
+				hasTrashParent = true
 				// In the trash: only a restore (this unit removes it from
-				// that trash directory and places it outside) may touch it.
-				if !(hasDir(removed[n], pl.parents[i]) && len(newHere) > 0) {
+				// that trash directory and places it outside) may touch a
+				// trash-only inode. A hard-linked file with a live link
+				// outside the trash is anchored by its live parent(s) below.
+				if !liveOutsideTrash && !(hasDir(removed[n], pl.parents[i]) && len(newHere) > 0) {
 					if d := refuse(&Denial{Reason: ReasonBGOnly, Detail: "write to inode " + inoStr(n) + " in ns:trash (" + why + ")"}); d != nil {
 						return nil, d
 					}
@@ -659,6 +743,92 @@ func (e *LeaseEngine) placeUnit(p Principal, u *Unit, f *unitFacts, mode placeMo
 				continue
 			}
 			locs = append(locs, l)
+		}
+		// While a file still has a link in the trash, i<n> may only be updated
+		// via SET/SETNX (never deleted, expired, or renamed away: every trash
+		// link holds Nlink >= 1 until bg trash cleanup removes it).
+		if hasTrashParent && f.nonSetInode[n] != "" {
+			if d := refuse(&Denial{Reason: ReasonBGOnly, Detail: "cannot delete or alter trashed inode " + inoStr(n) + " (" + f.nonSetInode[n] + ")"}); d != nil {
+				return nil, d
+			}
+		}
+		// Guard trash parent counts in p<n>: while a file has a link in trash,
+		// non-bypass writes may never drop p<n> wholesale, and any write to a
+		// trash field in p<n> must be HINCRBY whose aggregated net delta for
+		// each trashDir matches exact distinct entries placed minus removed for
+		// inode n in that trashDir (with len(newHere) > 0 whenever restoring).
+		trashDelta := map[uint64]int64{}
+		trashWhy := map[uint64]string{}
+		for _, po := range f.parents[n] {
+			if po.delAll {
+				if hasTrashParent {
+					if d := refuse(&Denial{Reason: ReasonBGOnly, Detail: "cannot delete or rewrite parent map of trashed inode " + inoStr(n) + " (" + po.why + ")"}); d != nil {
+						return nil, d
+					}
+				}
+				continue
+			}
+			if !isTrashIno(po.dir) {
+				continue
+			}
+			if !po.incr || po.delta == 0 {
+				if d := refuse(&Denial{Reason: ReasonBGOnly, Detail: "unpaired trash parent write on p" + inoStr(n) + " (" + po.why + ")"}); d != nil {
+					return nil, d
+				}
+				continue
+			}
+			cur := trashDelta[po.dir]
+			if (po.delta > 0 && cur > math.MaxInt64-po.delta) || (po.delta < 0 && cur < math.MinInt64-po.delta) {
+				if d := refuse(&Denial{Reason: ReasonBGOnly, Detail: "overflowing trash parent delta on p" + inoStr(n) + " (" + po.why + ")"}); d != nil {
+					return nil, d
+				}
+				continue
+			}
+			trashDelta[po.dir] = cur + po.delta
+			if trashWhy[po.dir] == "" {
+				trashWhy[po.dir] = po.why
+			}
+		}
+		if len(trashDelta) > 0 {
+			type dirEntry struct {
+				dir  uint64
+				name string
+			}
+			placedSeen := map[dirEntry]bool{}
+			placedIn := map[uint64]int64{}
+			removedSeen := map[dirEntry]bool{}
+			removedFrom := map[uint64]int64{}
+			for i, op := range f.dentries {
+				if !op.trash {
+					continue
+				}
+				if op.del {
+					if delIno[i] == n {
+						de := dirEntry{op.dir, op.name}
+						if !removedSeen[de] {
+							removedSeen[de] = true
+							removedFrom[op.dir]++
+						}
+					}
+					continue
+				}
+				if op.ino == n && !trashExisted[i] {
+					de := dirEntry{op.dir, op.name}
+					if !placedSeen[de] {
+						placedSeen[de] = true
+						placedIn[op.dir]++
+					}
+				}
+			}
+			for dir, net := range trashDelta {
+				plCnt, remCnt := placedIn[dir], removedFrom[dir]
+				want := plCnt - remCnt
+				if (plCnt == 0 && remCnt == 0) || net != want || (remCnt > 0 && len(newHere) == 0) {
+					if d := refuse(&Denial{Reason: ReasonBGOnly, Detail: "trash parent delta mismatch on p" + inoStr(n) + " (" + trashWhy[dir] + ")"}); d != nil {
+						return nil, d
+					}
+				}
+			}
 		}
 		linkSet := append([]location(nil), sl...)
 
@@ -716,7 +886,8 @@ func (e *LeaseEngine) placeUnit(p Principal, u *Unit, f *unitFacts, mode placeMo
 			case at.parent == 0:
 				okChange = !pl.isDir && (len(newHere) > 0 || len(f.links[n]) > 0)
 			default:
-				okChange = placedAt(placed[n], at.parent) && (pl.parent == 0 || hasDir(removed[n], pl.parent))
+				// Never hide an active trash parent in p<n> by resetting Attr.Parent from 0 to non-zero.
+				okChange = placedAt(placed[n], at.parent) && ((pl.parent == 0 && !hasTrashParent) || (pl.parent != 0 && hasDir(removed[n], pl.parent)))
 			}
 			if !okChange {
 				if d := unknown("Attr.Parent of inode " + inoStr(n) + " changed from " + inoStr(pl.parent) + " to " + inoStr(at.parent) + " without matching entries in this unit"); d != nil {

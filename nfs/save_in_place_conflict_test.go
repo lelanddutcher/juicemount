@@ -468,8 +468,8 @@ func startTwoAppsOn(t *testing.T, direct bool) (*offlineApp, *offlineApp) {
 		a.nas = sharedNas
 		if sharedCL != nil {
 			a.cl = &cutClient{pubDoorClient: sharedCL, a: a}
-		} else if err := os.Symlink(sharedNas, filepath.Join(a.dir, "nas")); err != nil {
-			t.Fatal(err)
+		} else {
+			a.cfg.FUSEPath = sharedNas
 		}
 		a.run()
 		t.Cleanup(func() {

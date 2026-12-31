@@ -69,6 +69,7 @@ func (s *Store) ScanClearLocalOnlyBatch(paths []string, expected StoreEpoch) (St
 				e.Version.Revision++
 			}
 		}
+		s.noteDirMutatedLocked(parentKeyOf(p))
 	}
 	s.mu.Unlock()
 	return next, nil
@@ -243,6 +244,7 @@ func (s *Store) ScanDeletePathsBatch(paths []string, expected StoreEpoch) (Store
 		if old.visible && s.dirVisibilityMtime[p] == old.visibility {
 			delete(s.dirVisibilityMtime, p)
 		}
+		s.notePathDeletedLocked(p)
 	}
 	s.mu.Unlock()
 	return next, nil

@@ -381,31 +381,54 @@ func (h *JuiceMountHandler) awaitFile(handle uint64) (e *metadata.Entry, err err
 }
 
 // followFile returns the row that the handle of inode means. e is what the mirror
-// has for it, and can be the file that took its name. An application goes on
-// with that one when its own file is gone: editors save this way. But a teammate
-// can have renamed the file and saved a new one under the old name. Then the
-// handle belongs to the renamed file, and a WRITE would damage the other. The
-// handle of a save of this Mac stays with the save (saved_names.go), and this
-// Mac's own next version of the file is the file (metadata/file_identity.go).
+// has for it, and can be the file that took its name. When the handle's own
+// regular non-sidecar file is gone, another file took the name, so the handle is
+// stale (NFS3ERR_STALE). When a teammate renamed the file and saved a new one
+// under the old name, the handle belongs to the renamed file and follows it.
+// Directories, Finder "._" sidecars, the handle of a save of this Mac
+// (saved_names.go), and this Mac's own next version of the file
+// (metadata/file_identity.go) stay valid.
 func (h *JuiceMountHandler) followFile(handle uint64, e *metadata.Entry, kind metadata.WaitKind) (*metadata.Entry, error) {
 	rc := h.redisClient.Load()
-	if h.store.SameFile(e.Inode, handle) || h.store.SavedOver(handle, e.Path) {
-		return e, nil
-	}
 	inode := h.fileOf(handle)
-	if syntheticInode(inode) || rc == nil || pin.IsOffline() || h.goneInodes.has(inode) {
+	if h.store.SameFile(e.Inode, handle) || h.store.SavedOver(handle, e.Path) || h.store.SavedOver(inode, e.Path) {
 		return e, nil
 	}
-	// A read goes on with e when Redis does not answer. A change does not: it is
-	// sent again, and the tries count, so that they end (settleGiveUp). A read in
-	// between must not start the count anew.
-	changes, key := kind == metadata.WaitWrite || kind == metadata.WaitChange, settleKey(inode, "")
+	if syntheticInode(inode) {
+		return e, nil
+	}
+	// Writes and attribute changes already enforce handle identity inside their
+	// serialized turn (writeTurns / checkHandle) so an interleaved stale-handle
+	// WRITE still breaks coalescing across adjacent valid WRITEs. Reads and
+	// attribute lookups have no checkHandle gate and must fail STALE here.
+	changes := kind == metadata.WaitWrite || kind == metadata.WaitChange
+	replacedRegular := !changes && !e.IsDir && !isSidecarName(path.Base(e.Path))
+	if h.goneInodes.has(inode) {
+		if replacedRegular {
+			return nil, &nfslib.NFSStatusError{NFSStatus: nfslib.NFSStatusStale}
+		}
+		return e, nil
+	}
+	if rc == nil || pin.IsOffline() {
+		if replacedRegular && !syntheticInode(h.fileOf(e.Inode)) {
+			return nil, &nfslib.NFSStatusError{NFSStatus: nfslib.NFSStatusStale}
+		}
+		return e, nil
+	}
+	// A change and a read keep separate settle timers so intervening reads do
+	// not reset a write's settleGiveUp bound.
+	key := settleKey(inode, "")
 	if changes {
 		key = "\x00" + key
 	}
+	gone := false
 	err := h.settling.settle(key, func(wait time.Duration) bool {
 		if at := h.rowOfHandle(handle, inode); at != nil && at.Inode == inode {
 			e = at
+			return true
+		}
+		if h.goneInodes.has(inode) {
+			gone = true
 			return true
 		}
 		if changes {
@@ -417,10 +440,18 @@ func (h *JuiceMountHandler) followFile(handle uint64, e *metadata.Entry, kind me
 		defer cancel()
 		there, parent, err := rc.OnVolume(ctx, inode)
 		if err != nil {
+			if replacedRegular {
+				if h.endedInodes.has(inode) {
+					gone = true
+					return true
+				}
+				return false
+			}
 			return !changes || h.endedInodes.has(inode)
 		}
 		if !there {
 			h.goneInodes.add(inode) // the volume does not use a number twice
+			gone = true
 			return true
 		}
 		rc.RereadFile(ctx, inode, parent, e.Path)
@@ -431,7 +462,50 @@ func (h *JuiceMountHandler) followFile(handle uint64, e *metadata.Entry, kind me
 	} else if err != nil {
 		return nil, err
 	}
+	if gone && replacedRegular {
+		return nil, &nfslib.NFSStatusError{NFSStatus: nfslib.NFSStatusStale}
+	}
 	return e, nil
+}
+
+// staleReadError reports whether a read through handleIno cannot be served from
+// targetIno at rel because another non-sidecar file took the name. If the
+// handle's original file still exists elsewhere on the volume (a peer rename),
+// or Redis cannot currently answer for a file this client did not end, it
+// returns errFileReplaced (JUKEBOX) so the client retries; otherwise it returns
+// NFS3ERR_STALE.
+func (h *JuiceMountHandler) staleReadError(handleIno, targetIno uint64, rel string) error {
+	if handleIno == 0 || targetIno == 0 {
+		return nil
+	}
+	inode := h.fileOf(handleIno)
+	if syntheticInode(inode) || syntheticInode(h.fileOf(targetIno)) {
+		return nil
+	}
+	if isSidecarName(path.Base(rel)) {
+		return nil
+	}
+	if h.store.SameFile(handleIno, targetIno) || h.store.SavedOver(handleIno, rel) || h.store.SavedOver(inode, rel) {
+		return nil
+	}
+	if !pin.IsOffline() && !h.goneInodes.has(inode) {
+		if rc := h.redisClient.Load(); rc != nil {
+			ctx, cancel := context.WithTimeout(context.Background(), fuseStatTimeout())
+			defer cancel()
+			there, parent, err := rc.OnVolume(ctx, inode)
+			if err != nil {
+				if !h.endedInodes.has(inode) {
+					return errFileReplaced
+				}
+			} else if there {
+				rc.RereadFile(ctx, inode, parent, rel)
+				return errFileReplaced
+			} else {
+				h.goneInodes.add(inode)
+			}
+		}
+	}
+	return &nfslib.NFSStatusError{NFSStatus: nfslib.NFSStatusStale}
 }
 
 // inodeSet remembers some inodes, not for ever.
@@ -464,7 +538,7 @@ func (h *JuiceMountHandler) replacementOf(row *metadata.Entry, name string, caus
 	if errors.As(cause, &replaced) {
 		attr = replaced.attr
 	} else if fi, ok := h.lstatRel(metrics.FUSESrcForeground, name, wait); ok && fi != nil {
-		attr = EngineAttr{Ino: statInode(fi), Mode: fi.Mode(), Size: fi.Size(), Mtime: fi.ModTime()}
+		attr = EngineAttr{Ino: statInode(fi), Mode: fi.Mode(), Size: fi.Size(), Mtime: fi.ModTime(), Ctime: fileInfoCtime(fi)}
 	}
 	if attr.Ino == 0 || attr.Ino == row.Inode || !attr.Mode.IsRegular() {
 		return EngineAttr{}, false
@@ -560,6 +634,7 @@ func (h *JuiceMountHandler) adoptReplacement(row *metadata.Entry, name string, a
 	}
 	e := metadata.MakeEntry(name, false, attr.Size, attr.Mtime, attr.Ino)
 	e.MtimeNsecKnown = true
+	e.Ctime = attr.Ctime
 	h.store.YieldInode(e, 1)
 	h.store.NotifyContentInvalidated(name, false)
 	var err error
@@ -602,6 +677,7 @@ func entryOf(name string, fi os.FileInfo) *metadata.Entry {
 		inode = metadata.NewSyntheticInode()
 	}
 	e := metadata.MakeEntry(name, fi.IsDir(), fi.Size(), fi.ModTime(), inode)
+	e.Ctime = fileInfoCtime(fi)
 	e.Mode = fi.Mode() // an executable stays one
 	return e
 }
@@ -629,8 +705,15 @@ func (f *cachedFile) successorFile(cause error) (*cachedFile, error) {
 		return nil, err
 	}
 	defer lease.Release()
-	opened, err := (&juiceFS{handler: f.handler}).OpenFile(row.Path, os.O_RDONLY, 0)
+	if err := f.handler.staleReadError(f.handleIno, row.Inode, row.Path); err != nil {
+		return nil, err
+	}
+	opened, err := (&juiceFS{handler: f.handler, file: f.handleIno}).OpenFile(row.Path, os.O_RDONLY, 0)
 	if err != nil {
+		var statusErr *nfslib.NFSStatusError
+		if errors.As(err, &statusErr) {
+			return nil, statusErr
+		}
 		return nil, fmt.Errorf("%w: %v", errFileReplaced, err)
 	}
 	s, ok := opened.(*cachedFile)

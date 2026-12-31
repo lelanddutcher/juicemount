@@ -33,10 +33,10 @@ func TestAWriteAnswerSaysBeforeOnlyForItsOwnDate(t *testing.T) {
 		stable writeStability
 		said   bool
 	}{
-		"its own date":              {Heard{4096, known}, shown, unstable, true},
-		"a durable WRITE":           {Heard{4096, known}, shown, fileSync, true},
-		"the date moved since":      {Heard{4096, known}, shown.Add(-time.Second), unstable, false},
-		"by one nanosecond":         {Heard{4096, known}, shown.Add(-1), unstable, false},
+		"its own date":              {Heard{Size: 4096, Date: known}, shown, unstable, true},
+		"a durable WRITE":           {Heard{Size: 4096, Date: known}, shown, fileSync, true},
+		"the date moved since":      {Heard{Size: 4096, Date: known}, shown.Add(-time.Second), unstable, false},
+		"by one nanosecond":         {Heard{Size: 4096, Date: known}, shown.Add(-1), unstable, false},
 		"somebody else changed it":  {Heard{}, shown, unstable, false},
 		"nothing to say about this": {Heard{}, time.Time{}, unstable, false},
 	} {

@@ -196,7 +196,8 @@ type Drainer struct {
 	// Spooled MKDIR (spooled_mkdir.go). dirInodes is nil when it is off.
 	// onDirMaterialized is set once before Start. symlinkWake asks the
 	// dispatcher to retry pending symlinks (one made in a pending folder).
-	dirInodes *dirInodePool
+	dirInodes         *dirInodePool
+	dirInodesReleased chan struct{} // closed once unused reserved dir inodes release finishes
 	// direct publishes small new files whole (drain_direct.go); nil when off.
 	direct            *directPublisher
 	onDirMaterialized func(dirPath string, inode uint64)
@@ -205,11 +206,13 @@ type Drainer struct {
 	ns          *JuiceMountHandler
 	symlinkWake atomic.Bool
 	// Rights and dates that wait (waiting_attrs.go).
-	settlingAttrs  atomic.Bool
-	attrsNotBefore atomic.Int64
-	attrsRetry     dirRetryBackoff
-	makingFolders  atomic.Bool // spooled_mkdir.go
-	oneFolder      sync.Mutex  // see mkdirReserved
+	settlingAttrs   atomic.Bool
+	attrsNotBefore  atomic.Int64
+	attrsRetry      dirRetryBackoff
+	makingFolders   atomic.Bool // spooled_mkdir.go
+	oneFolder       sync.Mutex  // see mkdirReserved
+	pinnedRootReg   bool
+	pinnedUnregOnce sync.Once
 
 	// onSidecarSkip is retained for compatibility with diagnostic fixtures.
 	// Completion never invokes the former unqualified elision hook.
@@ -454,6 +457,10 @@ func NewDrainer(spool *SpoolStore, cfg DrainerConfig) (*Drainer, error) {
 	}
 	spool.fronts.dirty.Store(true) // of an earlier process
 	spool.fronts.drainer.Store(d)
+	if d.fuseRoot != "" {
+		registerPinnedRoot(d.fuseRoot)
+		d.pinnedRootReg = true
+	}
 	return d, nil
 }
 
@@ -531,6 +538,7 @@ func (d *Drainer) Start() {
 //
 // Repeated calls wait on the same shutdown and report its actual state.
 func (d *Drainer) Stop(deadline time.Duration) bool {
+	end := time.Now().Add(deadline)
 	d.lifecycleMu.Lock()
 	firstStop := !d.stopping
 	if !d.stopping {
@@ -560,23 +568,34 @@ func (d *Drainer) Stop(deadline time.Duration) bool {
 			}
 		}
 	}
-	d.lifecycleMu.Unlock()
 	if firstStop && d.dirInodes != nil {
 		// Give unused reserved folder inodes back, so restarts of this app
-		// do not fill juicefs's cap. The exchange blocks in FUSE calls that a
-		// wedged mount never answers, so it runs aside and Stop waits for it
-		// at most 2 s; it is skipped when the mount check already fails.
+		// do not fill juicefs's cap. Skip when offline (no server to answer)
+		// and run asynchronously so Stop(0) never blocks.
 		d.dirInodes.close()
-		rt := d.nsRoute()
-		if ok, _ := rt.canDrain(); ok {
-			released := make(chan struct{})
-			go func() {
-				defer close(released)
-				_, _, _ = d.dirInodes.releaseAll(2 * time.Second)
-			}()
+		if !pin.IsOffline() {
+			rt := d.nsRoute()
+			if ok, _ := rt.canDrain(); ok {
+				released := make(chan struct{})
+				d.dirInodesReleased = released
+				go func() {
+					defer close(released)
+					_, _, _ = d.dirInodes.releaseAll(2 * time.Second)
+				}()
+			}
+		}
+	}
+	released := d.dirInodesReleased
+	d.lifecycleMu.Unlock()
+
+	if released != nil && deadline > 0 {
+		wait := min(2*time.Second, max(time.Until(end), 0))
+		if wait > 0 {
+			timer := time.NewTimer(wait)
 			select {
 			case <-released:
-			case <-time.After(2 * time.Second):
+				timer.Stop()
+			case <-timer.C:
 				jmlog.Info("stop: juicefs did not answer; unused reserved folder inodes stay held until it restarts")
 			}
 		}
@@ -584,20 +603,30 @@ func (d *Drainer) Stop(deadline time.Duration) bool {
 
 	select {
 	case <-d.shutdownDone:
+		d.unregisterPinnedRoot()
 		return true
 	default:
 	}
-	if deadline <= 0 {
+	rem := time.Until(end)
+	if deadline <= 0 || rem <= 0 {
 		return false
 	}
-	timer := time.NewTimer(deadline)
+	timer := time.NewTimer(rem)
 	defer timer.Stop()
 	select {
 	case <-d.shutdownDone:
+		d.unregisterPinnedRoot()
 		return true
 	case <-timer.C:
 		return false
 	}
+}
+
+func (d *Drainer) unregisterPinnedRoot() {
+	if !d.pinnedRootReg {
+		return
+	}
+	d.pinnedUnregOnce.Do(func() { unregisterPinnedRoot(d.fuseRoot) })
 }
 
 func (d *Drainer) awaitShutdown() {
@@ -2105,6 +2134,7 @@ func (d *Drainer) drainRow(rt drainRoute, row *metadata.SpoolRow) {
 	// time.Now instead, a complete cached AppleDouble body would immediately fail
 	// validation and Finder's next offline range write would surface ACCES.
 	drainedMtime := time.Now()
+	var drainedCtime time.Time
 	var asked time.Time
 	mtimeApplied := false // the server has drainedMtime to the nanosecond
 	// An in-place drain keeps the file's inode: its echo is this client's own
@@ -2120,10 +2150,10 @@ func (d *Drainer) drainRow(rt drainRoute, row *metadata.SpoolRow) {
 	}
 	if !spoolMtime.IsZero() {
 		markOwn(spoolMtime)
-		if got, err := d.dateUploaded(rt, retainedDst, tgt.path, destIno, spoolMtime); err != nil {
+		if got, gotCtime, err := d.dateUploadedTimes(rt, retainedDst, tgt.path, destIno, spoolMtime); err != nil {
 			log.Printf("drain: preserve client mtime failed (non-fatal) path=%s: %v", row.NFSPath, err)
 		} else {
-			drainedMtime, asked = got, spoolMtime
+			drainedMtime, drainedCtime, asked = got, gotCtime, spoolMtime
 			mtimeApplied = true
 			if !got.Equal(spoolMtime) {
 				markOwn(got)
@@ -2136,6 +2166,7 @@ func (d *Drainer) drainRow(rt drainRoute, row *metadata.SpoolRow) {
 		// backend inode so the mirror still agrees with the next reconcile.
 		if fi, statErr := d.nsStat(rt, tgt.path, true); statErr == nil {
 			drainedMtime = time.Unix(fi.ModTime().Unix(), 0)
+			drainedCtime = fileInfoCtime(fi)
 			markOwn(fi.ModTime()) // known only after the fact
 		}
 	}
@@ -2184,7 +2215,7 @@ func (d *Drainer) drainRow(rt drainRoute, row *metadata.SpoolRow) {
 			return
 		}
 	}
-	pd := pendingDrain{row: row, dest: dest, n: n, mtime: drainedMtime, exact: mtimeApplied, asked: asked, fd: retainedDst, engFD: engFD, sidecarBody: sidecarBody, backingIdentity: destIdentity, main: ph.main}
+	pd := pendingDrain{row: row, dest: dest, n: n, mtime: drainedMtime, ctime: drainedCtime, exact: mtimeApplied, asked: asked, fd: retainedDst, engFD: engFD, sidecarBody: sidecarBody, backingIdentity: destIdentity, main: ph.main}
 	if d.batch != nil {
 		d.batch.enqueue(pd)
 		retainedDst = nil

@@ -14,3 +14,7 @@ func renameStreamNoReplace(oldPath, newPath string) error {
 func renameatNoReplace(dirfd int, oldName, newName string) error {
 	return syscall.ENOSYS
 }
+
+func renameat2NoReplace(oldDirFD int, oldName string, newDirFD int, newName string) error {
+	return syscall.ENOSYS
+}

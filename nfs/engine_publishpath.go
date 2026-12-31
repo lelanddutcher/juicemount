@@ -330,6 +330,18 @@ func (d *Drainer) nsCreateOrOpenWrite(rt drainRoute, name string, mode uint16) (
 func (d *Drainer) nsRename(rt drainRoute, oldPath, newPath string, flags uint32) error {
 	if !rt.active() {
 		oldP, newP := d.backendPath(oldPath), d.backendPath(newPath)
+		if d.fuseRoot != "" {
+			oldRel, err := d.engineRel(oldPath)
+			if err != nil {
+				return &os.LinkError{Op: "rename", Old: oldP, New: newP, Err: err}
+			}
+			newRel, err := d.engineRel(newPath)
+			if err != nil {
+				return &os.LinkError{Op: "rename", Old: oldP, New: newP, Err: err}
+			}
+			ensurePinnedRoot(d.fuseRoot)
+			oldP, newP = filepath.Join(d.fuseRoot, oldRel), filepath.Join(d.fuseRoot, newRel)
+		}
 		if flags&wire.RenameFlagNoReplace != 0 {
 			return drainRenameNoReplace(oldP, newP)
 		}
