@@ -175,7 +175,8 @@ type Drainer struct {
 	mediaGateHeld             atomic.Int32                 // media-lane drains holding a gate slot
 	places                    folderPlaces                 // where renamed folders are (folder_follow.go)
 	besideNext                sync.Map                     // row id -> the claimed row of the conflict copy that its save became
-	smallReserveHeld          atomic.Int32                 // small-lane drains holding a reserved slot
+	onAssertionMerged         atomic.Pointer[func(string, string, []byte)]
+	smallReserveHeld          atomic.Int32 // small-lane drains holding a reserved slot
 	onDrainEffects            func(metadata.DrainCommitItem, metadata.DrainCommitResult, *os.File, []byte) error
 	onDrainSucceeded          func(string)
 	onBatchDrainCompleteExact func([]metadata.DrainCommitItem) ([]metadata.DrainCommitResult, error)

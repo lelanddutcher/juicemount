@@ -191,6 +191,23 @@ func defaultMountRemove(fullPath string) error {
 	return os.Remove(fullPath)
 }
 
+func defaultMountRmdir(fullPath string) error {
+	if root, rel, ok := matchPinnedRoot(fullPath); ok {
+		return pinnedRmdir(root, rel)
+	}
+	if err := unix.Rmdir(fullPath); err != nil {
+		return &os.PathError{Op: "rmdir", Path: fullPath, Err: err}
+	}
+	return nil
+}
+
+func defaultMountMkdir(fullPath string, perm os.FileMode) error {
+	if root, rel, ok := matchPinnedRoot(fullPath); ok {
+		return pinnedMkdir(root, rel, perm)
+	}
+	return os.Mkdir(fullPath, perm)
+}
+
 func defaultMountMkdirAll(fullPath string, perm os.FileMode) error {
 	if root, rel, ok := matchPinnedRoot(fullPath); ok {
 		return pinnedMkdirAll(root, rel, perm)
@@ -480,6 +497,25 @@ func pinnedRemove(root, rel string) error {
 		e = e1
 	}
 	return &os.PathError{Op: "remove", Path: full, Err: e}
+}
+
+func pinnedRmdir(root, rel string) error {
+	full := path.Join(root, rel)
+	dir, base, err := splitPinnedRel(rel, false)
+	if err != nil {
+		return &os.PathError{Op: "rmdir", Path: full, Err: err}
+	}
+	dirFD, _, _, err := openPinnedDir(root, dir)
+	if err != nil {
+		return &os.PathError{Op: "rmdir", Path: full, Err: err}
+	}
+	defer unix.Close(dirFD)
+
+	callTestBeforePinnedOp("rmdir", root, rel)
+	if err := ignoringEINTR(func() error { return unix.Unlinkat(dirFD, base, unix.AT_REMOVEDIR) }); err != nil {
+		return &os.PathError{Op: "rmdir", Path: full, Err: err}
+	}
+	return nil
 }
 
 // pinnedMkdir creates a single directory rel under root through its pinned

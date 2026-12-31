@@ -768,6 +768,17 @@ func (s *SpoolStore) openWriteCreated(nfsPath string) (*SpoolEntry, bool, error)
 					return nil, false, reopenErr
 				}
 				if reopened {
+					if s.boundReadyTransition != nil {
+						if clearErr := s.meta.ClearAssertionMerge(existing.id); clearErr != nil {
+							_ = existing.file.Close()
+							existing.file = nil
+							existing.closed = true
+							existing.refcount = 0
+							existing.mu.Unlock()
+							shard.Unlock()
+							return nil, false, clearErr
+						}
+					}
 					existing.mu.Unlock()
 					shard.Unlock()
 					return existing, false, nil

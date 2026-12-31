@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
+	"database/sql"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -11,6 +13,7 @@ import (
 	"io"
 	"os"
 	"path"
+	"slices"
 	"strings"
 	"sync"
 	"syscall"
@@ -118,6 +121,19 @@ var beforeEditRename, afterEditLook = func(name, tmp string) {}, func(name strin
 // (nil: nothing to do). It runs again when the file changed meanwhile. A file that goes
 // away meanwhile, alone or with its folder, is not made again: os.ErrNotExist.
 func (h *JuiceMountHandler) EditFile(names []string, limit int64, edit func(old []byte) ([]byte, error)) error {
+	return h.editFile(names, limit, nil, edit)
+}
+
+// EditAssertionFile is EditFile for POST /assertions (SAVE-77). When the resulting
+// save lives in the spool and every un-uploaded edit to the sidecar since its base
+// came from POST /assertions, op is recorded on the spool row so an upload conflict
+// with a teammate's unseen version merges the assertion cleanly instead of creating
+// a conflict copy.
+func (h *JuiceMountHandler) EditAssertionFile(names []string, limit int64, op metadata.AssertionMergeOp, edit func(old []byte) ([]byte, error)) error {
+	return h.editFile(names, limit, &op, edit)
+}
+
+func (h *JuiceMountHandler) editFile(names []string, limit int64, mergeOp *metadata.AssertionMergeOp, edit func(old []byte) ([]byte, error)) error {
 	names = append([]string(nil), names...)
 	for i, n := range names {
 		names[i] = strings.TrimPrefix(path.Clean("/"+n), "/")
@@ -132,7 +148,7 @@ func (h *JuiceMountHandler) EditFile(names []string, limit int64, edit func(old 
 	if h.edits.stopping() {
 		return busyNamespace{msg: "nfs: server is stopping"}
 	}
-	e := fileEdit{jfs: &juiceFS{handler: h}, until: time.Now().Add(editFor), limit: limit, folder: folderOf(names[0])}
+	e := fileEdit{jfs: &juiceFS{handler: h}, until: time.Now().Add(editFor), limit: limit, folder: folderOf(names[0]), mergeOp: mergeOp}
 
 	fi, err := e.stat(e.folder)
 	if err != nil {
@@ -199,6 +215,7 @@ type fileEdit struct {
 	limit    int64
 	folder   string
 	folderID uint64
+	mergeOp  *metadata.AssertionMergeOp
 }
 
 // folderOf is the folder of name, "" for the top of the volume. path.Dir gives "." for
@@ -252,7 +269,40 @@ func (e fileEdit) again(do func() error) error {
 }
 
 func (e fileEdit) stat(name string) (fi os.FileInfo, err error) {
-	err = e.again(func() error { fi, err = e.jfs.Stat(name); return err })
+	err = e.again(func() error {
+		if pin.IsOffline() {
+			if name == "" || name == "." || name == "/" {
+				fi = e.jfs.rootFileInfo()
+				return nil
+			}
+			clean := strings.TrimPrefix(name, "/")
+			if serr := e.jfs.handler.namespace.servingError(clean); serr != nil {
+				fi, err = e.jfs.beforeTheWrite(clean, serr)
+				return err
+			}
+			if spool := e.jfs.handler.spool.Load(); spool != nil {
+				if se, ok := spool.index.LookupShown(clean); ok {
+					fi = e.jfs.savedInfo(clean, se)
+					return nil
+				}
+			}
+			if row := e.jfs.handler.store.LookupByPath(clean); row != nil {
+				if size := e.jfs.handler.markedSize(clean, row); size > row.Size {
+					clone := *row
+					clone.Size = size
+					clone.ResetGetAttrCache()
+					fi = e.jfs.entryToFileInfo(&clone)
+					return nil
+				}
+				fi = e.jfs.entryToFileInfo(row)
+				return nil
+			}
+			fi, err = nil, os.ErrNotExist
+			return err
+		}
+		fi, err = e.jfs.Stat(name)
+		return err
+	})
 	return fi, err
 }
 
@@ -447,7 +497,43 @@ func (e fileEdit) replaceBy(tmp string, number *uint64, names []string, seen fil
 				if is, written := h.fileState(seen.name); is != now.is || written {
 					return errLookAgain
 				}
-				return e.jfs.renameOnce(tmp, seen.name, op)
+				var spool *SpoolStore
+				var eligible bool
+				var prevOps []metadata.AssertionMergeOp
+				if e.mergeOp != nil {
+					if spool = h.spool.Load(); spool != nil && spool.Meta() != nil {
+						prevRow, perr := spool.Meta().LookupByPath(seen.name)
+						switch {
+						case perr != nil && !errors.Is(perr, sql.ErrNoRows):
+							eligible = false
+						case prevRow != nil:
+							oldSum := sha256.Sum256(seen.old)
+							if prevMerge, merr := spool.Meta().AssertionMerge(prevRow.ID); merr == nil && prevMerge != nil && len(prevMerge.Ops) > 0 &&
+								(len(prevMerge.ExpectedSHA256) == 0 || bytes.Equal(oldSum[:], prevMerge.ExpectedSHA256)) {
+								eligible, prevOps = true, prevMerge.Ops
+							}
+						default:
+							u, uerr := spool.Meta().LookupUndrainedByPath(seen.name)
+							if errors.Is(uerr, sql.ErrNoRows) || (uerr == nil && (u == nil || u.RetiredBy != 0)) {
+								eligible = true
+							}
+						}
+					}
+				}
+				if rerr := e.jfs.renameOnce(tmp, seen.name, op); rerr != nil {
+					return rerr
+				}
+				if eligible && spool != nil {
+					if curRow, cerr := spool.Meta().LookupByPath(seen.name); cerr == nil && curRow != nil {
+						ops := append(slices.Clone(prevOps), *e.mergeOp)
+						sum := sha256.Sum256(text)
+						if merr := spool.Meta().PutAssertionMerge(curRow.ID, ops, 0, sum[:]); merr != nil {
+							jmlog.Warn("assertion merge metadata was not recorded; conflict will fall back to copy",
+								"path", seen.name, "error", merr.Error())
+						}
+					}
+				}
+				return nil
 			})
 		}
 		gone := errors.Is(err, os.ErrNotExist) && !errors.Is(err, errFolderMoved)

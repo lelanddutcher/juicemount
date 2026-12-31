@@ -59,6 +59,8 @@ type waitingMoves struct {
 	fails  map[uint64]moveFails // since the link is there (waiting_moves_settle.go)
 	// Files that this Mac renamed online a moment ago: new name -> what it was.
 	recent map[string]recentMove
+	// Server inodes of folders that this Mac itself created (SAVE-75).
+	ownDirs map[uint64]struct{}
 }
 
 type recentMove struct {
@@ -228,6 +230,30 @@ func (s *SpoolStore) waitsForServer(name string) (yes bool) {
 	return yes
 }
 
+// dirWaitBlocks reports whether materializing a pending folder at name must wait
+// for a waiting move or offline folder delete to settle first. Regular files
+// moved into a new folder of their former name (e.g. "d" -> "d/x") step aside
+// intentionally so materializeDir("d") can run first, so non-dir moves block
+// only while name is still in Places; dir deletes (IsDir) also block across
+// step-aside (Home) so restore() never collides with a freshly created folder.
+func (s *SpoolStore) dirWaitBlocks(name string) (busy bool) {
+	s.look(func(m *waitingMoves) {
+		for p := name; p != "." && p != "/" && p != "" && !busy; p = path.Dir(p) {
+			for _, ino := range m.byAt[p] {
+				w, ok := m.byIno[ino]
+				if !ok {
+					continue
+				}
+				if w.IsDir || slices.Contains(w.Places, p) {
+					busy = true
+					return
+				}
+			}
+		}
+	})
+	return busy
+}
+
 // putMoves writes the records, in the database first.
 func (s *SpoolStore) putMoves(put []metadata.WaitingMove, drop ...uint64) error {
 	return s.changeMoves(func() error { return s.meta.PutWaitingMoves(put, drop...) }, put, drop...)
@@ -314,7 +340,7 @@ func (h *JuiceMountHandler) checkMoves(spool *SpoolStore) {
 			m.Kept = nil
 		}
 		switch {
-		case listed != "" && !slices.Contains(serverNames(m), listed):
+		case !m.IsDir && listed != "" && !slices.Contains(serverNames(m), listed):
 			m.To = listed
 			put = append(put, m)
 		case goesBack(&m):
@@ -645,6 +671,129 @@ func (h *JuiceMountHandler) recentMove(name string) (m recentMove, ok bool) {
 func (h *JuiceMountHandler) movedForSave(name string) bool {
 	m, ok := h.recentMove(name)
 	return ok && (h.store.LookupByPath(m.was) != nil || h.waitsHere(m.was))
+}
+
+const ownDirsMax = 4096
+
+// noteOwnDir records that this Mac created the server folder with inode ino (SAVE-75).
+func (s *SpoolStore) noteOwnDir(ino uint64) {
+	if s == nil || ino == 0 || syntheticInode(ino) {
+		return
+	}
+	s.moves.mu.Lock()
+	defer s.moves.mu.Unlock()
+	if s.moves.ownDirs == nil || len(s.moves.ownDirs) >= ownDirsMax {
+		s.moves.ownDirs = make(map[uint64]struct{})
+	}
+	s.moves.ownDirs[ino] = struct{}{}
+}
+
+// isOwnDir reports whether this Mac created the server folder with inode ino.
+func (s *SpoolStore) isOwnDir(ino uint64) bool {
+	if s == nil || ino == 0 || syntheticInode(ino) {
+		return false
+	}
+	s.moves.mu.RLock()
+	defer s.moves.mu.RUnlock()
+	_, ok := s.moves.ownDirs[ino]
+	return ok
+}
+
+// hasWaitingChildUnder reports whether any waiting save, symlink, or moved file
+// currently lives beneath dir on this Mac. Fails closed on DB error.
+func (s *SpoolStore) hasWaitingChildUnder(dir string) (bool, error) {
+	if s == nil {
+		return false, nil
+	}
+	prefix := dir + "/"
+	for _, e := range s.index.Snapshot() {
+		if strings.HasPrefix(e.NFSPath(), prefix) {
+			return true, nil
+		}
+	}
+	rows, err := s.meta.ListAll()
+	if err != nil {
+		return false, err
+	}
+	for _, r := range rows {
+		if r.RetiredBy == 0 && r.DrainState != metadata.DrainDone && strings.HasPrefix(r.NFSPath, prefix) {
+			return true, nil
+		}
+	}
+	links, err := s.meta.ListPendingSymlinks()
+	if err != nil {
+		return false, err
+	}
+	for _, l := range links {
+		if strings.HasPrefix(l.LinkPath, prefix) {
+			return true, nil
+		}
+	}
+	hasMoved := false
+	s.look(func(m *waitingMoves) {
+		for to := range m.byTo {
+			if strings.HasPrefix(to, prefix) {
+				hasMoved = true
+				return
+			}
+		}
+	})
+	return hasMoved, nil
+}
+
+// dirEmptyLocally reports whether dir has no known children on this Mac.
+func (h *JuiceMountHandler) dirEmptyLocally(spool *SpoolStore, dir string) (bool, error) {
+	children, err := h.store.ListChildren(dir)
+	if err != nil {
+		return false, err
+	}
+	if len(children) > 0 || spool.pendingAtOrUnderExcept(dir) {
+		return false, nil
+	}
+	hasWaiting, err := spool.hasWaitingChildUnder(dir)
+	if err != nil {
+		return false, err
+	}
+	return !hasWaiting, nil
+}
+
+// deleteEmptyDirAlone queues the removal of an empty folder that this Mac itself
+// created on the server (SAVE-75). Teammates' folders are never queued; non-empty
+// folders fail with ENOTEMPTY; when the link returns the server side re-verifies the
+// exact inode and emptiness before removing.
+func (h *JuiceMountHandler) deleteEmptyDirAlone(name string, row *metadata.Entry, asked bool) (done bool, undo func() error, err error) {
+	undo = func() error { return nil }
+	spool := h.spool.Load()
+	if spool == nil || row == nil || !row.IsDir {
+		return false, undo, nil
+	}
+	ino := h.fileOf(row.Inode)
+	if ino == 0 || syntheticInode(ino) || ino > 1<<62 || !spool.isOwnDir(ino) {
+		return false, undo, nil
+	}
+	empty, err := h.dirEmptyLocally(spool, name)
+	if err != nil {
+		return false, undo, err
+	}
+	if !empty {
+		return false, undo, syscall.ENOTEMPTY
+	}
+	m := metadata.WaitingMove{
+		File:   metadata.SpoolBase{Kind: metadata.SpoolBaseReplace, Ino: ino},
+		Shown:  name,
+		Places: []string{name},
+		To:     "",
+		IsDir:  true,
+	}
+	back, err := spool.putMovesFor([]metadata.WaitingMove{m})
+	if err != nil {
+		return false, undo, err
+	}
+	if asked {
+		spool.SignalReady()
+	}
+	jmlog.Info("offline: the delete of an empty folder made by this Mac waits for the server", "path", name)
+	return true, back, nil
 }
 
 // moveFolder follows the rename of a folder that is not on the server yet.

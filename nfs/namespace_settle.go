@@ -384,20 +384,33 @@ func (h *JuiceMountHandler) settleNames(names []string) error {
 
 // waitsHere reports whether this Mac still has something to upload at name.
 func (h *JuiceMountHandler) waitsHere(name string) bool {
+	return h.waitsHereExcept(name, 0)
+}
+
+// waitsHereExcept reports whether this Mac still has something to upload at name
+// other than the spool row ignoreSpoolID (when non-zero).
+func (h *JuiceMountHandler) waitsHereExcept(name string, ignoreSpoolID int64) bool {
 	spool := h.spool.Load()
 	if spool == nil {
 		return false
 	}
-	if _, ok := spool.LookupActive(name); ok {
+	if se, ok := spool.LookupActive(name); ok && (ignoreSpoolID == 0 || se.ID() != ignoreSpoolID) {
 		return true
 	}
-	if _, ok := spool.pendingDir(name); ok || spool.HasPending(name) {
+	if _, ok := spool.pendingDir(name); ok {
+		return true
+	}
+	if ignoreSpoolID == 0 {
+		if spool.HasPending(name) {
+			return true
+		}
+	} else if row, err := spool.Meta().LookupByPath(name); err == nil && row != nil && row.ID != ignoreSpoolID {
 		return true
 	}
 	if _, moved := spool.movedTo(name); moved {
 		return true // the server does not have it under this name yet
 	}
-	if row, err := spool.Meta().LookupUndrainedByPath(name); err == nil && row != nil && row.RetiredBy == 0 && row.QualificationHold == "" {
+	if row, err := spool.Meta().LookupUndrainedByPath(name); err == nil && row != nil && row.ID != ignoreSpoolID && row.RetiredBy == 0 && row.QualificationHold == "" {
 		return true // a save without an open entry, also one whose upload failed
 	}
 	target, err := spool.Meta().GetPendingSymlink(name)
