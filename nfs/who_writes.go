@@ -453,6 +453,13 @@ func (w *whoWatch) settleTime() time.Duration {
 	return whoSettle
 }
 
+// whoTrackingLocked reports that open-file tracking is actively monitoring this
+// save (>= 1 MiB, known file number, non-hidden user, active walker).
+// The caller holds e.mu.
+func (e *SpoolEntry) whoTrackingLocked() bool {
+	return e.store != nil && e.store.who.ask.Load() != nil && e.who.file != 0 && !e.who.hidden && e.whoCountsLocked()
+}
+
 // whoAwaitsFirstLookLocked reports that open-file tracking is active for this save and no
 // walk has answered about it yet. While so, a 1–16 MiB save defers its 5 s small-file
 // silence finalize (up to whoFirstCap) so a program that flushed and paused is seen first.
@@ -512,6 +519,7 @@ func (e *SpoolEntry) whoForgetLocked() {
 	}
 	w.seen, w.looked, w.left, w.nobody, w.sure = time.Time{}, time.Time{}, time.Time{}, time.Time{}, time.Time{}
 	w.holders, w.pids, w.ofClose, w.again = nil, nil, false, true
+	e.rec.fastRename = false
 }
 
 // writtenByLocked notes a WRITE of the save, before it changes anything. The caller holds e.mu.
@@ -1316,7 +1324,7 @@ func (s *SpoolStore) whoHeard(saves []*SpoolEntry, look openfiles.Look, took tim
 		}
 		if wasUnlooked && !w.looked.IsZero() && len(w.holders) == 0 && e.coveredLocked() {
 			s.whoSweepNow()
-			if e.fastRenameLocked() && w.maybe.IsZero() {
+			if e.fastRenameLocked() && w.maybe.IsZero() && !e.whoTrackingLocked() {
 				if rem := e.fastRenameRemainingLocked(renameFinalizeIdle); rem > 0 {
 					s.scheduleRenameSweep(rem + 5*time.Millisecond)
 				}

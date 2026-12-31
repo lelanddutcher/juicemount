@@ -4077,8 +4077,9 @@ func isSillyRenameTarget(name string) bool {
 }
 
 // markRenamedLocked records a rename into newPath. Only saves renamed while no
-// open writer is observed holding them qualify for SPEED-5 fast finalize; files
-// renamed while held open keep the full SAVE-69 whoSettle safety window on close.
+// open writer is observed holding them qualify for SPEED-5 fast finalize; when
+// open-file tracking monitors the save (>= 1 MiB), it must already have
+// observed the writer close before the rename with no newer writes.
 // The caller holds e.mu.
 func (e *SpoolEntry) markRenamedLocked(ownRename bool, newPath string) {
 	if isSillyRenameTarget(newPath) {
@@ -4089,9 +4090,15 @@ func (e *SpoolEntry) markRenamedLocked(ownRename bool, newPath string) {
 	if ownRename || path.Base(e.nfsPath) != path.Base(newPath) {
 		e.rec.renamed = true
 		e.who.signed = time.Now()
-		heldAtRename := len(e.who.holders) > 0 ||
-			(!e.who.seen.IsZero() && (e.who.left.IsZero() || e.who.seen.After(e.who.left) || e.who.told.After(e.who.left)))
-		e.rec.fastRename = !heldAtRename
+		if e.whoTrackingLocked() {
+			closedBeforeRename := len(e.who.holders) == 0 &&
+				!e.who.seen.IsZero() && e.who.ofClose && !e.who.left.IsZero() &&
+				!e.who.seen.After(e.who.left) && !e.who.told.After(e.who.left) &&
+				!e.who.wrote.After(e.who.looked) && e.coveredLocked()
+			e.rec.fastRename = closedBeforeRename
+			return
+		}
+		e.rec.fastRename = true
 	}
 }
 
@@ -4144,7 +4151,7 @@ func (e *SpoolEntry) renameSweepRemaining(idle time.Duration) time.Duration {
 			return 0
 		}
 	case whoNotKnown:
-		if !e.who.maybe.IsZero() {
+		if !e.who.maybe.IsZero() || e.whoTrackingLocked() {
 			return 0
 		}
 	}
@@ -4281,7 +4288,7 @@ func (e *SpoolEntry) quietLocked(idle time.Duration) time.Duration {
 // earlyLocked is the usual silence: after it a save has ended, or, if it waits for its
 // name, its bytes go up ahead. The caller holds e.mu.
 func (e *SpoolEntry) earlyLocked(idle time.Duration) time.Duration {
-	if e.fastRenameLocked() && e.who.maybe.IsZero() {
+	if e.fastRenameLocked() && e.who.maybe.IsZero() && !e.whoTrackingLocked() {
 		return min(renameFinalizeIdle, idle)
 	}
 	// #105 fast finalize: a COMMITted entry (the client explicitly asked for
