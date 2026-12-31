@@ -3454,6 +3454,22 @@ func (jfs *juiceFS) cacheProbeHit(e *metadata.Entry) bool {
 func (jfs *juiceFS) entryToFileInfo(e *metadata.Entry) os.FileInfo {
 	jfs.handler.markShown(e.Path)
 	if e != nil && e.IsDir {
+		if at, ct, waits := jfs.handler.store.ShownDateWithChange(e.Inode); waits {
+			mtime := at
+			if visible := jfs.handler.store.DirectoryVisibilityMtime(e.Path, time.Time{}); visible.After(ct) {
+				mtime = visible
+			}
+			clone := *e
+			clone.Mtime, clone.MtimeNsecKnown = mtime, true
+			if ct.After(clone.Ctime) {
+				clone.Ctime = ct
+			}
+			if mtime.After(clone.Ctime) {
+				clone.Ctime = mtime
+			}
+			clone.ResetGetAttrCache()
+			return clone.FileInfoWithModTime(mtime)
+		}
 		mtime := jfs.handler.store.DirectoryVisibilityMtime(e.Path, e.Mtime)
 		return e.FileInfoWithModTime(mtime)
 	}

@@ -3,11 +3,15 @@ package nfs
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path"
+	"path/filepath"
 	"strings"
 	"syscall"
 	"time"
+
+	"golang.org/x/sys/unix"
 
 	"github.com/juicedata/juicefs/pkg/jmengine/wire"
 	"github.com/lelanddutcher/juicemount/internal/cache/pin"
@@ -441,7 +445,10 @@ func (h *JuiceMountHandler) dateOnServer(me MetaEngine, we WriteEngine, rel stri
 		return time.Time{}, errFUSETimeout
 	}
 	defer func() { <-nfsLstatGate }()
-	got, err := dateOpenedFile(path.Join(h.fusePath, rel), at, dir, before)
+	cleanRel := strings.TrimPrefix(path.Clean("/"+rel), "/")
+	// For the volume root (cleanRel == ""), its parent directory lives on the
+	// host outside the FUSE mount, so only FD-pinned updates may run.
+	got, err := dateOpenedNode(path.Join(h.fusePath, cleanRel), at, dir, cleanRel != "", before)
 	metrics.Default().ObserveFUSECall(metrics.FUSESrcForeground, metrics.FUSEOpChmod, metrics.FUSEGateNFSLstat,
 		depth, wait, time.Since(start), metrics.FUSEOutcomeOK)
 	return got, err
@@ -466,9 +473,13 @@ var testOpenedInode = func(_ string, fi os.FileInfo) uint64 { return statInode(f
 // dateOpenedFile opens the file or folder at name and gives it the date at, if
 // before accepts its inode. It returns the date that the file has then.
 func dateOpenedFile(name string, at time.Time, dir bool, before func(inode uint64) error) (time.Time, error) {
+	return dateOpenedNode(name, at, dir, true, before)
+}
+
+func dateOpenedNode(name string, at time.Time, dir, allowParentFallback bool, before func(inode uint64) error) (time.Time, error) {
 	const flags = syscall.O_NOFOLLOW | syscall.O_NONBLOCK
 	f, err := os.OpenFile(name, os.O_RDONLY|flags, 0)
-	if errors.Is(err, os.ErrPermission) {
+	if !dir && errors.Is(err, os.ErrPermission) {
 		f, err = os.OpenFile(name, os.O_WRONLY|flags, 0)
 	}
 	if err != nil {
@@ -495,6 +506,9 @@ func dateOpenedFile(name string, at time.Time, dir bool, before func(inode uint6
 	if testBeforeDate != nil {
 		testBeforeDate(name)
 	}
+	if dir {
+		return dateDir(f, name, fi, at, allowParentFallback)
+	}
 	return dateFile(f, at)
 }
 
@@ -517,6 +531,115 @@ func dateFileTimes(f *os.File, at time.Time) (mtime, ctime time.Time, err error)
 	}
 	return fi.ModTime(), fileInfoCtime(fi), nil
 }
+
+// errDirMtimeUnchanged is returned when every directory mtime syscall returned
+// nil without actually moving the directory's mtime on readback. Wrapping
+// syscall.ENOTSUP lets waiting_attrs retry with backoff and eventually warn
+// instead of falsely settling the date as done on the first silent no-op.
+var errDirMtimeUnchanged = fmt.Errorf("directory mtime unchanged after update: %w", syscall.ENOTSUP)
+
+// dateDir gives the opened directory f the date at and verifies via fstat
+// readback that the mtime moved. On Darwin macFUSE, SYS_FSETATTRLIST on an
+// O_RDONLY directory descriptor can silently succeed without changing mtime.
+// Directories therefore try FD-pinned utimensat first, then FD-pinned futimes
+// (bypassing vfs_attrlist on Darwin), and finally parent-FD-pinned utimensat
+// with AT_SYMLINK_NOFOLLOW after verifying inode, device, directory type, and
+// FUSE mount identity.
+func dateDir(f *os.File, name string, pre os.FileInfo, at time.Time, allowParentFallback bool) (time.Time, error) {
+	preMtime := pre.ModTime()
+	ns := at.UnixNano()
+	var lastErr error
+	try := func(set func() error) (time.Time, bool, error) {
+		if err := set(); err != nil {
+			lastErr = err
+			return time.Time{}, false, nil
+		}
+		fi, err := testDateRead(f)
+		if err != nil {
+			return time.Time{}, false, err
+		}
+		got := fi.ModTime()
+		if dirDateApplied(got, at) || dirDateConcurrentChange(got, preMtime, at) {
+			return got, true, nil
+		}
+		return got, false, nil
+	}
+	if got, ok, err := try(func() error { return dirFDSetMtime(int(f.Fd()), ns) }); err != nil || ok {
+		return got, err
+	}
+	if got, ok, err := try(func() error { return dirFDSetMtimeFutimes(int(f.Fd()), ns) }); err != nil || ok {
+		return got, err
+	}
+	if allowParentFallback {
+		if got, ok, err := try(func() error { return dateDirByParentFD(name, pre, ns) }); err != nil || ok {
+			return got, err
+		}
+	}
+	if lastErr != nil {
+		return time.Time{}, lastErr
+	}
+	return time.Time{}, errDirMtimeUnchanged
+}
+
+// dirDateApplied reports whether readback got matches want exactly or at
+// microsecond truncation (as produced by futimes or a microsecond-resolution
+// mount). Coarser differences (such as an unchanged timestamp within 1 second)
+// are rejected so silent no-ops trigger fallback.
+func dirDateApplied(got, want time.Time) bool {
+	return got.Equal(want) || got.Equal(truncMicro(want))
+}
+
+func truncMicro(t time.Time) time.Time {
+	return time.Unix(t.Unix(), int64(t.Nanosecond()/1000)*1000)
+}
+
+// dirDateConcurrentChange reports that another writer advanced the directory's
+// mtime past pre while we dated it (e.g. creating a child in the folder), so
+// the update did not silently no-op and must not retry or clobber newer work.
+func dirDateConcurrentChange(got, pre, want time.Time) bool {
+	return got.After(pre) && (got.After(want) || !want.After(pre))
+}
+
+func dateDirByParentFD(name string, pre os.FileInfo, ns int64) error {
+	preSt, ok := pre.Sys().(*syscall.Stat_t)
+	if !ok {
+		return syscall.ESTALE
+	}
+	clean := filepath.Clean(name)
+	base := filepath.Base(clean)
+	if base == "" || base == "." || base == "/" || base == ".." {
+		return syscall.ESTALE
+	}
+	parent := filepath.Dir(clean)
+	parentFD, err := unix.Open(parent, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return err
+	}
+	defer unix.Close(parentFD)
+	if err := pin.FUSEIdentityCheckFD(uintptr(parentFD)); err != nil {
+		return err
+	}
+	var st unix.Stat_t
+	if err := unix.Fstatat(parentFD, base, &st, unix.AT_SYMLINK_NOFOLLOW); err != nil {
+		return err
+	}
+	if uint64(st.Ino) != uint64(preSt.Ino) || uint64(st.Dev) != uint64(preSt.Dev) || !fuseFileMode(uint32(st.Mode)).IsDir() { //nolint:unconvert // int types differ on Darwin
+		return syscall.ESTALE
+	}
+	if err := pin.FUSEIdentityCheckDev(uint64(st.Dev)); err != nil { //nolint:unconvert // int32 on Darwin
+		return err
+	}
+	return dirParentFDSetMtime(parentFD, base, ns)
+}
+
+var (
+	dirFDSetMtime        = dirFDSetMtimeDefault
+	dirFDSetMtimeFutimes = dirFDSetMtimeFutimesDefault
+	dirParentFDSetMtime  = func(parentFD int, base string, ns int64) error {
+		stamp := unix.NsecToTimespec(ns)
+		return unix.UtimesNanoAt(parentFD, base, []unix.Timespec{stamp, stamp}, unix.AT_SYMLINK_NOFOLLOW)
+	}
+)
 
 var testDateRead = (*os.File).Stat // replaced by tests
 
