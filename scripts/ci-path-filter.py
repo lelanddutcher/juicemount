@@ -1,10 +1,14 @@
 #!/usr/bin/env python3
-"""Classify changed paths for CI fast-path gating.
+"""Classify changed paths for fine-grained CI job gating.
 
 Fail-open by design:
-- Non-pull_request events (push to main/codex/**, workflow_dispatch) run every job.
-- Missing commits or git diff errors fail open and run every job.
-- Pure docs/README/markdown PRs run only the fast hygiene check and ci-gate.
+- Non-pull_request events (push to main/codex/**, nightly schedule, workflow_dispatch)
+  always run every job.
+- Missing commits, empty diffs, git diff errors, workflow/filter edits, go.mod/go.sum,
+  third_party/, and unknown paths fail open and trigger all applicable jobs.
+- Import-graph safety: internal/respproxy/ is directly imported by nfs/link.go (and
+  transitively by bridge/), so internal/respproxy/ triggers mac-app and mac-nfs in
+  addition to Linux and setup-e2e jobs.
 """
 from __future__ import annotations
 
@@ -15,6 +19,21 @@ import subprocess
 import sys
 
 ROOT = Path(__file__).resolve().parents[1]
+
+GATE_KEYS = (
+    "run_go_vet",
+    "run_linux",
+    "run_mac_app",
+    "run_nfs_and_race",
+    "run_mac_nfs",
+    "run_linux_tagged",
+    "run_setup_e2e",
+)
+
+FORCE_ALL_EXACT = frozenset({
+    ".github/workflows/ci.yml",
+    "scripts/ci-path-filter.py",
+})
 
 DOC_ONLY_EXACT = frozenset({
     "LICENSE",
@@ -28,10 +47,86 @@ DOC_ONLY_PREFIXES = (
     "assets/readme/",
 )
 DOC_ASSET_EXTENSIONS = (".md", ".png", ".jpg", ".jpeg", ".webp", ".svg", ".txt")
+
 APP_UI_ONLY_PREFIXES = (
     "app/JuiceMount/",
     "logos/",
 )
+
+# Server-only packages/binaries proven (via `go list`) NOT imported by ./nfs,
+# ./bridge, or any macOS app binary built by scripts/build-app.sh.
+# Note: internal/respproxy/ and internal/farm/ ARE imported by ./nfs and ./bridge,
+# so they intentionally remain fail-open (NOT listed here).
+SERVER_ONLY_NON_MAC_PREFIXES = (
+    "server/",
+    "internal/farmqueue/",
+    "internal/manager/",
+    "cmd/jm-respproxy/",
+    "cmd/juicemount-manager/",
+    "cmd/jmfarm/",
+    "cmd/jm-manager/",
+    "cmd/jm-farm/",
+)
+
+SETUP_E2E_PREFIXES = (
+    "server/",
+    "internal/respproxy/",
+    "cmd/jm-respproxy/",
+)
+
+GO_VET_SCRIPTS = frozenset({
+    "scripts/ci-path-filter.py",
+    "scripts/check-repo-hygiene.py",
+})
+
+SHARD_SCRIPTS = frozenset({
+    "scripts/ci-path-filter.py",
+    "scripts/go-test-shard.sh",
+    "scripts/shard_tests.py",
+    "scripts/nfs-test-weights.json",
+})
+
+TAGGED_SCRIPTS = frozenset({
+    "scripts/ci-path-filter.py",
+    "scripts/tagged-tests.py",
+    "scripts/test-navigation-latency.sh",
+})
+
+# Scripts invoked by the mac-app job or scripts/build-app.sh.
+MAC_APP_SCRIPTS = frozenset({
+    "scripts/ci-path-filter.py",
+    "scripts/fetch-upstream-juicefs-archive.sh",
+    "scripts/test-release-security-regressions.py",
+    "scripts/tagged-tests.py",
+    "scripts/test-kernel-navigation-latency.py",
+    "scripts/build-app.sh",
+    "scripts/build-bundled-juicefs.sh",
+    "scripts/build-cli.sh",
+    "scripts/build-consumer-contract-probe.sh",
+    "scripts/check-go-security.sh",
+    "scripts/verify-build.sh",
+    "scripts/verify-codesign-runtime.sh",
+    "scripts/verify-macos26-artifact.py",
+    "scripts/verify-service-stamp.py",
+    "scripts/verify-juicefs-sdk.py",
+    "scripts/run-swift-probes.sh",
+    "scripts/test_verify_build.py",
+    "scripts/test_verify_codesign_runtime.py",
+    "scripts/test_verify_macos26_artifact.py",
+    "scripts/test_build_app_output_guard.py",
+    "scripts/test_build_number_ledger.py",
+    "scripts/com.juicemount.agent.plist",
+    "scripts/com.juicemount.serving.plist",
+    "scripts/com.juicemount.unmountd.plist",
+    "scripts/svg2png.swift",
+    "scripts/install.sh",
+    "scripts/uninstall.sh",
+    "scripts/test_install.py",
+})
+
+
+def _all_gates(value: bool) -> dict[str, bool]:
+    return {k: value for k in GATE_KEYS}
 
 
 def _norm(path: str) -> str:
@@ -48,7 +143,6 @@ def is_doc_only(path: str) -> bool:
         return False
     if p in DOC_ONLY_EXACT or p.startswith(DOC_ONLY_PREFIXES):
         return True
-    # Top-level Markdown files (README.md, CHANGELOG.md, CONTRIBUTING.md, etc.).
     if "/" not in p and p.endswith(".md"):
         return True
     if p.startswith("docs/") and p.endswith(DOC_ASSET_EXTENSIONS):
@@ -62,73 +156,108 @@ def is_doc_only(path: str) -> bool:
 
 def is_app_ui_only(path: str) -> bool:
     p = _norm(path)
-    return p.startswith(APP_UI_ONLY_PREFIXES)
+    return not p.endswith(".go") and p.startswith(APP_UI_ONLY_PREFIXES)
 
 
-def is_non_go_only(path: str) -> bool:
+def is_manager_static_only(path: str) -> bool:
     p = _norm(path)
-    if is_doc_only(p) or is_app_ui_only(p):
-        return True
-    if p.startswith(".githooks/"):
-        return True
-    if p.startswith("server/") and not p.endswith(".go"):
-        return True
-    if p.startswith(".github/workflows/") and p != ".github/workflows/ci.yml":
-        return True
-    return False
+    return p.startswith("internal/manager/static/") and not p.endswith(".go")
 
 
-def triggers_setup_e2e(path: str) -> bool:
+def is_other_workflow_or_hook(path: str) -> bool:
     p = _norm(path)
-    return p.startswith("server/") or p in (
-        ".github/workflows/ci.yml",
-        "scripts/ci-path-filter.py",
+    return p.startswith(".githooks/") or (
+        p.startswith(".github/workflows/") and p != ".github/workflows/ci.yml"
     )
+
+
+def needs_go_vet(path: str) -> bool:
+    p = _norm(path)
+    if is_doc_only(p) or is_app_ui_only(p) or is_manager_static_only(p) or is_other_workflow_or_hook(p):
+        return False
+    if p.startswith("server/") and not p.endswith(".go"):
+        return False
+    if p.startswith("scripts/") and not p.endswith(".go") and p not in GO_VET_SCRIPTS:
+        return False
+    return True
+
+
+def needs_linux(path: str) -> bool:
+    p = _norm(path)
+    return not is_doc_only(p) and not is_app_ui_only(p)
+
+
+def needs_mac_app(path: str) -> bool:
+    p = _norm(path)
+    if is_doc_only(p) or is_other_workflow_or_hook(p):
+        return False
+    if p.startswith(SERVER_ONLY_NON_MAC_PREFIXES):
+        return False
+    if p.startswith("scripts/") and not p.endswith(".go") and p not in MAC_APP_SCRIPTS:
+        return False
+    return True
+
+
+def needs_nfs_and_race(path: str) -> bool:
+    p = _norm(path)
+    if is_doc_only(p) or is_app_ui_only(p) or is_manager_static_only(p) or is_other_workflow_or_hook(p):
+        return False
+    if p.startswith("server/") and not p.endswith(".go"):
+        return False
+    if p.startswith("scripts/") and not p.endswith(".go") and p not in SHARD_SCRIPTS:
+        return False
+    return True
+
+
+def needs_mac_nfs(path: str) -> bool:
+    p = _norm(path)
+    if is_doc_only(p) or is_app_ui_only(p) or is_other_workflow_or_hook(p):
+        return False
+    if p.startswith(SERVER_ONLY_NON_MAC_PREFIXES):
+        return False
+    if p.startswith("scripts/") and not p.endswith(".go") and p not in SHARD_SCRIPTS:
+        return False
+    return True
+
+
+def needs_linux_tagged(path: str) -> bool:
+    p = _norm(path)
+    if is_doc_only(p) or is_app_ui_only(p) or is_manager_static_only(p) or is_other_workflow_or_hook(p):
+        return False
+    if p.startswith("server/") and not p.startswith("server/respproxy/"):
+        return False
+    if p.startswith("scripts/") and not p.endswith(".go") and p not in TAGGED_SCRIPTS:
+        return False
+    return True
+
+
+def needs_setup_e2e(path: str) -> bool:
+    p = _norm(path)
+    return p in FORCE_ALL_EXACT or p.startswith(SETUP_E2E_PREFIXES)
 
 
 def classify_paths(changed_files: list[str] | None, event_name: str) -> dict[str, bool]:
     """Return job gate booleans for the given event and changed file list."""
     if event_name != "pull_request":
-        return {
-            "run_code": True,
-            "run_go_vet": True,
-            "run_nfs_and_race": True,
-            "run_setup_e2e": True,
-        }
+        return _all_gates(True)
     if not changed_files:
-        # Fail open if git diff returned nothing or could not be computed.
-        return {
-            "run_code": True,
-            "run_go_vet": True,
-            "run_nfs_and_race": True,
-            "run_setup_e2e": True,
-        }
+        return _all_gates(True)
     normed = [_norm(f) for f in changed_files if _norm(f)]
     if not normed:
-        return {
-            "run_code": True,
-            "run_go_vet": True,
-            "run_nfs_and_race": True,
-            "run_setup_e2e": True,
-        }
+        return _all_gates(True)
+    if any(p in FORCE_ALL_EXACT for p in normed):
+        return _all_gates(True)
+    if all(is_doc_only(p) for p in normed):
+        return _all_gates(False)
 
-    run_code = any(not is_doc_only(p) for p in normed)
-    if not run_code:
-        return {
-            "run_code": False,
-            "run_go_vet": False,
-            "run_nfs_and_race": False,
-            "run_setup_e2e": False,
-        }
-
-    run_go_vet = any(not is_non_go_only(p) for p in normed)
-    run_nfs_and_race = any(not is_doc_only(p) and not is_app_ui_only(p) for p in normed)
-    run_setup_e2e = any(triggers_setup_e2e(p) for p in normed)
     return {
-        "run_code": True,
-        "run_go_vet": run_go_vet,
-        "run_nfs_and_race": run_nfs_and_race,
-        "run_setup_e2e": run_setup_e2e,
+        "run_go_vet": any(needs_go_vet(p) for p in normed),
+        "run_linux": any(needs_linux(p) for p in normed),
+        "run_mac_app": any(needs_mac_app(p) for p in normed),
+        "run_nfs_and_race": any(needs_nfs_and_race(p) for p in normed),
+        "run_mac_nfs": any(needs_mac_nfs(p) for p in normed),
+        "run_linux_tagged": any(needs_linux_tagged(p) for p in normed),
+        "run_setup_e2e": any(needs_setup_e2e(p) for p in normed),
     }
 
 
