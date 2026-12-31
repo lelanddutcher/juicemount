@@ -397,7 +397,12 @@ func (h *JuiceMountHandler) followFile(handle uint64, e *metadata.Entry, kind me
 	if syntheticInode(inode) {
 		return e, nil
 	}
-	replacedRegular := !e.IsDir && !isSidecarName(path.Base(e.Path))
+	// Writes and attribute changes already enforce handle identity inside their
+	// serialized turn (writeTurns / checkHandle) so an interleaved stale-handle
+	// WRITE still breaks coalescing across adjacent valid WRITEs. Reads and
+	// attribute lookups have no checkHandle gate and must fail STALE here.
+	changes := kind == metadata.WaitWrite || kind == metadata.WaitChange
+	replacedRegular := !changes && !e.IsDir && !isSidecarName(path.Base(e.Path))
 	if h.goneInodes.has(inode) {
 		if replacedRegular {
 			return nil, &nfslib.NFSStatusError{NFSStatus: nfslib.NFSStatusStale}
@@ -412,7 +417,7 @@ func (h *JuiceMountHandler) followFile(handle uint64, e *metadata.Entry, kind me
 	}
 	// A change and a read keep separate settle timers so intervening reads do
 	// not reset a write's settleGiveUp bound.
-	changes, key := kind == metadata.WaitWrite || kind == metadata.WaitChange, settleKey(inode, "")
+	key := settleKey(inode, "")
 	if changes {
 		key = "\x00" + key
 	}
