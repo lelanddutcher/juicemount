@@ -56,7 +56,7 @@ func TestScopedPruneJudgesSidecars(t *testing.T) {
 	left := func(when string, want ...string) {
 		t.Helper()
 		token := rc.scanToken()
-		if _, err := rc.scopedPruneOwned("d", listing, &token, from); err != nil {
+		if _, _, err := rc.scopedPruneOwned("d", listing, &token, from); err != nil {
 			t.Fatal(err)
 		}
 		kids, err := store.ListChildren("d")
@@ -194,7 +194,7 @@ func TestUploadsThatEndUnderAnOldListingKeepTheirRows(t *testing.T) {
 			underAnOldListing += len(server) - len(listing)
 			mu.Unlock()
 			token := rc.scanToken()
-			if _, err := rc.scopedPruneOwned(dir, listing, &token, from); err != nil && !errors.Is(err, ErrMirrorConflict) {
+			if _, _, err := rc.scopedPruneOwned(dir, listing, &token, from); err != nil && !errors.Is(err, ErrMirrorConflict) {
 				t.Fatal(err)
 			}
 		}
@@ -267,7 +267,7 @@ func TestAFolderNamedLikeASidecarIsNone(t *testing.T) {
 		from[e.Path] = store.LookupByPath(e.Path).Version
 	}
 	token := rc.scanToken()
-	if _, err := rc.scopedPruneOwned("d", map[string]struct{}{}, &token, from); err != nil {
+	if _, _, err := rc.scopedPruneOwned("d", map[string]struct{}{}, &token, from); err != nil {
 		t.Fatal(err)
 	}
 	if store.LookupByPath("d/._true") == nil {
