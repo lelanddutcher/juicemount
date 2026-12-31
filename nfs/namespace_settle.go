@@ -202,10 +202,11 @@ func (c *namespaceCoordinator) settleLoop(op *namespaceOperation, what string, n
 		c.mu.Lock()
 		held := time.Since(op.failedAt)
 		switch {
-		case stopping || errors.Is(err, errHeldByJournal):
-			op.settling = false
-		case err == nil:
+		case !stopping && err == nil:
 			delete(c.active, op)
+			op.settling = false
+		case stopping || c.stopping || errors.Is(err, errHeldByJournal):
+			op.settling = false
 		}
 		again := op.settling && err != nil
 		c.signalLocked()

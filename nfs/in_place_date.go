@@ -98,9 +98,12 @@ func (d *inPlaceDates) changed(row *metadata.Entry, at, from time.Time, run ownR
 		still = time.Since(f.moved) < dateEvery
 	case f.run.known():
 	default:
-		// The first change here. The file had the date that clients know. When its last
-		// change is old, the wait for the end of the write hides nothing that is new.
-		still = row.MtimeNsecKnown && heard.UnixNano() == run.start.mtime && from.Sub(time.Unix(0, run.start.ctime)) > lateChange
+		// The first change here. The file had the date that clients know. Either juicefs
+		// proved the exact (mtime, ctime) seen when opening/listing matches what the
+		// first transaction replaced (patch 0060), or its last change is old enough that
+		// waiting for the end of the write hides nothing new.
+		still = row.MtimeNsecKnown && heard.UnixNano() == run.start.mtime &&
+			(run.seen || from.Sub(time.Unix(0, run.start.ctime)) > lateChange)
 	}
 	if !f.waits() {
 		f.size, f.own = row.Size, true

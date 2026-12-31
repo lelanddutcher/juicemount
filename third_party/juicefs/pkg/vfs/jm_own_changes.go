@@ -7,11 +7,13 @@
  *
  * Body: the inode(8).
  *
- * Reply: errno(1). On errno 0 also flags(1; bit 1: this process made the file and
- * nobody else changed it since), a number for this process(8), the number of the
- * run(8), and the mtime and ctime in nanoseconds before the run(8, 8) and after
- * it(8, 8). ENODATA: it knows of no change. ENOTSUP: the metadata engine does not
- * note them. EINVAL for a malformed body, and from a juicefs without this patch.
+ * Reply: errno(1). On errno 0 also flags(1; bit 0: this process made the file and
+ * nobody else changed it since; bit 1: Start matches the exact (mtime, ctime) this
+ * process observed when opening/listing the file, patch 0060), a number for this
+ * process(8), the number of the run(8), and the mtime and ctime in nanoseconds before
+ * the run(8, 8) and after it(8, 8). ENODATA: it knows of no change. ENOTSUP: the
+ * metadata engine does not note them. EINVAL for a malformed body, and from a juicefs
+ * without this patch.
  */
 
 package vfs
@@ -57,7 +59,10 @@ func (v *VFS) jmOwnChangesMsg(r *utils.Buffer, out io.Writer) {
 	}
 	reply := []byte{0, 0}
 	if run.Born {
-		reply[1] = 1
+		reply[1] |= 1
+	}
+	if run.Seen {
+		reply[1] |= 2
 	}
 	for _, n := range []uint64{jmProcess, run.ID, uint64(run.Start.Mtime), uint64(run.Start.Ctime), uint64(run.End.Mtime), uint64(run.End.Ctime)} {
 		reply = binary.BigEndian.AppendUint64(reply, n)

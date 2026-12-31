@@ -1394,6 +1394,15 @@ func (s *SpoolStore) HasPending(volRelPath string) bool {
 	return ok
 }
 
+// PendingPaths returns the volume-relative paths currently tracked in the
+// in-memory spool index (O(active uploads), nil when empty).
+func (s *SpoolStore) PendingPaths() []string {
+	if s == nil || s.index == nil {
+		return nil
+	}
+	return s.index.Keys()
+}
+
 // EvictIndex removes the in-memory index entry for nfsPath, but ONLY if the
 // currently-indexed entry's row id matches `id` (identity-checked, mirroring
 // QuarantineDrain's eviction). A non-matching slot means a newer writer rotated

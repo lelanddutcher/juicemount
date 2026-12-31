@@ -247,6 +247,7 @@ func (s *Store) publishEntryLocked(e *Entry) {
 	s.markCachePublicationLocked(e)
 	s.pathCache[e.Path] = e
 	s.addToChildrenIdx(e)
+	s.noteDirMutatedLocked(parentKeyOf(e.Path))
 }
 
 // PublishExpected updates exactly the observed row (or creates the observed
@@ -436,5 +437,6 @@ func (s *Store) DeleteExpected(expected MirrorToken) (MirrorToken, error) {
 		delete(s.pathCache, expected.Path)
 	}
 	delete(s.dirVisibilityMtime, expected.Path)
+	s.notePathDeletedLocked(expected.Path)
 	return absent, nil
 }

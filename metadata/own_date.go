@@ -54,6 +54,7 @@ func (s *Store) SetOwnMtime(entryPath string, inode uint64, mtime time.Time) err
 			e.Version.Revision++
 		}
 	}
+	s.noteDirMutatedLocked(parentKeyOf(entryPath))
 	return nil
 }
 

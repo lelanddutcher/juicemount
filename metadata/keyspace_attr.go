@@ -208,6 +208,7 @@ func (rc *RedisClient) reconcileFileAttrsOwned(inodes []uint64, generation uint6
 	if token.backend != generation || !rc.scanTokenValid(token) {
 		return nil, nil, ErrBackendUnqualified
 	}
+	startDeleteGen := rc.store.DeleteGen()
 	guard := rc.loadUploadProbe()
 	known := make([]*Entry, 0, len(inodes))
 	var folders []uint64 // only their rights
@@ -341,7 +342,7 @@ func (rc *RedisClient) reconcileFileAttrsOwned(inodes []uint64, generation uint6
 					Inode:          e.Inode,
 					Mode:           mode,
 					// Another client's part committed after this mtime.
-					span: &attrSpan{ctime: ctime, sig: sig, lateCommit: true, echoGen: rc.store.ownEchoGen(e.Inode), from: e.Version, fenced: true},
+					span: &attrSpan{ctime: ctime, sig: sig, lateCommit: true, echoGen: rc.store.ownEchoGen(e.Inode), from: e.Version, fenced: true, deleteFenced: true, deleteFence: startDeleteGen},
 				})
 				continue
 			}
@@ -357,7 +358,7 @@ func (rc *RedisClient) reconcileFileAttrsOwned(inodes []uint64, generation uint6
 				// The Mac's own bytes (an exact content mark) are reported
 				// with their true mtime (review N6). Nothing is used up
 				// before the write (settleOwnMarks).
-				span: &attrSpan{sig: sig, own: rc.store.ownBytes(e.Inode, size, mtime, ctime, sig), echoGen: rc.store.ownEchoGen(e.Inode), from: e.Version, fenced: true},
+				span: &attrSpan{sig: sig, own: rc.store.ownBytes(e.Inode, size, mtime, ctime, sig), echoGen: rc.store.ownEchoGen(e.Inode), from: e.Version, fenced: true, deleteFenced: true, deleteFence: startDeleteGen},
 			}
 			if ctimeOK {
 				up.span.ctime = ctime

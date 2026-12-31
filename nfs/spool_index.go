@@ -54,6 +54,21 @@ func (idx *SpoolIndex) Lookup(path string) (*SpoolEntry, bool) {
 	return e, ok
 }
 
+// Keys returns a snapshot of all active paths currently in the index, or nil
+// when the index is empty.
+func (idx *SpoolIndex) Keys() []string {
+	idx.mu.RLock()
+	defer idx.mu.RUnlock()
+	if len(idx.byPath) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(idx.byPath))
+	for p := range idx.byPath {
+		out = append(out, p)
+	}
+	return out
+}
+
 // Delete removes path from the index unconditionally. Called when the
 // caller is certain it owns the entry at this path. Prefer
 // DeleteIfMatches when there's any chance another writer has rotated in

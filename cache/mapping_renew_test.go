@@ -3,8 +3,14 @@ package cache
 import (
 	"errors"
 	"fmt"
+	"slices"
+	"strings"
+	"sync"
 	"testing"
 	"time"
+
+	"github.com/lelanddutcher/juicemount/internal/netprofile"
+	"github.com/redis/go-redis/v9"
 )
 
 // dueReader has one list for each of n small files, read in this order more than
@@ -129,5 +135,180 @@ func TestRenewMappingsWithoutAnAnswer(t *testing.T) {
 	r.SetRemoteAvailable(false)
 	if err := r.RenewMappings(100, 0, 0, 20*time.Millisecond); err != nil {
 		t.Fatalf("without a server: %v", err)
+	}
+}
+
+// 16 scattered small files read at once over a simulated 200 ms RTT link
+// complete in <= 0.6 s via bounded parallel batching, both on a far link and
+// before the link has been classified high-latency, without flooding Redis.
+func TestRenewMappingsParallel16Files200ms(t *testing.T) {
+	const total = 1600
+	const concurrent = 16
+	const rtt = 200 * time.Millisecond
+	raw, attr := fileAttr(1700000000, 4096)
+
+	for _, tc := range []struct {
+		name    string
+		far     bool
+		stagger time.Duration
+		timeout time.Duration
+	}{
+		{name: "far link simultaneous", far: true, timeout: 4 * time.Second},
+		{name: "unclassified link simultaneous", far: false, timeout: 500 * time.Millisecond},
+		{name: "far link staggered 5ms", far: true, stagger: 5 * time.Millisecond, timeout: 4 * time.Second},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.far {
+				slow := netprofile.ClassSlow
+				netprofile.Default().ForceClass(&slow)
+				for range 20 {
+					netprofile.Default().ObserveRTT(rtt)
+				}
+			} else {
+				netprofile.Default().ForceClass(nil)
+				netprofile.Default().ResetForTransportChange()
+			}
+			t.Cleanup(func() {
+				netprofile.Default().ForceClass(nil)
+				netprofile.Default().ResetForTransportChange()
+			})
+
+			h := &slowServer{
+				after: rtt,
+				reply: func(string) (string, string) { return raw, listOf(10) },
+			}
+			r := boundReader(t, h)
+			for i := range total {
+				key := fmt.Sprintf("%d_0", 100+i)
+				r.sliceCache[key] = []SliceInfo{{SliceID: 9, Size: 4096, Len: 4096}}
+				r.sliceFetched[key] = time.Now().Add(-2*time.Hour + time.Duration(i)*time.Second)
+				r.attrWitness[key], r.inodeAttr[uint64(100+i)] = attr, attr
+			}
+
+			var wg sync.WaitGroup
+			durs := make([]time.Duration, concurrent)
+			errs := make([]error, concurrent)
+			start := make(chan struct{})
+			for i := range concurrent {
+				wg.Add(1)
+				go func(idx int) {
+					defer wg.Done()
+					<-start
+					if tc.stagger > 0 {
+						time.Sleep(time.Duration(idx) * tc.stagger)
+					}
+					t0 := time.Now()
+					errs[idx] = r.RenewMappings(uint64(100+idx*100), 0, 0, tc.timeout)
+					durs[idx] = time.Since(t0)
+				}(i)
+			}
+			wall0 := time.Now()
+			close(start)
+			wg.Wait()
+			wall := time.Since(wall0)
+
+			for i, err := range errs {
+				if err != nil {
+					t.Fatalf("file %d failed: %v", i, err)
+				}
+				if got := r.sliceCache[fmt.Sprintf("%d_0", 100+i*100)][0].SliceID; got != 10 {
+					t.Fatalf("file %d slice = %d, want 10", i, got)
+				}
+			}
+			if h.most > mappingTrips {
+				t.Fatalf("concurrent trips = %d, exceeded bound %d", h.most, mappingTrips)
+			}
+			slices.Sort(durs)
+			t.Logf("%s: wall=%v min=%v median=%v max=%v trips=%d max_in_flight=%d",
+				tc.name, wall.Round(time.Millisecond), durs[0].Round(time.Millisecond),
+				durs[len(durs)/2].Round(time.Millisecond), durs[len(durs)-1].Round(time.Millisecond),
+				h.trips, h.most)
+			if wall > 600*time.Millisecond {
+				t.Fatalf("wall time %v exceeded 600ms target", wall)
+			}
+		})
+	}
+}
+
+// Neighbours piggybacked by dueBeside refresh their fetch age without bumping
+// their LRU last-use timestamp above genuinely recently-read files.
+func TestRenewMappingsNeighboursDoNotPolluteLRU(t *testing.T) {
+	r, h, server := dueReader(t, 10)
+	h.answer = func(key string, _ int) (string, string) { return server[key], listOf(9) }
+	cold := time.Now().Add(-2 * time.Hour)
+	r.usedMu.Lock()
+	r.used = map[uint64]int64{}
+	for i := range 10 {
+		ns := cold.Add(time.Duration(i) * time.Second).UnixNano()
+		r.used[uint64(100+i)] = ns
+		if ns > r.maxUsedNS {
+			r.maxUsedNS = ns
+		}
+	}
+	r.usedMu.Unlock()
+
+	if err := r.RenewMappings(100, 0, 0, time.Second); err != nil {
+		t.Fatal(err)
+	}
+	if time.Since(r.lastUse(100)) > time.Minute {
+		t.Fatalf("requested file 100 was not touched: lastUse=%v", r.lastUse(100))
+	}
+	for i := 1; i < 10; i++ {
+		want := cold.Add(time.Duration(i) * time.Second)
+		if got := r.lastUse(uint64(100 + i)); !got.Equal(want) {
+			t.Fatalf("unwanted neighbour %d had lastUse bumped to %v (want %v)", 100+i, got, want)
+		}
+	}
+}
+
+func BenchmarkRenewMappings16SmallFiles200ms(b *testing.B) {
+	const total = 1600
+	const concurrent = 16
+	const rtt = 200 * time.Millisecond
+	raw, attr := fileAttr(1700000000, 4096)
+	slow := netprofile.ClassSlow
+	netprofile.Default().ForceClass(&slow)
+	for range 20 {
+		netprofile.Default().ObserveRTT(rtt)
+	}
+	b.Cleanup(func() {
+		netprofile.Default().ForceClass(nil)
+		netprofile.Default().ResetForTransportChange()
+	})
+	h := &slowServer{
+		after: rtt,
+		reply: func(string) (string, string) { return raw, listOf(10) },
+	}
+	rdb := redis.NewClient(&redis.Options{Addr: "127.0.0.1:0"})
+	b.Cleanup(func() { _ = rdb.Close() })
+	rdb.AddHook(h)
+	r := NewReader(b.TempDir(), DefaultBlockSize, rdb)
+	r.binding = VolumeBinding{Version: 1, Backend: strings.Repeat("a", 64), UUID: "bench", BlockSize: DefaultBlockSize}
+	b.Cleanup(r.Stop)
+
+	b.ResetTimer()
+	for range b.N {
+		b.StopTimer()
+		r.sliceMu.Lock()
+		for i := range total {
+			key := fmt.Sprintf("%d_0", 100+i)
+			r.sliceCache[key] = []SliceInfo{{SliceID: 9, Size: 4096, Len: 4096}}
+			r.sliceFetched[key] = time.Now().Add(-2*time.Hour + time.Duration(i)*time.Second)
+			r.attrWitness[key], r.inodeAttr[uint64(100+i)] = attr, attr
+		}
+		r.sliceMu.Unlock()
+		b.StartTimer()
+
+		var wg sync.WaitGroup
+		for i := range concurrent {
+			wg.Add(1)
+			go func(idx int) {
+				defer wg.Done()
+				if err := r.RenewMappings(uint64(100+idx*100), 0, 0, 4*time.Second); err != nil {
+					b.Errorf("file %d: %v", idx, err)
+				}
+			}(i)
+		}
+		wg.Wait()
 	}
 }
