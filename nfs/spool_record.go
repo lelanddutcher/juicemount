@@ -130,6 +130,7 @@ type recordState struct {
 	reopenedAt time.Time
 	idleSaid   bool // endIfIdle ran since the last change
 	renamed    bool // the save got another name since its last byte (endSignLocked)
+	fastRename bool // renamed while no open writer held the file (SPEED-5)
 }
 
 // spoolRecord is the attribute's content.

@@ -29,7 +29,7 @@ func (d *Drainer) openFrontTarget(rt drainRoute, row *metadata.SpoolRow, e *Spoo
 	f := e.frontNow()
 	base, accepted := d.rowDrainBase(row)
 	tainted := lease.taints(accepted)
-	op, ok := d.beginInstallLease(row)
+	op, ok := d.beginFinishLease(row)
 	if !ok {
 		return nil, false
 	}

@@ -1577,10 +1577,10 @@ func (h *JuiceMountHandler) SetSpool(spool *SpoolStore, drainer *Drainer) {
 		// FUSE yet. Without this, Stat reports the Create-time size 0 until
 		// the next Redis reconcile.
 		drainer.SetOnDrainAdmission(func(name string) *namespaceOperation {
-			return h.namespace.beginDrain([]string{name})
+			return h.namespace.begin([]string{name})
 		})
 		drainer.SetOnDirAdmission(func(name string) *namespaceOperation {
-			return h.namespace.beginShallow([]string{name})
+			return h.namespace.beginDrainShallow([]string{name})
 		})
 		drainer.SetOnDrainEffects(h.applyLegacyDrainEffects)
 		drainer.SetOnDrainSucceeded(h.publishLegacyDrainReconcile)
@@ -5855,6 +5855,9 @@ func (jfs *juiceFS) rename(oldpath, newpath string, op *namespaceOperation) erro
 	}
 	save, offline := jfs.handler.localSave(oldpath), pin.IsOffline()
 	destSave := jfs.handler.localSave(newpath) // it ends below
+	if op != nil && op.waited && oldpath != newpath {
+		jfs.handler.firstTries.markWaited(jfs.mutationKey("rename", oldpath, newpath))
+	}
 	// late: a teammate's version came to the new name after the program asked (late_rename.go).
 	late := false
 	// alone: files of the server take part, and the server follows later.
@@ -6167,6 +6170,13 @@ func (jfs *juiceFS) rename(oldpath, newpath string, op *namespaceOperation) erro
 			// the directory we had just caused to exist. See
 			// MigrateForRename's note and JuiceMount task #2.
 			defer spool.SignalReady()
+		}
+		if n > 0 && oldpath != newpath && !isSillyRenameTarget(newpath) && (oldEntry == nil || !oldEntry.IsDir) {
+			defer func() {
+				spool.confirmFastRenameIfTracked(newpath)
+				spool.whoWake()
+				spool.scheduleRenameSweep(renameFinalizeIdle + 5*time.Millisecond)
+			}()
 		}
 	}
 

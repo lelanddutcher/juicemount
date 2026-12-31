@@ -744,7 +744,15 @@ func (d *Drainer) DrainPausedReason() string {
 // SetOnDirAdmission installs the shallow admission used to create a spooled
 // folder on the volume; call before Start.
 func (d *Drainer) SetOnDirAdmission(fn func(string) *namespaceOperation) {
-	d.onDirAdmission = fn
+	if fn == nil {
+		d.onDirAdmission = nil
+		return
+	}
+	d.onDirAdmission = func(name string) *namespaceOperation {
+		op := fn(name)
+		op.markDrain()
+		return op
+	}
 }
 
 func (d *Drainer) SetOnDrainEffects(fn func(metadata.DrainCommitItem, metadata.DrainCommitResult, *os.File, []byte) error) {

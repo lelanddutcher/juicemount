@@ -189,6 +189,13 @@ type SpoolStore struct {
 	wakeMu      sync.RWMutex
 	wakeDrainer func()
 
+	// renameSweepTimer coalesces short-idle sweeper wakeups for saves that were
+	// renamed into place (SPEED-5) so teammates do not wait for the 1 s sweeper tick.
+	renameSweepMu    sync.Mutex
+	renameSweepAt    time.Time
+	renameSweepTimer *time.Timer
+	renameSweepGen   uint64
+
 	// manifest is the append-only JSONL audit log under <root>/manifest.log.
 	// May be nil if open failed at construction; that case becomes a
 	// no-op for the audit path (drain still proceeds normally).
@@ -1098,6 +1105,7 @@ func (s *SpoolStore) sweepOnce(idle time.Duration) int {
 	}
 	entries := s.index.Snapshot()
 	n := 0
+	var nextRename time.Duration
 	for _, e := range entries {
 		if _, edit := s.editTemps.Load(path.Base(e.NFSPath())); edit {
 			continue // the edit renames it or takes it away
@@ -1106,11 +1114,69 @@ func (s *SpoolStore) sweepOnce(idle time.Duration) int {
 			n++
 			continue
 		}
+		if rem := e.renameSweepRemaining(idle); rem > 0 && (nextRename == 0 || rem < nextRename) {
+			nextRename = rem
+		}
 		if e.escalateIfStuck(s.escalateAfter) {
 			n++
 		}
 	}
+	if nextRename > 0 {
+		s.scheduleRenameSweep(nextRename + 5*time.Millisecond)
+	}
 	return n
+}
+
+// scheduleRenameSweep schedules a coalesced sweeper wakeup after delay so
+// renamed saves finalize near renameFinalizeIdle instead of waiting for the 1 s
+// sweeper tick. Stops cleanly in Stop().
+func (s *SpoolStore) scheduleRenameSweep(delay time.Duration) {
+	if s == nil || s.closed.Load() {
+		return
+	}
+	if delay < 0 {
+		delay = 0
+	}
+	target := time.Now().Add(delay)
+	s.renameSweepMu.Lock()
+	defer s.renameSweepMu.Unlock()
+	if s.closed.Load() {
+		return
+	}
+	if s.renameSweepTimer != nil && !s.renameSweepAt.IsZero() && !target.Before(s.renameSweepAt) {
+		return
+	}
+	if s.renameSweepTimer != nil {
+		s.renameSweepTimer.Stop()
+	}
+	s.renameSweepGen++
+	gen := s.renameSweepGen
+	s.renameSweepAt = target
+	s.renameSweepTimer = time.AfterFunc(delay, func() {
+		s.renameSweepMu.Lock()
+		if s.renameSweepGen != gen {
+			s.renameSweepMu.Unlock()
+			return
+		}
+		s.renameSweepAt = time.Time{}
+		s.renameSweepTimer = nil
+		closed := s.closed.Load()
+		s.renameSweepMu.Unlock()
+		if !closed {
+			s.whoSweepNow()
+		}
+	})
+}
+
+func (s *SpoolStore) stopRenameSweep() {
+	s.renameSweepMu.Lock()
+	s.renameSweepGen++
+	if s.renameSweepTimer != nil {
+		s.renameSweepTimer.Stop()
+		s.renameSweepTimer = nil
+	}
+	s.renameSweepAt = time.Time{}
+	s.renameSweepMu.Unlock()
 }
 
 // StartSweeper launches the background idle-finalize loop and returns a stop
@@ -1376,6 +1442,7 @@ func (s *SpoolStore) Meta() *metadata.SpoolStore { return s.meta }
 // must close them first. Idempotent.
 func (s *SpoolStore) Stop() {
 	s.closed.Store(true)
+	s.stopRenameSweep()
 	s.whoStop()
 	s.ended.stop()
 	if s.manifest != nil {
@@ -2642,7 +2709,8 @@ func (s *SpoolStore) renameOver(oldPath, newPath string, known *knownFile) (move
 			requeued = true
 		}
 		s.index.keepFormer(m.OldPath)
-		s.followMigration(m)
+		exact := m.OldPath == oldPath && m.NewPath == newPath && oldPath != newPath
+		s.followMigrationRenamed(m, exact)
 	}
 	// The new save has the name already. In the other order, a program that opens the
 	// file meanwhile finds no save, and the volume has no such file yet.
@@ -2688,6 +2756,10 @@ func (s *SpoolStore) renameOver(oldPath, newPath string, known *knownFile) (move
 // followMigration gives the open save of a moved row its new name, and returns it.
 // The caller holds every shard.
 func (s *SpoolStore) followMigration(m metadata.SpoolPathMigration) *SpoolEntry {
+	return s.followMigrationRenamed(m, false)
+}
+
+func (s *SpoolStore) followMigrationRenamed(m metadata.SpoolPathMigration, ownRename bool) *SpoolEntry {
 	s.clearReadFault(m.OldPath, m.OldID)
 	s.clearReadFault(m.NewPath, m.NewID)
 	e, ok := s.index.Lookup(m.OldPath)
@@ -2698,11 +2770,12 @@ func (s *SpoolStore) followMigration(m metadata.SpoolPathMigration) *SpoolEntry 
 		return nil
 	}
 	s.index.Rotate([]spoolIndexRotate{{
-		oldID:   m.OldID,
-		newID:   m.NewID,
-		oldPath: m.OldPath,
-		newPath: m.NewPath,
-		entry:   e,
+		oldID:     m.OldID,
+		newID:     m.NewID,
+		oldPath:   m.OldPath,
+		newPath:   m.NewPath,
+		entry:     e,
+		ownRename: ownRename,
 	}})
 
 	// Close the eviction race: if a drain for this row completed in
@@ -3347,9 +3420,9 @@ func (e *SpoolEntry) NFSPath() string {
 func (e *SpoolEntry) adoptRename(newPath string, newID int64) {
 	e.mu.Lock()
 	// A sign of its end (endSignLocked): its own new name. Not the new name of a folder above
-	// it, which somebody else can give while the program pauses (as in endedBefore).
-	e.rec.renamed = e.rec.renamed || path.Base(e.nfsPath) != path.Base(newPath)
-	e.who.signed = time.Now()
+	// it, which somebody else can give while the program pauses (as in endedBefore), and
+	// never a sillyrename to a hidden .nfs name.
+	e.markRenamedLocked(false, newPath)
 	e.nfsPath = newPath
 	e.id = newID
 	e.cohortID.Store(newID)
@@ -4065,6 +4138,95 @@ func effectiveSmallSpoolFinalizeIdle() time.Duration {
 	return smallSpoolFinalizeIdle
 }
 
+// renameFinalizeIdle (SPEED-5): a save that was renamed into its final name
+// (atomic save-by-rename or move-away) is already complete when no program holds
+// it open for writing. Waiting 200 ms instead of 5 s makes atomic saves visible
+// to teammates in under a second while still absorbing immediate post-rename
+// SETATTRs or a program that writes immediately after its rename.
+const renameFinalizeIdle = 200 * time.Millisecond
+
+// isSillyRenameTarget reports whether name is an NFS client sillyrename target
+// (macOS/Linux .nfs.* / .nfs<24-hex>). Such renames mean an open file was
+// unlinked/replaced, never that a program finished saving into its final name.
+func isSillyRenameTarget(name string) bool {
+	return sillyName(name) || strings.HasPrefix(path.Base(name), gonePrefix)
+}
+
+// markRenamedLocked records a rename into newPath. Only saves renamed while no
+// open writer holds them qualify for SPEED-5 fast finalize; when open-file
+// tracking monitors the save (>= 1 MiB), fastRename stays false until
+// confirmFastRenameIfTracked verifies synchronously during RENAME that no
+// writer reopened the file. The caller holds e.mu.
+func (e *SpoolEntry) markRenamedLocked(ownRename bool, newPath string) {
+	if isSillyRenameTarget(newPath) {
+		e.rec.renamed = false
+		e.rec.fastRename = false
+		return
+	}
+	if ownRename || path.Base(e.nfsPath) != path.Base(newPath) {
+		e.rec.renamed = true
+		e.who.signed = time.Now()
+		e.rec.fastRename = !e.whoTrackingLocked()
+	}
+}
+
+// fastRenameLocked reports that this save was renamed into its final name while
+// no open writer held it, every written byte is committed with no pending
+// writes, and no earlier end guess was proved wrong by a later WRITE. The caller
+// holds e.mu.
+func (e *SpoolEntry) fastRenameLocked() bool {
+	return e.rec.fastRename && e.rec.renamed && !isSillyRenameTarget(e.nfsPath) && (e.committed || e.writtenEnd == 0) && e.wrongEnds == 0 &&
+		!e.rec.open && len(e.rec.fresh) == 0 && e.parked == 0 &&
+		!e.writeInLineLocked()
+}
+
+// fastRenameClosedLocked reports that this save was closed by its writer BEFORE
+// its atomic rename (w.signed after w.left, with no subsequent open-writer
+// observation) and a walk saw nobody holding it. Files renamed while still open
+// keep the full SAVE-69 whoSettle window so a close-and-reopen within half a
+// second never exposes a half file. The caller holds e.mu.
+func (e *SpoolEntry) fastRenameClosedLocked() bool {
+	return e.fastRenameLocked() && !e.who.nobody.IsZero() && len(e.who.holders) == 0 &&
+		e.who.ofClose && !e.who.left.IsZero() && e.who.signed.After(e.who.left) &&
+		!e.who.seen.After(e.who.left) && !e.who.told.After(e.who.left) && !e.who.maybe.After(e.who.signed)
+}
+
+// fastRenameRemainingLocked returns how long remains before a fast-rename entry
+// has been quiet past quiet since its rename sign, last write, and last possible
+// open-writer observation (who.maybe). Returns 0 if already elapsed. The caller holds e.mu.
+func (e *SpoolEntry) fastRenameRemainingLocked(quiet time.Duration) time.Duration {
+	rem := max(quiet-time.Since(e.who.signed), quiet-time.Since(e.lastWrite.Load()))
+	if !e.who.maybe.IsZero() {
+		rem = max(rem, quiet-time.Since(e.who.maybe))
+	}
+	if rem <= 0 {
+		return 0
+	}
+	return rem
+}
+
+// renameSweepRemaining returns how long until a renamed entry eligible for
+// fast-finalize will cross renameFinalizeIdle, or 0 if not applicable.
+func (e *SpoolEntry) renameSweepRemaining(idle time.Duration) time.Duration {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	if e.closed || e.refcount != 0 || !e.fastRenameLocked() || e.whoAwaitsFirstLookLocked() {
+		return 0
+	}
+	switch e.whoLocked() {
+	case whoOpen:
+		if !e.fastRenameClosedLocked() || !e.who.looked.After(e.who.signed) {
+			return 0
+		}
+	case whoNotKnown:
+		if !e.who.maybe.IsZero() || e.whoTrackingLocked() {
+			return 0
+		}
+	}
+	quiet := min(renameFinalizeIdle, idle)
+	return e.fastRenameRemainingLocked(quiet)
+}
+
 // MarkCommitted records that the client issued an NFS COMMIT for this entry —
 // an explicit durability request that lets the sweeper finalize it on the short
 // idle even when large (#105). Idempotent; safe under concurrent COMMITs.
@@ -4131,9 +4293,20 @@ func (e *SpoolEntry) endIfIdle(idle time.Duration) {
 func (e *SpoolEntry) idleLocked(idle time.Duration) bool {
 	switch e.whoLocked() {
 	case whoClosed:
+		if e.fastRenameLocked() {
+			quiet := min(renameFinalizeIdle, idle)
+			return e.silentLocked(quiet) && time.Since(e.who.signed) >= quiet && time.Since(e.who.maybe) >= quiet
+		}
 		// Its program closed it, and nothing came since: no more silence is needed.
 		return e.silentLocked(e.store.who.settleTime())
 	case whoOpen:
+		// If open-file tracking confirmed the program closed this file BEFORE
+		// its atomic rename and a post-rename walk confirmed nobody reopened it,
+		// finalize on renameFinalizeIdle instead of waiting the full 5 s whoSettle.
+		if e.fastRenameClosedLocked() && e.who.looked.After(e.who.signed) {
+			quiet := min(renameFinalizeIdle, idle)
+			return e.silentLocked(quiet) && time.Since(e.who.signed) >= quiet && time.Since(e.who.maybe) >= quiet
+		}
 		if e.endSignLocked() && !e.writeInLineLocked() {
 			// It has its last name or its date, and the program keeps it open, as an
 			// editor does with its project. Teammates must not wait for the next close.
@@ -4147,6 +4320,9 @@ func (e *SpoolEntry) idleLocked(idle time.Duration) bool {
 	// The silence begins after the last moment at which a program had it open. The last
 	// WRITEs of its close can still be on their way.
 	quiet := e.quietLocked(idle)
+	if e.fastRenameLocked() && quiet == min(renameFinalizeIdle, idle) {
+		return e.silentLocked(quiet) && time.Since(e.who.signed) >= quiet && time.Since(e.who.maybe) >= quiet
+	}
 	return e.silentLocked(quiet) && time.Since(e.who.maybe) >= quiet
 }
 
@@ -4180,6 +4356,9 @@ func (e *SpoolEntry) quietLocked(idle time.Duration) time.Duration {
 // earlyLocked is the usual silence: after it a save has ended, or, if it waits for its
 // name, its bytes go up ahead. The caller holds e.mu.
 func (e *SpoolEntry) earlyLocked(idle time.Duration) time.Duration {
+	if e.fastRenameLocked() && e.who.maybe.IsZero() && !e.whoTrackingLocked() {
+		return min(renameFinalizeIdle, idle)
+	}
 	// #105 fast finalize: a COMMITted entry (the client explicitly asked for
 	// durability — a Premiere save/export close) OR a SMALL file (written in one
 	// burst) finalizes on the SHORT idle. This cuts a large export's close from
