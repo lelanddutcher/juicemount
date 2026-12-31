@@ -335,7 +335,9 @@ func TestPaceSmallSlowOpDoesNotCrushBound(t *testing.T) {
 // Deterministic simulated 10 Mbit/s 200 ms short-queue far link (the virtual Mac
 // SPEED-15 case where one TCP connection carries 3.3 Mbit/s).
 func TestSpeed15SimulatedFarLinkShortQueue(t *testing.T) {
-	res := runSimulatedFarInPlace(t, 9.0, 3.3, 200*time.Millisecond, 20, 10.0)
+	// scale=4 keeps the simulated 20 MiB / 25 s bar exact while avoiding 10x
+	// amplification of macOS CI runner disk/scheduler jitter (~5.5 s real).
+	res := runSimulatedFarInPlace(t, 9.0, 3.3, 200*time.Millisecond, 20, 4.0)
 	t.Logf("SPEED-15 short-queue (10 Mbit/s, 200 ms, per-conn 3.3 Mbit/s, 20 MiB): %.2fs (%.2f Mbit/s), peak_conns=%d, peak_slices=%d, marks=%d, ops=%d, final_bound=%d, max_write=%.2fs",
 		res.virtualSec, res.mbitPerSec, res.peakConns, res.peakSlices, res.marks, res.ops, res.finalBound, res.maxWriteSec)
 	if res.virtualSec > 25.0 {
@@ -349,7 +351,7 @@ func TestSpeed15SimulatedFarLinkShortQueue(t *testing.T) {
 // Deterministic simulated 10 Mbit/s 200 ms long-queue far link (Linux lab case:
 // one TCP connection already fills 9 Mbit/s). Must not regress.
 func TestSpeed15SimulatedFarLinkLongQueue(t *testing.T) {
-	res := runSimulatedFarInPlace(t, 9.0, 9.0, 200*time.Millisecond, 20, 10.0)
+	res := runSimulatedFarInPlace(t, 9.0, 9.0, 200*time.Millisecond, 20, 4.0)
 	t.Logf("SPEED-15 long-queue (10 Mbit/s, 200 ms, per-conn 9.0 Mbit/s, 20 MiB): %.2fs (%.2f Mbit/s), peak_conns=%d, peak_slices=%d, marks=%d, ops=%d, final_bound=%d, max_write=%.2fs",
 		res.virtualSec, res.mbitPerSec, res.peakConns, res.peakSlices, res.marks, res.ops, res.finalBound, res.maxWriteSec)
 	if res.virtualSec > 25.0 {
