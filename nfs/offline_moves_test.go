@@ -732,6 +732,7 @@ func TestFolderIsReadBeforeTheServerHasTheNewName(t *testing.T) {
 					t.Fatal(err)
 				}
 				rc.SetSpoolGuard(a.spool.KeepsName) // as internal/serve/runtime.go
+				anchorTestServerTime(a)
 				a.onServer("/x", moveOld)
 				a.known("x")
 				row := a.store.LookupByPath("x")

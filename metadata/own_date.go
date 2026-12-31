@@ -1,6 +1,8 @@
 package metadata
 
 import (
+	"database/sql"
+	"errors"
 	"fmt"
 	"time"
 )
@@ -83,6 +85,59 @@ func (s *Store) SetOwnMtimeObserved(entryPath string, inode uint64, mtime, ctime
 		}
 	}
 	s.noteDirMutatedLocked(parentKeyOf(entryPath))
+	return nil
+}
+
+// SetOwnDirMtime records the date that an application of this client set on
+// the server's directory. It resolves the live directory row by inode
+// (is_dir=1) so a concurrent peer rename still persists the date onto the moved
+// entry, updates SQLite and RAM, invalidates any cached GETATTR payload, and
+// clears stale visibility overrides. It does nothing when inode is absent or is
+// no longer a directory.
+func (s *Store) SetOwnDirMtime(inode uint64, entryPath string, mtime time.Time) error {
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+	var livePath string
+	err := s.db.QueryRow(`SELECT path FROM entries WHERE inode=? AND is_dir=1`, int64(inode)).Scan(&livePath)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("lookup folder %q (inode %d): %w", entryPath, inode, err)
+	}
+	res, err := s.db.Exec(`UPDATE entries SET mtime=?, mtime_nsec=? WHERE path=? AND inode=? AND is_dir=1`,
+		mtime.Unix(), mtime.Nanosecond(), livePath, int64(inode))
+	if err != nil {
+		return fmt.Errorf("set the date of folder %q: %w", livePath, err)
+	}
+	if n, err := res.RowsAffected(); err != nil || n == 0 {
+		return err
+	}
+	s.cachePublicationMu.Lock()
+	defer s.cachePublicationMu.Unlock()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.dirVisibilityMtime, dirVisibilityKey(livePath))
+	if livePath != entryPath {
+		if cur := s.pathCache[entryPath]; cur == nil || cur.Inode == inode {
+			delete(s.dirVisibilityMtime, dirVisibilityKey(entryPath))
+		}
+	}
+	e := s.pathCache[livePath]
+	if e == nil || !e.IsDir || e.Inode != inode {
+		if byIno := s.inodeCache[inode]; byIno != nil && byIno.IsDir && byIno.Inode == inode {
+			e = byIno
+		} else {
+			e = nil
+		}
+	}
+	if e != nil {
+		e.Mtime, e.MtimeNsecKnown = mtime, true
+		e.ResetGetAttrCache()
+		if !e.Version.IsZero() {
+			e.Version.Revision++
+		}
+	}
 	return nil
 }
 

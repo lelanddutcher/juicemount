@@ -411,6 +411,8 @@ type RedisClient struct {
 	// (mtime_span.go).
 	testReadSlices               func(inode uint64, size int64) sliceSig
 	testScanBatch                func(context.Context, string, string) ([]string, error)
+	testRedisTime                func(context.Context) (time.Time, error)
+	timeSyncInFlight             atomic.Bool
 	testAfterScanTokenCheck      func()
 	testAfterScanUpsertChunk     func()
 	testBeforeBootSkipPromotion  func()
@@ -3854,6 +3856,9 @@ func (rc *RedisClient) syncMetadataLocked() (err error) {
 	finished, err := rc.completeScanPublication(token, syncedAt)
 	if err != nil {
 		return fmt.Errorf("finish SCAN baseline: %w", err)
+	}
+	if rc.store != nil && rc.store.ServerTimeNeedsRefresh() {
+		rc.syncServerTime(context.Background())
 	}
 	if !finished {
 		return rc.settleByFolders(token, toUpsert, redisPaths)

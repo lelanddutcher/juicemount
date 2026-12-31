@@ -104,6 +104,12 @@ func TestReadRetryStatusOnWire(t *testing.T) {
 		{"data ENOENT stays IO", func() billy.Filesystem {
 			return &eofTestFS{file: &retryReadFile{eofTestFile: &eofTestFile{body: []byte("body"), cached: 4}, n: 0, err: syscall.ENOENT}, size: 4}
 		}, NFSStatusIO, 0},
+		{"data STALE propagates", func() billy.Filesystem {
+			return &eofTestFS{file: &retryReadFile{eofTestFile: &eofTestFile{body: []byte("body"), cached: 4}, n: 0, err: &NFSStatusError{NFSStatus: NFSStatusStale}}, size: 4}
+		}, NFSStatusStale, 0},
+		{"wrapped data STALE propagates", func() billy.Filesystem {
+			return &eofTestFS{file: &retryReadFile{eofTestFile: &eofTestFile{body: []byte("body"), cached: 4}, n: 0, err: fmt.Errorf("successor: %w", &NFSStatusError{NFSStatus: NFSStatusStale})}, size: 4}
+		}, NFSStatusStale, 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var args bytes.Buffer
