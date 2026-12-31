@@ -118,6 +118,11 @@ func TestLinkIsBackWhenTheCallEnds(t *testing.T) {
 		}
 		a.hang = 1200 * time.Millisecond
 		for _, change := range []moveStep{stepMove("x", "y"), stepRemove("z"), stepMove("s.tmp", "s")} {
+			isLocalSave := change.what == stepMove("s.tmp", "s").what
+			// s.tmp only exists in the spool; renameKnown inspects it via Lookup before
+			// Rename on the direct engine (SAVE-18). Cut looks too for that step so the
+			// dead link actually blocks the server question instead of returning ENOENT.
+			a.looksWork.Store(!isLocalSave)
 			calls, asked, back := a.calls.Load(), a.asked.Load(), make(chan struct{})
 			a.link(false)
 			time.AfterFunc(200*time.Millisecond, func() { pin.SetOffline(true) })
@@ -129,7 +134,7 @@ func TestLinkIsBackWhenTheCallEnds(t *testing.T) {
 			<-back
 			// Moving an unuploaded save (s.tmp -> s) inspects the server via Lookup/Lstat
 			// (a.asked) before issuing Rename (a.calls) on both FUSE and direct engines.
-			local := change.what == stepMove("s.tmp", "s").what && a.asked.Load() > asked
+			local := isLocalSave && a.asked.Load() > asked
 			if a.calls.Load() == calls && !local {
 				t.Errorf("%s: nothing was on its way when the link died", change.what)
 			}
