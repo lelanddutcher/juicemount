@@ -25,6 +25,8 @@ func main() {
 		root          = flag.String("root", ".", "repository root")
 		baseline      = flag.String("baseline", "scripts/tier0-proof-baseline.json", "baseline JSON path relative to root (empty disables)")
 		writeBaseline = flag.Bool("write-baseline", false, "scan and rewrite the baseline file from current findings")
+		pruneBaseline = flag.Bool("prune-baseline", false, "only remove stale entries/lower counts in the baseline (never adds new debt)")
+		baselineBase  = flag.String("baseline-base", "", "git ref of the base branch: fail if the baseline added any key or raised any count")
 	)
 	var strictFiles stringList
 	flag.Var(&strictFiles, "strict-file", "file path (relative to root) to check strictly; repeatable")
@@ -34,20 +36,52 @@ func main() {
 	if err != nil {
 		fail(err)
 	}
-	if *writeBaseline {
-		p := *baseline
-		if p == "" {
-			fail(fmt.Errorf("--write-baseline requires --baseline"))
+	baselinePath := *baseline
+	if baselinePath != "" && !filepath.IsAbs(baselinePath) {
+		baselinePath = filepath.Join(rootAbs, baselinePath)
+	}
+	if *writeBaseline || *pruneBaseline {
+		if baselinePath == "" {
+			fail(fmt.Errorf("--write-baseline/--prune-baseline requires --baseline"))
 		}
-		if !filepath.IsAbs(p) {
-			p = filepath.Join(rootAbs, p)
+		if *pruneBaseline {
+			n, err := tier0proof.PruneBaseline(rootAbs, baselinePath)
+			if err != nil {
+				fail(err)
+			}
+			fmt.Printf("tier0-proof: pruned %d stale baseline entry/entries in %s\n", n, baselinePath)
+			return
 		}
-		n, err := tier0proof.WriteBaseline(rootAbs, p)
+		n, err := tier0proof.WriteBaseline(rootAbs, baselinePath)
 		if err != nil {
 			fail(err)
 		}
-		fmt.Printf("tier0-proof: wrote baseline (%d findings) to %s\n", n, p)
+		fmt.Printf("tier0-proof: wrote baseline (%d findings) to %s\n", n, baselinePath)
 		return
+	}
+	if *baselineBase != "" && baselinePath != "" {
+		rel, err := filepath.Rel(rootAbs, baselinePath)
+		if err != nil {
+			fail(err)
+		}
+		baseB, ok, err := tier0proof.LoadBaselineFromGit(rootAbs, rel, *baselineBase)
+		if err != nil {
+			fail(err)
+		}
+		if ok {
+			headB, err := tier0proof.LoadBaseline(baselinePath)
+			if err != nil {
+				fail(err)
+			}
+			growth := tier0proof.CheckBaselineGrowth(baseB, headB)
+			if len(growth) > 0 {
+				for _, f := range growth {
+					fmt.Println(f.String())
+				}
+				fmt.Fprintf(os.Stderr, "tier0-proof: FAIL: baseline grew by %d finding(s) against %s\n", len(growth), *baselineBase)
+				os.Exit(1)
+			}
+		}
 	}
 
 	strict := map[string]bool{}

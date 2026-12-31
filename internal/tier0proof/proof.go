@@ -12,6 +12,7 @@ import (
 	"go/token"
 	"io/fs"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
 	"runtime"
@@ -24,14 +25,15 @@ import (
 // Rule names. They are stable identifiers used by allow comments and the
 // baseline ratchet. Keep them kebab-case.
 const (
-	RuleAllow        = "allow-directive"
-	RuleBaseline     = "baseline-stale"
-	RuleErrorWrap    = "error-wrap"
-	RuleContextRoot  = "context-root"
-	RuleTestSleep    = "test-sleep"
-	RuleLockUnlock   = "lock-unlock"
-	RuleLockOrder    = "lock-order"
-	RuleGoRacePickup = "go-race-capture"
+	RuleAllow          = "allow-directive"
+	RuleBaseline       = "baseline-stale"
+	RuleBaselineGrowth = "baseline-growth"
+	RuleErrorWrap      = "error-wrap"
+	RuleContextRoot    = "context-root"
+	RuleTestSleep      = "test-sleep"
+	RuleLockUnlock     = "lock-unlock"
+	RuleLockOrder      = "lock-order"
+	RuleGoRacePickup   = "go-race-capture"
 )
 
 var knownRules = map[string]bool{
@@ -539,17 +541,46 @@ func inferValueType(e ast.Expr) string {
 	switch t := e.(type) {
 	case *ast.CompositeLit:
 		return renderType(t.Type)
+	case *ast.BasicLit:
+		switch t.Kind {
+		case token.STRING:
+			return "string"
+		case token.INT:
+			return "int"
+		case token.FLOAT:
+			return "float64"
+		case token.CHAR:
+			return "rune"
+		}
 	case *ast.UnaryExpr:
 		if t.Op == token.AND {
 			return "*" + inferValueType(t.X)
 		}
 	case *ast.CallExpr:
 		if id, ok := t.Fun.(*ast.Ident); ok {
-			if id.Name == "new" && len(t.Args) == 1 {
-				return "*" + renderType(t.Args[0])
+			switch id.Name {
+			case "new":
+				if len(t.Args) == 1 {
+					return "*" + renderType(t.Args[0])
+				}
+			case "make":
+				if len(t.Args) >= 1 {
+					return renderType(t.Args[0])
+				}
+			case "string":
+				return "string"
+			case "error":
+				return "error"
 			}
-			if id.Name == "make" && len(t.Args) >= 1 {
-				return renderType(t.Args[0])
+		}
+		if sel, ok := t.Fun.(*ast.SelectorExpr); ok {
+			if id, ok := sel.X.(*ast.Ident); ok {
+				switch id.Name + "." + sel.Sel.Name {
+				case "errors.New", "fmt.Errorf":
+					return "error"
+				case "fmt.Sprintf", "fmt.Sprint", "strings.Join", "strings.TrimSpace":
+					return "string"
+				}
 			}
 		}
 	}
@@ -982,21 +1013,33 @@ func parseIndex(s string, i int) (int, int, bool) {
 	return n, j + 1, true
 }
 
-func looksLikeError(e ast.Expr) bool {
+func looksLikeError(e ast.Expr, env typeEnv) bool {
+	if t := resolveType(e, env); t != "" && t != "?" {
+		base := strings.TrimSpace(t)
+		for strings.HasPrefix(base, "*") || (strings.HasPrefix(base, "(") && strings.HasSuffix(base, ")")) {
+			if strings.HasPrefix(base, "*") {
+				base = base[1:]
+			} else {
+				base = strings.TrimSpace(base[1 : len(base)-1])
+			}
+		}
+		if base == "error" || strings.HasSuffix(base, "Error") {
+			return true
+		}
+		return false
+	}
 	switch t := e.(type) {
 	case *ast.ParenExpr:
-		return looksLikeError(t.X)
+		return looksLikeError(t.X, env)
 	case *ast.Ident:
 		name := t.Name
 		lower := strings.ToLower(name)
 		return name == "err" || errLikeRe.MatchString(lower) ||
-			strings.HasSuffix(name, "Err") || strings.HasSuffix(name, "Error") ||
-			lower == "serr" || sentinelErrRe.MatchString(name)
+			strings.HasSuffix(name, "Err") || lower == "serr" ||
+			sentinelErrRe.MatchString(name)
 	case *ast.SelectorExpr:
 		name := t.Sel.Name
 		return name == "Err" || name == "err" || strings.HasSuffix(name, "Err")
-	case *ast.TypeAssertExpr:
-		return false
 	}
 	return false
 }
@@ -1017,7 +1060,58 @@ func (a *analyzer) checkErrorWrap() {
 	if alias == "" || alias == "_" || alias == "." {
 		return
 	}
-	ast.Inspect(a.pf.file, func(n ast.Node) bool {
+	for _, decl := range a.pf.file.Decls {
+		switch d := decl.(type) {
+		case *ast.FuncDecl:
+			if d.Body == nil {
+				continue
+			}
+			env := newTypeEnv(a.pkg, d.Name.Name, a.pf.selIds)
+			addFieldParams(env.params, d.Recv)
+			addFieldParams(env.params, d.Type.Params)
+			a.checkErrorWrapFunc(alias, d.Body, env)
+		case *ast.GenDecl:
+			if d.Tok != token.VAR {
+				continue
+			}
+			for _, spec := range d.Specs {
+				vs, ok := spec.(*ast.ValueSpec)
+				if !ok {
+					continue
+				}
+				for _, v := range vs.Values {
+					if fl, ok := v.(*ast.FuncLit); ok {
+						env := newTypeEnv(a.pkg, "var@"+a.pf.rel, a.pf.selIds)
+						a.checkErrorWrapLit(alias, fl, env)
+					}
+				}
+			}
+		}
+	}
+}
+
+func (a *analyzer) checkErrorWrapFunc(alias string, body *ast.BlockStmt, env typeEnv) {
+	collectLocalTypes(body, &env)
+	a.checkErrorWrapBlock(alias, body, env)
+	for _, fl := range directFuncLits(body) {
+		a.checkErrorWrapLit(alias, fl, env)
+	}
+}
+
+func (a *analyzer) checkErrorWrapLit(alias string, fl *ast.FuncLit, parent typeEnv) {
+	env := parent.clone()
+	addFieldParams(env.params, fl.Type.Params)
+	for name := range env.params {
+		delete(env.locals, name)
+	}
+	a.checkErrorWrapFunc(alias, fl.Body, env)
+}
+
+func (a *analyzer) checkErrorWrapBlock(alias string, body *ast.BlockStmt, env typeEnv) {
+	ast.Inspect(body, func(n ast.Node) bool {
+		if _, ok := n.(*ast.FuncLit); ok {
+			return false
+		}
 		call, ok := n.(*ast.CallExpr)
 		if !ok || len(call.Args) == 0 {
 			return true
@@ -1057,7 +1151,7 @@ func (a *analyzer) checkErrorWrap() {
 			if argIdx < 0 || argIdx >= len(call.Args) {
 				continue
 			}
-			if looksLikeError(call.Args[argIdx]) {
+			if looksLikeError(call.Args[argIdx], env) {
 				a.add(call.Pos(), RuleErrorWrap,
 					"fmt.Errorf formats error %s with %%%c; use %%w to preserve errors.Is/As",
 					renderExpr(call.Args[argIdx]), v.verb)
@@ -1101,39 +1195,66 @@ func (a *analyzer) checkContextRoot() {
 		id, ok := sel.X.(*ast.Ident)
 		return ok && id.Name == alias
 	}
-	hasCtxParam := func(fl *ast.FieldList) bool {
-		if fl == nil {
-			return false
-		}
-		for _, fld := range fl.List {
-			if isCtxType(fld.Type) {
-				return true
-			}
-		}
-		return false
-	}
 	checkBody := func(name string, params *ast.FieldList, body *ast.BlockStmt) {
-		if body == nil || !hasCtxParam(params) {
+		if body == nil || params == nil {
 			return
 		}
+		ctxNames := map[string]bool{}
+		hasCtx := false
+		for _, fld := range params.List {
+			if !isCtxType(fld.Type) {
+				continue
+			}
+			hasCtx = true
+			for _, n := range fld.Names {
+				ctxNames[n.Name] = true
+			}
+		}
+		if !hasCtx {
+			return
+		}
+		// Exempt the conventional nil guard:
+		// if ctx == nil { ctx = context.Background() }
+		exempt := map[token.Pos]bool{}
+		ast.Inspect(body, func(n ast.Node) bool {
+			ifs, ok := n.(*ast.IfStmt)
+			if !ok {
+				return true
+			}
+			guarded := nilGuardCtxNames(ifs.Cond, ctxNames)
+			if len(guarded) == 0 {
+				return true
+			}
+			ast.Inspect(ifs.Body, func(m ast.Node) bool {
+				as, ok := m.(*ast.AssignStmt)
+				if !ok || len(as.Lhs) != len(as.Rhs) {
+					return true
+				}
+				for i, lhs := range as.Lhs {
+					id, ok := unwrapParen(lhs).(*ast.Ident)
+					if !ok || !guarded[id.Name] {
+						continue
+					}
+					if contextRootName(as.Rhs[i], alias) != "" {
+						exempt[as.Rhs[i].Pos()] = true
+					}
+				}
+				return true
+			})
+			return true
+		})
 		ast.Inspect(body, func(n ast.Node) bool {
 			call, ok := n.(*ast.CallExpr)
 			if !ok {
 				return true
 			}
-			sel, ok := call.Fun.(*ast.SelectorExpr)
-			if !ok {
+			root := contextRootName(call, alias)
+			if root == "" || exempt[call.Pos()] {
 				return true
 			}
-			id, ok := sel.X.(*ast.Ident)
-			if !ok || id.Name != alias {
-				return true
-			}
-			if sel.Sel.Name == "Background" || sel.Sel.Name == "TODO" {
-				a.add(call.Pos(), RuleContextRoot,
-					"%s() in %s which already receives context.Context; derive from the parameter",
-					sel.Sel.Name, name)
-			}
+			a.add(call.Pos(), RuleContextRoot,
+				"%s() in %s which already receives context.Context; derive from the parameter or use context.WithoutCancel(ctx) for a detached lifetime",
+				root, name)
 			return true
 		})
 	}
@@ -1160,6 +1281,72 @@ func (a *analyzer) checkContextRoot() {
 	})
 }
 
+func unwrapParen(e ast.Expr) ast.Expr {
+	for {
+		p, ok := e.(*ast.ParenExpr)
+		if !ok {
+			return e
+		}
+		e = p.X
+	}
+}
+
+func isNilExpr(e ast.Expr) bool {
+	id, ok := unwrapParen(e).(*ast.Ident)
+	return ok && id.Name == "nil"
+}
+
+func nilGuardCtxNames(cond ast.Expr, ctxNames map[string]bool) map[string]bool {
+	out := map[string]bool{}
+	var visit func(ast.Expr)
+	visit = func(e ast.Expr) {
+		e = unwrapParen(e)
+		bin, ok := e.(*ast.BinaryExpr)
+		if !ok {
+			return
+		}
+		if bin.Op == token.LAND {
+			visit(bin.X)
+			visit(bin.Y)
+			return
+		}
+		if bin.Op != token.EQL {
+			return
+		}
+		if isNilExpr(bin.Y) {
+			if id, ok := unwrapParen(bin.X).(*ast.Ident); ok && ctxNames[id.Name] {
+				out[id.Name] = true
+			}
+		}
+		if isNilExpr(bin.X) {
+			if id, ok := unwrapParen(bin.Y).(*ast.Ident); ok && ctxNames[id.Name] {
+				out[id.Name] = true
+			}
+		}
+	}
+	visit(cond)
+	return out
+}
+
+func contextRootName(e ast.Expr, alias string) string {
+	call, ok := e.(*ast.CallExpr)
+	if !ok {
+		return ""
+	}
+	sel, ok := call.Fun.(*ast.SelectorExpr)
+	if !ok {
+		return ""
+	}
+	id, ok := sel.X.(*ast.Ident)
+	if !ok || id.Name != alias {
+		return ""
+	}
+	if sel.Sel.Name == "Background" || sel.Sel.Name == "TODO" {
+		return sel.Sel.Name
+	}
+	return ""
+}
+
 // --- test-sleep ---
 
 func (a *analyzer) checkTestSleep() {
@@ -1178,23 +1365,171 @@ func (a *analyzer) checkTestSleep() {
 	if alias == "" || alias == "_" || alias == "." {
 		return
 	}
+	parents := buildParents(a.pf.file)
+	// Timers whose channel is later received directly (outside a select) are
+	// just a sleep with more steps.
+	timerVars := map[string]bool{}
 	ast.Inspect(a.pf.file, func(n ast.Node) bool {
-		call, ok := n.(*ast.CallExpr)
-		if !ok {
-			return true
+		switch t := n.(type) {
+		case *ast.AssignStmt:
+			if len(t.Lhs) == 1 && len(t.Rhs) == 1 {
+				if id, ok := t.Lhs[0].(*ast.Ident); ok && isTimePkgCall(t.Rhs[0], alias, "NewTimer") {
+					timerVars[id.Name] = true
+				}
+			}
+		case *ast.ValueSpec:
+			for i, n := range t.Names {
+				if i < len(t.Values) && isTimePkgCall(t.Values[i], alias, "NewTimer") {
+					timerVars[n.Name] = true
+				}
+			}
 		}
-		sel, ok := call.Fun.(*ast.SelectorExpr)
-		if !ok || sel.Sel.Name != "Sleep" {
-			return true
-		}
-		id, ok := sel.X.(*ast.Ident)
-		if !ok || id.Name != alias {
-			return true
-		}
-		a.add(call.Pos(), RuleTestSleep,
-			"raw time.Sleep in a test; wait on a condition/channel or add //tier0:allow test-sleep: <reason>")
 		return true
 	})
+	ast.Inspect(a.pf.file, func(n ast.Node) bool {
+		switch t := n.(type) {
+		case *ast.CallExpr:
+			if isTimePkgCall(t, alias, "Sleep") {
+				if !enclosingDeadlineLoop(t, parents, alias) {
+					a.add(t.Pos(), RuleTestSleep,
+						"raw time.Sleep in a test outside a deadline-bounded loop; wait on a condition/channel or add //tier0:allow test-sleep: <reason>")
+				}
+			}
+		case *ast.UnaryExpr:
+			if t.Op != token.ARROW || insideSelect(t, parents) {
+				return true
+			}
+			switch x := t.X.(type) {
+			case *ast.CallExpr:
+				if isTimePkgCall(x, alias, "After") {
+					a.add(t.Pos(), RuleTestSleep,
+						"bare <-time.After(...) as a sleep in a test; wait on the real condition or add //tier0:allow test-sleep: <reason>")
+				}
+			case *ast.SelectorExpr:
+				if x.Sel.Name != "C" {
+					return true
+				}
+				if isTimePkgCall(x.X, alias, "NewTimer") {
+					a.add(t.Pos(), RuleTestSleep,
+						"<-time.NewTimer(...).C sleep workaround in a test; wait on the real condition or add //tier0:allow test-sleep: <reason>")
+					return true
+				}
+				if id, ok := x.X.(*ast.Ident); ok && timerVars[id.Name] {
+					a.add(t.Pos(), RuleTestSleep,
+						"timer channel received directly as a sleep in a test; use a select/timeout or add //tier0:allow test-sleep: <reason>")
+				}
+			}
+		}
+		return true
+	})
+}
+
+func isTimePkgCall(e ast.Expr, alias, name string) bool {
+	call, ok := e.(*ast.CallExpr)
+	if !ok {
+		return false
+	}
+	sel, ok := call.Fun.(*ast.SelectorExpr)
+	if !ok || sel.Sel.Name != name {
+		return false
+	}
+	id, ok := sel.X.(*ast.Ident)
+	return ok && id.Name == alias
+}
+
+func buildParents(file *ast.File) map[ast.Node]ast.Node {
+	parents := map[ast.Node]ast.Node{}
+	var stack []ast.Node
+	ast.Inspect(file, func(n ast.Node) bool {
+		if n == nil {
+			if len(stack) > 0 {
+				stack = stack[:len(stack)-1]
+			}
+			return true
+		}
+		if len(stack) > 0 {
+			parents[n] = stack[len(stack)-1]
+		}
+		stack = append(stack, n)
+		return true
+	})
+	return parents
+}
+
+func insideSelect(n ast.Node, parents map[ast.Node]ast.Node) bool {
+	for p := parents[n]; p != nil; p = parents[p] {
+		switch p.(type) {
+		case *ast.SelectStmt:
+			return true
+		case *ast.FuncDecl, *ast.FuncLit:
+			return false
+		}
+	}
+	return false
+}
+
+func enclosingDeadlineLoop(n ast.Node, parents map[ast.Node]ast.Node, alias string) bool {
+	for p := parents[n]; p != nil; p = parents[p] {
+		switch x := p.(type) {
+		case *ast.ForStmt:
+			if loopHasDeadlineCheck(x, alias) {
+				return true
+			}
+		case *ast.FuncDecl, *ast.FuncLit:
+			return false
+		}
+	}
+	return false
+}
+
+func loopHasDeadlineCheck(fs *ast.ForStmt, alias string) bool {
+	for _, n := range []ast.Node{fs.Init, fs.Cond, fs.Post, fs.Body} {
+		if n != nil && hasDeadlineCheck(n, alias) {
+			return true
+		}
+	}
+	return false
+}
+
+func hasDeadlineCheck(n ast.Node, alias string) bool {
+	found := false
+	ast.Inspect(n, func(m ast.Node) bool {
+		if found {
+			return false
+		}
+		switch x := m.(type) {
+		case *ast.CallExpr:
+			if isTimePkgCall(x, alias, "Sleep") {
+				return false
+			}
+			if sel, ok := x.Fun.(*ast.SelectorExpr); ok {
+				if id, ok := sel.X.(*ast.Ident); ok && id.Name == alias &&
+					(sel.Sel.Name == "Since" || sel.Sel.Name == "Until" || sel.Sel.Name == "After") {
+					found = true
+					return false
+				}
+			}
+		case *ast.SelectorExpr:
+			switch x.Sel.Name {
+			case "Before", "After", "Deadline", "Done":
+				found = true
+				return false
+			}
+		case *ast.BinaryExpr:
+			for _, side := range []ast.Expr{x.X, x.Y} {
+				if id, ok := side.(*ast.Ident); ok {
+					lower := strings.ToLower(id.Name)
+					if strings.Contains(lower, "deadline") || strings.Contains(lower, "timeout") ||
+						strings.Contains(lower, "expir") || strings.Contains(lower, "until") {
+						found = true
+						return false
+					}
+				}
+			}
+		}
+		return true
+	})
+	return found
 }
 
 // --- locks ---
@@ -1212,6 +1547,7 @@ const (
 type lockEvent struct {
 	kind     lockKind
 	key      string
+	orderKey string
 	display  string
 	cross    bool
 	pos      token.Pos
@@ -1246,13 +1582,16 @@ func (a *analyzer) checkLocks(funcName string, body *ast.BlockStmt, env typeEnv)
 		if !isMutexExpr(sel.X, env) {
 			return true
 		}
-		key, _ := lockKey(sel.X, env)
-		release[releaseKey{key: key, readSide: readSide}] = true
+		release[releaseKey{key: renderExpr(sel.X), readSide: readSide}] = true
 		return true
 	})
+	helperName := strings.ToLower(funcName)
+	deliberateHelper := strings.HasPrefix(helperName, "lock") ||
+		strings.HasPrefix(helperName, "acquire") ||
+		strings.HasPrefix(helperName, "trylock")
 	flagged := map[releaseKey]bool{}
 	for _, ev := range events {
-		if ev.kind != kindLock && ev.kind != kindRLock {
+		if ev.kind != kindLock && ev.kind != kindRLock || deliberateHelper {
 			continue
 		}
 		readSide := ev.kind == kindRLock
@@ -1280,8 +1619,10 @@ type releaseKey struct {
 }
 
 type heldState struct {
-	kind  lockKind
-	count int
+	kind     lockKind
+	count    int
+	orderKey string
+	cross    bool
 }
 
 type lockState struct {
@@ -1314,14 +1655,14 @@ func mergeLockStates(a, b *lockState) *lockState {
 	out := &lockState{held: map[string]heldState{}}
 	for k, va := range a.held {
 		vb, ok := b.held[k]
-		if !ok || va.kind != vb.kind {
+		if !ok || va.kind != vb.kind || va.orderKey != vb.orderKey {
 			continue
 		}
 		count := va.count
 		if vb.count < count {
 			count = vb.count
 		}
-		out.held[k] = heldState{kind: va.kind, count: count}
+		out.held[k] = heldState{kind: va.kind, count: count, orderKey: va.orderKey, cross: va.cross}
 	}
 	return out
 }
@@ -1364,13 +1705,13 @@ func (w *lockWalker) processEvent(ev lockEvent, st *lockState) {
 		}
 		if ev.cross {
 			for hk, hs := range st.held {
-				if hk == ev.key || hs.count == 0 || !lockKeyCross(hk) {
+				if hk == ev.key || hs.count == 0 || !hs.cross || hs.orderKey == "" || hs.orderKey == ev.orderKey {
 					continue
 				}
-				w.a.addEdge(lockEdge{from: hk, to: ev.key, pos: ev.pos, funcName: w.funcName})
+				w.a.addEdge(lockEdge{from: hs.orderKey, to: ev.orderKey, pos: ev.pos, funcName: w.funcName})
 			}
 		}
-		st.held[ev.key] = heldState{kind: ev.kind, count: 1}
+		st.held[ev.key] = heldState{kind: ev.kind, count: 1, orderKey: ev.orderKey, cross: ev.cross}
 	case kindUnlock, kindRUnlock:
 		if ev.deferred {
 			return
@@ -1516,10 +1857,6 @@ func (w *lockWalker) walkStmt(node ast.Node, st *lockState) {
 	}
 }
 
-func lockKeyCross(key string) bool {
-	return !strings.HasPrefix(key, "local:")
-}
-
 func (a *analyzer) collectLockEvents(body *ast.BlockStmt, env typeEnv) []lockEvent {
 	deferPos := map[token.Pos]bool{}
 	ast.Inspect(body, func(n ast.Node) bool {
@@ -1565,11 +1902,13 @@ func (a *analyzer) collectLockEvents(body *ast.BlockStmt, env typeEnv) []lockEve
 		if !isMutexExpr(target, env) {
 			return true
 		}
-		key, cross := lockKey(target, env)
+		key := renderExpr(target)
+		orderKey, cross := lockOrderKey(target, env)
 		events = append(events, lockEvent{
 			kind:     kind,
 			key:      key,
-			display:  renderExpr(target),
+			orderKey: orderKey,
+			display:  key,
 			cross:    cross,
 			pos:      call.Pos(),
 			deferred: deferPos[call.Pos()],
@@ -1580,11 +1919,11 @@ func (a *analyzer) collectLockEvents(body *ast.BlockStmt, env typeEnv) []lockEve
 	return events
 }
 
-func lockKey(e ast.Expr, env typeEnv) (key string, cross bool) {
+func lockOrderKey(e ast.Expr, env typeEnv) (key string, cross bool) {
 	rendered := renderExpr(e)
 	root := rootIdent(e)
 	if root == "" {
-		return "local:" + env.funcID + ":" + rendered, false
+		return "", false
 	}
 	path := ""
 	if rendered == root {
@@ -1598,13 +1937,13 @@ func lockKey(e ast.Expr, env typeEnv) (key string, cross bool) {
 		}
 	}
 	if _, ok := env.locals[root]; ok {
-		return "local:" + env.funcID + ":" + rendered, false
+		return "", false
 	}
 	if typ, ok := env.params[root]; ok {
 		if path != "" && typ != "" && typ != "?" {
 			return normalizeKeyType(typ) + "." + path, true
 		}
-		return "local:" + env.funcID + ":" + rendered, false
+		return "", false
 	}
 	if env.pkg != nil {
 		if _, ok := env.pkg.vars[root]; ok {
@@ -1614,7 +1953,7 @@ func lockKey(e ast.Expr, env typeEnv) (key string, cross bool) {
 			return root, true
 		}
 	}
-	return "local:" + env.funcID + ":" + rendered, false
+	return "", false
 }
 
 func normalizeKeyType(t string) string {
@@ -1873,9 +2212,7 @@ func goroutineWrites(fl *ast.FuncLit, outer map[string]bool) map[string]token.Po
 }
 
 type outerWait struct {
-	kind string
-	key  string
-	pos  token.Pos
+	pos token.Pos
 }
 
 func outerWaits(body *ast.BlockStmt, after token.Pos) []outerWait {
@@ -1897,14 +2234,18 @@ func outerWaits(body *ast.BlockStmt, after token.Pos) []outerWait {
 		switch t := n.(type) {
 		case *ast.UnaryExpr:
 			if t.Op == token.ARROW && t.Pos() > after {
-				out = append(out, outerWait{kind: "chan", key: renderExpr(t.X), pos: t.Pos()})
+				out = append(out, outerWait{pos: t.Pos()})
 			}
 		case *ast.CallExpr:
 			if t.Pos() <= after {
 				return true
 			}
 			if sel, ok := t.Fun.(*ast.SelectorExpr); ok && sel.Sel.Name == "Wait" && !deferPos[t.Pos()] {
-				out = append(out, outerWait{kind: "wg", key: renderExpr(sel.X), pos: t.Pos()})
+				out = append(out, outerWait{pos: t.Pos()})
+			}
+		case *ast.RangeStmt:
+			if t.Pos() > after {
+				out = append(out, outerWait{pos: t.Pos()})
 			}
 		}
 		return true
@@ -2168,14 +2509,79 @@ func LoadBaseline(path string) (*Baseline, error) {
 	if err != nil {
 		return nil, err
 	}
+	return parseBaselineBytes(data, path)
+}
+
+func parseBaselineBytes(data []byte, name string) (*Baseline, error) {
 	var b Baseline
 	if err := json.Unmarshal(data, &b); err != nil {
-		return nil, fmt.Errorf("parse baseline %s: %w", path, err)
+		return nil, fmt.Errorf("parse baseline %s: %w", name, err)
 	}
 	if b.Files == nil {
 		b.Files = map[string]map[string]map[string]int{}
 	}
 	return &b, nil
+}
+
+// LoadBaselineFromGit loads the baseline file at a git ref. ok is false when
+// the file does not exist at that ref (for example the first PR adding it).
+func LoadBaselineFromGit(root, relPath, ref string) (*Baseline, bool, error) {
+	if ref == "" {
+		return nil, false, nil
+	}
+	if err := exec.Command("git", "-C", root, "rev-parse", "--verify", ref+"^{commit}").Run(); err != nil {
+		return nil, false, fmt.Errorf("resolve baseline base ref %q: %w", ref, err)
+	}
+	relPath = filepath.ToSlash(filepath.Clean(relPath))
+	spec := ref + ":" + relPath
+	if err := exec.Command("git", "-C", root, "cat-file", "-e", spec).Run(); err != nil {
+		return nil, false, nil
+	}
+	out, err := exec.Command("git", "-C", root, "show", spec).Output()
+	if err != nil {
+		return nil, false, fmt.Errorf("git show %s: %w", spec, err)
+	}
+	b, err := parseBaselineBytes(out, spec)
+	if err != nil {
+		return nil, false, err
+	}
+	return b, true, nil
+}
+
+// CheckBaselineGrowth fails when a head baseline adds any key or increases any
+// count over the base branch baseline.
+func CheckBaselineGrowth(base, head *Baseline) []Finding {
+	if head == nil {
+		return nil
+	}
+	var out []Finding
+	for path, rules := range head.Files {
+		for rule, snippets := range rules {
+			for snippet, n := range snippets {
+				old := 0
+				if base != nil {
+					if byRule := base.Files[path]; byRule != nil {
+						if bySnippet := byRule[rule]; bySnippet != nil {
+							old = bySnippet[snippet]
+						}
+					}
+				}
+				if n > old {
+					short := snippet
+					if len(short) > 80 {
+						short = short[:80] + "..."
+					}
+					out = append(out, Finding{
+						Path: path, Rule: RuleBaselineGrowth,
+						Message: fmt.Sprintf("baseline grew %s for %q from %d to %d; fix/allow the finding or prune old entries instead of absorbing new debt",
+							rule, short, old, n),
+					})
+				}
+			}
+		}
+	}
+	sortFindings(out)
+	return out
 }
 
 func findingKey(f Finding) string {
@@ -2185,17 +2591,16 @@ func findingKey(f Finding) string {
 	return f.Message
 }
 
-// WriteBaseline scans root and writes a fingerprint baseline to path.
-func WriteBaseline(root, path string) (int, error) {
+func baselineCounts(root string) (*Baseline, int, error) {
 	res, err := Scan(root)
 	if err != nil {
-		return 0, err
+		return nil, 0, err
 	}
-	b := Baseline{Schema: 2, Files: map[string]map[string]map[string]int{}}
+	b := &Baseline{Schema: 2, Files: map[string]map[string]map[string]int{}}
 	total := 0
 	for _, f := range res.Findings {
 		if f.Rule == RuleAllow {
-			return 0, fmt.Errorf("cannot write baseline with malformed allow directive: %s", f)
+			return nil, 0, fmt.Errorf("cannot baseline with malformed allow directive: %s", f)
 		}
 		byRule := b.Files[f.Path]
 		if byRule == nil {
@@ -2210,15 +2615,75 @@ func WriteBaseline(root, path string) (int, error) {
 		bySnippet[findingKey(f)]++
 		total++
 	}
+	return b, total, nil
+}
+
+func writeBaselineFile(path string, b *Baseline) error {
 	data, err := json.MarshalIndent(b, "", "  ")
+	if err != nil {
+		return err
+	}
+	data = append(data, '\n')
+	return os.WriteFile(path, data, 0o644)
+}
+
+// WriteBaseline scans root and writes a fingerprint baseline to path.
+func WriteBaseline(root, path string) (int, error) {
+	b, total, err := baselineCounts(root)
 	if err != nil {
 		return 0, err
 	}
-	data = append(data, '\n')
-	if err := os.WriteFile(path, data, 0o644); err != nil {
+	if err := writeBaselineFile(path, b); err != nil {
 		return 0, err
 	}
 	return total, nil
+}
+
+// PruneBaseline only removes stale baseline entries and lowers counts; it
+// never adds a new entry or raises a count, so it cannot absorb new debt.
+func PruneBaseline(root, path string) (int, error) {
+	current, _, err := baselineCounts(root)
+	if err != nil {
+		return 0, err
+	}
+	old, err := LoadBaseline(path)
+	if err != nil {
+		return 0, err
+	}
+	pruned := &Baseline{Schema: 2, Files: map[string]map[string]map[string]int{}}
+	removed := 0
+	for pathKey, rules := range old.Files {
+		for rule, snippets := range rules {
+			for snippet, oldN := range snippets {
+				actual := 0
+				if byRule := current.Files[pathKey]; byRule != nil {
+					if bySnippet := byRule[rule]; bySnippet != nil {
+						actual = bySnippet[snippet]
+					}
+				}
+				keep := oldN
+				if actual < keep {
+					keep = actual
+				}
+				if keep <= 0 {
+					removed += oldN
+					continue
+				}
+				removed += oldN - keep
+				if pruned.Files[pathKey] == nil {
+					pruned.Files[pathKey] = map[string]map[string]int{}
+				}
+				if pruned.Files[pathKey][rule] == nil {
+					pruned.Files[pathKey][rule] = map[string]int{}
+				}
+				pruned.Files[pathKey][rule][snippet] = keep
+			}
+		}
+	}
+	if err := writeBaselineFile(path, pruned); err != nil {
+		return 0, err
+	}
+	return removed, nil
 }
 
 // Run scans root and applies allow comments, the snippet baseline and any
@@ -2290,7 +2755,7 @@ func Run(opts Options) (RunResult, error) {
 				}
 				out.Findings = append(out.Findings, Finding{
 					Path: path, Rule: RuleBaseline,
-					Message: fmt.Sprintf("baseline has %d unused %s finding(s) for %q; update the baseline", n, rule, short),
+					Message: fmt.Sprintf("baseline has %d unused %s finding(s) for %q; prune with: bash scripts/tier0-proof.sh --prune-baseline", n, rule, short),
 				})
 			}
 		}

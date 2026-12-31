@@ -1,9 +1,9 @@
 {
   "schema": 2,
   "files": {
-    "bridge/assertions_conflict_merge_test.go": {
+    "bridge/cache_candidates_test.go": {
       "test-sleep": {
-        "time.Sleep(25 * time.Millisecond)": 1
+        "\u003c-time.After(250 * time.Millisecond)": 1
       }
     },
     "bridge/eject_now_gui_contract_test.go": {
@@ -15,7 +15,6 @@
     "bridge/eject_now_r4_test.go": {
       "test-sleep": {
         "time.Sleep(100 * time.Millisecond) // the POST is waiting in the helper": 1,
-        "time.Sleep(20 * time.Millisecond)": 1,
         "time.Sleep(400 * time.Millisecond)": 1
       }
     },
@@ -26,8 +25,7 @@
     },
     "bridge/eject_now_race_test.go": {
       "test-sleep": {
-        "time.Sleep(400 * time.Millisecond)": 2,
-        "time.Sleep(5 * time.Millisecond)": 1
+        "time.Sleep(400 * time.Millisecond)": 2
       }
     },
     "bridge/eject_now_withdraw_test.go": {
@@ -35,24 +33,8 @@
         "time.Sleep(300 * time.Millisecond) // many backoff periods": 1
       }
     },
-    "bridge/engine_direct_guards_test.go": {
-      "test-sleep": {
-        "for deadline := time.Now().Add(10 * time.Second); time.Now().Before(deadline); time.Sleep(20 * time.Millisecond) {": 1
-      }
-    },
-    "bridge/engine_direct_service_test.go": {
-      "test-sleep": {
-        "for end := time.Now().Add(30 * time.Second); !ok(); time.Sleep(25 * time.Millisecond) {": 1
-      }
-    },
-    "bridge/engine_shadow_test.go": {
-      "test-sleep": {
-        "for deadline := time.Now().Add(10 * time.Second); time.Now().Before(deadline); time.Sleep(20 * time.Millisecond) {": 1
-      }
-    },
     "bridge/enrollment_e2e_test.go": {
       "test-sleep": {
-        "time.Sleep(100 * time.Millisecond)": 1,
         "time.Sleep(500 * time.Millisecond)": 1
       }
     },
@@ -71,37 +53,9 @@
         "return nil, fmt.Errorf(\"bad request %q: %v\", line, err)": 1
       }
     },
-    "bridge/local_control_clients_acceptance_test.go": {
-      "test-sleep": {
-        "time.Sleep(10 * time.Millisecond)": 1
-      }
-    },
     "bridge/nfs_write_probe_test.go": {
       "test-sleep": {
-        "time.Sleep(10 * time.Millisecond)": 1,
-        "time.Sleep(25 * time.Millisecond)": 2,
-        "time.Sleep(time.Millisecond)": 1
-      }
-    },
-    "bridge/pin_jobs_lifecycle_test.go": {
-      "test-sleep": {
-        "time.Sleep(10 * time.Millisecond)": 1
-      }
-    },
-    "bridge/refused_stop_restore_test.go": {
-      "test-sleep": {
-        "time.Sleep(5 * time.Millisecond)": 1
-      }
-    },
-    "bridge/service_process_test.go": {
-      "test-sleep": {
-        "time.Sleep(10 * time.Millisecond)": 1,
-        "time.Sleep(time.Millisecond)": 1
-      }
-    },
-    "bridge/volume_owner_abandoned_test.go": {
-      "test-sleep": {
-        "time.Sleep(10 * time.Millisecond)": 1
+        "time.Sleep(25 * time.Millisecond)": 2
       }
     },
     "bridge/volume_owner_intent.go": {
@@ -109,24 +63,9 @@
         "return volumeOwnerIntent{}, fmt.Errorf(\"original selected owner exited before ready: %v; intent retained\", servingOwnerSelection.childResult.err)": 1
       }
     },
-    "bridge/volume_owner_intent_process_test.go": {
-      "test-sleep": {
-        "time.Sleep(10 * time.Millisecond)": 1
-      }
-    },
     "bridge/volume_owner_permission_test.go": {
       "test-sleep": {
         "time.Sleep(m.delay) // keeps the operation pending past the first reply": 1
-      }
-    },
-    "bridge/volume_owner_process_test.go": {
-      "test-sleep": {
-        "time.Sleep(10 * time.Millisecond)": 1
-      }
-    },
-    "bridge/volume_owner_test.go": {
-      "test-sleep": {
-        "time.Sleep(time.Millisecond)": 1
       }
     },
     "cache/mapping_compare_test.go": {
@@ -156,8 +95,7 @@
         "time.Sleep(30 * time.Millisecond)": 1,
         "time.Sleep(300 * time.Millisecond)": 1,
         "time.Sleep(5 * time.Millisecond)": 1,
-        "time.Sleep(time.Millisecond)": 1,
-        "time.Sleep(time.Millisecond) // never a quiet second": 1
+        "time.Sleep(time.Millisecond)": 1
       }
     },
     "cache/qualification_latency_test.go": {
@@ -170,42 +108,13 @@
         "time.Sleep(100 * time.Millisecond)": 1
       }
     },
-    "cmd/jmfarm/runqueue_cpu_media_integration_test.go": {
-      "test-sleep": {
-        "time.Sleep(20 * time.Millisecond)": 1,
-        "time.Sleep(50 * time.Millisecond)": 1
-      }
-    },
-    "cmd/jmfarm/runqueue_fallback_media_integration_test.go": {
-      "test-sleep": {
-        "time.Sleep(25 * time.Millisecond)": 1,
-        "time.Sleep(50 * time.Millisecond)": 3
-      }
-    },
-    "cmd/jmfarm/runqueue_hold_integration_test.go": {
-      "test-sleep": {
-        "time.Sleep(20 * time.Millisecond)": 1
-      }
-    },
-    "cmd/jmfarm/runqueue_lease_loss_integration_test.go": {
-      "test-sleep": {
-        "time.Sleep(20 * time.Millisecond)": 1
-      }
-    },
-    "cmd/jmfarm/runqueue_signal_exit_test.go": {
-      "test-sleep": {
-        "time.Sleep(20 * time.Millisecond)": 1
-      }
-    },
     "cmd/jmfarm/watch_backstop_test.go": {
       "test-sleep": {
-        "time.Sleep(10 * time.Millisecond)": 1,
         "time.Sleep(100 * time.Millisecond)": 1
       }
     },
     "cmd/juicemount-manager/derpmap_test.go": {
       "test-sleep": {
-        "time.Sleep(10 * time.Millisecond)": 1,
         "time.Sleep(60 * time.Millisecond)": 1
       }
     },
@@ -215,38 +124,18 @@
         "return fmt.Errorf(\"headscale exited: %v\", waitErr)": 1
       }
     },
-    "cmd/juicemount-manager/link_integration_container_test.go": {
-      "test-sleep": {
-        "time.Sleep(200 * time.Millisecond)": 1
-      }
-    },
     "cmd/juicemount-manager/link_integration_test.go": {
       "error-wrap": {
         "return fmt.Errorf(\"reply %q, %v\", got, err)": 1
       },
       "test-sleep": {
-        "time.Sleep(100 * time.Millisecond)": 2,
         "time.Sleep(2 * time.Second) // the same netmap reaches the Mac": 1,
-        "time.Sleep(200 * time.Millisecond)": 4,
-        "time.Sleep(500 * time.Millisecond)": 1
-      }
-    },
-    "cmd/juicemount-manager/link_integration_upgrade_test.go": {
-      "test-sleep": {
-        "time.Sleep(2 * time.Second)": 1,
-        "time.Sleep(time.Second)": 2
+        "time.Sleep(200 * time.Millisecond)": 1
       }
     },
     "cmd/juicemount-manager/linknode_test.go": {
       "test-sleep": {
-        "time.Sleep(10 * time.Millisecond)": 2,
-        "time.Sleep(20 * time.Millisecond)": 3
-      }
-    },
-    "cmd/juicemount-manager/supervise_test.go": {
-      "test-sleep": {
-        "time.Sleep(5 * time.Millisecond)": 1,
-        "time.Sleep(time.Millisecond)": 2
+        "time.Sleep(10 * time.Millisecond)": 1
       }
     },
     "cmd/juicemount-mcp/main.go": {
@@ -256,8 +145,7 @@
     },
     "health/engine_helper_test.go": {
       "test-sleep": {
-        "time.Sleep(10 * time.Millisecond)": 1,
-        "time.Sleep(20 * time.Millisecond)": 2
+        "time.Sleep(10 * time.Millisecond)": 1
       }
     },
     "health/fuse.go": {
@@ -270,17 +158,9 @@
         "go func() { time.Sleep(50 * time.Millisecond); close(keeper.approve) }()": 1
       }
     },
-    "health/fuse_custody_test.go": {
-      "test-sleep": {
-        "time.Sleep(time.Millisecond)": 1
-      }
-    },
     "health/fuse_object_key_refusal_test.go": {
       "test-sleep": {
-        "time.Sleep(100 * time.Millisecond)": 1,
-        "time.Sleep(200 * time.Millisecond)": 1,
-        "time.Sleep(300 * time.Millisecond)": 1,
-        "time.Sleep(50 * time.Millisecond)": 2
+        "time.Sleep(300 * time.Millisecond)": 1
       }
     },
     "health/memory_test.go": {
@@ -315,8 +195,7 @@
     "health/reachability_test.go": {
       "test-sleep": {
         "time.Sleep(2 * time.Second)": 1,
-        "time.Sleep(20 * time.Millisecond)": 1,
-        "time.Sleep(5 * time.Millisecond)": 2,
+        "time.Sleep(5 * time.Millisecond)": 1,
         "time.Sleep(50 * time.Millisecond)": 2
       }
     },
@@ -328,8 +207,6 @@
     },
     "health/server_gone_test.go": {
       "test-sleep": {
-        "for end := time.Now().Add(280 * time.Millisecond); time.Now().Before(end); time.Sleep(5 * time.Millisecond) {": 1,
-        "for end := time.Now().Add(limit); !ok(); time.Sleep(2 * time.Millisecond) {": 1,
         "time.Sleep(300 * time.Millisecond)": 1,
         "time.Sleep(400 * time.Millisecond)": 1
       }
@@ -337,11 +214,6 @@
     "internal/agentmcp/client.go": {
       "error-wrap": {
         "return fmt.Errorf(\"the Manager's answer could not be read: %v\", err)": 1
-      }
-    },
-    "internal/agentmcp/review_test.go": {
-      "test-sleep": {
-        "time.Sleep(5 * time.Millisecond)": 1
       }
     },
     "internal/agentmcp/tokens.go": {
@@ -362,7 +234,6 @@
     },
     "internal/auditlog/auditlog_test.go": {
       "test-sleep": {
-        "time.Sleep(10 * time.Millisecond)": 5,
         "time.Sleep(2 * time.Millisecond) // a modest fsync": 1,
         "time.Sleep(200 * time.Microsecond)": 1,
         "time.Sleep(50 * time.Millisecond)": 1
@@ -370,19 +241,7 @@
     },
     "internal/auditlog/hardening_test.go": {
       "test-sleep": {
-        "time.Sleep(10 * time.Millisecond)": 1,
-        "time.Sleep(5 * time.Millisecond)": 2,
         "time.Sleep(time.Millisecond)": 2
-      }
-    },
-    "internal/auditlog/tamper_test.go": {
-      "test-sleep": {
-        "time.Sleep(5 * time.Millisecond)": 3
-      }
-    },
-    "internal/bundledjuicefs/jmdeny_h8b_test.go": {
-      "test-sleep": {
-        "time.Sleep(50 * time.Millisecond)": 2
       }
     },
     "internal/bundledjuicefs/signal_policy_test.go": {
@@ -404,7 +263,6 @@
     },
     "internal/cache/pin/fuseidentity_test.go": {
       "test-sleep": {
-        "for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); time.Sleep(time.Millisecond) {": 1,
         "time.Sleep(150 * time.Millisecond)": 3,
         "time.Sleep(200 * time.Millisecond) // two round trips on a distant link": 1
       }
@@ -419,12 +277,6 @@
     "internal/cache/pin/pathproof_test.go": {
       "test-sleep": {
         "time.Sleep(150 * time.Millisecond)": 1
-      }
-    },
-    "internal/continuity/binder/binder_test.go": {
-      "test-sleep": {
-        "time.Sleep(20 * time.Millisecond)": 2,
-        "time.Sleep(5 * time.Millisecond)": 1
       }
     },
     "internal/continuity/binder/continue_test.go": {
@@ -453,20 +305,12 @@
     "internal/enginehost/client_test.go": {
       "test-sleep": {
         "cl, _ := startSpy(t, func(wire.Request) wire.Reply { time.Sleep(300 * time.Millisecond); return wire.Reply{} })": 1,
-        "time.Sleep(5 * time.Millisecond)": 1,
         "time.Sleep(tc.after)": 1
-      }
-    },
-    "internal/enginehost/direct_launch_test.go": {
-      "test-sleep": {
-        "for end := time.Now().Add(10 * time.Second); !strings.Contains(first.Status().LastError, \"earlier engine helper\"); time.Sleep(10 * time.Millisecond) {": 1
       }
     },
     "internal/enginehost/door_test.go": {
       "test-sleep": {
-        "time.Sleep(20 * time.Millisecond)": 2,
-        "time.Sleep(400 * time.Millisecond) // the first dial waits in the backlog": 1,
-        "time.Sleep(5 * time.Millisecond)": 1
+        "time.Sleep(400 * time.Millisecond) // the first dial waits in the backlog": 1
       }
     },
     "internal/enginehost/supervisor.go": {
@@ -476,7 +320,6 @@
     },
     "internal/enginehost/supervisor_test.go": {
       "test-sleep": {
-        "time.Sleep(10 * time.Millisecond)": 6,
         "time.Sleep(200 * time.Millisecond)": 2,
         "time.Sleep(2300 * time.Millisecond)": 1,
         "time.Sleep(300 * time.Millisecond)": 3,
@@ -487,16 +330,6 @@
     "internal/farm/backstop_root_test.go": {
       "test-sleep": {
         "time.Sleep(20 * time.Millisecond)": 2
-      }
-    },
-    "internal/farm/cancellation_test.go": {
-      "test-sleep": {
-        "time.Sleep(10 * time.Millisecond)": 1
-      }
-    },
-    "internal/farm/command_unix_test.go": {
-      "test-sleep": {
-        "time.Sleep(10 * time.Millisecond)": 3
       }
     },
     "internal/farm/proxy.go": {
@@ -511,18 +344,11 @@
     },
     "internal/farm/watch_live_test.go": {
       "test-sleep": {
-        "time.Sleep(15 * time.Millisecond)": 1,
         "time.Sleep(400 * time.Millisecond)": 1
-      }
-    },
-    "internal/farmqueue/admission_h2_redis_test.go": {
-      "test-sleep": {
-        "time.Sleep(10 * time.Millisecond)": 2
       }
     },
     "internal/farmqueue/claim_legacy_unstarted_reap_test.go": {
       "test-sleep": {
-        "time.Sleep(20 * time.Millisecond)": 1,
         "time.Sleep(200 * time.Millisecond)": 1,
         "time.Sleep(delay)": 1
       }
@@ -538,20 +364,11 @@
         "_ = q.rdb.SlowLogReset(context.Background()).Err()": 1
       }
     },
-    "internal/farmqueue/farm_harness_redis_test.go": {
-      "test-sleep": {
-        "time.Sleep(10 * time.Millisecond)": 1
-      }
-    },
     "internal/farmqueue/farm_harness_test.go": {
       "test-sleep": {
-        "time.Sleep(10 * time.Millisecond)": 2,
-        "time.Sleep(20 * time.Millisecond)": 3,
-        "time.Sleep(5 * time.Millisecond)": 1,
-        "time.Sleep(50 * time.Millisecond)": 1,
+        "time.Sleep(20 * time.Millisecond)": 1,
         "time.Sleep(h.randDuration(10*time.Millisecond, 60*time.Millisecond))": 1,
-        "time.Sleep(h.randDuration(20*time.Millisecond, 200*time.Millisecond))": 1,
-        "time.Sleep(h.randDuration(30*time.Millisecond, 120*time.Millisecond))": 1
+        "time.Sleep(h.randDuration(20*time.Millisecond, 200*time.Millisecond))": 1
       }
     },
     "internal/farmqueue/mixed_version_watch_redis_test.go": {
@@ -579,8 +396,7 @@
     "internal/manager/agent_review_test.go": {
       "test-sleep": {
         "findBeforeStat = func() { time.Sleep(15 * time.Millisecond) }": 1,
-        "findBeforeStat = func() { time.Sleep(50 * time.Millisecond) }": 1,
-        "time.Sleep(5 * time.Millisecond)": 2
+        "findBeforeStat = func() { time.Sleep(50 * time.Millisecond) }": 1
       }
     },
     "internal/manager/audit_read_test.go": {
@@ -591,23 +407,7 @@
     },
     "internal/manager/audit_tamper_test.go": {
       "test-sleep": {
-        "for end := time.Now().Add(20 * time.Second); ; time.Sleep(time.Millisecond) {": 1,
         "time.Sleep(100 * time.Millisecond)": 1
-      }
-    },
-    "internal/manager/collections_test.go": {
-      "test-sleep": {
-        "time.Sleep(5 * time.Millisecond)": 2
-      }
-    },
-    "internal/manager/continuity_test.go": {
-      "test-sleep": {
-        "time.Sleep(5 * time.Millisecond)": 1
-      }
-    },
-    "internal/manager/destinations_test.go": {
-      "test-sleep": {
-        "time.Sleep(20 * time.Millisecond)": 1
       }
     },
     "internal/manager/farm_enrollment_test.go": {
@@ -622,7 +422,7 @@
     },
     "internal/manager/h8b_maintenance_e2e_test.go": {
       "test-sleep": {
-        "time.Sleep(100 * time.Millisecond)": 2,
+        "time.Sleep(100 * time.Millisecond)": 1,
         "time.Sleep(200 * time.Millisecond)": 1,
         "time.Sleep(300 * time.Millisecond)": 1
       }
@@ -640,15 +440,7 @@
     },
     "internal/manager/jobs_test.go": {
       "test-sleep": {
-        "time.Sleep(10 * time.Millisecond)": 2,
-        "time.Sleep(100 * time.Millisecond)": 1,
-        "time.Sleep(50 * time.Millisecond)": 4,
-        "time.Sleep(time.Millisecond)": 1
-      }
-    },
-    "internal/manager/juicefs_beneath_test.go": {
-      "test-sleep": {
-        "time.Sleep(5 * time.Millisecond)": 1
+        "time.Sleep(100 * time.Millisecond)": 1
       }
     },
     "internal/manager/leases_admin.go": {
@@ -680,36 +472,8 @@
       "test-sleep": {
         "time.Sleep(100 * time.Millisecond)": 1,
         "time.Sleep(200 * time.Microsecond)": 1,
-        "time.Sleep(5 * time.Millisecond)": 1,
         "time.Sleep(50 * time.Microsecond)": 1,
         "time.Sleep(50 * time.Millisecond)": 2
-      }
-    },
-    "internal/manager/maintenance_test.go": {
-      "test-sleep": {
-        "time.Sleep(2 * time.Millisecond)": 3
-      }
-    },
-    "internal/manager/metadump_test.go": {
-      "test-sleep": {
-        "time.Sleep(10 * time.Millisecond)": 1
-      }
-    },
-    "internal/manager/migrate_snapshot_test.go": {
-      "test-sleep": {
-        "time.Sleep(10 * time.Millisecond)": 1
-      }
-    },
-    "internal/manager/objkeys_realkeyd_test.go": {
-      "test-sleep": {
-        "time.Sleep(20 * time.Millisecond)": 1
-      }
-    },
-    "internal/manager/objkeys_test.go": {
-      "test-sleep": {
-        "time.Sleep(10 * time.Millisecond)": 1,
-        "time.Sleep(20 * time.Millisecond)": 1,
-        "time.Sleep(5 * time.Millisecond)": 1
       }
     },
     "internal/manager/overview_safety_test.go": {
@@ -717,106 +481,45 @@
         "time.Sleep(150 * time.Millisecond) // all five are waiting on the one listing": 1
       }
     },
-    "internal/manager/overview_test.go": {
-      "test-sleep": {
-        "time.Sleep(10 * time.Millisecond)": 1
-      }
-    },
-    "internal/manager/people_hardening_test.go": {
-      "test-sleep": {
-        "time.Sleep(5 * time.Millisecond)": 2
-      }
-    },
-    "internal/manager/people_test.go": {
-      "test-sleep": {
-        "time.Sleep(10 * time.Millisecond)": 2
-      }
-    },
     "internal/manager/permackeys_lab_test.go": {
       "test-sleep": {
-        "time.Sleep(100 * time.Millisecond)": 2,
         "time.Sleep(2 * time.Second)": 1,
-        "time.Sleep(200 * time.Millisecond)": 1,
         "time.Sleep(3 * time.Second)": 1,
-        "time.Sleep(300 * time.Millisecond)": 1,
-        "time.Sleep(5 * time.Second)": 2,
-        "time.Sleep(50 * time.Millisecond)": 2,
-        "time.Sleep(500 * time.Millisecond)": 2,
+        "time.Sleep(5 * time.Second)": 1,
         "time.Sleep(6 * time.Second)": 1,
-        "time.Sleep(6 * time.Second) // keyd and reconciler cycles": 1,
-        "time.Sleep(time.Duration(tr) * 400 * time.Millisecond)": 1
+        "time.Sleep(6 * time.Second) // keyd and reconciler cycles": 1
       }
     },
     "internal/manager/principals_proxylive_test.go": {
       "test-sleep": {
-        "time.Sleep(10 * time.Millisecond)": 5,
-        "time.Sleep(100 * time.Millisecond)": 1,
         "time.Sleep(2 * proxyHeartbeatMaxAge)": 1,
         "time.Sleep(3 * proxyAckWait / 2)": 3,
         "time.Sleep(3 * time.Second) // the first proof has been applied": 1,
         "time.Sleep(300 * time.Millisecond)": 1,
         "time.Sleep(300 * time.Millisecond) // the pass has written its request and waits": 1,
-        "time.Sleep(5 * time.Millisecond)": 1,
-        "time.Sleep(50 * time.Millisecond)": 3,
+        "time.Sleep(50 * time.Millisecond)": 2,
         "time.Sleep(60 * time.Millisecond)": 1
       }
     },
     "internal/manager/principals_reconcile_test.go": {
       "test-sleep": {
-        "time.Sleep(10 * time.Millisecond)": 1,
         "time.Sleep(100 * time.Millisecond)": 1,
-        "time.Sleep(120 * time.Millisecond)": 1,
-        "time.Sleep(20 * time.Millisecond)": 1
+        "time.Sleep(120 * time.Millisecond)": 1
       }
     },
     "internal/manager/principals_review4_test.go": {
       "test-sleep": {
-        "time.Sleep(10 * time.Millisecond)": 1,
-        "time.Sleep(2 * proxyAckWait)": 1,
-        "time.Sleep(300 * time.Millisecond)": 1
+        "time.Sleep(2 * proxyAckWait)": 1
       }
     },
     "internal/manager/schedules_health_test.go": {
       "test-sleep": {
-        "for end := time.Now().Add(20 * time.Second); time.Now().Before(end); time.Sleep(5 * time.Millisecond) {": 1,
         "time.Sleep(2 * time.Millisecond) // a later finish time than the good run": 1
-      }
-    },
-    "internal/manager/server_hardening_test.go": {
-      "test-sleep": {
-        "time.Sleep(time.Millisecond)": 1
-      }
-    },
-    "internal/manager/sharedkey_test.go": {
-      "test-sleep": {
-        "time.Sleep(10 * time.Millisecond)": 1
-      }
-    },
-    "internal/manager/smartfolders_collections_proxy_test.go": {
-      "test-sleep": {
-        "for deadline := time.Now().Add(10 * time.Second); b.Stats().Handled \u003c 2; time.Sleep(5 * time.Millisecond) {": 1
-      }
-    },
-    "internal/manager/smartfolders_collections_test.go": {
-      "test-sleep": {
-        "time.Sleep(5 * time.Millisecond)": 1
-      }
-    },
-    "internal/manager/smartfolders_queries_proxy_test.go": {
-      "test-sleep": {
-        "for deadline := time.Now().Add(10 * time.Second); b.Stats().Handled \u003c uint64(len(files)); time.Sleep(5 * time.Millisecond) {": 1
-      }
-    },
-    "internal/manager/smartfolders_queries_test.go": {
-      "test-sleep": {
-        "for deadline := time.Now().Add(10 * time.Second); e.cont.binder.Stats().Handled \u003c= before; time.Sleep(5 * time.Millisecond) {": 1
       }
     },
     "internal/manager/smartfolders_test.go": {
       "test-sleep": {
-        "time.Sleep(20 * time.Millisecond)": 1,
         "time.Sleep(5 * time.Millisecond) // distinct receipt times": 1,
-        "time.Sleep(50 * time.Millisecond)": 2,
         "time.Sleep(time.Second)": 1
       }
     },
@@ -831,24 +534,9 @@
         "return fmt.Errorf(\"copying into the volume root: cannot check %q for smart-folder root names (%v); choose a destination folder\", src, err)": 1
       }
     },
-    "internal/mountbroker/creation_test.go": {
-      "test-sleep": {
-        "time.Sleep(10 * time.Millisecond)": 1
-      }
-    },
-    "internal/mounttable/observation_trace_test.go": {
-      "test-sleep": {
-        "time.Sleep(time.Millisecond)": 1
-      }
-    },
     "internal/mounttable/snapshot_test.go": {
       "test-sleep": {
         "time.Sleep(10 * time.Second)": 1
-      }
-    },
-    "internal/nfs/conn_test.go": {
-      "test-sleep": {
-        "for end := time.Now().Add(10 * time.Second); ; time.Sleep(time.Millisecond) {": 1
       }
     },
     "internal/nfs/hold_answer_test.go": {
@@ -866,40 +554,14 @@
         "time.Sleep(f.firstWait)": 1
       }
     },
-    "internal/nfs/read_place_again_test.go": {
-      "test-sleep": {
-        "for end := time.Now().Add(5 * time.Second); !done(); time.Sleep(time.Millisecond) {": 1
-      }
-    },
     "internal/nfs/read_places_test.go": {
       "test-sleep": {
-        "for end := time.Now().Add(5 * time.Second); ; time.Sleep(time.Millisecond) {": 1,
-        "for end := time.Now().Add(5 * time.Second); asked.Load() \u003c 2*DataReadRPCSemaphoreSize; time.Sleep(time.Millisecond) {": 1,
-        "for end := time.Now().Add(5 * time.Second); waiting.Load() \u003c n; time.Sleep(time.Millisecond) {": 1,
         "time.Sleep(50 * time.Millisecond)": 1
-      }
-    },
-    "internal/nfs/server_test.go": {
-      "test-sleep": {
-        "time.Sleep(time.Millisecond)": 1
-      }
-    },
-    "internal/nfscustody/controller.go": {
-      "context-root": {
-        "ctx = context.Background()": 1
-      }
-    },
-    "internal/nfscustody/controller_armed_start_test.go": {
-      "test-sleep": {
-        "time.Sleep(time.Millisecond)": 1
       }
     },
     "internal/nfscustody/retire_gate.go": {
       "context-root": {
         "cctx, ccancel := context.WithTimeout(context.Background(), helperWithdrawTimeout)": 1
-      },
-      "lock-unlock": {
-        "g.order.Lock()": 1
       }
     },
     "internal/nfscustody/retire_gate_r4_test.go": {
@@ -937,81 +599,50 @@
     },
     "internal/respproxy/acceptance_h8b_test.go": {
       "test-sleep": {
-        "time.Sleep(100 * time.Millisecond)": 2,
+        "time.Sleep(100 * time.Millisecond)": 1,
         "time.Sleep(1500 * time.Millisecond)": 1,
-        "time.Sleep(20 * time.Millisecond)": 1,
-        "time.Sleep(200 * time.Millisecond)": 2,
+        "time.Sleep(200 * time.Millisecond)": 1,
         "time.Sleep(300 * time.Millisecond)": 1,
         "time.Sleep(300 * time.Millisecond) // let the flusher persist touches": 1,
-        "time.Sleep(50 * time.Millisecond)": 1,
         "time.Sleep(700 * time.Millisecond)": 1
       }
     },
     "internal/respproxy/backup_record_test.go": {
       "test-sleep": {
-        "for end := time.Now().Add(10 * time.Second); side.looks.Load() == 0; time.Sleep(time.Millisecond) {": 1,
-        "for end := time.Now().Add(5 * time.Second); rdb.HExists(ctx, \"x1\", lastBackupField).Val(); time.Sleep(10 * time.Millisecond) {": 1,
         "time.Sleep(2 * c.every)": 1
       }
     },
     "internal/respproxy/birth_activation_test.go": {
       "test-sleep": {
-        "time.Sleep(10 * time.Millisecond)": 1,
         "time.Sleep(50 * time.Millisecond)": 1
-      }
-    },
-    "internal/respproxy/cleanup_scope_test.go": {
-      "test-sleep": {
-        "time.Sleep(100 * time.Millisecond)": 1
       }
     },
     "internal/respproxy/crash_fence_test.go": {
       "test-sleep": {
-        "for end := time.Now().Add(3 * time.Second); ; time.Sleep(10 * time.Millisecond) {": 1,
         "time.Sleep(20 * time.Millisecond)": 1,
         "time.Sleep(time.Second)": 1
       }
     },
-    "internal/respproxy/derivative_cleanup_test.go": {
-      "test-sleep": {
-        "time.Sleep(25 * time.Millisecond)": 2
-      }
-    },
     "internal/respproxy/dm8_regression_test.go": {
       "test-sleep": {
-        "time.Sleep(10 * time.Millisecond)": 3,
         "time.Sleep(10 * time.Second)": 2,
-        "time.Sleep(15 * time.Millisecond)": 3,
-        "time.Sleep(20 * time.Millisecond)": 1,
-        "time.Sleep(50 * time.Millisecond)": 3,
+        "time.Sleep(15 * time.Millisecond)": 1,
+        "time.Sleep(50 * time.Millisecond)": 1,
         "time.Sleep(slowDelay)": 3
-      }
-    },
-    "internal/respproxy/hardlink_unlink_test.go": {
-      "test-sleep": {
-        "time.Sleep(25 * time.Millisecond)": 1
-      }
-    },
-    "internal/respproxy/jm_create_file_test.go": {
-      "test-sleep": {
-        "time.Sleep(10 * time.Millisecond)": 1
       }
     },
     "internal/respproxy/jm_rescue_trash_test.go": {
       "test-sleep": {
-        "time.Sleep(10 * time.Millisecond)": 1,
         "time.Sleep(250 * time.Millisecond)": 1
       }
     },
     "internal/respproxy/juicefs_live_test.go": {
       "test-sleep": {
-        "time.Sleep(100 * time.Millisecond)": 3
+        "time.Sleep(100 * time.Millisecond)": 2
       }
     },
     "internal/respproxy/leases_test.go": {
       "test-sleep": {
-        "time.Sleep(10 * time.Millisecond)": 3,
-        "time.Sleep(20 * time.Millisecond)": 1,
         "time.Sleep(300 * time.Millisecond)": 2,
         "time.Sleep(50 * time.Millisecond)": 1
       }
@@ -1021,14 +652,6 @@
         "time.Sleep(20 * time.Millisecond)": 1
       }
     },
-    "internal/respproxy/preauth_nat_test.go": {
-      "test-sleep": {
-        "for end := time.Now().Add(3 * time.Second); p.Stats.conns.Load() \u003c 4; time.Sleep(5 * time.Millisecond) {": 1,
-        "for end := time.Now().Add(3 * time.Second); tp.Stats.conns.Load() \u003c 28; time.Sleep(5 * time.Millisecond) {": 1,
-        "time.Sleep(10 * time.Millisecond)": 1,
-        "time.Sleep(15 * time.Millisecond)": 1
-      }
-    },
     "internal/respproxy/proxy.go": {
       "error-wrap": {
         "return \"\", fmt.Errorf(\"session %d: owner unreadable after claim: %v\", sid, err)": 1
@@ -1036,7 +659,6 @@
     },
     "internal/respproxy/review_b_regression_test.go": {
       "test-sleep": {
-        "for end := time.Now().Add(10 * time.Second); tp.Stats.conns.Load() != 1; time.Sleep(5 * time.Millisecond) {": 1,
         "go func() { time.Sleep(1500 * time.Millisecond); rdb.LPush(ctx, \"juicefarm:q\", \"job1\") }()": 1,
         "time.Sleep(100 * time.Millisecond)": 2,
         "time.Sleep(300 * time.Millisecond)": 1
@@ -1051,7 +673,6 @@
     },
     "internal/respproxy/review_d_regression_test.go": {
       "test-sleep": {
-        "time.Sleep(10 * time.Millisecond)": 1,
         "time.Sleep(100 * time.Millisecond)": 1
       }
     },
@@ -1078,51 +699,28 @@
     "internal/respproxy/singleton_continuity_test.go": {
       "test-sleep": {
         "time.Sleep(300 * time.Millisecond)": 1,
-        "time.Sleep(tc.delay)": 1,
-        "time.Sleep(time.Millisecond)": 1
+        "time.Sleep(tc.delay)": 1
       }
     },
     "internal/respproxy/smartview_test.go": {
       "test-sleep": {
-        "time.Sleep(10 * time.Millisecond)": 3,
-        "time.Sleep(20 * time.Millisecond)": 1,
         "time.Sleep(200 * time.Millisecond)": 2
       }
     },
     "internal/respproxy/teamstest/accounting_test.go": {
       "test-sleep": {
         "time.Sleep(1100 * time.Millisecond) // past any 1 s expiry": 1,
-        "time.Sleep(1500 * time.Millisecond) // past the refused window (6 x 200 ms)": 1,
-        "time.Sleep(200 * time.Millisecond)": 1
+        "time.Sleep(1500 * time.Millisecond) // past the refused window (6 x 200 ms)": 1
       }
     },
     "internal/respproxy/teamstest/crash_test.go": {
       "test-sleep": {
-        "for deadline := time.Now().Add(10 * time.Second); intent == nil \u0026\u0026 time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {": 1,
-        "for deadline := time.Now().Add(30 * time.Second); paddr == \"\" \u0026\u0026 time.Now().Before(deadline); time.Sleep(20 * time.Millisecond) {": 1,
         "time.Sleep(60 * time.Second) // the parent kills this process long before": 1
       }
     },
     "internal/respproxy/teamstest/durable_test.go": {
       "test-sleep": {
-        "time.Sleep(20 * time.Millisecond)": 1,
         "time.Sleep(time.Millisecond)": 1
-      }
-    },
-    "internal/respproxy/teamstest/flood_test.go": {
-      "test-sleep": {
-        "time.Sleep(100 * time.Millisecond)": 1
-      }
-    },
-    "internal/respproxy/teamstest/grants_test.go": {
-      "test-sleep": {
-        "time.Sleep(5 * time.Millisecond)": 2,
-        "time.Sleep(50 * time.Millisecond)": 1
-      }
-    },
-    "internal/respproxy/teamstest/quotascope_test.go": {
-      "test-sleep": {
-        "time.Sleep(200 * time.Millisecond)": 1
       }
     },
     "internal/respproxy/teamstest/server_rules_live_test.go": {
@@ -1130,25 +728,6 @@
         "return fmt.Errorf(\"%s is not in the trash: %v\", suffix, err)": 1,
         "return fmt.Errorf(\"%s is there before the test: %v\", asset, statErr)": 1,
         "return fmt.Errorf(\"%s: %d bytes, %v\", p, len(got), err)": 1
-      },
-      "test-sleep": {
-        "for deadline := time.Now().Add(20 * time.Second); ; time.Sleep(50 * time.Millisecond) {": 1,
-        "time.Sleep(20 * time.Millisecond)": 1
-      }
-    },
-    "internal/respproxy/teamstest/smartview_test.go": {
-      "test-sleep": {
-        "time.Sleep(10 * time.Millisecond)": 1
-      }
-    },
-    "internal/respproxy/teamstest/statrows_test.go": {
-      "test-sleep": {
-        "time.Sleep(200 * time.Millisecond)": 1
-      }
-    },
-    "internal/serve/engine_wiring_test.go": {
-      "test-sleep": {
-        "time.Sleep(20 * time.Millisecond)": 1
       }
     },
     "internal/serve/runtime.go": {
@@ -1158,8 +737,7 @@
     },
     "internal/servicecontrol/control_test.go": {
       "test-sleep": {
-        "go srv.Serve(func(Request) Response { time.Sleep(time.Second); return Response{Version: ProtocolVersion} })": 1,
-        "time.Sleep(time.Millisecond)": 3
+        "go srv.Serve(func(Request) Response { time.Sleep(time.Second); return Response{Version: ProtocolVersion} })": 1
       }
     },
     "internal/smartfolders/jfsmeta/jfsmeta_test.go": {
@@ -1178,18 +756,12 @@
         "time.Sleep(2 * time.Millisecond)": 1,
         "time.Sleep(200 * time.Millisecond)": 1,
         "time.Sleep(5 * pol.OrphanReclaim)": 2,
-        "time.Sleep(50 * time.Millisecond) // let the request find the ended job": 1,
-        "time.Sleep(time.Millisecond)": 1
+        "time.Sleep(50 * time.Millisecond) // let the request find the ended job": 1
       }
     },
     "internal/unmountd/client/client_test.go": {
       "test-sleep": {
         "time.Sleep(time.Duration(r.WaitMillis) * time.Millisecond)": 1
-      }
-    },
-    "internal/unmountd/fake_test.go": {
-      "test-sleep": {
-        "time.Sleep(2 * time.Millisecond)": 1
       }
     },
     "internal/unmountd/matrix_test.go": {
@@ -1227,11 +799,6 @@
         "time.Sleep(20 * time.Millisecond)": 1
       }
     },
-    "metadata/cache_path_eligibility_test.go": {
-      "test-sleep": {
-        "time.Sleep(time.Millisecond)": 1
-      }
-    },
     "metadata/ctime_test.go": {
       "test-sleep": {
         "time.Sleep(2 * time.Millisecond)": 1
@@ -1242,31 +809,19 @@
         "time.Sleep(50 * time.Millisecond)": 1
       }
     },
-    "metadata/echo_order_test.go": {
-      "test-sleep": {
-        "time.Sleep(5 * time.Millisecond)": 1
-      }
-    },
-    "metadata/eviction_latency_acceptance_test.go": {
-      "test-sleep": {
-        "time.Sleep(100 * time.Microsecond)": 1
-      }
-    },
     "metadata/feed2_races_test.go": {
       "test-sleep": {
         "time.Sleep(10 * time.Millisecond)": 1,
-        "time.Sleep(15 * time.Millisecond)": 1,
         "time.Sleep(attrRetryBase + 200*time.Millisecond)": 1,
         "time.Sleep(time.Millisecond)": 1
       }
     },
     "metadata/feed_cuts_test.go": {
       "test-sleep": {
-        "time.Sleep(100 * time.Millisecond)": 2,
+        "time.Sleep(100 * time.Millisecond)": 1,
         "time.Sleep(1300 * time.Millisecond)": 1,
         "time.Sleep(2 * time.Minute)": 1,
         "time.Sleep(2 * time.Second)": 1,
-        "time.Sleep(2 * time.Second) // nothing may leave the list later either": 1,
         "time.Sleep(20 * time.Millisecond)": 1,
         "time.Sleep(3 * time.Second)": 1,
         "time.Sleep(300 * time.Millisecond) // the reads that began before": 1,
@@ -1289,7 +844,6 @@
     },
     "metadata/feed_gap_test.go": {
       "test-sleep": {
-        "for end := time.Now().Add(time.Minute); time.Now().Before(end); time.Sleep(2 * time.Millisecond) {": 1,
         "time.Sleep(100 * time.Millisecond)": 1,
         "time.Sleep(200 * time.Millisecond)": 1,
         "time.Sleep(200 * time.Millisecond) // the next subscription is sent, and gets no answer": 1,
@@ -1299,7 +853,6 @@
     },
     "metadata/feed_pace_test.go": {
       "test-sleep": {
-        "for end := time.Now().Add(20 * time.Second); !strings.Contains(out.String(), what); time.Sleep(5 * time.Millisecond) {": 1,
         "time.Sleep(10 * time.Second)": 1,
         "time.Sleep(100 * time.Millisecond)": 3,
         "time.Sleep(100 * time.Millisecond) // it queues": 1,
@@ -1315,7 +868,6 @@
         "time.Sleep(50 * time.Millisecond)": 1,
         "time.Sleep(attrRetryBase + 500*time.Millisecond) // many looks, and time for a read": 1,
         "time.Sleep(batch)": 1,
-        "time.Sleep(every - time.Since(start)%every)": 1,
         "time.Sleep(feedRetryPause)": 1,
         "time.Sleep(limit + time.Second)": 1,
         "time.Sleep(time.Hour - time.Since(start))": 1,
@@ -1328,29 +880,19 @@
     "metadata/files7_peer_delete_test.go": {
       "test-sleep": {
         "time.Sleep(100 * time.Microsecond)": 1,
-        "time.Sleep(5 * time.Millisecond)": 4,
         "time.Sleep(80 * time.Millisecond)": 1
       }
     },
     "metadata/former_names_test.go": {
       "test-sleep": {
-        "for end := time.Now().Add(20 * time.Second); !r.wasRequeued(1); time.Sleep(10 * time.Millisecond) {": 1,
         "time.Sleep(5 * attrRetryBase) // the cleanup looks for leftovers": 1
       }
     },
     "metadata/fresh_folder_test.go": {
       "test-sleep": {
-        "for end := time.Now().Add(10 * time.Second); !is(); time.Sleep(time.Millisecond) {": 1,
-        "for end := time.Now().Add(3 * time.Second); time.Now().Before(end); time.Sleep(2 * time.Millisecond) {": 1,
-        "for end := time.Now().Add(5 * time.Second); r.rc.AnyFolderUnread(); time.Sleep(time.Millisecond) {": 1,
         "time.Sleep(20 * time.Millisecond)": 1,
         "time.Sleep(50 * time.Millisecond)": 2,
         "time.Sleep(took(inode))": 1
-      }
-    },
-    "metadata/fts_defer_test.go": {
-      "test-sleep": {
-        "time.Sleep(5 * time.Millisecond)": 1
       }
     },
     "metadata/ghost_sidecar_test.go": {
@@ -1358,20 +900,9 @@
         "time.Sleep(200 * time.Microsecond) // the answer is on its way": 1
       }
     },
-    "metadata/h8a_candidate_recovery_acceptance_test.go": {
-      "test-sleep": {
-        "time.Sleep(10 * time.Millisecond)": 1,
-        "time.Sleep(25 * time.Millisecond)": 1
-      }
-    },
     "metadata/h8a_scan_contention_acceptance_test.go": {
       "test-sleep": {
         "time.Sleep(time.Microsecond)": 1
-      }
-    },
-    "metadata/h8a_test.go": {
-      "test-sleep": {
-        "time.Sleep(10 * time.Millisecond)": 1
       }
     },
     "metadata/keyspace_attr_test.go": {
@@ -1385,25 +916,8 @@
         "time.Sleep(150 * time.Millisecond)": 1
       }
     },
-    "metadata/keyspace_requeue_test.go": {
-      "test-sleep": {
-        "time.Sleep(20 * time.Millisecond)": 1
-      }
-    },
-    "metadata/keyspace_test.go": {
-      "test-sleep": {
-        "time.Sleep(5 * time.Millisecond)": 1
-      }
-    },
-    "metadata/last_heard.go": {
-      "context-root": {
-        "ctx = context.Background()": 1
-      }
-    },
     "metadata/last_heard_test.go": {
       "test-sleep": {
-        "for end := time.Now().Add(15 * time.Second); !ok(); time.Sleep(2 * time.Millisecond) {": 1,
-        "for end := time.Now().Add(15 * time.Second); !ok(); time.Sleep(5 * time.Millisecond) {": 1,
         "time.Sleep(20 * time.Millisecond)": 2,
         "time.Sleep(25 * time.Millisecond)": 4,
         "time.Sleep(5 * testFeedPing)": 2,
@@ -1413,34 +927,17 @@
     },
     "metadata/owned_deferral_test.go": {
       "test-sleep": {
-        "time.Sleep(5 * time.Millisecond)": 4,
         "time.Sleep(50 * time.Millisecond)": 1
       }
     },
     "metadata/parent_read_proof_test.go": {
       "test-sleep": {
-        "time.Sleep(10 * time.Millisecond)": 2
+        "time.Sleep(10 * time.Millisecond)": 1
       }
     },
     "metadata/peer_move_test.go": {
       "test-sleep": {
-        "for deadline := time.Now().Add(60 * time.Second); ; time.Sleep(time.Millisecond) {": 1,
         "time.Sleep(time.Millisecond)": 1
-      }
-    },
-    "metadata/prune_ladder_gc_worker_test.go": {
-      "test-sleep": {
-        "time.Sleep(10 * time.Millisecond)": 1
-      }
-    },
-    "metadata/publication_lock_test.go": {
-      "test-sleep": {
-        "time.Sleep(time.Millisecond)": 1
-      }
-    },
-    "metadata/qualified_followup_test.go": {
-      "test-sleep": {
-        "time.Sleep(10 * time.Millisecond)": 1
       }
     },
     "metadata/readdir_contention_bench_test.go": {
@@ -1448,32 +945,8 @@
         "time.Sleep(20 * time.Millisecond)": 1
       }
     },
-    "metadata/redis_options_real_test.go": {
-      "test-sleep": {
-        "time.Sleep(10 * time.Millisecond)": 1
-      }
-    },
-    "metadata/redis_qa30_test.go": {
-      "test-sleep": {
-        "for end := time.Now().Add(10 * time.Second); len(lstatGate) \u003c 8; time.Sleep(time.Millisecond) {": 1
-      }
-    },
-    "metadata/rename_subtree_test.go": {
-      "test-sleep": {
-        "time.Sleep(50 * time.Millisecond)": 1
-      }
-    },
-    "metadata/rights_test.go": {
-      "test-sleep": {
-        "for end := time.Now().Add(5 * time.Second); time.Now().Before(end); time.Sleep(5 * time.Millisecond) {": 1
-      }
-    },
     "metadata/saved_names_test.go": {
       "test-sleep": {
-        "for deadline := time.Now().Add(10 * time.Second); slices.Contains(r.names(t, dir), name); time.Sleep(5 * time.Millisecond) {": 1,
-        "for end := time.Now().Add(10 * time.Second); ; time.Sleep(100 * time.Microsecond) {": 1,
-        "for end := time.Now().Add(20 * attrRetryBase); time.Now().Before(end); time.Sleep(time.Millisecond) {": 1,
-        "for end := time.Now().Add(5 * time.Second); !r.wasRequeued(1); time.Sleep(time.Millisecond) {": 1,
         "time.Sleep(10 * attrRetryBase)": 2,
         "time.Sleep(10 * time.Millisecond)": 1,
         "time.Sleep(5 * attrRetryBase) // the saves are not known yet: nothing goes": 1
@@ -1482,11 +955,6 @@
     "metadata/spool_schema.go": {
       "error-wrap": {
         "return fmt.Errorf(\"replacement publication migration copy mismatch: %v\", err)": 1
-      }
-    },
-    "metadata/store_file_lock_test.go": {
-      "test-sleep": {
-        "time.Sleep(20 * time.Millisecond)": 1
       }
     },
     "metadata/store_test.go": {
@@ -1500,11 +968,6 @@
         "time.Sleep(100 * time.Millisecond) // the message is on its way": 1
       }
     },
-    "nfs/bound_drain_effects_test.go": {
-      "test-sleep": {
-        "time.Sleep(10 * time.Millisecond)": 1
-      }
-    },
     "nfs/cache_volume_binding_test.go": {
       "context-root": {
         "if err := x.rdb.Set(context.Background(), \"setting\", `{\"UUID\":\"selected-volume\",\"BlockSize\":4096}`, 0).Err(); err != nil {": 1
@@ -1514,11 +977,6 @@
       "test-sleep": {
         "time.Sleep(5 * time.Millisecond)": 1,
         "time.Sleep(time.Until(p.at))": 1
-      }
-    },
-    "nfs/chmod_answer_test.go": {
-      "test-sleep": {
-        "for end := time.Now().Add(10 * time.Second); ; time.Sleep(20 * time.Millisecond) {": 1
       }
     },
     "nfs/cold_directory_budget_test.go": {
@@ -1532,8 +990,7 @@
         "time.Sleep(100 * time.Millisecond)": 1,
         "time.Sleep(3 * time.Millisecond)": 1,
         "time.Sleep(p.coldHandshake)": 1,
-        "time.Sleep(p.warmRead)": 1,
-        "time.Sleep(time.Millisecond)": 2
+        "time.Sleep(p.warmRead)": 1
       }
     },
     "nfs/content_refresh_f1_test.go": {
@@ -1542,25 +999,12 @@
         "time.Sleep(15 * time.Millisecond)": 1,
         "time.Sleep(2 * time.Millisecond)": 1,
         "time.Sleep(300 * time.Millisecond)": 1,
-        "time.Sleep(5 * time.Millisecond)": 1,
-        "time.Sleep(60 * time.Millisecond)": 1,
-        "time.Sleep(time.Millisecond)": 1
+        "time.Sleep(60 * time.Millisecond)": 1
       }
     },
     "nfs/content_refresh_sweep_test.go": {
       "test-sleep": {
-        "time.Sleep(c.spentLogEvery + 50*time.Millisecond)": 1,
-        "time.Sleep(time.Millisecond)": 1
-      }
-    },
-    "nfs/continuation_wire_budget_test.go": {
-      "test-sleep": {
-        "time.Sleep(time.Millisecond)": 1
-      }
-    },
-    "nfs/control_live_test.go": {
-      "test-sleep": {
-        "time.Sleep(20 * time.Millisecond)": 1
+        "time.Sleep(c.spentLogEvery + 50*time.Millisecond)": 1
       }
     },
     "nfs/demand_first_test.go": {
@@ -1568,16 +1012,13 @@
         "go func() { time.Sleep(20 * time.Millisecond); end2() }()": 1,
         "go func() { time.Sleep(30 * time.Millisecond); fp.unblock() }()": 1,
         "time.Sleep(10 * time.Millisecond)": 1,
-        "time.Sleep(2 * time.Millisecond)": 1,
         "time.Sleep(20 * time.Millisecond)": 1,
         "time.Sleep(30 * time.Millisecond)": 2,
-        "time.Sleep(4 * bound)": 1,
-        "time.Sleep(time.Millisecond)": 1
+        "time.Sleep(4 * bound)": 1
       }
     },
     "nfs/demand_first_window_test.go": {
       "test-sleep": {
-        "time.Sleep(5 * time.Millisecond)": 1,
         "time.Sleep(50 * time.Millisecond)": 1,
         "time.Sleep(60 * time.Millisecond)": 4,
         "time.Sleep(60 * time.Millisecond) // the round is waiting for the demand read": 1
@@ -1590,7 +1031,6 @@
     },
     "nfs/dirrefresh_test.go": {
       "test-sleep": {
-        "time.Sleep(10 * time.Millisecond)": 1,
         "time.Sleep(200 * time.Millisecond)": 3,
         "time.Sleep(200 * time.Millisecond) // let any stray fan-out land": 1,
         "time.Sleep(3 * dirListingRetryBase)": 5,
@@ -1633,34 +1073,9 @@
         "time.Sleep(100 * time.Microsecond)": 1
       }
     },
-    "nfs/draincopy_test.go": {
-      "test-sleep": {
-        "time.Sleep(time.Millisecond)": 1
-      }
-    },
-    "nfs/drainer_batch_test.go": {
-      "test-sleep": {
-        "time.Sleep(2 * time.Millisecond)": 1
-      }
-    },
     "nfs/drainer_completion_observation_test.go": {
       "error-wrap": {
         "return fmt.Errorf(\"effects entered without exact FULL hold: count=%d err=%v\", holds, err)": 1
-      }
-    },
-    "nfs/drainer_lane_test.go": {
-      "test-sleep": {
-        "time.Sleep(10 * time.Millisecond)": 1
-      }
-    },
-    "nfs/drainer_noclobber_test.go": {
-      "test-sleep": {
-        "time.Sleep(10 * time.Millisecond)": 1
-      }
-    },
-    "nfs/drainer_replace_test.go": {
-      "test-sleep": {
-        "time.Sleep(10 * time.Millisecond)": 1
       }
     },
     "nfs/drainer_review_h8_test.go": {
@@ -1668,20 +1083,13 @@
         "time.Sleep(20 * time.Millisecond)": 1
       }
     },
-    "nfs/drainer_test.go": {
-      "test-sleep": {
-        "time.Sleep(5 * time.Millisecond)": 1
-      }
-    },
     "nfs/edit_file_test.go": {
       "test-sleep": {
         "_ = jfs.namespaceMutation([]string{\"a.json\"}, func(*namespaceOperation) error { close(held); time.Sleep(200 * time.Millisecond); return nil })": 1,
-        "for start := time.Now(); (saves \u003c 200 || edits.Load() \u003c 200) \u0026\u0026 (time.Since(start) \u003c softLimit || (edits.Load() \u003c 20 \u0026\u0026 time.Since(start) \u003c hardLimit)); time.Sleep(time.Duration(saves%7) * time.Millisecond) {": 1,
         "time.Sleep(20 * time.Millisecond)": 1,
         "time.Sleep(200 * time.Millisecond)": 2,
         "time.Sleep(400 * time.Millisecond)": 1,
-        "time.Sleep(5 * time.Millisecond) // the edit has the name now; a client asks again too": 1,
-        "time.Sleep(time.Millisecond)": 1
+        "time.Sleep(5 * time.Millisecond) // the edit has the name now; a client asks again too": 1
       }
     },
     "nfs/engine_core_test.go": {
@@ -1696,9 +1104,6 @@
     },
     "nfs/engine_hybrid_test.go": {
       "test-sleep": {
-        "for end := time.Now().Add(10 * time.Second); ; time.Sleep(10 * time.Millisecond) { // the door tells its watchers after it changes state": 1,
-        "for end := time.Now().Add(20 * time.Second); ; time.Sleep(time.Millisecond) {": 1,
-        "time.Sleep(10 * time.Millisecond)": 2,
         "time.Sleep(100 * time.Millisecond) // the sleeping call of the last case ends": 1,
         "time.Sleep(60 * time.Millisecond)": 1
       }
@@ -1707,9 +1112,6 @@
       "test-sleep": {
         "a.helper().at(\"fsync\", 1, func() error { time.Sleep(2 * inPlaceTimeout); return io.EOF })": 1,
         "a.helper().at(\"fsync\", 1, func() error { time.Sleep(inPlaceTimeout + 100*time.Millisecond); return syscall.ETIMEDOUT })": 1,
-        "for end := time.Now().Add(10 * time.Second); a.helper().writing() != 0; time.Sleep(5 * time.Millisecond) {": 1,
-        "for end := time.Now().Add(15 * time.Second); !c.cutAt(fh, 5000); time.Sleep(50 * time.Millisecond) { // sent again": 1,
-        "time.Sleep(100 * time.Millisecond)": 1,
         "time.Sleep(5 * time.Millisecond)": 2,
         "time.Sleep(inPlaceLooks)": 2,
         "time.Sleep(inPlaceLooks) // the next change looks at the name": 1,
@@ -1719,11 +1121,6 @@
     "nfs/engine_meta_test.go": {
       "test-sleep": {
         "time.Sleep(20 * time.Millisecond)": 1
-      }
-    },
-    "nfs/engine_metapath.go": {
-      "context-root": {
-        "ctx = context.Background()": 1
       }
     },
     "nfs/engine_publishpath_test.go": {
@@ -1738,25 +1135,8 @@
         "time.Sleep(30 * time.Millisecond)": 1
       }
     },
-    "nfs/engine_readpool_test.go": {
-      "test-sleep": {
-        "time.Sleep(200 * time.Microsecond)": 2,
-        "time.Sleep(5 * time.Millisecond)": 1
-      }
-    },
-    "nfs/engine_writepath_test.go": {
-      "test-sleep": {
-        "time.Sleep(time.Millisecond)": 1
-      }
-    },
-    "nfs/failed_operation_test.go": {
-      "test-sleep": {
-        "for deadline := time.Now().Add(15 * time.Second); !ok(); time.Sleep(2 * time.Millisecond) {": 1
-      }
-    },
     "nfs/far_read_test.go": {
       "test-sleep": {
-        "for end := time.Now().Add(5 * time.Second); !ok(); time.Sleep(time.Millisecond) {": 1,
         "time.Sleep(2 * fuseDataGateWait)": 1,
         "time.Sleep(20 * time.Millisecond)": 4,
         "time.Sleep(20 * time.Millisecond) // a turn that is given up leaves the line in this time": 1,
@@ -1779,21 +1159,6 @@
         "time.Sleep(fuseDataGateWait + 100*time.Millisecond) // the film goes on": 1
       }
     },
-    "nfs/fdpool_close_unlocked_test.go": {
-      "test-sleep": {
-        "time.Sleep(time.Millisecond)": 1
-      }
-    },
-    "nfs/fdpool_inflight_test.go": {
-      "test-sleep": {
-        "time.Sleep(200 * time.Microsecond)": 1
-      }
-    },
-    "nfs/fdpool_singleflight_test.go": {
-      "test-sleep": {
-        "time.Sleep(200 * time.Microsecond)": 1
-      }
-    },
     "nfs/fdpool_test.go": {
       "test-sleep": {
         "time.Sleep(300 * time.Millisecond)": 1
@@ -1806,10 +1171,6 @@
     },
     "nfs/folder_follow_test.go": {
       "test-sleep": {
-        "for end := time.Now().Add(15 * time.Second); !same(); time.Sleep(20 * time.Millisecond) {": 1,
-        "for end := time.Now().Add(150 * time.Millisecond); time.Now().Before(end); time.Sleep(time.Millisecond) {": 1,
-        "for end := time.Now().Add(20 * time.Second); ; time.Sleep(10 * time.Millisecond) {": 1,
-        "for end := time.Now().Add(4 * time.Second); time.Now().Before(end); time.Sleep(10 * time.Millisecond) {": 1,
         "time.Sleep(100 * time.Millisecond)": 1,
         "time.Sleep(1200 * time.Millisecond)": 1,
         "time.Sleep(150 * time.Millisecond)": 1,
@@ -1820,12 +1181,6 @@
         "time.Sleep(350 * time.Millisecond)": 1,
         "time.Sleep(500 * time.Millisecond)": 1,
         "time.Sleep(time.Second) // 4x folderNonsenseFor: in half of that an upload by the old name would have started": 1
-      }
-    },
-    "nfs/former_version_test.go": {
-      "test-sleep": {
-        "for end := time.Now().Add(30 * time.Second); ; time.Sleep(50 * time.Millisecond) {": 1,
-        "for end := time.Now().Add(30 * time.Second); p.store.LookupByPath(name) == nil; time.Sleep(50 * time.Millisecond) {": 1
       }
     },
     "nfs/fresh_look_test.go": {
@@ -1842,9 +1197,6 @@
     },
     "nfs/front_early_order_test.go": {
       "test-sleep": {
-        "for end := time.Now().Add(4 * time.Second); time.Now().Before(end) \u0026\u0026 !e.IsClosed(); time.Sleep(100 * time.Millisecond) {": 1,
-        "for end := time.Now().Add(6 * time.Second); time.Now().Before(end); time.Sleep(100 * time.Millisecond) {": 1,
-        "time.Sleep(100 * time.Millisecond)": 2,
         "time.Sleep(2 * frontPoll)": 1,
         "time.Sleep(time.Second)": 1
       }
@@ -1857,12 +1209,9 @@
     },
     "nfs/front_owner_test.go": {
       "test-sleep": {
-        "for end := time.Now().Add(1500 * time.Millisecond); ok \u0026\u0026 time.Now().Before(end); time.Sleep(5 * time.Millisecond) {": 1,
-        "for end := time.Now().Add(25 * time.Second); a.waiting() != 0; time.Sleep(20 * time.Millisecond) {": 1,
         "time.Sleep(20 * time.Millisecond) // the uploads have their places": 1,
         "time.Sleep(200 * time.Millisecond)": 1,
-        "time.Sleep(4 * frontPoll)": 1,
-        "time.Sleep(5 * time.Millisecond)": 1
+        "time.Sleep(4 * frontPoll)": 1
       }
     },
     "nfs/front_test.go": {
@@ -1871,14 +1220,7 @@
         "time.Sleep(3 * frontPoll)": 1,
         "time.Sleep(300 * time.Millisecond)": 1,
         "time.Sleep(300 * time.Millisecond) // the first look for hidden files without a save": 1,
-        "time.Sleep(5 * time.Millisecond)": 2,
-        "time.Sleep(50 * time.Millisecond)": 1,
         "time.Sleep(frontPoll)": 1
-      }
-    },
-    "nfs/fuse_pinned_ops_test.go": {
-      "test-sleep": {
-        "time.Sleep(10 * time.Millisecond)": 1
       }
     },
     "nfs/fusedatagate_test.go": {
@@ -1891,7 +1233,6 @@
         "note(\"WRITE \"+name, fmt.Errorf(\"status %d, %v\", status, err))": 1
       },
       "test-sleep": {
-        "time.Sleep(20 * time.Millisecond)": 1,
         "time.Sleep(time.Duration(rand.IntN(60)) * time.Millisecond)": 1
       }
     },
@@ -1901,11 +1242,6 @@
         "time.Sleep(300 * time.Millisecond)    // what the setup asked for is over": 1,
         "time.Sleep(fuseStatTimeout() + 300*time.Millisecond)": 1,
         "time.Sleep(time.Second)": 2
-      }
-    },
-    "nfs/h4_pending_symlink_start_test.go": {
-      "test-sleep": {
-        "time.Sleep(10 * time.Millisecond)": 1
       }
     },
     "nfs/h8b_base_safety_test.go": {
@@ -1924,11 +1260,6 @@
         "time.Sleep(10 * time.Millisecond)": 1
       }
     },
-    "nfs/half_written_test.go": {
-      "test-sleep": {
-        "time.Sleep(5 * time.Millisecond)": 1
-      }
-    },
     "nfs/held_names_wait_test.go": {
       "test-sleep": {
         "time.Sleep(500 * time.Millisecond)": 1
@@ -1941,7 +1272,6 @@
     },
     "nfs/hidden_names_test.go": {
       "test-sleep": {
-        "for end := time.Now().Add(3 * hiddenHoldFor); time.Now().Before(end); time.Sleep(20 * time.Millisecond) {": 1,
         "time.Sleep(20 * time.Millisecond)": 1,
         "time.Sleep(20 * time.Millisecond) // a call that was on its way": 1,
         "time.Sleep(20 * time.Millisecond) // the clock of file times has steps": 3,
@@ -1949,8 +1279,7 @@
         "time.Sleep(30 * time.Millisecond)": 4,
         "time.Sleep(5 * time.Millisecond)": 1,
         "time.Sleep(700 * time.Millisecond)": 1,
-        "time.Sleep(800 * time.Millisecond)": 1,
-        "time.Sleep(time.Millisecond)": 2
+        "time.Sleep(800 * time.Millisecond)": 1
       }
     },
     "nfs/hold_answer_test.go": {
@@ -1963,8 +1292,6 @@
     },
     "nfs/in_place_date_test.go": {
       "test-sleep": {
-        "for end := time.Now().Add(5 * time.Second); m.drops == 0 \u0026\u0026 time.Now().Before(end); time.Sleep(20 * time.Millisecond) {": 2,
-        "for end := time.Now().Add(6 * time.Second); ; time.Sleep(15 * time.Millisecond) {": 1,
         "time.Sleep(10 * time.Millisecond)": 2,
         "time.Sleep(100 * time.Millisecond)": 1,
         "time.Sleep(20 * time.Millisecond)": 2,
@@ -2002,8 +1329,6 @@
     "nfs/join_link_test.go": {
       "test-sleep": {
         "a.srv.Handler().testUploadedLook = func() { free(); time.Sleep(200 * time.Millisecond) }": 1,
-        "for end := time.Now().Add(1700 * time.Millisecond); time.Now().Before(end); time.Sleep(20 * time.Millisecond) {": 1,
-        "for end := time.Now().Add(3 * time.Second); time.Now().Before(end); time.Sleep(20 * time.Millisecond) {": 1,
         "time.Sleep(50 * time.Millisecond)": 1,
         "time.Sleep(time.Second)": 1
       }
@@ -2013,11 +1338,6 @@
         "time.Sleep(3 * time.Second)": 1
       }
     },
-    "nfs/join_owner_test.go": {
-      "test-sleep": {
-        "time.Sleep(10 * time.Millisecond)": 1
-      }
-    },
     "nfs/join_rename_test.go": {
       "test-sleep": {
         "time.Sleep(2 * c.trip) // it reads, and it writes": 1,
@@ -2025,16 +1345,8 @@
         "time.Sleep(c.trip)": 2
       }
     },
-    "nfs/joined_size_mark_test.go": {
-      "test-sleep": {
-        "for end := time.Now().Add(20 * time.Second); ; time.Sleep(20 * time.Millisecond) {": 1,
-        "for end := time.Now().Add(20 * time.Second); h.store.LookupByPath(\"e/x.mov\") == nil; time.Sleep(50 * time.Millisecond) {": 1,
-        "for end := time.Now().Add(5 * time.Second); ; time.Sleep(10 * time.Millisecond) {": 1
-      }
-    },
     "nfs/kept_saves_test.go": {
       "test-sleep": {
-        "time.Sleep(5 * time.Millisecond)": 1,
         "time.Sleep(time.Duration(rng.Intn(30)) * time.Millisecond)": 1
       }
     },
@@ -2053,14 +1365,6 @@
         "time.Sleep(25 * time.Millisecond)": 6
       }
     },
-    "nfs/late_echo_test.go": {
-      "test-sleep": {
-        "for end := time.Now().Add(20 * time.Second); ; time.Sleep(5 * time.Millisecond) {": 1,
-        "for end := time.Now().Add(5 * time.Second); time.Now().Before(end); time.Sleep(5 * time.Millisecond) {": 1,
-        "time.Sleep(200 * time.Millisecond)": 1,
-        "time.Sleep(5 * time.Millisecond)": 1
-      }
-    },
     "nfs/late_remove_test.go": {
       "test-sleep": {
         "time.Sleep(120 * time.Millisecond)": 1,
@@ -2071,11 +1375,9 @@
     },
     "nfs/late_rename_test.go": {
       "test-sleep": {
-        "time.Sleep(10 * time.Millisecond)": 2,
         "time.Sleep(120 * time.Millisecond)": 1,
         "time.Sleep(120 * time.Millisecond) // tries that see it": 1,
         "time.Sleep(15 * time.Millisecond)": 1,
-        "time.Sleep(20 * time.Millisecond)": 2,
         "time.Sleep(250 * time.Millisecond)": 1,
         "time.Sleep(60 * time.Millisecond) // a try or two": 1,
         "time.Sleep(60 * time.Millisecond) // the client looks at it": 1,
@@ -2086,19 +1388,7 @@
       "test-sleep": {
         "drainPreInstallHook = func(*metadata.SpoolRow) { time.Sleep(rand.N(700 * time.Millisecond)) }": 1,
         "drainPreOpenHook = func(*metadata.SpoolRow) { time.Sleep(rand.N(700 * time.Millisecond)) }": 1,
-        "for end := time.Now().Add(2 * time.Minute); ; time.Sleep(50 * time.Millisecond) {": 1,
-        "for end := time.Now().Add(3 * time.Minute); ; time.Sleep(100 * time.Millisecond) {": 1,
         "time.Sleep(s.pause)": 1
-      }
-    },
-    "nfs/late_writer_rescue.go": {
-      "context-root": {
-        "ctx = context.Background()": 1
-      }
-    },
-    "nfs/late_writer_rescue_test.go": {
-      "test-sleep": {
-        "time.Sleep(5 * time.Millisecond)": 1
       }
     },
     "nfs/later_date_test.go": {
@@ -2110,9 +1400,6 @@
     "nfs/link_proxy_partial_reply_test.go": {
       "error-wrap": {
         "return fmt.Errorf(\"backend closure = (%d, %v), want EOF\", n, err)": 1
-      },
-      "test-sleep": {
-        "time.Sleep(10 * time.Millisecond)": 1
       }
     },
     "nfs/link_proxy_test.go": {
@@ -2127,7 +1414,6 @@
         "c.hold(func() { _, _, _ = c.pubDoorClient.Create(context.Background(), parent, name, mode, x, flags) })": 1
       },
       "test-sleep": {
-        "for end := time.Now().Add(10 * time.Second); time.Now().Before(end); time.Sleep(10 * time.Millisecond) {": 1,
         "time.Sleep(200 * time.Millisecond) // the late one is made": 1
       }
     },
@@ -2137,13 +1423,7 @@
         "time.Sleep(30 * time.Millisecond)": 1,
         "time.Sleep(400 * time.Millisecond)": 1,
         "time.Sleep(50 * time.Millisecond)": 1,
-        "time.Sleep(s.delay) // the control exchange and juicefs's metadata round trip": 1,
-        "time.Sleep(time.Millisecond)": 1
-      }
-    },
-    "nfs/membuf_loadcap_test.go": {
-      "test-sleep": {
-        "time.Sleep(10 * time.Millisecond)": 1
+        "time.Sleep(s.delay) // the control exchange and juicefs's metadata round trip": 1
       }
     },
     "nfs/membuf_test.go": {
@@ -2164,17 +1444,9 @@
         "time.Sleep(250 * time.Millisecond)": 2
       }
     },
-    "nfs/moved_save_test.go": {
-      "test-sleep": {
-        "time.Sleep(20 * time.Millisecond)": 2
-      }
-    },
     "nfs/navigation_eviction_sql_test.go": {
       "error-wrap": {
         "return fmt.Errorf(\"listing boundary eof=%d count=%d directory=%d remaining=%d err=%v\", eof, len(seen), seen[\".\"], reader.Len(), err)": 1
-      },
-      "test-sleep": {
-        "time.Sleep(100 * time.Microsecond)": 1
       }
     },
     "nfs/navigation_latency_test.go": {
@@ -2183,11 +1455,6 @@
         "return 0, fmt.Errorf(\"listing entries=%d eof=%d err=%v\", len(seen), eof, err)": 1,
         "return 0, fmt.Errorf(\"listing handle: length %d, error %v\", len(handle), err)": 1,
         "return fmt.Errorf(\"READ count=%d eof=%d data=%q trailing=%d err=%v\", count, eof, data, reader.Len(), err)": 1
-      }
-    },
-    "nfs/navigation_sql_test.go": {
-      "test-sleep": {
-        "time.Sleep(time.Millisecond)": 1
       }
     },
     "nfs/new_file_number_test.go": {
@@ -2204,8 +1471,6 @@
     },
     "nfs/offline_moves_between_test.go": {
       "test-sleep": {
-        "for end := time.Now().Add(5 * time.Second); time.Now().Before(end); time.Sleep(20 * time.Millisecond) {": 1,
-        "for end := time.Now().Add(limit); a.waiting() \u003e 0 \u0026\u0026 time.Now().Before(end); time.Sleep(20 * time.Millisecond) {": 1,
         "time.Sleep(10 * time.Millisecond) // the clock of file times has steps": 2,
         "time.Sleep(20 * time.Millisecond) // the clock of file times has steps": 5,
         "time.Sleep(30 * time.Millisecond)": 1,
@@ -2214,10 +1479,6 @@
     },
     "nfs/offline_moves_test.go": {
       "test-sleep": {
-        "for end := time.Now().Add(20 * time.Second); (a.waiting() \u003e 0 || a.spool.pendingDirCount() \u003e 0) \u0026\u0026 time.Now().Before(end); time.Sleep(20 * time.Millisecond) {": 1,
-        "for end := time.Now().Add(20 * time.Second); a.waiting() \u003e 0 \u0026\u0026 time.Now().Before(end); time.Sleep(20 * time.Millisecond) {": 1,
-        "for end := time.Now().Add(5 * time.Second); time.Now().Before(end); time.Sleep(50 * time.Millisecond) {": 1,
-        "time.Sleep(20 * time.Millisecond)": 1,
         "time.Sleep(20 * time.Millisecond) // the clock of file times has steps": 2,
         "time.Sleep(200 * time.Millisecond)": 1,
         "time.Sleep(500 * time.Millisecond) // some rounds of the uploader": 1
@@ -2225,12 +1486,8 @@
     },
     "nfs/offline_save_test.go": {
       "test-sleep": {
-        "for end := time.Now().Add(5 * time.Second); ; time.Sleep(5 * time.Millisecond) {": 1,
-        "time.Sleep(20 * time.Millisecond)": 1,
         "time.Sleep(20 * time.Millisecond) // the clock of file times has steps": 1,
-        "time.Sleep(300 * time.Millisecond)": 1,
-        "time.Sleep(5 * time.Millisecond)": 1,
-        "time.Sleep(min(10*time.Millisecond, time.Until(end)))": 1
+        "time.Sleep(300 * time.Millisecond)": 1
       }
     },
     "nfs/old_file_stays_test.go": {
@@ -2240,17 +1497,6 @@
         "time.Sleep(3 * hiddenHoldFor)": 1
       }
     },
-    "nfs/old_handle_rule_test.go": {
-      "test-sleep": {
-        "for end := time.Now().Add(20 * time.Second); ; time.Sleep(50 * time.Millisecond) {": 1
-      }
-    },
-    "nfs/old_handle_write_test.go": {
-      "test-sleep": {
-        "for end := time.Now().Add(20 * time.Second); p.store.LookupByPath(path.Dir(name)[1:]) == nil; time.Sleep(20 * time.Millisecond) {": 1,
-        "for end := time.Now().Add(30 * time.Second); ; time.Sleep(20 * time.Millisecond) {": 1
-      }
-    },
     "nfs/online_mutation_path_test.go": {
       "error-wrap": {
         "return fmt.Errorf(\"the second write: %v\", err)": 1
@@ -2258,14 +1504,11 @@
     },
     "nfs/open_overlap_test.go": {
       "test-sleep": {
-        "time.Sleep(20 * time.Millisecond)": 1,
-        "time.Sleep(200 * time.Microsecond)": 2,
-        "time.Sleep(time.Millisecond)": 1
+        "time.Sleep(20 * time.Millisecond)": 1
       }
     },
     "nfs/overwrite_recovery_transition_test.go": {
       "test-sleep": {
-        "time.Sleep(time.Millisecond)": 1,
         "time.Sleep(wait + time.Millisecond)": 1
       }
     },
@@ -2274,13 +1517,6 @@
         "time.Sleep(20 * time.Millisecond)": 4,
         "time.Sleep(30 * time.Millisecond)": 12,
         "time.Sleep(50 * time.Millisecond)": 1
-      }
-    },
-    "nfs/own_save_inode_test.go": {
-      "test-sleep": {
-        "for end := time.Now().Add(20 * time.Second); ; time.Sleep(time.Millisecond) {": 1,
-        "for end := time.Now().Add(20 * time.Second); x.p.store.LookupByPath(x.name[1:]) != nil; time.Sleep(10 * time.Millisecond) {": 1,
-        "for end := time.Now().Add(30 * time.Second); x.p.store.LookupByPath(other[1:]) == nil; time.Sleep(10 * time.Millisecond) {": 1
       }
     },
     "nfs/own_truncate_mark_test.go": {
@@ -2294,29 +1530,18 @@
         "time.Sleep(time.Until(inside.Truncate(time.Second).Add(time.Second + 30*time.Millisecond)))": 1
       }
     },
-    "nfs/parked_wait_test.go": {
-      "test-sleep": {
-        "for end := time.Now().Add(20 * time.Second); time.Now().Before(end); time.Sleep(time.Millisecond) {": 1
-      }
-    },
     "nfs/path_questions_test.go": {
       "test-sleep": {
-        "time.Sleep(100 * time.Millisecond)": 1,
         "time.Sleep(60 * time.Millisecond)": 1
       }
     },
     "nfs/peer_change_size_test.go": {
       "test-sleep": {
-        "for end := time.Now().Add(10 * time.Second); ; time.Sleep(20 * time.Millisecond) {": 1,
-        "for end := time.Now().Add(20 * time.Second); ; time.Sleep(10 * time.Millisecond) {": 1,
-        "for end := time.Now().Add(20 * time.Second); time.Now().Before(end); time.Sleep(20 * time.Millisecond) {": 2,
-        "for end := time.Now().Add(400 * time.Millisecond); time.Now().Before(end); time.Sleep(2 * time.Millisecond) {": 2,
         "time.Sleep(450 * time.Millisecond)": 2
       }
     },
     "nfs/peer_namespace_test.go": {
       "test-sleep": {
-        "for end := time.Now().Add(5 * time.Second); v.h.store.LookupByPath(\"gone.mov\") != nil; time.Sleep(5 * time.Millisecond) {": 1,
         "time.Sleep(2 * replacedPoll)": 1,
         "time.Sleep(200 * time.Millisecond)": 2,
         "time.Sleep(250 * time.Millisecond)": 1,
@@ -2336,14 +1561,12 @@
     },
     "nfs/presence_async_test.go": {
       "test-sleep": {
-        "time.Sleep(25 * time.Millisecond)": 1,
-        "time.Sleep(time.Millisecond)": 1
+        "time.Sleep(25 * time.Millisecond)": 1
       }
     },
     "nfs/read_open_timeout_test.go": {
       "test-sleep": {
-        "time.Sleep(delay)": 1,
-        "time.Sleep(time.Millisecond)": 1
+        "time.Sleep(delay)": 1
       }
     },
     "nfs/read_slots_test.go": {
@@ -2351,33 +1574,23 @@
         "go func() { time.Sleep(100 * time.Millisecond); stopping.Store(true) }()": 1,
         "go func() { time.Sleep(bound / 2); fp.unblock() }()": 1,
         "return func(p []byte, _ int64) (int, error) { time.Sleep(d); return len(p), nil }": 1,
-        "time.Sleep(3*retryBound + bound)": 1,
-        "time.Sleep(time.Millisecond)": 1
+        "time.Sleep(3*retryBound + bound)": 1
       }
     },
     "nfs/readahead_10gbe_test.go": {
       "test-sleep": {
         "time.Sleep(15 * time.Millisecond)": 1,
         "time.Sleep(20 * time.Millisecond)": 1,
-        "time.Sleep(8 * time.Millisecond) // 4 MiB / 8 ms = 500 MiB/s if fed to ObserveThroughput!": 1,
-        "time.Sleep(time.Millisecond)": 3
-      }
-    },
-    "nfs/readahead_test.go": {
-      "test-sleep": {
-        "time.Sleep(10 * time.Millisecond)": 1
+        "time.Sleep(8 * time.Millisecond) // 4 MiB / 8 ms = 500 MiB/s if fed to ObserveThroughput!": 1
       }
     },
     "nfs/readahead_window_share_test.go": {
       "test-sleep": {
-        "for dl := time.Now().Add(waitMax); time.Now().Before(dl); time.Sleep(10 * time.Millisecond) {": 1,
-        "time.Sleep(10 * time.Millisecond)": 2,
-        "time.Sleep(20 * time.Millisecond) // hold like a drain write": 1,
+        "time.Sleep(10 * time.Millisecond)": 1,
         "time.Sleep(3 * rm.sizeHintTTL)": 1,
         "time.Sleep(300 * time.Millisecond) // a cold block on a slow link": 1,
         "time.Sleep(5 * time.Millisecond)": 1,
         "time.Sleep(5 * time.Millisecond) // the reader keeps the window full": 1,
-        "time.Sleep(50 * time.Millisecond)": 1,
         "time.Sleep(500 * time.Millisecond)": 1,
         "time.Sleep(time.Millisecond)": 1
       }
@@ -2386,18 +1599,7 @@
       "test-sleep": {
         "time.Sleep(3 * rm.windowIdle)": 1,
         "time.Sleep(5 * time.Millisecond)": 1,
-        "time.Sleep(50 * time.Millisecond)": 1,
-        "time.Sleep(time.Millisecond)": 2
-      }
-    },
-    "nfs/refused_write_test.go": {
-      "test-sleep": {
-        "for end := time.Now().Add(10 * time.Second); !idle(); time.Sleep(20 * time.Millisecond) {": 1,
-        "for end := time.Now().Add(10 * time.Second); save == nil || save.Inode() == 0 || !save.awaitsWrite(); time.Sleep(10 * time.Millisecond) {": 1,
-        "for end := time.Now().Add(10 * time.Second); st == wireLater \u0026\u0026 time.Now().Before(end); time.Sleep(20 * time.Millisecond) {": 1,
-        "for end := time.Now().Add(20 * time.Second); ; time.Sleep(5 * time.Millisecond) {": 1,
-        "for end := time.Now().Add(30 * time.Second); ; time.Sleep(time.Millisecond) {": 1,
-        "time.Sleep(10 * time.Millisecond)": 1
+        "time.Sleep(50 * time.Millisecond)": 1
       }
     },
     "nfs/rename_over_test.go": {
@@ -2407,37 +1609,17 @@
     },
     "nfs/replaced_file_size_test.go": {
       "test-sleep": {
-        "for end := time.Now().Add(2 * time.Minute); time.Now().Before(end); time.Sleep(20 * time.Millisecond) {": 1,
         "time.Sleep(50 * time.Millisecond)": 1,
         "time.Sleep(r.wait)": 1
       }
     },
-    "nfs/replacement_disposition_test.go": {
-      "test-sleep": {
-        "time.Sleep(20 * time.Millisecond)": 1
-      }
-    },
-    "nfs/replacement_process_authority_test.go": {
-      "test-sleep": {
-        "time.Sleep(20 * time.Millisecond)": 2,
-        "time.Sleep(25 * time.Millisecond)": 1
-      }
-    },
-    "nfs/replacement_process_test.go": {
-      "test-sleep": {
-        "time.Sleep(20 * time.Millisecond)": 1
-      }
-    },
     "nfs/resend_proof_test.go": {
       "test-sleep": {
-        "for end := time.Now().Add(10 * time.Second); ; time.Sleep(20 * time.Millisecond) {": 1,
-        "for end := time.Now().Add(10 * time.Second); status == wireLater \u0026\u0026 time.Now().Before(end); time.Sleep(20 * time.Millisecond) {": 1,
         "time.Sleep(20 * time.Millisecond)": 1
       }
     },
     "nfs/resident_pin_renew_test.go": {
       "test-sleep": {
-        "for end := time.Now().Add(10 * time.Second); !ok(); time.Sleep(5 * time.Millisecond) {": 1,
         "time.Sleep(250 * time.Millisecond)": 1
       }
     },
@@ -2487,13 +1669,12 @@
     },
     "nfs/save_date_test.go": {
       "test-sleep": {
-        "for end := time.Now().Add(20 * time.Second); c.sizeOf(name) != 700; time.Sleep(20 * time.Millisecond) {": 2,
         "time.Sleep(300 * time.Millisecond)": 2
       }
     },
     "nfs/save_in_place_conflict_test.go": {
       "test-sleep": {
-        "time.Sleep(20 * time.Millisecond)": 15
+        "time.Sleep(20 * time.Millisecond)": 11
       }
     },
     "nfs/save_in_place_rules_test.go": {
@@ -2503,25 +1684,21 @@
     },
     "nfs/save_in_place_test.go": {
       "test-sleep": {
-        "time.Sleep(20 * time.Millisecond)": 4,
+        "time.Sleep(20 * time.Millisecond)": 1,
         "time.Sleep(20 * time.Millisecond) // the change time moves in steps of some ms": 2
       }
     },
     "nfs/save_storm_test.go": {
       "test-sleep": {
-        "time.Sleep(10 * time.Millisecond)": 2,
-        "time.Sleep(20 * time.Millisecond)": 1,
-        "time.Sleep(5 * time.Millisecond)": 1,
         "time.Sleep(delay)": 2
       }
     },
     "nfs/save_timeout_test.go": {
       "test-sleep": {
-        "for end := time.Now().Add(limit); time.Now().Before(end); time.Sleep(20 * time.Millisecond) {": 1,
         "once.Do(func() { time.Sleep(600 * time.Millisecond) })": 1,
         "time.Sleep(1500 * time.Millisecond)": 2,
         "time.Sleep(200 * time.Millisecond) // a row was saved in the background": 2,
-        "time.Sleep(50 * time.Millisecond)": 2
+        "time.Sleep(50 * time.Millisecond)": 1
       }
     },
     "nfs/sent_files_test.go": {
@@ -2530,12 +1707,6 @@
         "time.Sleep(20 * time.Millisecond)": 2,
         "time.Sleep(20 * time.Millisecond) // the clock of file times has steps": 1,
         "time.Sleep(300 * time.Millisecond)": 2
-      }
-    },
-    "nfs/settle_names_test.go": {
-      "test-sleep": {
-        "for deadline := time.Now().Add(30 * time.Second); ; time.Sleep(time.Millisecond) {": 1,
-        "time.Sleep(time.Millisecond)": 1
       }
     },
     "nfs/shown_version_test.go": {
@@ -2551,7 +1722,6 @@
     },
     "nfs/speed5_fast_rename_test.go": {
       "test-sleep": {
-        "time.Sleep(10 * time.Millisecond)": 1,
         "time.Sleep(2 * time.Millisecond)": 1,
         "time.Sleep(400 * time.Millisecond)": 1,
         "time.Sleep(450 * time.Millisecond)": 1,
@@ -2563,16 +1733,8 @@
         "time.Sleep(renameFinalizeIdle + 200*time.Millisecond)": 1
       }
     },
-    "nfs/spool.go": {
-      "lock-unlock": {
-        "e.mu.Lock()": 1,
-        "s.openShards[i].Lock()": 1
-      }
-    },
     "nfs/spool_backpressure_test.go": {
       "test-sleep": {
-        "for parked := time.Now(); e.lastWrite.Load() == filled; time.Sleep(time.Millisecond) {": 1,
-        "time.Sleep(15 * time.Millisecond)": 2,
         "time.Sleep(150 * time.Millisecond)": 1
       }
     },
@@ -2583,28 +1745,16 @@
     },
     "nfs/spool_ended_test.go": {
       "test-sleep": {
-        "for end := time.Now().Add(5 * time.Second); ; time.Sleep(10 * time.Millisecond) {": 1,
         "time.Sleep(150 * time.Millisecond)": 2,
         "time.Sleep(1500 * time.Millisecond)": 1,
         "time.Sleep(2 * time.Millisecond)": 1,
         "time.Sleep(250 * time.Millisecond)": 1,
-        "time.Sleep(300 * time.Millisecond) // longer than the first notes wait": 1,
         "time.Sleep(time.Millisecond) // the local copies are named by the clock": 1
       }
     },
     "nfs/spool_index_test.go": {
       "test-sleep": {
         "time.Sleep(duration)": 1
-      }
-    },
-    "nfs/spool_integration_deep_test.go": {
-      "test-sleep": {
-        "time.Sleep(5 * time.Millisecond)": 1
-      }
-    },
-    "nfs/spool_nfs_integration_test.go": {
-      "test-sleep": {
-        "time.Sleep(5 * time.Millisecond)": 1
       }
     },
     "nfs/spool_rename_test.go": {
@@ -2627,19 +1777,8 @@
         "time.Sleep(3 * time.Millisecond)": 1
       }
     },
-    "nfs/spool_sweeper_escalation_test.go": {
-      "test-sleep": {
-        "time.Sleep(20 * time.Millisecond)": 1
-      }
-    },
-    "nfs/spool_sweeper_leak_test.go": {
-      "test-sleep": {
-        "time.Sleep(20 * time.Millisecond)": 1
-      }
-    },
     "nfs/spool_unread_name_test.go": {
       "test-sleep": {
-        "for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); time.Sleep(time.Millisecond) {": 1,
         "time.Sleep(200 * time.Millisecond)": 1,
         "time.Sleep(200 * time.Millisecond) // many looks at the queue": 1
       }
@@ -2664,7 +1803,6 @@
     },
     "nfs/take_back_test.go": {
       "test-sleep": {
-        "for end := time.Now().Add(20 * time.Second); ; time.Sleep(5 * time.Millisecond) {": 1,
         "time.Sleep(1500 * time.Millisecond)": 1,
         "time.Sleep(20 * time.Millisecond)": 1,
         "time.Sleep(20 * time.Millisecond) // the change time moves in steps of some ms": 1
@@ -2672,25 +1810,13 @@
     },
     "nfs/thumbwarm_test.go": {
       "test-sleep": {
-        "time.Sleep(10 * time.Millisecond)": 1,
         "time.Sleep(150 * time.Millisecond)": 2,
         "time.Sleep(300 * time.Millisecond)": 1
-      }
-    },
-    "nfs/two_apps_test.go": {
-      "test-sleep": {
-        "for end := time.Now().Add(60 * time.Second); a.handler.store.LookupByPath(cut(i)) == nil; time.Sleep(20 * time.Millisecond) {": 1
       }
     },
     "nfs/uploaded_file_test.go": {
       "test-sleep": {
         "time.Sleep(5 * time.Millisecond) // another change time": 1
-      }
-    },
-    "nfs/user_numbers_test.go": {
-      "test-sleep": {
-        "for end := time.Now().Add(5 * time.Second); jfs.handler.store.LookupByPath(\"clip.mov\").Mode != 0o444; time.Sleep(5 * time.Millisecond) {": 1,
-        "for end := time.Now().Add(within); time.Now().Before(end); time.Sleep(5 * time.Millisecond) {": 1
       }
     },
     "nfs/waiting_attrs_end_test.go": {
@@ -2705,23 +1831,17 @@
     },
     "nfs/who_budget_test.go": {
       "test-sleep": {
-        "for left := n; left \u003e 0 \u0026\u0026 time.Since(began) \u003c 15*time.Second; time.Sleep(50 * time.Millisecond) {": 1,
-        "time.Sleep(100 * time.Millisecond)": 7,
+        "time.Sleep(100 * time.Millisecond)": 4,
         "time.Sleep(2 * time.Second)": 1,
         "time.Sleep(2 * time.Second) // bank is full again": 1,
-        "time.Sleep(20 * time.Millisecond)": 1,
-        "time.Sleep(250 * time.Millisecond)": 1,
         "time.Sleep(300 * time.Millisecond)": 10,
         "time.Sleep(300 * time.Millisecond) // the goroutine's own walk after that is over": 1,
-        "time.Sleep(50 * time.Millisecond)": 5,
         "time.Sleep(500 * time.Millisecond)": 1,
-        "time.Sleep(d)": 1,
         "time.Sleep(firstWait + 200*time.Millisecond)": 1
       }
     },
     "nfs/who_closed_test.go": {
       "test-sleep": {
-        "for began := time.Now(); time.Since(began) \u003c d; time.Sleep(10 * time.Millisecond) {": 1,
         "k.asked = func() error { time.Sleep(takes); return nil }": 1,
         "time.Sleep(100 * time.Millisecond)": 1,
         "time.Sleep(2 * testSettle)": 1,
@@ -2731,7 +1851,6 @@
         "time.Sleep(3 * testSettle)": 1,
         "time.Sleep(300 * time.Millisecond)": 3,
         "time.Sleep(300 * time.Millisecond) // the goroutine's walk after that is over": 1,
-        "time.Sleep(50 * time.Millisecond)": 2,
         "time.Sleep(50 * time.Millisecond) // a walk of the goroutine books and gives back too": 1,
         "time.Sleep(600 * time.Millisecond) // the kernel says \"open\" after that COMMIT": 1,
         "time.Sleep(700 * time.Millisecond)": 1,
@@ -2740,28 +1859,17 @@
     },
     "nfs/who_writes_test.go": {
       "test-sleep": {
-        "for began := time.Now(); time.Since(began) \u003c d; time.Sleep(20 * time.Millisecond) {": 1,
-        "for deadline := time.Now().Add(12 * time.Second); ; time.Sleep(50 * time.Millisecond) {": 1,
-        "for end := time.Now().Add(1500 * time.Millisecond); !known \u0026\u0026 time.Now().Before(end); time.Sleep(10 * time.Millisecond) {": 1,
-        "for end := time.Now().Add(3 * time.Minute); a.waiting() != 0 \u0026\u0026 time.Now().Before(end); time.Sleep(20 * time.Millisecond) {": 1,
         "time.Sleep(100 * time.Millisecond)": 1,
         "time.Sleep(2 * testSettle)": 1,
-        "time.Sleep(20 * time.Millisecond)": 2,
         "time.Sleep(4 * whoPoll)": 4,
-        "time.Sleep(5 * time.Millisecond)": 1,
         "time.Sleep(6 * whoPoll)": 1,
         "time.Sleep(takes)": 1,
         "time.Sleep(testSettle + 4*whoPoll) // time enough for a look and its wait": 1,
-        "time.Sleep(time.Duration(m.rng.Int64N(int64(longest))))": 1,
-        "time.Sleep(whoPoll + 50*time.Millisecond)": 1
+        "time.Sleep(time.Duration(m.rng.Int64N(int64(longest))))": 1
       }
     },
     "nfs/write_gather_test.go": {
       "test-sleep": {
-        "for end := time.Now().Add(10 * time.Second); ; time.Sleep(10 * time.Millisecond) {": 1,
-        "for end := time.Now().Add(20 * time.Second); a.entered() == before; time.Sleep(200 * time.Microsecond) {": 1,
-        "for end := time.Now().Add(20 * time.Second); entered() == before; time.Sleep(time.Millisecond) {": 1,
-        "for end := time.Now().Add(5 * time.Second); ; time.Sleep(5 * time.Millisecond) {": 1,
         "time.Sleep(2 * gatherLook) // past the patience of the second one": 1,
         "time.Sleep(20 * time.Millisecond)": 1,
         "time.Sleep(50 * time.Millisecond)": 1,
@@ -2793,15 +1901,8 @@
         "time.Sleep(time.Until(r.srv.Handler().store.LookupByPath(\"x\").Mtime.Add(time.Second)))": 1
       }
     },
-    "nfs/write_size_mark_test.go": {
-      "test-sleep": {
-        "for end := time.Now().Add(20 * time.Second); ; time.Sleep(time.Millisecond) {": 2
-      }
-    },
     "nfs/write_turn_test.go": {
       "test-sleep": {
-        "for end := time.Now().Add(12 * time.Second); ; time.Sleep(5 * time.Millisecond) {": 1,
-        "time.Sleep(10 * time.Millisecond)": 1,
         "time.Sleep(3 * each)": 1,
         "time.Sleep(4 * time.Second)": 1,
         "time.Sleep(lanFUSEStatTimeout + 400*time.Millisecond)": 1,
@@ -2810,19 +1911,12 @@
     },
     "server/juicefarm/entrypoint_stop_test.go": {
       "test-sleep": {
-        "for end := time.Now().Add(20 * time.Second); ; time.Sleep(20 * time.Millisecond) {": 1,
         "time.Sleep(300 * time.Millisecond)": 1
-      }
-    },
-    "server/minio/keyd_test.go": {
-      "test-sleep": {
-        "time.Sleep(20 * time.Millisecond)": 2
       }
     },
     "server/respproxy/handshake_h8b_test.go": {
       "test-sleep": {
         "time.Sleep(300 * time.Millisecond)": 1,
-        "time.Sleep(50 * time.Millisecond)": 1,
         "time.Sleep(500 * time.Millisecond) // its first tick has rewritten the heartbeat": 1,
         "time.Sleep(6500 * time.Millisecond) // past the 6 s heartbeat age": 1,
         "time.Sleep(time.Duration(i) * 400 * time.Millisecond)": 1
@@ -2830,15 +1924,12 @@
     },
     "test/benchmark_suite_test.go": {
       "test-sleep": {
-        "time.Sleep(10 * time.Millisecond)": 1,
-        "time.Sleep(100 * time.Millisecond)": 2,
         "time.Sleep(time.Millisecond)": 1
       }
     },
     "test/e2e_test.go": {
       "test-sleep": {
-        "time.Sleep(2 * time.Second)": 1,
-        "time.Sleep(50 * time.Millisecond)": 1
+        "time.Sleep(2 * time.Second)": 1
       }
     },
     "test/engine-direct-lab/mountprobe/main.go": {
@@ -2869,11 +1960,6 @@
     "test/feed-lab/main.go": {
       "error-wrap": {
         "return fmt.Errorf(\"redis-server: %v: %s\", err, out)": 1
-      }
-    },
-    "test/finder_perf_test.go": {
-      "test-sleep": {
-        "time.Sleep(50 * time.Millisecond)": 1
       }
     },
     "test/fresh-look/main.go": {
