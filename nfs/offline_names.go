@@ -61,8 +61,9 @@ func (h *JuiceMountHandler) localSave(name string) localSave {
 	}
 	unsent := spool.Meta().Unsent(row.ID)
 	return localSave{waits: true, base: base, epoch: epoch, created: row.CreatedAt, file: row.SpoolFile, sum: row.SHA256, size: row.Size, unsent: unsent,
-		neverSent: unsent || (row.DrainAttempts == 0 && row.LastError == "" &&
-			(row.DrainState == metadata.DrainWriting || row.DrainState == metadata.DrainReady))}
+		neverSent: row.DrainAttempts == 0 && row.LastError == "" &&
+			(row.DrainState == metadata.DrainWriting || row.DrainState == metadata.DrainReady ||
+				(row.DrainState == metadata.DrainDraining && unsent))}
 }
 
 // onlyHere reports that the volume has no file of this save under its name. The

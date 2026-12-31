@@ -143,7 +143,6 @@ func TestADeleteOverRetriedAbsentSaveLeavesTeammatesFile(t *testing.T) {
 			if ok, err := a.spool.Meta().MarkDraining(row.ID); err != nil || !ok {
 				t.Fatalf("mark draining: ok=%v err=%v", ok, err)
 			}
-			a.spool.Meta().NoteSending(row.ID)
 			if err := a.spool.Meta().RequeueAfter(row.ID, "transient", time.Now(), time.Now().Add(time.Hour)); err != nil {
 				t.Fatal(err)
 			}
@@ -170,7 +169,6 @@ func TestADeleteOverRetriedAbsentSaveLeavesTeammatesFile(t *testing.T) {
 			if ok, err := a.spool.Meta().MarkDraining(row.ID); err != nil || !ok {
 				t.Fatalf("mark draining: ok=%v err=%v", ok, err)
 			}
-			a.spool.Meta().NoteSending(row.ID)
 			if err := a.spool.Meta().RequeueAfter(row.ID, "transient", time.Now(), time.Now().Add(time.Hour)); err != nil {
 				t.Fatal(err)
 			}
