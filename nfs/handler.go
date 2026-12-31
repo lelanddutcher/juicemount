@@ -5105,6 +5105,9 @@ func (jfs *juiceFS) openFileExpected(op *namespaceOperation, filename string, fl
 		}
 		lease, err := openReadLease(jfs.handler.reads, readRefOf(jfs.handler.contentInode(e), filename), fusePath)
 		if errors.Is(err, syscall.ESTALE) {
+			if jfs.handler.namespace.ownsForBackground(filename) {
+				return nil, syscall.EAGAIN
+			}
 			var row *metadata.Entry
 			if row, lease, err = jfs.handler.reopenReplaced(e.Inode, filename, err); err == nil {
 				if serr := jfs.handler.staleReadError(jfs.file, row.Inode, row.Path); serr != nil {
@@ -5145,6 +5148,15 @@ func (jfs *juiceFS) openFileExpected(op *namespaceOperation, filename string, fl
 					jmlog.Debug("open ENOENT on pinned file — NOT purging (FUSE likely busy)",
 						"path", filename)
 					return nil, err
+				}
+				if jfs.handler.namespace.ownsForBackground(filename) {
+					// SAVE-89: a local rename or namespace mutation currently
+					// owns this path (e.g. already moved on the server while the
+					// mirror has not published the new name yet). Answer EAGAIN
+					// (mapped to JUKEBOX on READ) and never phantom-purge the row.
+					jmlog.Debug("open ENOENT while a local change owns the name — trying later",
+						"path", filename)
+					return nil, syscall.EAGAIN
 				}
 				if jfs.handler.hasActiveWriter(filename) {
 					jmlog.Debug("open ENOENT but active writer present — NOT purging",
@@ -6139,12 +6151,15 @@ func (jfs *juiceFS) rename(oldpath, newpath string, op *namespaceOperation) erro
 		} else {
 			keeps = false
 		}
+		flushed := true
 		if oldEntry == nil || !oldEntry.IsDir {
 			// The save has its new name on disk. The rest of the rename is not
 			// flushed: the start after a power cut ends it (settleRenamedSaves).
-			jfs.flushNames(n > 0, newpath)
+			flushed = jfs.flushNames(n > 0, newpath)
 		}
-		_ = removeReplaced() // it says so in the log; the rename is made
+		if flushed {
+			_ = removeReplaced() // it says so in the log; the rename is made
+		}
 		if needSignal {
 			// Wake the drainer only AFTER our FUSE rename below. Waking it
 			// here raced us: draining a just-migrated entry MkdirAll's the
@@ -6701,7 +6716,7 @@ func (jfs *juiceFS) remove(filename string, rmdir bool, op *namespaceOperation) 
 			}
 			if row.Tried { // the volume can have it; the client comes back when it is made
 				spool.SignalReady()
-				return errFUSETimeout
+				return busyNamespace{msg: "nfs: waiting for folder creation on " + filename}
 			}
 			if err := spool.removePendingDir(row); err != nil {
 				return err

@@ -127,7 +127,7 @@ func (s *SpoolStore) awaitShown(name string, isWrite bool) error {
 	}()
 	for end := time.Now().Add(shownWait); !pin.IsOffline() && s.namesToShow.soon(name); time.Sleep(20 * time.Millisecond) {
 		if isWrite {
-			return errFUSETimeout // "try later" for every call that changes something
+			return busyNamespace{msg: "nfs: waiting for server check on " + name} // "try later" for every call that changes something
 		}
 		if !waits {
 			if s.namesToShow.waiting.Add(1) > shownWaiters {

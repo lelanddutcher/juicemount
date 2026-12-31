@@ -199,6 +199,9 @@ func (s *SpoolStore) InsertWithBase(nfsPath, spoolFile string, base SpoolBase, a
 	if err != nil {
 		return 0, fmt.Errorf("spool insert lastid %q: %w", nfsPath, err)
 	}
+	if _, err := s.db.Exec(`DELETE FROM spool_replaced_files WHERE spool_file=?`, spoolFile); err != nil {
+		return 0, fmt.Errorf("spool insert clear stale replaced marker %q: %w", spoolFile, err)
+	}
 	s.unsent.add(id)
 	return id, nil
 }
@@ -573,6 +576,46 @@ func (s *SpoolStore) RenameOver(oldPath, newPath string, resolve func(newRowPath
 	return moved, replaced, nil
 }
 
+// ListReplacedSpoolFiles returns spool file paths recorded as replaced by a
+// committed RenameOver that have not yet been cleared after unlink.
+func (s *SpoolStore) ListReplacedSpoolFiles() ([]string, error) {
+	rows, err := s.db.Query(`SELECT spool_file FROM spool_replaced_files`)
+	if err != nil {
+		return nil, fmt.Errorf("spool list-replaced: %w", err)
+	}
+	defer rows.Close()
+	var out []string
+	for rows.Next() {
+		var f string
+		if err := rows.Scan(&f); err != nil {
+			return nil, err
+		}
+		out = append(out, f)
+	}
+	return out, rows.Err()
+}
+
+// ClearReplacedSpoolFiles deletes spool_replaced_files markers for files that
+// have been unlinked or confirmed absent on disk.
+func (s *SpoolStore) ClearReplacedSpoolFiles(files []string) error {
+	if len(files) == 0 {
+		return nil
+	}
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+	tx, err := s.db.Begin()
+	if err != nil {
+		return fmt.Errorf("spool clear-replaced begin: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	for _, f := range files {
+		if _, err := tx.Exec(`DELETE FROM spool_replaced_files WHERE spool_file=?`, f); err != nil {
+			return fmt.Errorf("spool clear-replaced %q: %w", f, err)
+		}
+	}
+	return tx.Commit()
+}
+
 // migrateActive is MigrateActivePathsWithBase. With only (not 0) it moves that row
 // and no other one. With replaced (not nil) it deletes the saves at newPath first, when a
 // row moves, and puts them there. also runs in the same transaction, for each moved row.
@@ -666,6 +709,14 @@ func (s *SpoolStore) migrateActive(oldPath, newPath string, only int64, resolve 
 		if len(*replaced) > 0 {
 			if err := deleteActiveRows(tx, newPath); err != nil {
 				return nil, err
+			}
+			for _, r := range *replaced {
+				if r.SpoolFile == "" {
+					continue
+				}
+				if _, err := tx.Exec(`INSERT OR IGNORE INTO spool_replaced_files(spool_file) VALUES (?)`, r.SpoolFile); err != nil {
+					return nil, fmt.Errorf("spool rename-over record replaced %q: %w", r.SpoolFile, err)
+				}
 			}
 		}
 	}

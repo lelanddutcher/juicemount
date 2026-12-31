@@ -94,14 +94,15 @@ func noteOwnedDeferral() { ownedDeferralsTotal.Add(1) }
 func OwnedDeferrals() int64 { return ownedDeferralsTotal.Load() }
 
 // deferDroppedFeedEvent: a pub/sub event for an owned path is dropped. With
-// the attr push live, a teammate's change to that file also arrives as an
-// i-key event, which waits for the owner (keyspace_attr.go); a create, delete
-// or rename arrives on the folder's d-key. Without the attr push nothing
-// would bring a teammate's update back before the backstop SCAN, so the
-// folder is read again once the owner is done (review M2 of #100).
+// the attr push live, a teammate's content update to that file also arrives as
+// an i-key event, which waits for the owner (keyspace_attr.go); a delete never
+// arrives on an i-key, and its d-key folder read may already have run while the
+// upload was still pending, so a dropped delete always requeues the folder once
+// the owner is done (FILES-7). Without the attr push, every dropped event
+// requeues the folder (review M2 of #100).
 func (rc *RedisClient) deferDroppedFeedEvent(evt MetadataEvent) {
 	noteFeedEventDeferred()
-	if rc.attrRequeue.Load() != nil {
+	if rc.attrRequeue.Load() != nil && evt.Op != "delete" {
 		return
 	}
 	for _, p := range []string{evt.Path, evt.OldPath} {

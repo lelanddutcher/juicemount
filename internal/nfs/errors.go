@@ -180,6 +180,11 @@ func basicErrorFormatter(err error) RPCError {
 // nfslib) reference the same value.
 var ErrFUSETimeout = errors.New("nfs: fuse operation timed out (mount wedged)")
 
+// ErrNameBusy is matched by retryable namespace/name-contention errors that
+// also satisfy errors.Is(err, ErrFUSETimeout) (mapping to NFS3ERR_JUKEBOX)
+// without claiming the FUSE mount is wedged.
+var ErrNameBusy = errors.New("nfs: name is busy")
+
 // ErrBackendBlip marks a data-plane op that failed with a transport-class
 // error while the metadata backend was inside a blip window (#9 / task #36).
 // conn.handle maps it — like ErrFUSETimeout — to the retryable
@@ -358,7 +363,7 @@ func writeRefusalStatus(err error, fallback NFSStatus) *NFSStatusError {
 	if errors.Is(err, syscall.EROFS) {
 		return &NFSStatusError{NFSStatusROFS, err}
 	}
-	if pin.IsSpoolBusy(err) {
+	if pin.IsSpoolBusy(err) || errors.Is(err, ErrNameBusy) || errors.Is(err, ErrFUSETimeout) {
 		return &NFSStatusError{NFSStatusJukebox, err}
 	}
 	if fallback == NFSStatusAccess && errors.Is(err, syscall.EIO) {

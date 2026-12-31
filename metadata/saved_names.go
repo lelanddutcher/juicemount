@@ -322,6 +322,28 @@ func (rc *RedisClient) saveAtOrBelow(p string, isDir bool) bool {
 	return err == nil && slices.ContainsFunc(left, func(e *Entry) bool { return rc.store.saveKept(e.Path) })
 }
 
+// pendingSavesAtOrBelow returns every path at p, or below it if it is a folder,
+// that still has a save kept by the spool guard or active upload probe.
+func (rc *RedisClient) pendingSavesAtOrBelow(p string, isDir bool) []string {
+	if rc.store.saveKept(p) {
+		return []string{p}
+	}
+	if !isDir || (rc.store.spoolPending.Load() == nil && rc.store.uploadPending.Load() == nil) {
+		return nil
+	}
+	left, err := rc.collectSubtreeEntries(p)
+	if err != nil {
+		return nil
+	}
+	var out []string
+	for _, e := range left {
+		if rc.store.saveKept(e.Path) {
+			out = append(out, e.Path)
+		}
+	}
+	return out
+}
+
 // leftoverMove is a folder rename that left rows at the old path: uploads that
 // wait, or files a local operation had in hand. keepFoldersOf gave them
 // stand-in folders, which nothing on the volume answers to. Once the local work

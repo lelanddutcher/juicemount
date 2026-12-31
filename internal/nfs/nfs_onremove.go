@@ -71,6 +71,9 @@ func removeEntry(w *response, userHandle Handler, rmdir bool) error {
 		err = fs.Remove(toDelete)
 	}
 	if err != nil {
+		if errors.Is(err, ErrNameBusy) {
+			Log.Infof("REMOVE %q deferred (busy): %v", toDelete, err)
+		}
 		if status, mapped := removeErrStatus(err); mapped {
 			return status
 		}
@@ -103,6 +106,8 @@ func removeEntry(w *response, userHandle Handler, rmdir bool) error {
 // normal user mistake ("folder isn't empty") as an I/O error.
 func removeErrStatus(err error) (*NFSStatusError, bool) {
 	switch {
+	case errors.Is(err, ErrNameBusy) || errors.Is(err, ErrFUSETimeout):
+		return &NFSStatusError{NFSStatusJukebox, err}, true
 	case errors.Is(err, syscall.EROFS):
 		// A read-only backend refused the unlink: NFS3ERR_ROFS, not the IO
 		// fall-through. See writeRefusalStatus.
