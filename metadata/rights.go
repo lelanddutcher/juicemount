@@ -103,8 +103,9 @@ func (s *Store) takeRights(seen []seenRights) error {
 	if err != nil {
 		return err
 	}
+	ctime := time.Now()
 	for _, r := range kept {
-		if _, err = tx.Exec(`UPDATE entries SET mode = ? WHERE path = ?`, uint32(r.mode), r.path); err != nil {
+		if _, err = tx.Exec(`UPDATE entries SET mode = ?, ctime_ns = ? WHERE path = ?`, uint32(r.mode), ctime.UnixNano(), r.path); err != nil {
 			_ = tx.Rollback()
 			return err
 		}
@@ -117,6 +118,7 @@ func (s *Store) takeRights(seen []seenRights) error {
 	for _, r := range kept {
 		if e := s.pathCache[r.path]; e != nil {
 			e.Mode = r.mode
+			e.Ctime = ctime
 			e.ResetGetAttrCache()
 			if !e.Version.IsZero() {
 				e.Version.Revision++

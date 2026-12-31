@@ -725,7 +725,7 @@ func (d *Drainer) finishPublished(rt drainRoute, row *metadata.SpoolRow, dest st
 		}
 	}
 	keep = true
-	pd := pendingDrain{row: row, dest: dest, n: row.Size, mtime: mtime, exact: ofi.ModTime().Equal(mtime), fd: osf, engFD: engFD, sidecarBody: sidecarBody, backingIdentity: destIdentity, main: ph.main}
+	pd := pendingDrain{row: row, dest: dest, n: row.Size, mtime: mtime, ctime: fileInfoCtime(ofi), exact: ofi.ModTime().Equal(mtime), fd: osf, engFD: engFD, sidecarBody: sidecarBody, backingIdentity: destIdentity, main: ph.main}
 	if d.batch != nil {
 		d.batch.enqueue(pd)
 	} else {

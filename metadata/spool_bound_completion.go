@@ -271,8 +271,8 @@ func (s *Store) commitBoundDone(xs []boundImage, ids []int64) (retErr error) {
 		if err := exactlyOneRow(res); err != nil {
 			return err
 		}
-		res, err = tx.Exec(`UPDATE entries SET size=?,mtime=?,mtime_nsec=NULL,revision=revision+1
-		 WHERE path=? AND incarnation=? AND revision=?`, it.FullSize, it.Mtime.Unix(), it.Path, it.Expected.Incarnation, it.Expected.Revision)
+		res, err = tx.Exec(`UPDATE entries SET size=?,mtime=?,mtime_nsec=NULL,ctime_ns=?,revision=revision+1
+		 WHERE path=? AND incarnation=? AND revision=?`, it.FullSize, it.Mtime.Unix(), time.Now().UnixNano(), it.Path, it.Expected.Incarnation, it.Expected.Revision)
 		if err != nil {
 			return err
 		}
