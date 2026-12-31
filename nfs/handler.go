@@ -2742,7 +2742,9 @@ func (h *JuiceMountHandler) ToHandle(f billy.Filesystem, path []string) []byte {
 		// Evicted, or only on the volume: mint the row and the handle from the
 		// volume's answer. The Lstat is bounded, so a stalled juicefs cannot
 		// block every LOOKUP that lands here.
-		fi, ok := h.lstatRel(metrics.FUSESrcForeground, fullPath, 2*time.Second)
+		me := h.metaRoute()
+		asked := time.Now()
+		fi, ok := h.lstatWith(me, metrics.FUSESrcForeground, fullPath, 2*time.Second)
 		// The mount can answer late, and a CREATE can have come and gone meanwhile.
 		if now := h.handleInode(fullPath); now != 0 {
 			h.store.RecordSyntheticHandle(now, fullPath)
@@ -2760,6 +2762,9 @@ func (h *JuiceMountHandler) ToHandle(f billy.Filesystem, path []string) []byte {
 			if applied, err := h.store.InsertFromFeed(entry); err != nil {
 				jmlog.Warn("a file of the volume is not recorded in the list", "path", fullPath, "error", err.Error())
 			} else if applied {
+				if !entry.IsDir && me != nil && !metadata.StreamPartialName(entry.Name) {
+					h.store.NoteFileHeard(entry.Inode, asked)
+				}
 				h.store.RecordSyntheticHandle(entry.Inode, fullPath)
 				return h.export.handle(h.store.ShownInode(entry.Inode))
 			}
@@ -3455,6 +3460,22 @@ func (jfs *juiceFS) cacheProbeHit(e *metadata.Entry) bool {
 func (jfs *juiceFS) entryToFileInfo(e *metadata.Entry) os.FileInfo {
 	jfs.handler.markShown(e.Path)
 	if e != nil && e.IsDir {
+		if at, ct, waits := jfs.handler.store.ShownDateWithChange(e.Inode); waits {
+			mtime := at
+			if visible := jfs.handler.store.DirectoryVisibilityMtime(e.Path, time.Time{}); visible.After(ct) {
+				mtime = visible
+			}
+			clone := *e
+			clone.Mtime, clone.MtimeNsecKnown = mtime, true
+			if ct.After(clone.Ctime) {
+				clone.Ctime = ct
+			}
+			if mtime.After(clone.Ctime) {
+				clone.Ctime = mtime
+			}
+			clone.ResetGetAttrCache()
+			return clone.FileInfoWithModTime(mtime)
+		}
 		mtime := jfs.handler.store.DirectoryVisibilityMtime(e.Path, e.Mtime)
 		return e.FileInfoWithModTime(mtime)
 	}
@@ -7263,7 +7284,8 @@ func (jc *juiceChange) Chmod(name string, mode os.FileMode) error {
 			chmodErr := h.fsChmod(me, we, rel, rights.server)
 			result.backendApplied = chmodErr == nil
 			if chmodErr == nil && row != nil && known {
-				h.noteVerifiedOwnAttr(h.numberOnServer(row))
+				ino := h.numberOnServer(row)
+				h.noteVerifiedOwnAttrAt(ino, h.postOwnAttrCtime(rel, ino, row.Size, rowMtimeNs(row)))
 			}
 			if chmodErr == nil {
 				result.errnoKnown = true

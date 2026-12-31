@@ -74,8 +74,8 @@ func (h *JuiceMountHandler) tryReopen(inode uint64, name string, cause *error, w
 	switch {
 	case !gone && row.Path != name: // the mirror knows the new path by now
 	case !gone && errors.Is(*cause, syscall.ESTALE):
-		if attr, ok := h.replacementOf(row, name, *cause, wait); ok {
-			if err := h.adoptReplacement(row, name, attr); err != nil {
+		if attr, asked, ok := h.replacementOf(row, name, *cause, wait); ok {
+			if err := h.adoptReplacement(row, name, attr, asked); err != nil {
 				return nil, nil, fmt.Errorf("%w: %v", errFileReplaced, err)
 			}
 			row = h.rowOf(inode, name)
@@ -530,24 +530,36 @@ func (s *inodeSet) add(inode uint64) {
 	s.m[inode] = struct{}{}
 }
 
-// replacementOf returns the attributes of the file that took name, or false
-// when it is the mount that is behind, or nobody can tell.
-func (h *JuiceMountHandler) replacementOf(row *metadata.Entry, name string, cause error, wait time.Duration) (EngineAttr, bool) {
+// replacementOf returns the attributes of the file that took name, the time the
+// direct server query began (zero when the attributes came from the FUSE kernel
+// cache, which must NEVER advance HeardUntil), or false when it is the mount
+// that is behind, or nobody can tell.
+func (h *JuiceMountHandler) replacementOf(row *metadata.Entry, name string, cause error, wait time.Duration) (EngineAttr, time.Time, bool) {
 	var attr EngineAttr
+	var asked time.Time
 	var replaced *replacedNodeError
 	if errors.As(cause, &replaced) {
+		// replacedNodeError comes from FUSEEngine.OpenRead (kernel fstat with
+		// --attr-cache 10s), so asked stays zero and HeardUntil is not stamped.
 		attr = replaced.attr
-	} else if fi, ok := h.lstatRel(metrics.FUSESrcForeground, name, wait); ok && fi != nil {
-		attr = EngineAttr{Ino: statInode(fi), Mode: fi.Mode(), Size: fi.Size(), Mtime: fi.ModTime(), Ctime: fileInfoCtime(fi)}
+	} else {
+		me := h.metaRoute()
+		t := time.Now()
+		if fi, ok := h.lstatWith(me, metrics.FUSESrcForeground, name, wait); ok && fi != nil {
+			attr = EngineAttr{Ino: statInode(fi), Mode: fi.Mode(), Size: fi.Size(), Mtime: fi.ModTime(), Ctime: fileInfoCtime(fi)}
+			if me != nil {
+				asked = t
+			}
+		}
 	}
 	if attr.Ino == 0 || attr.Ino == row.Inode || !attr.Mode.IsRegular() {
-		return EngineAttr{}, false
+		return EngineAttr{}, time.Time{}, false
 	}
 	if inode, ok := h.inodeInRedis(name); ok {
-		return attr, inode == attr.Ino
+		return attr, asked, inode == attr.Ino
 	}
 	// No answer from Redis: a file this mirror saw leave the name is no news.
-	return attr, !h.store.InodeLeft(attr.Ino, name)
+	return attr, asked, !h.store.InodeLeft(attr.Ino, name)
 }
 
 // inodeInRedis returns the inode the volume has at name, 0 for none, or false
@@ -628,7 +640,7 @@ func (h *JuiceMountHandler) volumeEntry(name string, fi os.FileInfo) *metadata.E
 
 // adoptReplacement publishes the new file's row, unless this client is changing
 // the name itself or the row moved on since.
-func (h *JuiceMountHandler) adoptReplacement(row *metadata.Entry, name string, attr EngineAttr) error {
+func (h *JuiceMountHandler) adoptReplacement(row *metadata.Entry, name string, attr EngineAttr, asked time.Time) error {
 	if spool := h.spool.Load(); row.LocalOnly || h.store.ForegroundOwned(name) || (spool != nil && spool.HasPending(name)) {
 		return errors.New("a local change of it is unfinished")
 	}
@@ -637,14 +649,19 @@ func (h *JuiceMountHandler) adoptReplacement(row *metadata.Entry, name string, a
 	e.Ctime = attr.Ctime
 	h.store.YieldInode(e, 1)
 	h.store.NotifyContentInvalidated(name, false)
+	var applied bool
 	var err error
 	if row.Version.IsZero() {
-		_, err = h.store.InsertFromFeed(e)
+		applied, err = h.store.InsertFromFeed(e)
 	} else {
 		_, err = h.store.PublishExpected(row.Version, e)
+		applied = err == nil
 	}
 	if err != nil && !errors.Is(err, metadata.ErrMirrorConflict) { // a conflict: someone else refreshed it
 		return err
+	}
+	if err == nil && applied && !asked.IsZero() && !metadata.StreamPartialName(e.Name) {
+		h.store.NoteFileHeard(e.Inode, asked)
 	}
 	h.store.NotifyPathInvalidated(name, false)
 	h.store.NoteDirectoryChanged(path.Dir(name))

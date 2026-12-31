@@ -14,6 +14,14 @@ import (
 // (chmod, date change, or settled offline chmod) and preserving restart bounds
 // when following a live server feed.
 
+// anchorTestServerTime mirrors production RedisClient.Start() -> syncServerTime()
+// at zero offset for local-clock test harnesses that call a.follows() without
+// running a live Redis connection.
+func anchorTestServerTime(a *offlineApp) {
+	now := time.Now()
+	a.store.NoteServerTime(now, now, now)
+}
+
 func attrStampModes(t *testing.T, run func(t *testing.T, a *offlineApp, mode string)) {
 	for _, mode := range []string{"no-feed", "feed-not-whole", "feed-live", "feed-late"} {
 		t.Run(mode, func(t *testing.T) {
@@ -21,11 +29,14 @@ func attrStampModes(t *testing.T, run func(t *testing.T, a *offlineApp, mode str
 				switch mode {
 				case "feed-not-whole":
 					a.follows()
+					anchorTestServerTime(a)
 				case "feed-live":
 					a.follows()
+					anchorTestServerTime(a)
 					a.store.NoteHeard(time.Now())
 				case "feed-late":
 					a.follows()
+					anchorTestServerTime(a)
 					a.store.NoteHeard(time.Now().Add(-11 * time.Second))
 				}
 				run(t, a, mode)
@@ -41,11 +52,14 @@ func followedAttrModes(t *testing.T, run func(t *testing.T, a *offlineApp, mode 
 				switch mode {
 				case "feed-not-whole":
 					a.follows()
+					anchorTestServerTime(a)
 				case "feed-live":
 					a.follows()
+					anchorTestServerTime(a)
 					a.store.NoteHeard(time.Now())
 				case "feed-late":
 					a.follows()
+					anchorTestServerTime(a)
 					a.store.NoteHeard(time.Now().Add(-11 * time.Second))
 				}
 				run(t, a, mode)
@@ -310,6 +324,7 @@ func TestSetServerDateDoesNotStampUnlistedRow(t *testing.T) {
 func TestLateFeedChmodThenRestartThenSaveHasNoFalseConflict(t *testing.T) {
 	eachEngine(t, func(t *testing.T, a *offlineApp) {
 		a.follows()
+		anchorTestServerTime(a)
 		a.store.NoteHeard(time.Now().Add(-11 * time.Second))
 		a.openOld("x")
 		time.Sleep(20 * time.Millisecond)
@@ -317,6 +332,7 @@ func TestLateFeedChmodThenRestartThenSaveHasNoFalseConflict(t *testing.T) {
 		time.Sleep(30 * time.Millisecond)
 		orderlyRestartForAttrTest(a)
 		a.follows()
+		anchorTestServerTime(a)
 		if st, _ := a.c.lookup("/x"); st != stOK {
 			t.Fatal(st)
 		}
@@ -331,6 +347,7 @@ func TestLateFeedChmodThenRestartThenSaveHasNoFalseConflict(t *testing.T) {
 func TestLateFeedDateThenRestartThenSaveHasNoFalseConflict(t *testing.T) {
 	eachEngine(t, func(t *testing.T, a *offlineApp) {
 		a.follows()
+		anchorTestServerTime(a)
 		a.store.NoteHeard(time.Now().Add(-11 * time.Second))
 		a.openOld("x")
 		time.Sleep(20 * time.Millisecond)
@@ -338,6 +355,7 @@ func TestLateFeedDateThenRestartThenSaveHasNoFalseConflict(t *testing.T) {
 		time.Sleep(30 * time.Millisecond)
 		orderlyRestartForAttrTest(a)
 		a.follows()
+		anchorTestServerTime(a)
 		if st, _ := a.c.lookup("/x"); st != stOK {
 			t.Fatal(st)
 		}
@@ -351,6 +369,7 @@ func TestLateFeedDateThenRestartThenSaveHasNoFalseConflict(t *testing.T) {
 func TestLateFeedTeammateEditThenChmodThenRestartKeepsEdit(t *testing.T) {
 	eachEngine(t, func(t *testing.T, a *offlineApp) {
 		a.follows()
+		anchorTestServerTime(a)
 		a.store.NoteHeard(time.Now().Add(-11 * time.Second))
 		a.openOld("x")
 		peer := patternedPayload(len(stayOld), 46)
@@ -359,6 +378,7 @@ func TestLateFeedTeammateEditThenChmodThenRestartKeepsEdit(t *testing.T) {
 		time.Sleep(30 * time.Millisecond)
 		orderlyRestartForAttrTest(a)
 		a.follows()
+		anchorTestServerTime(a)
 		if st, _ := a.c.lookup("/x"); st != stOK {
 			t.Fatal(st)
 		}
@@ -375,6 +395,7 @@ func TestLateFeedTeammateEditThenChmodThenRestartKeepsEdit(t *testing.T) {
 func TestTeammateEditWhileDownWithFollowedFeedKeptBeforeFirstScan(t *testing.T) {
 	a := startStoppableApp(t, true) // direct engine lets us backdate ctime to before restart
 	a.follows()
+	anchorTestServerTime(a)
 	a.store.NoteHeard(time.Now())
 	a.openOld("x")
 	time.Sleep(50 * time.Millisecond)
@@ -395,6 +416,7 @@ func TestTeammateEditWhileDownWithFollowedFeedKeptBeforeFirstScan(t *testing.T) 
 	a.cl.mu.Unlock()
 
 	a.follows() // feed not whole yet
+	anchorTestServerTime(a)
 	if status, _ := a.c.lookup("/x"); status != stOK {
 		t.Fatal(status)
 	}
