@@ -180,10 +180,18 @@ func (t *inPlaceTracker) noteWrite(path string, base, off, end int64) {
 	}
 }
 
-// noteTruncate records a resize. Growing an existing file (F_PREALLOCATE /
-// ftruncate-to-grow, which is how a SETATTR{size} arrives) creates a hole from
-// the current prefix to the new size WITHOUT writing anything into it — probe
-// ARM B, where the hole persists for as long as the app takes to fill it.
+// noteTruncate records a resize.
+//
+// Growing a file via SETATTR{size} (ftruncate-to-grow) explicitly defines the
+// extended bytes as valid POSIX zero-filled space rather than an in-flight
+// out-of-order copy hole (SAVE-47). Advancing contiguousEnd and writtenEnd to
+// size ensures reads of the extended region — including after a small write in
+// the newly extended area — return immediately instead of stalling for 90 s,
+// while still retaining the prefix record so a subsequent out-of-order WRITE
+// past size is guarded as usual.
+//
+// Shrinking clamps writtenEnd, contiguousEnd, and extents down to size so
+// truncated-away bytes are never treated as readable.
 func (t *inPlaceTracker) noteTruncate(path string, base, size int64) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
@@ -195,27 +203,33 @@ func (t *inPlaceTracker) noteTruncate(path string, base, size int64) {
 			// are not tracking cannot expose unwritten bytes.)
 			return
 		}
-		h = &inPlaceHole{contiguousEnd: base, writtenEnd: base, fromTruncate: true}
+		// Retain a no-hole prefix record at the new extended size so a
+		// following WRITE RPC into the extended region with a stale mirror
+		// baseSize does not invent a phantom out-of-order hole.
+		h = &inPlaceHole{contiguousEnd: size, writtenEnd: size, lastWrite: time.Now()}
 		if t.m == nil {
 			t.m = make(map[string]*inPlaceHole)
 		}
 		t.m[path] = h
-	} else if h.contiguousEnd >= h.writtenEnd && base > h.contiguousEnd {
+		return
+	}
+	if h.contiguousEnd >= h.writtenEnd && base > h.contiguousEnd {
 		h.contiguousEnd = base
 		h.writtenEnd = base
 	}
 
 	wasHole := h.contiguousEnd < h.writtenEnd
 	if size > h.writtenEnd {
-		// A GROW opened (or widened) this hole. Record that even when the entry
-		// already existed from an out-of-order write: for the diagnostic, "a
-		// preallocation is involved" is the fact that changes the diagnosis.
-		h.fromTruncate = true
+		// Explicit SETATTR{size} grow: POSIX defines the extended range as
+		// readable zero-filled space, ending any pending hole wait.
+		h.contiguousEnd = size
 		h.writtenEnd = size
+		h.extents = nil
+		h.fromTruncate = false
 	} else {
-		// Shrink: nothing above the new size remains, so drop any extent and
-		// prefix above it. Clamping the prefix DOWN is required — leaving it
-		// high would mark truncated-away bytes readable.
+		// Shrink (or same-size ftruncate): drop any extent and prefix above
+		// size. Clamping the prefix DOWN is required — leaving it high would
+		// mark truncated-away bytes readable.
 		h.writtenEnd = size
 		if h.contiguousEnd > size {
 			h.contiguousEnd = size
