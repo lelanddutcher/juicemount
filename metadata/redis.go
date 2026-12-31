@@ -175,6 +175,7 @@ type RedisClient struct {
 	scanResumeAt     time.Time
 	scanBegan        time.Time // when the first piece of the last SCAN was read
 	scanResumeToken  scanBaselineToken
+	scanResumeUnsent map[string]struct{}
 
 	lifecycleMu sync.Mutex
 	// Optional backend admission is set by the production binding owner before
@@ -344,8 +345,9 @@ type RedisClient struct {
 	// loadSpoolGuard. nil pointer = no spool configured = the pre-spool no-op
 	// (default).
 	spoolPending atomic.Pointer[spoolGuardFunc]
-	// uploadPending: SetUploadProbe.
+	// uploadPending: SetUploadProbe; uploadList: SetUploadList.
 	uploadPending atomic.Pointer[spoolGuardFunc]
+	uploadList    atomic.Pointer[func() []string]
 
 	// keyspaceRequeue re-enqueues a directory inode into the live push
 	// coalescer. Wired to inodeCoalescer.add while a subscription is up,
@@ -724,8 +726,15 @@ func (rc *RedisClient) loadSpoolGuard() spoolGuardFunc {
 // that is blocked uploads nothing, and a teammate's change of its name is news.
 // Without a probe the spool guard answers.
 func (rc *RedisClient) SetUploadProbe(fn func(volRelPath string) bool) {
-	gf := spoolGuardFunc(fn)
-	rc.uploadPending.Store(&gf)
+	var guard *spoolGuardFunc
+	if fn != nil {
+		gf := spoolGuardFunc(fn)
+		guard = &gf
+	}
+	rc.uploadPending.Store(guard)
+	if rc.store != nil {
+		rc.store.uploadPending.Store(guard)
+	}
 }
 
 func (rc *RedisClient) loadUploadProbe() spoolGuardFunc {
@@ -733,6 +742,77 @@ func (rc *RedisClient) loadUploadProbe() spoolGuardFunc {
 		return *p
 	}
 	return rc.loadSpoolGuard()
+}
+
+// SetUploadList wires an O(active uploads) enumerator of pending upload paths
+// (nfs.SpoolStore.PendingPaths) so full SCAN and stand-in creation can snapshot
+// unsent saves without scanning the full mirror.
+func (rc *RedisClient) SetUploadList(fn func() []string) {
+	if fn == nil {
+		rc.uploadList.Store(nil)
+		return
+	}
+	rc.uploadList.Store(&fn)
+}
+
+func (rc *RedisClient) loadUploadList() func() []string {
+	if p := rc.uploadList.Load(); p != nil {
+		return *p
+	}
+	return nil
+}
+
+// keptOrUploadingFunc returns a combined predicate matching either SetSpoolGuard
+// or SetUploadProbe, or nil when neither is wired.
+func (rc *RedisClient) keptOrUploadingFunc() func(string) bool {
+	guard := rc.loadSpoolGuard()
+	upload := rc.loadUploadProbe()
+	if guard == nil && upload == nil {
+		return nil
+	}
+	return func(p string) bool {
+		return (guard != nil && guard(p)) || (upload != nil && upload(p))
+	}
+}
+
+// snapshotUnsentPaths captures the paths that currently have an unsent save
+// before a full SCAN begins, so a save that finishes mid-SCAN cannot be
+// overwritten by pre-upload Redis attrs.
+func (rc *RedisClient) snapshotUnsentPaths() map[string]struct{} {
+	uploads := rc.loadUploadProbe()
+	if uploads == nil || rc.store == nil {
+		return nil
+	}
+	if listFn := rc.loadUploadList(); listFn != nil {
+		paths := listFn()
+		if len(paths) == 0 {
+			return nil
+		}
+		var out map[string]struct{}
+		for _, p := range paths {
+			if rc.unsentRow(p) {
+				if out == nil {
+					out = make(map[string]struct{}, len(paths))
+				}
+				out[p] = struct{}{}
+			}
+		}
+		return out
+	}
+	paths, err := rc.store.allFilePaths()
+	if err != nil || len(paths) == 0 {
+		return nil
+	}
+	var out map[string]struct{}
+	for _, p := range paths {
+		if uploads(p) {
+			if out == nil {
+				out = make(map[string]struct{})
+			}
+			out[p] = struct{}{}
+		}
+	}
+	return out
 }
 
 // keepsRow reports that a save on this Mac needs the row of p.
@@ -3171,7 +3251,7 @@ func (rc *RedisClient) syncMetadataLocked() (err error) {
 	// bytes. We now carry (cursor, raws, rev) across attempts and reconstruct
 	// only when the cursor completes, so each attempt advances the scan instead
 	// of repeating it.
-	raws, rev, cursor, token := rc.takeScanResumeWithToken()
+	raws, rev, cursor, token, unsentBefore := rc.takeScanResumeWithTokenAndUnsent()
 	if rc.store != nil {
 		storeEpoch, err := rc.store.CaptureStoreEpoch()
 		if err != nil {
@@ -3179,9 +3259,18 @@ func (rc *RedisClient) syncMetadataLocked() (err error) {
 		}
 		if cursor != "0" && token.store != storeEpoch {
 			jmlog.Info("metadata sync: discarding partial SCAN after Store mutation", "entries", len(raws))
-			raws, rev, cursor, token = nil, make(map[string][2]string), "0", rc.scanToken()
+			raws, rev, cursor, token, unsentBefore = nil, make(map[string][2]string), "0", rc.scanToken(), nil
 		}
 		token.store = storeEpoch
+	}
+	if curUnsent := rc.snapshotUnsentPaths(); len(curUnsent) > 0 {
+		if unsentBefore == nil {
+			unsentBefore = curUnsent
+		} else {
+			for p := range curUnsent {
+				unsentBefore[p] = struct{}{}
+			}
+		}
 	}
 	resumed, readFrom, far := cursor != "0", time.Now(), onFarLink()
 	rc.mu.Lock()
@@ -3207,7 +3296,7 @@ func (rc *RedisClient) syncMetadataLocked() (err error) {
 			// Save the progress this attempt made so the next one resumes
 			// instead of re-pulling it. Applies to BOTH exits: a budget expiry
 			// and a dropped connection cost the same wasted bytes.
-			rc.saveScanResumeWithToken(raws, rev, cursor, token)
+			rc.saveScanResumeWithTokenAndUnsent(raws, rev, cursor, token, unsentBefore)
 			if ctx.Err() == context.DeadlineExceeded {
 				return fmt.Errorf("redis SCAN batch: %w (SCAN budget %v exceeded): %w",
 					err, scanBudget, context.DeadlineExceeded)
@@ -3348,7 +3437,7 @@ func (rc *RedisClient) syncMetadataLocked() (err error) {
 		}
 	}
 
-	toUpsert = rc.scannedRows(toUpsert)
+	toUpsert = rc.scannedRowsObserved(toUpsert, unsentBefore)
 	// Files whose attributes could not be read are not among those that differ,
 	// so such a SCAN never goes on to settleByFolders.
 	unread := func() error {
@@ -3361,6 +3450,12 @@ func (rc *RedisClient) syncMetadataLocked() (err error) {
 		return rc.settleByFolders(token, toUpsert, redisPaths)
 	}
 	if len(toUpsert) > 0 && !overtaken {
+		// If a teammate renamed a folder holding an unsent save during a feed
+		// gap, create its stand-in folder BEFORE ScanUpsertBatchOwned publishes
+		// the folder at its new path — otherwise evictInodeOrphanLocked drops
+		// the old folder from RAM and strands the waiting save.
+		scanStandIns := rc.standInForScanMovedDirs(&token, toUpsert, redisPaths)
+		defer rc.finishScanStandIns(scanStandIns)
 		// The reconnect path revalidates persisted slice maps against Redis in
 		// one pipelined metadata exchange. This full-tree diff remains the
 		// backstop for missed pub/sub events: invalidate only files whose
@@ -3587,7 +3682,7 @@ func (rc *RedisClient) syncMetadataLocked() (err error) {
 	// (before pin/FUSE) because the index probe is an O(1) in-memory lookup,
 	// cheaper than a FUSE round-trip — symmetric with scopedPrune's filter (same
 	// shared helper). Uses the race-clean accessor (review FIX 1).
-	toDelete, prunedSpoolPending := rc.filterSpoolPending(toDelete)
+	toDelete, prunedSpoolPending := rc.filterSpoolPendingWithAncestors(toDelete)
 	if prunedSpoolPending > 0 {
 		jmlog.Info("metadata sync: spared spool-pending paths (Layer D)",
 			"count", prunedSpoolPending)
@@ -4034,9 +4129,14 @@ func (rc *RedisClient) takeScanResume() ([]scanRawEntry, map[string][2]string, s
 }
 
 func (rc *RedisClient) takeScanResumeWithToken() ([]scanRawEntry, map[string][2]string, string, scanBaselineToken) {
+	raws, rev, cursor, token, _ := rc.takeScanResumeWithTokenAndUnsent()
+	return raws, rev, cursor, token
+}
+
+func (rc *RedisClient) takeScanResumeWithTokenAndUnsent() ([]scanRawEntry, map[string][2]string, string, scanBaselineToken, map[string]struct{}) {
 	current := rc.scanToken()
-	fresh := func() ([]scanRawEntry, map[string][2]string, string, scanBaselineToken) {
-		return nil, make(map[string][2]string), "0", current
+	fresh := func() ([]scanRawEntry, map[string][2]string, string, scanBaselineToken, map[string]struct{}) {
+		return nil, make(map[string][2]string), "0", current, nil
 	}
 	if !scanResumeEnabled() {
 		return fresh()
@@ -4051,11 +4151,11 @@ func (rc *RedisClient) takeScanResumeWithToken() ([]scanRawEntry, map[string][2]
 			"age_sec", int(time.Since(rc.scanResumeAt).Seconds()),
 			"max_age_sec", int(scanResumeMaxAge.Seconds()),
 			"entries", len(rc.scanResumeRaws))
-		rc.scanResumeRaws, rc.scanResumeRev, rc.scanResumeCursor = nil, nil, ""
+		rc.scanResumeRaws, rc.scanResumeRev, rc.scanResumeCursor, rc.scanResumeUnsent = nil, nil, "", nil
 		return fresh()
 	}
-	raws, rev, cursor, token := rc.scanResumeRaws, rc.scanResumeRev, rc.scanResumeCursor, rc.scanResumeToken
-	rc.scanResumeRaws, rc.scanResumeRev, rc.scanResumeCursor = nil, nil, ""
+	raws, rev, cursor, token, unsent := rc.scanResumeRaws, rc.scanResumeRev, rc.scanResumeCursor, rc.scanResumeToken, rc.scanResumeUnsent
+	rc.scanResumeRaws, rc.scanResumeRev, rc.scanResumeCursor, rc.scanResumeUnsent = nil, nil, "", nil
 	if token.debt != current.debt || token.session != current.session ||
 		token.backend != current.backend ||
 		token.publication != current.publication {
@@ -4068,7 +4168,7 @@ func (rc *RedisClient) takeScanResumeWithToken() ([]scanRawEntry, map[string][2]
 	if rev == nil {
 		rev = make(map[string][2]string)
 	}
-	return raws, rev, cursor, token
+	return raws, rev, cursor, token, unsent
 }
 
 // saveScanResume stores the progress of an attempt that did not finish, so the
@@ -4079,17 +4179,128 @@ func (rc *RedisClient) saveScanResume(raws []scanRawEntry, rev map[string][2]str
 }
 
 func (rc *RedisClient) saveScanResumeWithToken(raws []scanRawEntry, rev map[string][2]string, cursor string, token scanBaselineToken) {
+	rc.saveScanResumeWithTokenAndUnsent(raws, rev, cursor, token, nil)
+}
+
+func (rc *RedisClient) saveScanResumeWithTokenAndUnsent(raws []scanRawEntry, rev map[string][2]string, cursor string, token scanBaselineToken, unsent map[string]struct{}) {
 	if !scanResumeEnabled() || cursor == "" || cursor == "0" || len(raws) == 0 {
 		return
 	}
 	rc.mu.Lock()
 	rc.scanResumeRaws, rc.scanResumeRev, rc.scanResumeCursor = raws, rev, cursor
 	rc.scanResumeToken = token
+	rc.scanResumeUnsent = unsent
 	rc.scanResumeAt = time.Now()
 	rc.mu.Unlock()
 	jmlog.Info("metadata sync: saved partial SCAN for resume",
 		"entries", len(raws), "cursor", cursor,
 		"note", "next attempt continues here instead of re-pulling this prefix")
+}
+
+// standInForScanMovedDirs creates stand-in folders for directories that moved
+// on the server while holding unsent saves/local work, before full SCAN
+// publishes those directories at their new paths. Advances token only for its
+// own stand-in writes after verifying the SCAN is still un-overtaken.
+func (rc *RedisClient) standInForScanMovedDirs(token *scanBaselineToken, toUpsert []*Entry, redisPaths map[string]struct{}) []movedAway {
+	if rc.store == nil {
+		return nil
+	}
+	var candidates []movedAway
+	for _, e := range toUpsert {
+		if !e.IsDir || e.Inode <= 1 || syntheticInode(e.Inode) {
+			continue
+		}
+		owner := rc.store.ownerOf(e.Inode)
+		if owner == nil || !owner.IsDir || owner.Path == e.Path {
+			continue
+		}
+		if _, stillPresent := redisPaths[owner.Path]; stillPresent {
+			continue
+		}
+		candidates = append(candidates, movedAway{inode: e.Inode, old: owner.Path, new: e.Path, isDir: true})
+	}
+	if len(candidates) == 0 {
+		return nil
+	}
+	// Process nested renames deepest-first so inner directories become stand-ins
+	// before their outer ancestors run, and avoid speculative child-dir inserts
+	// since ScanUpsertBatchOwned is about to publish every live Redis dir at its
+	// authoritative path.
+	sort.Slice(candidates, func(i, j int) bool {
+		di, dj := strings.Count(candidates[i].old, "/"), strings.Count(candidates[j].old, "/")
+		if di != dj {
+			return di > dj
+		}
+		if len(candidates[i].old) != len(candidates[j].old) {
+			return len(candidates[i].old) > len(candidates[j].old)
+		}
+		return candidates[i].old < candidates[j].old
+	})
+	rc.lifecycleMu.Lock()
+	defer rc.lifecycleMu.Unlock()
+	rc.store.replacementObservationMu.Lock()
+	defer rc.store.replacementObservationMu.Unlock()
+	if !rc.scanTokenValidLocked(*token) {
+		return nil
+	}
+	if cur, err := rc.store.CaptureStoreEpoch(); err != nil || cur != token.store {
+		return nil
+	}
+	var made []movedAway
+	for _, m := range candidates {
+		if rc.store.ForegroundOwned(m.old) || rc.store.ForegroundOwned(m.new) {
+			continue
+		}
+		m.former = rc.standInWithSubdirs(m.old, m.new, m.inode, false)
+		if len(m.former) > 0 {
+			made = append(made, m)
+		}
+	}
+	if len(made) > 0 {
+		token.publication = rc.publicationGeneration
+		if next, err := rc.store.CaptureStoreEpoch(); err == nil {
+			token.store = next
+		}
+	}
+	return made
+}
+
+// finishScanStandIns undoes any stand-in created for a full SCAN whose moved
+// directory did not actually publish (e.g. SCAN was overtaken mid-upsert).
+func (rc *RedisClient) finishScanStandIns(moved []movedAway) {
+	if len(moved) == 0 {
+		return
+	}
+	rc.lifecycleMu.Lock()
+	defer rc.lifecycleMu.Unlock()
+	rc.store.replacementObservationMu.Lock()
+	defer rc.store.replacementObservationMu.Unlock()
+	for _, m := range moved {
+		if at := rc.store.LookupByPath(m.new); at == nil || at.Inode != m.inode {
+			rc.undoStandInWithSubdirs(m.old, m.new, m.former, false)
+		}
+	}
+}
+
+// filterSpoolPendingWithAncestors spares both spool-pending paths and any
+// ancestor directory holding a spool-pending descendant (matching scopedPrune).
+func (rc *RedisClient) filterSpoolPendingWithAncestors(paths []string) ([]string, int) {
+	kept, spared := rc.filterSpoolPending(paths)
+	if len(kept) == 0 {
+		return kept, spared
+	}
+	if rc.loadSpoolGuard() == nil && rc.loadUploadProbe() == nil {
+		return kept, spared
+	}
+	out := kept[:0]
+	for _, p := range kept {
+		if e := rc.store.LookupByPath(p); e != nil && e.IsDir && rc.saveAtOrBelow(p, true) {
+			spared++
+			continue
+		}
+		out = append(out, p)
+	}
+	return out, spared
 }
 
 // scanResumeEnabled — kill switch JM_SCAN_RESUME=0 restores the all-or-nothing

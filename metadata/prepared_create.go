@@ -160,6 +160,7 @@ func (s *Store) PrepareCreate(expected MirrorToken, mountGeneration string) (Pre
 	}
 	s.mu.Lock()
 	s.preparedCreates[c.Path] = c
+	s.noteDirMutatedLocked(parentKeyOf(c.Path))
 	s.cacheGeneration++
 	s.mu.Unlock()
 	return c, nil
@@ -213,6 +214,7 @@ func (s *Store) AbortPreparedCreate(c PreparedCreate) error {
 	}
 	s.mu.Lock()
 	delete(s.preparedCreates, c.Path)
+	s.noteDirMutatedLocked(parentKeyOf(c.Path))
 	s.cacheGeneration++
 	s.mu.Unlock()
 	return nil

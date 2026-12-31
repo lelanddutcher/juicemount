@@ -253,7 +253,11 @@ func (rc *RedisClient) deferOwnedFile(inode uint64) {
 // deferOwnedPath re-reads the folder holding p (a SCAN row or a pub/sub event
 // skipped while owned).
 func (rc *RedisClient) deferOwnedPath(p string) {
-	parent := path.Dir(p)
+	rc.deferOwnedParent(path.Dir(p))
+}
+
+// deferOwnedParent re-reads the folder at parent ("." or "" for root).
+func (rc *RedisClient) deferOwnedParent(parent string) {
 	if parent == "." || parent == "/" || parent == "" {
 		rc.deferOwnedDir(1)
 		return
@@ -261,6 +265,13 @@ func (rc *RedisClient) deferOwnedPath(p string) {
 	if e := rc.store.LookupByPath(parent); e != nil && e.IsDir && e.Inode != 0 {
 		rc.deferOwnedDir(e.Inode)
 	}
+}
+
+func (q *ownedDeferralQueue) fileCount() int {
+	q.mu.Lock()
+	n := len(q.files)
+	q.mu.Unlock()
+	return n
 }
 
 func (q *ownedDeferralQueue) add(rc *RedisClient, inode uint64, dir bool) {
