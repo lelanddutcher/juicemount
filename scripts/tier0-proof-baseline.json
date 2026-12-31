@@ -1,0 +1,1981 @@
+{
+  "schema": 2,
+  "files": {
+    "bridge/cache_candidates_test.go": {
+      "test-sleep": {
+        "\u003c-time.After(250 * time.Millisecond)": 1
+      }
+    },
+    "bridge/eject_now_gui_contract_test.go": {
+      "test-sleep": {
+        "time.Sleep(300 * time.Millisecond)": 1,
+        "time.Sleep(ejectNowFloor + 500*time.Millisecond) // the old window now meets the floor": 2
+      }
+    },
+    "bridge/eject_now_r4_test.go": {
+      "test-sleep": {
+        "time.Sleep(100 * time.Millisecond) // the POST is waiting in the helper": 1,
+        "time.Sleep(400 * time.Millisecond)": 1
+      }
+    },
+    "bridge/eject_now_r5_test.go": {
+      "test-sleep": {
+        "time.Sleep(500 * time.Millisecond)": 1
+      }
+    },
+    "bridge/eject_now_race_test.go": {
+      "test-sleep": {
+        "time.Sleep(400 * time.Millisecond)": 2
+      }
+    },
+    "bridge/eject_now_withdraw_test.go": {
+      "test-sleep": {
+        "time.Sleep(300 * time.Millisecond) // many backoff periods": 1
+      }
+    },
+    "bridge/enrollment_e2e_test.go": {
+      "test-sleep": {
+        "time.Sleep(500 * time.Millisecond)": 1
+      }
+    },
+    "bridge/enrollment_forward_test.go": {
+      "test-sleep": {
+        "time.Sleep(2500 * time.Millisecond)": 1
+      }
+    },
+    "bridge/enrollment_manager_route_forward_test.go": {
+      "test-sleep": {
+        "time.Sleep(2500 * time.Millisecond)": 1
+      }
+    },
+    "bridge/enrollment_review_test.go": {
+      "error-wrap": {
+        "return nil, fmt.Errorf(\"bad request %q: %v\", line, err)": 1
+      }
+    },
+    "bridge/nfs_write_probe_test.go": {
+      "test-sleep": {
+        "time.Sleep(25 * time.Millisecond)": 2
+      }
+    },
+    "bridge/volume_owner_intent.go": {
+      "error-wrap": {
+        "return volumeOwnerIntent{}, fmt.Errorf(\"original selected owner exited before ready: %v; intent retained\", servingOwnerSelection.childResult.err)": 1
+      }
+    },
+    "bridge/volume_owner_permission_test.go": {
+      "test-sleep": {
+        "time.Sleep(m.delay) // keeps the operation pending past the first reply": 1
+      }
+    },
+    "cache/mapping_compare_test.go": {
+      "test-sleep": {
+        "time.Sleep(time.Millisecond)": 2
+      }
+    },
+    "cache/mapping_max_age_test.go": {
+      "test-sleep": {
+        "time.Sleep(delay)": 1
+      }
+    },
+    "cache/mapping_need_test.go": {
+      "test-sleep": {
+        "time.Sleep(h.after)": 1
+      }
+    },
+    "cache/mapping_renew_test.go": {
+      "test-sleep": {
+        "time.Sleep(time.Duration(idx) * tc.stagger)": 1
+      }
+    },
+    "cache/mapping_trim_test.go": {
+      "test-sleep": {
+        "time.Sleep(120 * time.Millisecond)": 1,
+        "time.Sleep(150 * time.Millisecond)": 1,
+        "time.Sleep(30 * time.Millisecond)": 1,
+        "time.Sleep(300 * time.Millisecond)": 1,
+        "time.Sleep(5 * time.Millisecond)": 1,
+        "time.Sleep(time.Millisecond)": 1
+      }
+    },
+    "cache/qualification_latency_test.go": {
+      "test-sleep": {
+        "time.Sleep(250 * time.Millisecond)": 1
+      }
+    },
+    "cache/reader_test.go": {
+      "test-sleep": {
+        "time.Sleep(100 * time.Millisecond)": 1
+      }
+    },
+    "cmd/jmfarm/watch_backstop_test.go": {
+      "test-sleep": {
+        "time.Sleep(100 * time.Millisecond)": 1
+      }
+    },
+    "cmd/juicemount-manager/derpmap_test.go": {
+      "test-sleep": {
+        "time.Sleep(60 * time.Millisecond)": 1
+      }
+    },
+    "cmd/juicemount-manager/headscale.go": {
+      "error-wrap": {
+        "lastErr = fmt.Errorf(\"%v: %s\", err, strings.TrimSpace(string(out)))": 1,
+        "return fmt.Errorf(\"headscale exited: %v\", waitErr)": 1
+      }
+    },
+    "cmd/juicemount-manager/link_integration_test.go": {
+      "error-wrap": {
+        "return fmt.Errorf(\"reply %q, %v\", got, err)": 1
+      },
+      "test-sleep": {
+        "time.Sleep(2 * time.Second) // the same netmap reaches the Mac": 1,
+        "time.Sleep(200 * time.Millisecond)": 1
+      }
+    },
+    "cmd/juicemount-manager/linknode_test.go": {
+      "test-sleep": {
+        "time.Sleep(10 * time.Millisecond)": 1
+      }
+    },
+    "cmd/juicemount-mcp/main.go": {
+      "error-wrap": {
+        "return agentmcp.MacCredentials{}, fmt.Errorf(\"reading this Mac's enrollment: %v\", err)": 1
+      }
+    },
+    "health/engine_helper_test.go": {
+      "test-sleep": {
+        "time.Sleep(10 * time.Millisecond)": 1
+      }
+    },
+    "health/fuse.go": {
+      "error-wrap": {
+        "return nil, fmt.Errorf(\"private FUSE recovery state pathname is occupied or unknown: %v\", err)": 1
+      }
+    },
+    "health/fuse_custody_permission_test.go": {
+      "test-sleep": {
+        "go func() { time.Sleep(50 * time.Millisecond); close(keeper.approve) }()": 1
+      }
+    },
+    "health/fuse_object_key_refusal_test.go": {
+      "test-sleep": {
+        "time.Sleep(300 * time.Millisecond)": 1
+      }
+    },
+    "health/memory_test.go": {
+      "test-sleep": {
+        "time.Sleep(500 * time.Millisecond)": 1
+      }
+    },
+    "health/monitor_test.go": {
+      "test-sleep": {
+        "time.Sleep(200 * time.Millisecond)": 5
+      }
+    },
+    "health/netwatch_test.go": {
+      "test-sleep": {
+        "time.Sleep(200 * time.Millisecond)": 3,
+        "time.Sleep(5 * time.Millisecond) // let the failure cache expire": 1
+      }
+    },
+    "health/reachability_flap_test.go": {
+      "test-sleep": {
+        "time.Sleep(2 * time.Second)": 1,
+        "time.Sleep(interval / 2)": 1,
+        "time.Sleep(interval / 2) // let the initial probe succeed": 1
+      }
+    },
+    "health/reachability_rtt_observer_test.go": {
+      "test-sleep": {
+        "time.Sleep(handshake)": 2,
+        "time.Sleep(ping)": 1
+      }
+    },
+    "health/reachability_test.go": {
+      "test-sleep": {
+        "time.Sleep(2 * time.Second)": 1,
+        "time.Sleep(5 * time.Millisecond)": 1,
+        "time.Sleep(50 * time.Millisecond)": 2
+      }
+    },
+    "health/remount_test.go": {
+      "test-sleep": {
+        "time.Sleep(2 * time.Millisecond) // past the cooldown every tick": 1,
+        "time.Sleep(NFSRemountCooldown + 20*time.Millisecond)": 1
+      }
+    },
+    "health/server_gone_test.go": {
+      "test-sleep": {
+        "time.Sleep(300 * time.Millisecond)": 1,
+        "time.Sleep(400 * time.Millisecond)": 1
+      }
+    },
+    "internal/agentmcp/client.go": {
+      "error-wrap": {
+        "return fmt.Errorf(\"the Manager's answer could not be read: %v\", err)": 1
+      }
+    },
+    "internal/agentmcp/tokens.go": {
+      "error-wrap": {
+        "return MacCredentials{}, fmt.Errorf(\"this Mac's enrollment names no usable Manager address: %v\", err)": 1,
+        "return fmt.Errorf(\"%s: %v\", what, err)": 1,
+        "return fmt.Errorf(\"%v (use --local-only to delete the token from this machine without the Manager)\", err)": 1,
+        "return fmt.Errorf(\"--manager: %v\", err)": 1,
+        "return fmt.Errorf(\"storing the token: %v.%s\", err, removedNote(err, prev, perr == nil))": 1,
+        "return fmt.Errorf(\"the token could not be stored (%v), and revoking it failed too (%v): revoke %s with juicemount-mcp token revoke %s.%s\", se.Err, se.RevokeErr, v.ID, v.ID, note)": 1,
+        "return fmt.Errorf(\"the token could not be stored (%v); it was revoked on the Manager.%s\", se.Err, note)": 1
+      }
+    },
+    "internal/agentmcp/tools.go": {
+      "error-wrap": {
+        "return nil, fmt.Errorf(\"the Manager's answer could not be read: %v\", err)": 1
+      }
+    },
+    "internal/auditlog/auditlog_test.go": {
+      "test-sleep": {
+        "time.Sleep(2 * time.Millisecond) // a modest fsync": 1,
+        "time.Sleep(200 * time.Microsecond)": 1,
+        "time.Sleep(50 * time.Millisecond)": 1
+      }
+    },
+    "internal/auditlog/hardening_test.go": {
+      "test-sleep": {
+        "time.Sleep(time.Millisecond)": 2
+      }
+    },
+    "internal/bundledjuicefs/signal_policy_test.go": {
+      "test-sleep": {
+        "time.Sleep(10 * time.Millisecond) // writers still running": 1,
+        "time.Sleep(20 * time.Millisecond)": 1
+      }
+    },
+    "internal/cache/pin/blockpin_test.go": {
+      "test-sleep": {
+        "time.Sleep(20 * time.Millisecond)": 2
+      }
+    },
+    "internal/cache/pin/follow_test.go": {
+      "test-sleep": {
+        "time.Sleep(200 * time.Microsecond)": 1,
+        "time.Sleep(250 * time.Millisecond)": 1
+      }
+    },
+    "internal/cache/pin/fuseidentity_test.go": {
+      "test-sleep": {
+        "time.Sleep(150 * time.Millisecond)": 3,
+        "time.Sleep(200 * time.Millisecond) // two round trips on a distant link": 1
+      }
+    },
+    "internal/cache/pin/offline_test.go": {
+      "test-sleep": {
+        "time.Sleep(10 * time.Millisecond)": 1,
+        "time.Sleep(1100 * time.Millisecond)": 1,
+        "time.Sleep(5 * time.Millisecond)": 1
+      }
+    },
+    "internal/cache/pin/pathproof_test.go": {
+      "test-sleep": {
+        "time.Sleep(150 * time.Millisecond)": 1
+      }
+    },
+    "internal/continuity/binder/continue_test.go": {
+      "test-sleep": {
+        "time.Sleep(1300 * time.Millisecond)": 1,
+        "time.Sleep(300 * time.Millisecond)": 1,
+        "time.Sleep(tc.gap)": 1
+      }
+    },
+    "internal/continuity/catalog/encoding.go": {
+      "error-wrap": {
+        "return fmt.Errorf(\"trailing JSON value: %v\", err)": 1
+      }
+    },
+    "internal/continuity/catalog/errors_test.go": {
+      "context-root": {
+        "return r.q.QueryContext(context.Background(), query, args...)": 1,
+        "return r.q.QueryRowContext(context.Background(), query, args...)": 1
+      }
+    },
+    "internal/derivatives/notrash_linux_test.go": {
+      "test-sleep": {
+        "time.Sleep(5 * time.Millisecond)": 1
+      }
+    },
+    "internal/enginehost/client_test.go": {
+      "test-sleep": {
+        "cl, _ := startSpy(t, func(wire.Request) wire.Reply { time.Sleep(300 * time.Millisecond); return wire.Reply{} })": 1,
+        "time.Sleep(tc.after)": 1
+      }
+    },
+    "internal/enginehost/door_test.go": {
+      "test-sleep": {
+        "time.Sleep(400 * time.Millisecond) // the first dial waits in the backlog": 1
+      }
+    },
+    "internal/enginehost/supervisor.go": {
+      "error-wrap": {
+        "return fail(fmt.Errorf(\"helper exited during start: %v\", c.waitErr))": 2
+      }
+    },
+    "internal/enginehost/supervisor_test.go": {
+      "test-sleep": {
+        "time.Sleep(200 * time.Millisecond)": 2,
+        "time.Sleep(2300 * time.Millisecond)": 1,
+        "time.Sleep(300 * time.Millisecond)": 3,
+        "time.Sleep(300 * time.Millisecond) // past ResetAfter": 1,
+        "time.Sleep(lingerFor)": 1
+      }
+    },
+    "internal/farm/backstop_root_test.go": {
+      "test-sleep": {
+        "time.Sleep(20 * time.Millisecond)": 2
+      }
+    },
+    "internal/farm/proxy.go": {
+      "error-wrap": {
+        "err = fmt.Errorf(\"completed local proxy is not a nonempty regular file: %v\", statErr)": 1
+      }
+    },
+    "internal/farm/proxy_codec.go": {
+      "error-wrap": {
+        "return proxyOutputMetadata{}, fmt.Errorf(\"proxy metadata: not a regular file: %v\", err)": 1
+      }
+    },
+    "internal/farm/watch_live_test.go": {
+      "test-sleep": {
+        "time.Sleep(400 * time.Millisecond)": 1
+      }
+    },
+    "internal/farmqueue/claim_legacy_unstarted_reap_test.go": {
+      "test-sleep": {
+        "time.Sleep(200 * time.Millisecond)": 1,
+        "time.Sleep(delay)": 1
+      }
+    },
+    "internal/farmqueue/claim_redis_test.go": {
+      "test-sleep": {
+        "time.Sleep(40 * time.Millisecond)": 1
+      }
+    },
+    "internal/farmqueue/claim_scan_bound_test.go": {
+      "context-root": {
+        "_ = q.rdb.ConfigSet(context.Background(), name, value).Err()": 1,
+        "_ = q.rdb.SlowLogReset(context.Background()).Err()": 1
+      }
+    },
+    "internal/farmqueue/farm_harness_test.go": {
+      "test-sleep": {
+        "time.Sleep(20 * time.Millisecond)": 1,
+        "time.Sleep(h.randDuration(10*time.Millisecond, 60*time.Millisecond))": 1,
+        "time.Sleep(h.randDuration(20*time.Millisecond, 200*time.Millisecond))": 1
+      }
+    },
+    "internal/farmqueue/mixed_version_watch_redis_test.go": {
+      "error-wrap": {
+        "return fmt.Errorf(\"archived worker exited before terminal legacy outcome: %v (status=%v)\", p.err, status)": 1,
+        "return fmt.Errorf(\"legacy worker exited during claim cycle: %v\", p.err)": 1
+      }
+    },
+    "internal/fusecustody/controller_test.go": {
+      "test-sleep": {
+        "time.Sleep(80 * time.Millisecond)": 2,
+        "time.Sleep(time.Hour)": 1,
+        "time.Sleep(time.Millisecond)": 2,
+        "time.Sleep(time.Second)": 3
+      }
+    },
+    "internal/gather/gather_test.go": {
+      "test-sleep": {
+        "time.Sleep(10 * time.Millisecond)": 1,
+        "time.Sleep(400 * time.Millisecond)": 1,
+        "time.Sleep(after)": 1,
+        "time.Sleep(time.Second)": 1
+      }
+    },
+    "internal/manager/agent_review_test.go": {
+      "test-sleep": {
+        "findBeforeStat = func() { time.Sleep(15 * time.Millisecond) }": 1,
+        "findBeforeStat = func() { time.Sleep(50 * time.Millisecond) }": 1
+      }
+    },
+    "internal/manager/audit_read_test.go": {
+      "test-sleep": {
+        "time.Sleep(20 * time.Millisecond)": 1,
+        "time.Sleep(20 * time.Millisecond) // retention runs": 1
+      }
+    },
+    "internal/manager/audit_tamper_test.go": {
+      "test-sleep": {
+        "time.Sleep(100 * time.Millisecond)": 1
+      }
+    },
+    "internal/manager/farm_enrollment_test.go": {
+      "test-sleep": {
+        "time.Sleep(10 * time.Millisecond)": 1
+      }
+    },
+    "internal/manager/farm_storage_test.go": {
+      "context-root": {
+        "ctl, _ := f.GetControl(context.Background())": 1
+      }
+    },
+    "internal/manager/h8b_maintenance_e2e_test.go": {
+      "test-sleep": {
+        "time.Sleep(100 * time.Millisecond)": 1,
+        "time.Sleep(200 * time.Millisecond)": 1,
+        "time.Sleep(300 * time.Millisecond)": 1
+      }
+    },
+    "internal/manager/history.go": {
+      "context-root": {
+        "end, cancel := context.WithTimeout(context.Background(), 5*time.Second)": 1
+      }
+    },
+    "internal/manager/history_test.go": {
+      "test-sleep": {
+        "time.Sleep(2 * time.Second)": 1,
+        "time.Sleep(50 * time.Millisecond)": 1
+      }
+    },
+    "internal/manager/jobs_test.go": {
+      "test-sleep": {
+        "time.Sleep(100 * time.Millisecond)": 1
+      }
+    },
+    "internal/manager/leases_admin.go": {
+      "context-root": {
+        "rctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)": 1,
+        "rctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)": 1
+      }
+    },
+    "internal/manager/link.go": {
+      "error-wrap": {
+        "return \"\", 0, fmt.Errorf(\"preauthkeys create: %v\", err)": 1,
+        "return \"\", fmt.Errorf(\"%v: %s\", err, strings.TrimSpace(string(out)))": 1,
+        "return 0, fmt.Errorf(\"headscale users list: %v\", err)": 1,
+        "return false, fmt.Errorf(\"nodes tag: %v: %s\", err, strings.TrimSpace(string(out)))": 1,
+        "return fmt.Errorf(\"approve-routes: %v: %s\", err, strings.TrimSpace(string(setOut)))": 1,
+        "return fmt.Errorf(\"preauthkeys expire %d: %v: %s\", id, err, strings.TrimSpace(string(out)))": 1,
+        "return fmt.Errorf(\"preauthkeys list: %v\", err)": 1,
+        "return nil, fmt.Errorf(\"nodes list-routes: %v: %s\", err, strings.TrimSpace(string(out)))": 1,
+        "return nil, fmt.Errorf(\"nodes list: %v\", err)": 1,
+        "return nil, nil, nil, fmt.Errorf(\"nodes list-routes: %v: %s\", err, strings.TrimSpace(string(out)))": 1
+      }
+    },
+    "internal/manager/maintenance_fragments.go": {
+      "context-root": {
+        "scanCtx, cancel := context.WithTimeout(context.Background(), compactEstimateCap)": 1
+      }
+    },
+    "internal/manager/maintenance_schedule_test.go": {
+      "test-sleep": {
+        "time.Sleep(100 * time.Millisecond)": 1,
+        "time.Sleep(200 * time.Microsecond)": 1,
+        "time.Sleep(50 * time.Microsecond)": 1,
+        "time.Sleep(50 * time.Millisecond)": 2
+      }
+    },
+    "internal/manager/overview_safety_test.go": {
+      "test-sleep": {
+        "time.Sleep(150 * time.Millisecond) // all five are waiting on the one listing": 1
+      }
+    },
+    "internal/manager/permackeys_lab_test.go": {
+      "test-sleep": {
+        "time.Sleep(2 * time.Second)": 1,
+        "time.Sleep(3 * time.Second)": 1,
+        "time.Sleep(5 * time.Second)": 1,
+        "time.Sleep(6 * time.Second)": 1,
+        "time.Sleep(6 * time.Second) // keyd and reconciler cycles": 1
+      }
+    },
+    "internal/manager/principals_proxylive_test.go": {
+      "test-sleep": {
+        "time.Sleep(2 * proxyHeartbeatMaxAge)": 1,
+        "time.Sleep(3 * proxyAckWait / 2)": 3,
+        "time.Sleep(3 * time.Second) // the first proof has been applied": 1,
+        "time.Sleep(300 * time.Millisecond)": 1,
+        "time.Sleep(300 * time.Millisecond) // the pass has written its request and waits": 1,
+        "time.Sleep(50 * time.Millisecond)": 2,
+        "time.Sleep(60 * time.Millisecond)": 1
+      }
+    },
+    "internal/manager/principals_reconcile_test.go": {
+      "test-sleep": {
+        "time.Sleep(100 * time.Millisecond)": 1,
+        "time.Sleep(120 * time.Millisecond)": 1
+      }
+    },
+    "internal/manager/principals_review4_test.go": {
+      "test-sleep": {
+        "time.Sleep(2 * proxyAckWait)": 1
+      }
+    },
+    "internal/manager/schedules_health_test.go": {
+      "test-sleep": {
+        "time.Sleep(2 * time.Millisecond) // a later finish time than the good run": 1
+      }
+    },
+    "internal/manager/smartfolders_test.go": {
+      "test-sleep": {
+        "time.Sleep(5 * time.Millisecond) // distinct receipt times": 1,
+        "time.Sleep(time.Second)": 1
+      }
+    },
+    "internal/manager/sync_roots.go": {
+      "error-wrap": {
+        "return \"\", fmt.Errorf(\"`%s --version` failed (%v); check that %q is a working juicefs\", bin, err, bin)": 1,
+        "return \"\", fmt.Errorf(\"cannot run %q (%v); point the Manager's juicefs setting (--juicefs, or JM_SYNC_JUICEFS for jm5) at the juicefs built from third_party/juicefs\", bin, err)": 1
+      }
+    },
+    "internal/manager/sync_smartroots.go": {
+      "error-wrap": {
+        "return fmt.Errorf(\"copying into the volume root: cannot check %q for smart-folder root names (%v); choose a destination folder\", src, err)": 1
+      }
+    },
+    "internal/mounttable/snapshot_test.go": {
+      "test-sleep": {
+        "time.Sleep(10 * time.Second)": 1
+      }
+    },
+    "internal/nfs/hold_answer_test.go": {
+      "test-sleep": {
+        "time.Sleep(300 * time.Millisecond)": 1
+      }
+    },
+    "internal/nfs/latency_transport_test.go": {
+      "error-wrap": {
+        "return nil, fmt.Errorf(\"fixture did not disable TCP_NODELAY: %d %v %v\", value, err, optionErr)": 1
+      }
+    },
+    "internal/nfs/nfs_onread_subread_test.go": {
+      "test-sleep": {
+        "time.Sleep(f.firstWait)": 1
+      }
+    },
+    "internal/nfs/read_places_test.go": {
+      "test-sleep": {
+        "time.Sleep(50 * time.Millisecond)": 1
+      }
+    },
+    "internal/nfscustody/retire_gate.go": {
+      "context-root": {
+        "cctx, ccancel := context.WithTimeout(context.Background(), helperWithdrawTimeout)": 1
+      }
+    },
+    "internal/nfscustody/retire_gate_r4_test.go": {
+      "test-sleep": {
+        "time.Sleep(50 * time.Millisecond)": 1
+      }
+    },
+    "internal/nfscustody/retire_gate_r5_test.go": {
+      "test-sleep": {
+        "time.Sleep(time.Duration(rand.Intn(300)) * time.Microsecond)": 2
+      }
+    },
+    "internal/nfscustody/retire_gate_r7_test.go": {
+      "context-root": {
+        "return r7Pending(context.Background())": 1
+      }
+    },
+    "internal/nfscustody/retire_gate_r8_test.go": {
+      "context-root": {
+        "return r7Pending(context.Background())": 3
+      },
+      "test-sleep": {
+        "time.Sleep(d)": 2
+      }
+    },
+    "internal/nfscustody/retire_gate_test.go": {
+      "test-sleep": {
+        "time.Sleep(50 * time.Millisecond)": 1
+      }
+    },
+    "internal/openfiles/openfiles_test.go": {
+      "test-sleep": {
+        "time.Sleep(50 * time.Millisecond)": 1
+      }
+    },
+    "internal/respproxy/acceptance_h8b_test.go": {
+      "test-sleep": {
+        "time.Sleep(100 * time.Millisecond)": 1,
+        "time.Sleep(1500 * time.Millisecond)": 1,
+        "time.Sleep(200 * time.Millisecond)": 1,
+        "time.Sleep(300 * time.Millisecond)": 1,
+        "time.Sleep(300 * time.Millisecond) // let the flusher persist touches": 1,
+        "time.Sleep(700 * time.Millisecond)": 1
+      }
+    },
+    "internal/respproxy/backup_record_test.go": {
+      "test-sleep": {
+        "time.Sleep(2 * c.every)": 1
+      }
+    },
+    "internal/respproxy/birth_activation_test.go": {
+      "test-sleep": {
+        "time.Sleep(50 * time.Millisecond)": 1
+      }
+    },
+    "internal/respproxy/crash_fence_test.go": {
+      "test-sleep": {
+        "time.Sleep(20 * time.Millisecond)": 1,
+        "time.Sleep(time.Second)": 1
+      }
+    },
+    "internal/respproxy/dm8_regression_test.go": {
+      "test-sleep": {
+        "time.Sleep(10 * time.Second)": 2,
+        "time.Sleep(15 * time.Millisecond)": 1,
+        "time.Sleep(50 * time.Millisecond)": 1,
+        "time.Sleep(slowDelay)": 3
+      }
+    },
+    "internal/respproxy/jm_rescue_trash_test.go": {
+      "test-sleep": {
+        "time.Sleep(250 * time.Millisecond)": 1
+      }
+    },
+    "internal/respproxy/juicefs_live_test.go": {
+      "test-sleep": {
+        "time.Sleep(100 * time.Millisecond)": 2
+      }
+    },
+    "internal/respproxy/leases_test.go": {
+      "test-sleep": {
+        "time.Sleep(300 * time.Millisecond)": 2,
+        "time.Sleep(50 * time.Millisecond)": 1
+      }
+    },
+    "internal/respproxy/live_test.go": {
+      "test-sleep": {
+        "time.Sleep(20 * time.Millisecond)": 1
+      }
+    },
+    "internal/respproxy/proxy.go": {
+      "error-wrap": {
+        "return \"\", fmt.Errorf(\"session %d: owner unreadable after claim: %v\", sid, err)": 1
+      }
+    },
+    "internal/respproxy/review_b_regression_test.go": {
+      "test-sleep": {
+        "go func() { time.Sleep(1500 * time.Millisecond); rdb.LPush(ctx, \"juicefarm:q\", \"job1\") }()": 1,
+        "time.Sleep(100 * time.Millisecond)": 2,
+        "time.Sleep(300 * time.Millisecond)": 1
+      }
+    },
+    "internal/respproxy/review_c_regression_test.go": {
+      "test-sleep": {
+        "time.Sleep(100 * time.Millisecond)": 3,
+        "time.Sleep(200 * time.Millisecond)": 1,
+        "time.Sleep(500 * time.Millisecond)": 1
+      }
+    },
+    "internal/respproxy/review_d_regression_test.go": {
+      "test-sleep": {
+        "time.Sleep(100 * time.Millisecond)": 1
+      }
+    },
+    "internal/respproxy/review_e_regression_test.go": {
+      "test-sleep": {
+        "time.Sleep(500 * time.Millisecond)": 1
+      }
+    },
+    "internal/respproxy/review_l2_regression_test.go": {
+      "test-sleep": {
+        "time.Sleep(30 * time.Millisecond)": 1,
+        "time.Sleep(50 * time.Millisecond)": 1,
+        "time.Sleep(s.delay)": 1
+      }
+    },
+    "internal/respproxy/review_regression_test.go": {
+      "test-sleep": {
+        "time.Sleep(1300 * time.Millisecond)": 1,
+        "time.Sleep(200 * time.Millisecond) // the proxy's side pool settles": 1,
+        "time.Sleep(300 * time.Millisecond)": 1,
+        "time.Sleep(5 * time.Millisecond)": 1
+      }
+    },
+    "internal/respproxy/singleton_continuity_test.go": {
+      "test-sleep": {
+        "time.Sleep(300 * time.Millisecond)": 1,
+        "time.Sleep(tc.delay)": 1
+      }
+    },
+    "internal/respproxy/smartview_test.go": {
+      "test-sleep": {
+        "time.Sleep(200 * time.Millisecond)": 2
+      }
+    },
+    "internal/respproxy/teamstest/accounting_test.go": {
+      "test-sleep": {
+        "time.Sleep(1100 * time.Millisecond) // past any 1 s expiry": 1,
+        "time.Sleep(1500 * time.Millisecond) // past the refused window (6 x 200 ms)": 1
+      }
+    },
+    "internal/respproxy/teamstest/crash_test.go": {
+      "test-sleep": {
+        "time.Sleep(60 * time.Second) // the parent kills this process long before": 1
+      }
+    },
+    "internal/respproxy/teamstest/durable_test.go": {
+      "test-sleep": {
+        "time.Sleep(time.Millisecond)": 1
+      }
+    },
+    "internal/respproxy/teamstest/server_rules_live_test.go": {
+      "error-wrap": {
+        "return fmt.Errorf(\"%s is not in the trash: %v\", suffix, err)": 1,
+        "return fmt.Errorf(\"%s is there before the test: %v\", asset, statErr)": 1,
+        "return fmt.Errorf(\"%s: %d bytes, %v\", p, len(got), err)": 1
+      }
+    },
+    "internal/serve/runtime.go": {
+      "context-root": {
+        "return rd.VerifyWithBinary(context.Background(), juiceFSBin)": 1
+      }
+    },
+    "internal/servicecontrol/control_test.go": {
+      "test-sleep": {
+        "go srv.Serve(func(Request) Response { time.Sleep(time.Second); return Response{Version: ProtocolVersion} })": 1
+      }
+    },
+    "internal/smartfolders/jfsmeta/jfsmeta_test.go": {
+      "test-sleep": {
+        "time.Sleep(14 * time.Second)": 1
+      }
+    },
+    "internal/thumbcache/cache_test.go": {
+      "test-sleep": {
+        "time.Sleep(20 * time.Millisecond)": 1
+      }
+    },
+    "internal/unmountd/cancel_test.go": {
+      "test-sleep": {
+        "time.Sleep(100 * time.Millisecond) // Cancel sends its wake after the durable mark": 1,
+        "time.Sleep(2 * time.Millisecond)": 1,
+        "time.Sleep(200 * time.Millisecond)": 1,
+        "time.Sleep(5 * pol.OrphanReclaim)": 2,
+        "time.Sleep(50 * time.Millisecond) // let the request find the ended job": 1
+      }
+    },
+    "internal/unmountd/client/client_test.go": {
+      "test-sleep": {
+        "time.Sleep(time.Duration(r.WaitMillis) * time.Millisecond)": 1
+      }
+    },
+    "internal/unmountd/matrix_test.go": {
+      "test-sleep": {
+        "time.Sleep(3 * fastPolicy().OrphanReclaim)": 1
+      }
+    },
+    "internal/unmountd/parked_r4_test.go": {
+      "test-sleep": {
+        "time.Sleep(3 * svc.pol.OrphanReclaim)": 1,
+        "time.Sleep(5 * svc.pol.OrphanReclaim)": 2
+      }
+    },
+    "internal/unmountd/review_test.go": {
+      "test-sleep": {
+        "time.Sleep(100 * time.Millisecond)": 1,
+        "time.Sleep(20 * time.Millisecond)": 2
+      }
+    },
+    "internal/unmountd/withdraw_review3_test.go": {
+      "test-sleep": {
+        "time.Sleep(30 * time.Millisecond) // Cancel finds the ended job": 1,
+        "time.Sleep(5 * pol.OrphanReclaim)": 1,
+        "time.Sleep(5 * svc.pol.OrphanReclaim)": 2
+      }
+    },
+    "internal/unmountd/xpc_transport_test.go": {
+      "test-sleep": {
+        "time.Sleep(4 * fastPolicy().OrphanReclaim)": 4
+      }
+    },
+    "internal/voltrash/voltrash_test.go": {
+      "test-sleep": {
+        "time.Sleep(2 * time.Millisecond)": 1,
+        "time.Sleep(20 * time.Millisecond)": 1
+      }
+    },
+    "metadata/ctime_test.go": {
+      "test-sleep": {
+        "time.Sleep(2 * time.Millisecond)": 1
+      }
+    },
+    "metadata/durable_test.go": {
+      "test-sleep": {
+        "time.Sleep(50 * time.Millisecond)": 1
+      }
+    },
+    "metadata/feed2_races_test.go": {
+      "test-sleep": {
+        "time.Sleep(10 * time.Millisecond)": 1,
+        "time.Sleep(attrRetryBase + 200*time.Millisecond)": 1,
+        "time.Sleep(time.Millisecond)": 1
+      }
+    },
+    "metadata/feed_cuts_test.go": {
+      "test-sleep": {
+        "time.Sleep(100 * time.Millisecond)": 1,
+        "time.Sleep(1300 * time.Millisecond)": 1,
+        "time.Sleep(2 * time.Minute)": 1,
+        "time.Sleep(2 * time.Second)": 1,
+        "time.Sleep(20 * time.Millisecond)": 1,
+        "time.Sleep(3 * time.Second)": 1,
+        "time.Sleep(300 * time.Millisecond) // the reads that began before": 1,
+        "time.Sleep(5 * time.Second)": 2,
+        "time.Sleep(50 * time.Millisecond)": 1,
+        "time.Sleep(6 * time.Second)": 1,
+        "time.Sleep(60 * time.Millisecond) // a far server": 1,
+        "time.Sleep(600 * time.Millisecond) // the reads that it asks for": 1,
+        "time.Sleep(700 * time.Millisecond)": 1,
+        "time.Sleep(c.second)": 2,
+        "time.Sleep(d)": 1,
+        "time.Sleep(time.Millisecond)": 2,
+        "time.Sleep(time.Minute)": 3
+      }
+    },
+    "metadata/feed_gap.go": {
+      "context-root": {
+        "once, cancel := context.WithCancel(context.Background())": 1
+      }
+    },
+    "metadata/feed_gap_test.go": {
+      "test-sleep": {
+        "time.Sleep(100 * time.Millisecond)": 1,
+        "time.Sleep(200 * time.Millisecond)": 1,
+        "time.Sleep(200 * time.Millisecond) // the next subscription is sent, and gets no answer": 1,
+        "time.Sleep(3 * testFeedSilence)": 1,
+        "time.Sleep(s.slow)": 1
+      }
+    },
+    "metadata/feed_pace_test.go": {
+      "test-sleep": {
+        "time.Sleep(10 * time.Second)": 1,
+        "time.Sleep(100 * time.Millisecond)": 3,
+        "time.Sleep(100 * time.Millisecond) // it queues": 1,
+        "time.Sleep(100 * time.Millisecond) // the next one queues": 1,
+        "time.Sleep(2 * time.Minute)": 1,
+        "time.Sleep(20 * time.Minute)": 1,
+        "time.Sleep(20 * time.Minute) // and then the trouble is over": 1,
+        "time.Sleep(200 * time.Millisecond) // the read has ended by now": 1,
+        "time.Sleep(3 * time.Second)": 1,
+        "time.Sleep(300 * time.Millisecond)": 1,
+        "time.Sleep(31 * time.Second)": 1,
+        "time.Sleep(400 * time.Millisecond)": 1,
+        "time.Sleep(50 * time.Millisecond)": 1,
+        "time.Sleep(attrRetryBase + 500*time.Millisecond) // many looks, and time for a read": 1,
+        "time.Sleep(batch)": 1,
+        "time.Sleep(feedRetryPause)": 1,
+        "time.Sleep(limit + time.Second)": 1,
+        "time.Sleep(time.Hour - time.Since(start))": 1,
+        "time.Sleep(time.Millisecond)": 2,
+        "time.Sleep(time.Minute)": 1,
+        "time.Sleep(time.Second)": 3,
+        "time.Sleep(time.Second) // the third look is over": 1
+      }
+    },
+    "metadata/files7_peer_delete_test.go": {
+      "test-sleep": {
+        "time.Sleep(100 * time.Microsecond)": 1,
+        "time.Sleep(80 * time.Millisecond)": 1
+      }
+    },
+    "metadata/former_names_test.go": {
+      "test-sleep": {
+        "time.Sleep(5 * attrRetryBase) // the cleanup looks for leftovers": 1
+      }
+    },
+    "metadata/fresh_folder_test.go": {
+      "test-sleep": {
+        "time.Sleep(20 * time.Millisecond)": 1,
+        "time.Sleep(50 * time.Millisecond)": 2,
+        "time.Sleep(took(inode))": 1
+      }
+    },
+    "metadata/ghost_sidecar_test.go": {
+      "test-sleep": {
+        "time.Sleep(200 * time.Microsecond) // the answer is on its way": 1
+      }
+    },
+    "metadata/h8a_scan_contention_acceptance_test.go": {
+      "test-sleep": {
+        "time.Sleep(time.Microsecond)": 1
+      }
+    },
+    "metadata/keyspace_attr_test.go": {
+      "test-sleep": {
+        "time.Sleep(100 * time.Millisecond)": 1,
+        "time.Sleep(500 * time.Millisecond)": 2
+      }
+    },
+    "metadata/keyspace_layerd_test.go": {
+      "test-sleep": {
+        "time.Sleep(150 * time.Millisecond)": 1
+      }
+    },
+    "metadata/last_heard_test.go": {
+      "test-sleep": {
+        "time.Sleep(20 * time.Millisecond)": 2,
+        "time.Sleep(25 * time.Millisecond)": 4,
+        "time.Sleep(5 * testFeedPing)": 2,
+        "time.Sleep(8 * testFeedPing)": 2,
+        "time.Sleep(8 * testFeedPing) // some answers of the feed": 2
+      }
+    },
+    "metadata/owned_deferral_test.go": {
+      "test-sleep": {
+        "time.Sleep(50 * time.Millisecond)": 1
+      }
+    },
+    "metadata/parent_read_proof_test.go": {
+      "test-sleep": {
+        "time.Sleep(10 * time.Millisecond)": 1
+      }
+    },
+    "metadata/peer_move_test.go": {
+      "test-sleep": {
+        "time.Sleep(time.Millisecond)": 1
+      }
+    },
+    "metadata/readdir_contention_bench_test.go": {
+      "test-sleep": {
+        "time.Sleep(20 * time.Millisecond)": 1
+      }
+    },
+    "metadata/saved_names_test.go": {
+      "test-sleep": {
+        "time.Sleep(10 * attrRetryBase)": 2,
+        "time.Sleep(10 * time.Millisecond)": 1,
+        "time.Sleep(5 * attrRetryBase) // the saves are not known yet: nothing goes": 1
+      }
+    },
+    "metadata/spool_schema.go": {
+      "error-wrap": {
+        "return fmt.Errorf(\"replacement publication migration copy mismatch: %v\", err)": 1
+      }
+    },
+    "metadata/store_test.go": {
+      "test-sleep": {
+        "time.Sleep(5 * time.Millisecond)": 1
+      }
+    },
+    "nfs/ask_ahead_test.go": {
+      "test-sleep": {
+        "time.Sleep(100 * time.Millisecond)": 1,
+        "time.Sleep(100 * time.Millisecond) // the message is on its way": 1
+      }
+    },
+    "nfs/cache_volume_binding_test.go": {
+      "context-root": {
+        "if err := x.rdb.Set(context.Background(), \"setting\", `{\"UUID\":\"selected-volume\",\"BlockSize\":4096}`, 0).Err(); err != nil {": 1
+      }
+    },
+    "nfs/cached_reads_at_once_test.go": {
+      "test-sleep": {
+        "time.Sleep(5 * time.Millisecond)": 1,
+        "time.Sleep(time.Until(p.at))": 1
+      }
+    },
+    "nfs/cold_directory_budget_test.go": {
+      "error-wrap": {
+        "return fmt.Errorf(\"invalid child handle size=%d err=%v\", len(handle), err)": 1,
+        "return fmt.Errorf(\"listing boundary: eof=%d remaining=%d count=%d err=%v\", eof, reader.Len(), len(seen), err)": 1
+      }
+    },
+    "nfs/cold_folder_speed17_test.go": {
+      "test-sleep": {
+        "time.Sleep(100 * time.Millisecond)": 1,
+        "time.Sleep(3 * time.Millisecond)": 1,
+        "time.Sleep(p.coldHandshake)": 1,
+        "time.Sleep(p.warmRead)": 1
+      }
+    },
+    "nfs/content_refresh_f1_test.go": {
+      "test-sleep": {
+        "time.Sleep(12 * time.Millisecond)": 1,
+        "time.Sleep(15 * time.Millisecond)": 1,
+        "time.Sleep(2 * time.Millisecond)": 1,
+        "time.Sleep(300 * time.Millisecond)": 1,
+        "time.Sleep(60 * time.Millisecond)": 1
+      }
+    },
+    "nfs/content_refresh_sweep_test.go": {
+      "test-sleep": {
+        "time.Sleep(c.spentLogEvery + 50*time.Millisecond)": 1
+      }
+    },
+    "nfs/demand_first_test.go": {
+      "test-sleep": {
+        "go func() { time.Sleep(20 * time.Millisecond); end2() }()": 1,
+        "go func() { time.Sleep(30 * time.Millisecond); fp.unblock() }()": 1,
+        "time.Sleep(10 * time.Millisecond)": 1,
+        "time.Sleep(20 * time.Millisecond)": 1,
+        "time.Sleep(30 * time.Millisecond)": 2,
+        "time.Sleep(4 * bound)": 1
+      }
+    },
+    "nfs/demand_first_window_test.go": {
+      "test-sleep": {
+        "time.Sleep(50 * time.Millisecond)": 1,
+        "time.Sleep(60 * time.Millisecond)": 4,
+        "time.Sleep(60 * time.Millisecond) // the round is waiting for the demand read": 1
+      }
+    },
+    "nfs/dirlisting_test.go": {
+      "test-sleep": {
+        "time.Sleep(3 * dirListingRetryBase)": 1
+      }
+    },
+    "nfs/dirrefresh_test.go": {
+      "test-sleep": {
+        "time.Sleep(200 * time.Millisecond)": 3,
+        "time.Sleep(200 * time.Millisecond) // let any stray fan-out land": 1,
+        "time.Sleep(3 * dirListingRetryBase)": 5,
+        "time.Sleep(300 * time.Millisecond)": 1,
+        "time.Sleep(s.delay)": 1
+      }
+    },
+    "nfs/drain_base_diagnostics_test.go": {
+      "test-sleep": {
+        "time.Sleep(5 * time.Millisecond)": 3
+      }
+    },
+    "nfs/drain_direct_saves_test.go": {
+      "test-sleep": {
+        "time.Sleep(20 * time.Millisecond)": 2,
+        "time.Sleep(50 * time.Millisecond)": 3,
+        "time.Sleep(50 * time.Millisecond) // the pause before the next try": 1
+      }
+    },
+    "nfs/drain_direct_test.go": {
+      "test-sleep": {
+        "time.Sleep(400 * time.Millisecond)": 1,
+        "time.Sleep(50 * time.Millisecond)": 3,
+        "time.Sleep(50 * time.Millisecond) // past the test backoff": 1,
+        "time.Sleep(time.Millisecond)": 2
+      }
+    },
+    "nfs/drain_requeue_test.go": {
+      "test-sleep": {
+        "time.Sleep(5 * time.Millisecond) // another change time": 1
+      }
+    },
+    "nfs/drain_resume_test.go": {
+      "test-sleep": {
+        "time.Sleep(2 * time.Millisecond)": 1
+      }
+    },
+    "nfs/drain_small_reserve_test.go": {
+      "test-sleep": {
+        "time.Sleep(100 * time.Microsecond)": 1
+      }
+    },
+    "nfs/drainer_completion_observation_test.go": {
+      "error-wrap": {
+        "return fmt.Errorf(\"effects entered without exact FULL hold: count=%d err=%v\", holds, err)": 1
+      }
+    },
+    "nfs/drainer_review_h8_test.go": {
+      "test-sleep": {
+        "time.Sleep(20 * time.Millisecond)": 1
+      }
+    },
+    "nfs/edit_file_test.go": {
+      "test-sleep": {
+        "_ = jfs.namespaceMutation([]string{\"a.json\"}, func(*namespaceOperation) error { close(held); time.Sleep(200 * time.Millisecond); return nil })": 1,
+        "time.Sleep(20 * time.Millisecond)": 1,
+        "time.Sleep(200 * time.Millisecond)": 2,
+        "time.Sleep(400 * time.Millisecond)": 1,
+        "time.Sleep(5 * time.Millisecond) // the edit has the name now; a client asks again too": 1
+      }
+    },
+    "nfs/engine_core_test.go": {
+      "test-sleep": {
+        "go func() { time.Sleep(10 * time.Millisecond); ccancel() }()": 1
+      }
+    },
+    "nfs/engine_direct_e2e_test.go": {
+      "test-sleep": {
+        "time.Sleep(50 * time.Millisecond)": 1
+      }
+    },
+    "nfs/engine_hybrid_test.go": {
+      "test-sleep": {
+        "time.Sleep(100 * time.Millisecond) // the sleeping call of the last case ends": 1,
+        "time.Sleep(60 * time.Millisecond)": 1
+      }
+    },
+    "nfs/engine_inplace_test.go": {
+      "test-sleep": {
+        "a.helper().at(\"fsync\", 1, func() error { time.Sleep(2 * inPlaceTimeout); return io.EOF })": 1,
+        "a.helper().at(\"fsync\", 1, func() error { time.Sleep(inPlaceTimeout + 100*time.Millisecond); return syscall.ETIMEDOUT })": 1,
+        "time.Sleep(5 * time.Millisecond)": 2,
+        "time.Sleep(inPlaceLooks)": 2,
+        "time.Sleep(inPlaceLooks) // the next change looks at the name": 1,
+        "time.Sleep(tc.takes)": 1
+      }
+    },
+    "nfs/engine_meta_test.go": {
+      "test-sleep": {
+        "time.Sleep(20 * time.Millisecond)": 1
+      }
+    },
+    "nfs/engine_publishpath_test.go": {
+      "test-sleep": {
+        "time.Sleep(100 * time.Millisecond)": 1
+      }
+    },
+    "nfs/engine_readpath_review_test.go": {
+      "test-sleep": {
+        "go func() { defer wg.Done(); time.Sleep(time.Duration(round%5) * 100 * time.Microsecond); _ = f.Close() }()": 1,
+        "time.Sleep(20 * time.Millisecond)": 1,
+        "time.Sleep(30 * time.Millisecond)": 1
+      }
+    },
+    "nfs/far_read_test.go": {
+      "test-sleep": {
+        "time.Sleep(2 * fuseDataGateWait)": 1,
+        "time.Sleep(20 * time.Millisecond)": 4,
+        "time.Sleep(20 * time.Millisecond) // a turn that is given up leaves the line in this time": 1,
+        "time.Sleep(300 * time.Millisecond) // as if the question had taken that long": 1,
+        "time.Sleep(4 * farSilence)": 1,
+        "time.Sleep(e.openTook)": 1,
+        "time.Sleep(e.readTook)": 1
+      }
+    },
+    "nfs/far_trouble_test.go": {
+      "test-sleep": {
+        "time.Sleep(100 * time.Millisecond)": 1,
+        "time.Sleep(150 * time.Millisecond)": 1,
+        "time.Sleep(2 * farSilence) // later than twice farSilence after the READ": 1,
+        "time.Sleep(200 * time.Millisecond)": 1,
+        "time.Sleep(300 * time.Millisecond)": 1,
+        "time.Sleep(400 * time.Millisecond) // more than ten times the hold": 1,
+        "time.Sleep(50 * time.Millisecond)": 1,
+        "time.Sleep(e.openTook)": 2,
+        "time.Sleep(fuseDataGateWait + 100*time.Millisecond) // the film goes on": 1
+      }
+    },
+    "nfs/fdpool_test.go": {
+      "test-sleep": {
+        "time.Sleep(300 * time.Millisecond)": 1
+      }
+    },
+    "nfs/folder_engine_test.go": {
+      "test-sleep": {
+        "time.Sleep(a.hang)": 1
+      }
+    },
+    "nfs/folder_follow_test.go": {
+      "test-sleep": {
+        "time.Sleep(100 * time.Millisecond)": 1,
+        "time.Sleep(1200 * time.Millisecond)": 1,
+        "time.Sleep(150 * time.Millisecond)": 1,
+        "time.Sleep(2 * time.Second)": 1,
+        "time.Sleep(2 * time.Second) // old names are looked at each second": 1,
+        "time.Sleep(250 * time.Millisecond)": 1,
+        "time.Sleep(270 * time.Millisecond)": 1,
+        "time.Sleep(350 * time.Millisecond)": 1,
+        "time.Sleep(500 * time.Millisecond)": 1,
+        "time.Sleep(time.Second) // 4x folderNonsenseFor: in half of that an upload by the old name would have started": 1
+      }
+    },
+    "nfs/fresh_look_test.go": {
+      "test-sleep": {
+        "time.Sleep(5 * time.Millisecond)": 1
+      }
+    },
+    "nfs/fresh_waits_test.go": {
+      "test-sleep": {
+        "time.Sleep(200 * time.Millisecond)": 1,
+        "time.Sleep(50 * time.Millisecond)": 1,
+        "time.Sleep(50 * time.Millisecond) // the other seven": 1
+      }
+    },
+    "nfs/front_early_order_test.go": {
+      "test-sleep": {
+        "time.Sleep(2 * frontPoll)": 1,
+        "time.Sleep(time.Second)": 1
+      }
+    },
+    "nfs/front_early_test.go": {
+      "test-sleep": {
+        "time.Sleep(3 * frontPoll)": 2,
+        "time.Sleep(4 * frontPoll)": 1
+      }
+    },
+    "nfs/front_owner_test.go": {
+      "test-sleep": {
+        "time.Sleep(20 * time.Millisecond) // the uploads have their places": 1,
+        "time.Sleep(200 * time.Millisecond)": 1,
+        "time.Sleep(4 * frontPoll)": 1
+      }
+    },
+    "nfs/front_test.go": {
+      "test-sleep": {
+        "time.Sleep(2 * frontPoll)": 1,
+        "time.Sleep(3 * frontPoll)": 1,
+        "time.Sleep(300 * time.Millisecond)": 1,
+        "time.Sleep(300 * time.Millisecond) // the first look for hidden files without a save": 1,
+        "time.Sleep(frontPoll)": 1
+      }
+    },
+    "nfs/fusedatagate_test.go": {
+      "test-sleep": {
+        "time.Sleep(10 * time.Millisecond) // stands in for the syscall": 1
+      }
+    },
+    "nfs/ghost_sidecar_copy_test.go": {
+      "error-wrap": {
+        "note(\"WRITE \"+name, fmt.Errorf(\"status %d, %v\", status, err))": 1
+      },
+      "test-sleep": {
+        "time.Sleep(time.Duration(rand.IntN(60)) * time.Millisecond)": 1
+      }
+    },
+    "nfs/ghost_sidecar_test.go": {
+      "test-sleep": {
+        "time.Sleep(300 * time.Millisecond)": 1,
+        "time.Sleep(300 * time.Millisecond)    // what the setup asked for is over": 1,
+        "time.Sleep(fuseStatTimeout() + 300*time.Millisecond)": 1,
+        "time.Sleep(time.Second)": 2
+      }
+    },
+    "nfs/h8b_base_safety_test.go": {
+      "test-sleep": {
+        "time.Sleep(5 * time.Millisecond)": 2,
+        "time.Sleep(probeDelay)": 1
+      }
+    },
+    "nfs/h8b_lease_test.go": {
+      "test-sleep": {
+        "time.Sleep(10 * time.Millisecond) // a distinct ctime": 1
+      }
+    },
+    "nfs/h8b_review_l4b_test.go": {
+      "test-sleep": {
+        "time.Sleep(10 * time.Millisecond)": 1
+      }
+    },
+    "nfs/held_names_wait_test.go": {
+      "test-sleep": {
+        "time.Sleep(500 * time.Millisecond)": 1
+      }
+    },
+    "nfs/hidden_names.go": {
+      "error-wrap": {
+        "func lookFailed(err error) error { return fmt.Errorf(\"no answer about the file: %v\", err) }": 1
+      }
+    },
+    "nfs/hidden_names_test.go": {
+      "test-sleep": {
+        "time.Sleep(20 * time.Millisecond)": 1,
+        "time.Sleep(20 * time.Millisecond) // a call that was on its way": 1,
+        "time.Sleep(20 * time.Millisecond) // the clock of file times has steps": 3,
+        "time.Sleep(3 * hiddenHoldFor)": 3,
+        "time.Sleep(30 * time.Millisecond)": 4,
+        "time.Sleep(5 * time.Millisecond)": 1,
+        "time.Sleep(700 * time.Millisecond)": 1,
+        "time.Sleep(800 * time.Millisecond)": 1
+      }
+    },
+    "nfs/hold_answer_test.go": {
+      "test-sleep": {
+        "time.Sleep(2 * time.Millisecond)": 1,
+        "time.Sleep(200 * time.Millisecond)": 2,
+        "time.Sleep(300 * time.Millisecond)": 2,
+        "time.Sleep(time.Second)": 1
+      }
+    },
+    "nfs/in_place_date_test.go": {
+      "test-sleep": {
+        "time.Sleep(10 * time.Millisecond)": 2,
+        "time.Sleep(100 * time.Millisecond)": 1,
+        "time.Sleep(20 * time.Millisecond)": 2,
+        "time.Sleep(25 * time.Millisecond)": 1,
+        "time.Sleep(6 * time.Millisecond)": 6,
+        "time.Sleep(6 * time.Millisecond) // a tick of the disk's clock": 3,
+        "time.Sleep(quietFor + 100*time.Millisecond)": 1,
+        "time.Sleep(quietFor + 500*time.Millisecond)": 1,
+        "time.Sleep(time.Duration(r.IntN(30)) * time.Millisecond)": 1
+      }
+    },
+    "nfs/jfs_control_wire_test.go": {
+      "error-wrap": {
+        "return fmt.Errorf(\"%+v: %v\", got, err)": 1,
+        "return fmt.Errorf(\"%d from %d, want %d: %v\", count, first, want, err)": 1,
+        "return fmt.Errorf(\"%d released: %v\", got, err)": 1,
+        "return fmt.Errorf(\"capacity %d: %v\", got, err)": 1,
+        "return fmt.Errorf(\"file %d: %+v, %v\", i+1, got, err)": 1,
+        "return fmt.Errorf(\"folder %d: %v\", i, err)": 1,
+        "return fmt.Errorf(\"length %d for file %d: %v\", length, i+1, err)": 1
+      },
+      "test-sleep": {
+        "time.Sleep(20 * time.Millisecond)": 4,
+        "time.Sleep(50 * time.Millisecond)": 3
+      }
+    },
+    "nfs/join_link_states_test.go": {
+      "test-sleep": {
+        "time.Sleep(20 * time.Millisecond)": 1,
+        "time.Sleep(200 * time.Millisecond) // the call ends": 1,
+        "time.Sleep(50 * time.Millisecond)": 2,
+        "time.Sleep(inPlaceLooks + 100*time.Millisecond)": 1
+      }
+    },
+    "nfs/join_link_test.go": {
+      "test-sleep": {
+        "a.srv.Handler().testUploadedLook = func() { free(); time.Sleep(200 * time.Millisecond) }": 1,
+        "time.Sleep(50 * time.Millisecond)": 1,
+        "time.Sleep(time.Second)": 1
+      }
+    },
+    "nfs/join_moment_test.go": {
+      "test-sleep": {
+        "time.Sleep(3 * time.Second)": 1
+      }
+    },
+    "nfs/join_rename_test.go": {
+      "test-sleep": {
+        "time.Sleep(2 * c.trip) // it reads, and it writes": 1,
+        "time.Sleep(4 * c.trip) // without a guess": 1,
+        "time.Sleep(c.trip)": 2
+      }
+    },
+    "nfs/kept_saves_test.go": {
+      "test-sleep": {
+        "time.Sleep(time.Duration(rng.Intn(30)) * time.Millisecond)": 1
+      }
+    },
+    "nfs/kernel_latency_fixture_test.go": {
+      "error-wrap": {
+        "return fmt.Errorf(\"fixture root must be an existing real 0700 directory: %v\", err)": 1
+      },
+      "test-sleep": {
+        "time.Sleep(time.Second)": 1
+      }
+    },
+    "nfs/last_heard_test.go": {
+      "test-sleep": {
+        "time.Sleep(15 * time.Millisecond)": 3,
+        "time.Sleep(20 * time.Millisecond)": 8,
+        "time.Sleep(25 * time.Millisecond)": 6
+      }
+    },
+    "nfs/late_remove_test.go": {
+      "test-sleep": {
+        "time.Sleep(120 * time.Millisecond)": 1,
+        "time.Sleep(15 * time.Millisecond)": 5,
+        "time.Sleep(20 * time.Millisecond)": 1,
+        "time.Sleep(60 * time.Millisecond)": 1
+      }
+    },
+    "nfs/late_rename_test.go": {
+      "test-sleep": {
+        "time.Sleep(120 * time.Millisecond)": 1,
+        "time.Sleep(120 * time.Millisecond) // tries that see it": 1,
+        "time.Sleep(15 * time.Millisecond)": 1,
+        "time.Sleep(250 * time.Millisecond)": 1,
+        "time.Sleep(60 * time.Millisecond) // a try or two": 1,
+        "time.Sleep(60 * time.Millisecond) // the client looks at it": 1,
+        "time.Sleep(800 * time.Millisecond)": 1
+      }
+    },
+    "nfs/late_write_test.go": {
+      "test-sleep": {
+        "drainPreInstallHook = func(*metadata.SpoolRow) { time.Sleep(rand.N(700 * time.Millisecond)) }": 1,
+        "drainPreOpenHook = func(*metadata.SpoolRow) { time.Sleep(rand.N(700 * time.Millisecond)) }": 1,
+        "time.Sleep(s.pause)": 1
+      }
+    },
+    "nfs/later_date_test.go": {
+      "test-sleep": {
+        "time.Sleep(25 * time.Millisecond) // a slow volume": 1,
+        "time.Sleep([]time.Duration{0, 5, 10, 20, 50}[i%5] * time.Millisecond)": 1
+      }
+    },
+    "nfs/link_proxy_partial_reply_test.go": {
+      "error-wrap": {
+        "return fmt.Errorf(\"backend closure = (%d, %v), want EOF\", n, err)": 1
+      }
+    },
+    "nfs/link_proxy_test.go": {
+      "test-sleep": {
+        "time.Sleep(150 * time.Millisecond)": 1,
+        "time.Sleep(2 * stall)": 1,
+        "time.Sleep(300 * time.Millisecond)": 1
+      }
+    },
+    "nfs/lost_stages_test.go": {
+      "context-root": {
+        "c.hold(func() { _, _, _ = c.pubDoorClient.Create(context.Background(), parent, name, mode, x, flags) })": 1
+      },
+      "test-sleep": {
+        "time.Sleep(200 * time.Millisecond) // the late one is made": 1
+      }
+    },
+    "nfs/mac_peer_edit_test.go": {
+      "test-sleep": {
+        "time.Sleep(2 * time.Millisecond)": 1,
+        "time.Sleep(30 * time.Millisecond)": 1,
+        "time.Sleep(400 * time.Millisecond)": 1,
+        "time.Sleep(50 * time.Millisecond)": 1,
+        "time.Sleep(s.delay) // the control exchange and juicefs's metadata round trip": 1
+      }
+    },
+    "nfs/membuf_test.go": {
+      "test-sleep": {
+        "time.Sleep(150 * time.Millisecond) // let the goroutine reach os.Open": 1,
+        "time.Sleep(300 * time.Millisecond) // let entry1's stale cleanup run": 1,
+        "time.Sleep(300 * time.Millisecond) // let entry2 load": 1,
+        "time.Sleep(500 * time.Millisecond)": 4
+      }
+    },
+    "nfs/metadata_pressure_acceptance_test.go": {
+      "error-wrap": {
+        "return 0, 0, 0, fmt.Errorf(\"page count%d dots%d eof%d trailing%d err%v\", count, dots, eof, r.Len(), err)": 1
+      }
+    },
+    "nfs/missed_news_test.go": {
+      "test-sleep": {
+        "time.Sleep(250 * time.Millisecond)": 2
+      }
+    },
+    "nfs/navigation_eviction_sql_test.go": {
+      "error-wrap": {
+        "return fmt.Errorf(\"listing boundary eof=%d count=%d directory=%d remaining=%d err=%v\", eof, len(seen), seen[\".\"], reader.Len(), err)": 1
+      }
+    },
+    "nfs/navigation_latency_test.go": {
+      "error-wrap": {
+        "return 0, fmt.Errorf(\"LOOKUP handle=%x want=%x err=%v\", handle, wantHandle, err)": 1,
+        "return 0, fmt.Errorf(\"listing entries=%d eof=%d err=%v\", len(seen), eof, err)": 1,
+        "return 0, fmt.Errorf(\"listing handle: length %d, error %v\", len(handle), err)": 1,
+        "return fmt.Errorf(\"READ count=%d eof=%d data=%q trailing=%d err=%v\", count, eof, data, reader.Len(), err)": 1
+      }
+    },
+    "nfs/new_file_number_test.go": {
+      "test-sleep": {
+        "_, seen := a.atStep(\"new.db\", \"naming\", func() { time.Sleep(20 * time.Millisecond) })": 1
+      }
+    },
+    "nfs/offline_folders_test.go": {
+      "test-sleep": {
+        "func nextSecond() { time.Sleep(time.Until(time.Now().Truncate(time.Second).Add(time.Second))) }": 1,
+        "time.Sleep(10 * time.Millisecond)": 1,
+        "time.Sleep(20 * time.Millisecond)": 2
+      }
+    },
+    "nfs/offline_moves_between_test.go": {
+      "test-sleep": {
+        "time.Sleep(10 * time.Millisecond) // the clock of file times has steps": 2,
+        "time.Sleep(20 * time.Millisecond) // the clock of file times has steps": 5,
+        "time.Sleep(30 * time.Millisecond)": 1,
+        "time.Sleep(300 * time.Millisecond) // some rounds": 1
+      }
+    },
+    "nfs/offline_moves_test.go": {
+      "test-sleep": {
+        "time.Sleep(20 * time.Millisecond) // the clock of file times has steps": 2,
+        "time.Sleep(200 * time.Millisecond)": 1,
+        "time.Sleep(500 * time.Millisecond) // some rounds of the uploader": 1
+      }
+    },
+    "nfs/offline_save_test.go": {
+      "test-sleep": {
+        "time.Sleep(20 * time.Millisecond) // the clock of file times has steps": 1,
+        "time.Sleep(300 * time.Millisecond)": 1
+      }
+    },
+    "nfs/old_file_stays_test.go": {
+      "test-sleep": {
+        "time.Sleep(2 * hiddenHoldFor)": 1,
+        "time.Sleep(2 * hiddenHoldFor) // nothing ends what the save holds": 1,
+        "time.Sleep(3 * hiddenHoldFor)": 1
+      }
+    },
+    "nfs/online_mutation_path_test.go": {
+      "error-wrap": {
+        "return fmt.Errorf(\"the second write: %v\", err)": 1
+      }
+    },
+    "nfs/open_overlap_test.go": {
+      "test-sleep": {
+        "time.Sleep(20 * time.Millisecond)": 1
+      }
+    },
+    "nfs/overwrite_recovery_transition_test.go": {
+      "test-sleep": {
+        "time.Sleep(wait + time.Millisecond)": 1
+      }
+    },
+    "nfs/own_attr_stamp_test.go": {
+      "test-sleep": {
+        "time.Sleep(20 * time.Millisecond)": 4,
+        "time.Sleep(30 * time.Millisecond)": 12,
+        "time.Sleep(50 * time.Millisecond)": 1
+      }
+    },
+    "nfs/own_truncate_mark_test.go": {
+      "test-sleep": {
+        "time.Sleep(20 * time.Millisecond)": 1
+      }
+    },
+    "nfs/own_write_stamp_test.go": {
+      "test-sleep": {
+        "time.Sleep(time.Duration(850e6-now.Nanosecond()) * time.Nanosecond)": 1,
+        "time.Sleep(time.Until(inside.Truncate(time.Second).Add(time.Second + 30*time.Millisecond)))": 1
+      }
+    },
+    "nfs/path_questions_test.go": {
+      "test-sleep": {
+        "time.Sleep(60 * time.Millisecond)": 1
+      }
+    },
+    "nfs/peer_change_size_test.go": {
+      "test-sleep": {
+        "time.Sleep(450 * time.Millisecond)": 2
+      }
+    },
+    "nfs/peer_namespace_test.go": {
+      "test-sleep": {
+        "time.Sleep(2 * replacedPoll)": 1,
+        "time.Sleep(200 * time.Millisecond)": 2,
+        "time.Sleep(250 * time.Millisecond)": 1,
+        "time.Sleep(50 * time.Millisecond)": 1,
+        "time.Sleep(50 * time.Millisecond) // a purge runs in the background": 1,
+        "time.Sleep(50 * time.Millisecond) // rows are persisted in the background": 1,
+        "time.Sleep(50 * time.Millisecond) // the row is stored in the background": 1,
+        "time.Sleep(slow)": 1
+      }
+    },
+    "nfs/pin_follow_test.go": {
+      "test-sleep": {
+        "time.Sleep(100 * time.Millisecond)": 1,
+        "time.Sleep(25 * time.Millisecond)": 1,
+        "time.Sleep(300 * time.Millisecond)": 1
+      }
+    },
+    "nfs/presence_async_test.go": {
+      "test-sleep": {
+        "time.Sleep(25 * time.Millisecond)": 1
+      }
+    },
+    "nfs/read_open_timeout_test.go": {
+      "test-sleep": {
+        "time.Sleep(delay)": 1
+      }
+    },
+    "nfs/read_slots_test.go": {
+      "test-sleep": {
+        "go func() { time.Sleep(100 * time.Millisecond); stopping.Store(true) }()": 1,
+        "go func() { time.Sleep(bound / 2); fp.unblock() }()": 1,
+        "return func(p []byte, _ int64) (int, error) { time.Sleep(d); return len(p), nil }": 1,
+        "time.Sleep(3*retryBound + bound)": 1
+      }
+    },
+    "nfs/readahead_10gbe_test.go": {
+      "test-sleep": {
+        "time.Sleep(15 * time.Millisecond)": 1,
+        "time.Sleep(20 * time.Millisecond)": 1,
+        "time.Sleep(8 * time.Millisecond) // 4 MiB / 8 ms = 500 MiB/s if fed to ObserveThroughput!": 1
+      }
+    },
+    "nfs/readahead_window_share_test.go": {
+      "test-sleep": {
+        "time.Sleep(10 * time.Millisecond)": 1,
+        "time.Sleep(3 * rm.sizeHintTTL)": 1,
+        "time.Sleep(300 * time.Millisecond) // a cold block on a slow link": 1,
+        "time.Sleep(5 * time.Millisecond)": 1,
+        "time.Sleep(5 * time.Millisecond) // the reader keeps the window full": 1,
+        "time.Sleep(500 * time.Millisecond)": 1,
+        "time.Sleep(time.Millisecond)": 1
+      }
+    },
+    "nfs/readahead_window_test.go": {
+      "test-sleep": {
+        "time.Sleep(3 * rm.windowIdle)": 1,
+        "time.Sleep(5 * time.Millisecond)": 1,
+        "time.Sleep(50 * time.Millisecond)": 1
+      }
+    },
+    "nfs/rename_over_test.go": {
+      "test-sleep": {
+        "time.Sleep(5 * time.Millisecond)": 1
+      }
+    },
+    "nfs/replaced_file_size_test.go": {
+      "test-sleep": {
+        "time.Sleep(50 * time.Millisecond)": 1,
+        "time.Sleep(r.wait)": 1
+      }
+    },
+    "nfs/resend_proof_test.go": {
+      "test-sleep": {
+        "time.Sleep(20 * time.Millisecond)": 1
+      }
+    },
+    "nfs/resident_pin_renew_test.go": {
+      "test-sleep": {
+        "time.Sleep(250 * time.Millisecond)": 1
+      }
+    },
+    "nfs/save41_upload_wait_test.go": {
+      "test-sleep": {
+        "time.Sleep(100 * time.Millisecond)": 1,
+        "time.Sleep(30 * time.Millisecond)": 3,
+        "time.Sleep(40 * time.Millisecond)": 1,
+        "time.Sleep(450 * time.Millisecond)": 1,
+        "time.Sleep(50 * time.Millisecond)": 1,
+        "time.Sleep(60 * time.Millisecond)": 1,
+        "time.Sleep(80 * time.Millisecond)": 1,
+        "time.Sleep(finishHold)": 4,
+        "time.Sleep(time.Duration(25+(idx*17+r*23)%35) * time.Millisecond)": 1
+      }
+    },
+    "nfs/save71_server_time_audit_test.go": {
+      "test-sleep": {
+        "time.Sleep(30 * time.Millisecond)": 1,
+        "time.Sleep(5 * time.Millisecond)": 2
+      }
+    },
+    "nfs/save90_busy_name_test.go": {
+      "test-sleep": {
+        "time.Sleep(2 * time.Millisecond)": 1
+      }
+    },
+    "nfs/save_beside_test.go": {
+      "test-sleep": {
+        "time.Sleep(50 * time.Millisecond)": 2,
+        "time.Sleep(time.Duration(n%4) * 100 * time.Microsecond)": 1,
+        "time.Sleep(time.Duration(n%7) * 50 * time.Microsecond)": 1
+      }
+    },
+    "nfs/save_date_file_test.go": {
+      "test-sleep": {
+        "time.Sleep(300 * time.Millisecond)": 1,
+        "time.Sleep(50 * time.Millisecond)": 3
+      }
+    },
+    "nfs/save_date_save17_test.go": {
+      "test-sleep": {
+        "time.Sleep(5 * time.Millisecond)": 1,
+        "time.Sleep(50 * time.Millisecond)": 2,
+        "time.Sleep(time.Millisecond)": 1
+      }
+    },
+    "nfs/save_date_test.go": {
+      "test-sleep": {
+        "time.Sleep(300 * time.Millisecond)": 2
+      }
+    },
+    "nfs/save_in_place_conflict_test.go": {
+      "test-sleep": {
+        "time.Sleep(20 * time.Millisecond)": 11
+      }
+    },
+    "nfs/save_in_place_rules_test.go": {
+      "test-sleep": {
+        "time.Sleep(300 * time.Millisecond)": 1
+      }
+    },
+    "nfs/save_in_place_test.go": {
+      "test-sleep": {
+        "time.Sleep(20 * time.Millisecond)": 1,
+        "time.Sleep(20 * time.Millisecond) // the change time moves in steps of some ms": 2
+      }
+    },
+    "nfs/save_storm_test.go": {
+      "test-sleep": {
+        "time.Sleep(delay)": 2
+      }
+    },
+    "nfs/save_timeout_test.go": {
+      "test-sleep": {
+        "once.Do(func() { time.Sleep(600 * time.Millisecond) })": 1,
+        "time.Sleep(1500 * time.Millisecond)": 2,
+        "time.Sleep(200 * time.Millisecond) // a row was saved in the background": 2,
+        "time.Sleep(50 * time.Millisecond)": 1
+      }
+    },
+    "nfs/sent_files_test.go": {
+      "test-sleep": {
+        "time.Sleep(1100 * time.Millisecond) // that row has whole seconds": 1,
+        "time.Sleep(20 * time.Millisecond)": 2,
+        "time.Sleep(20 * time.Millisecond) // the clock of file times has steps": 1,
+        "time.Sleep(300 * time.Millisecond)": 2
+      }
+    },
+    "nfs/shown_version_test.go": {
+      "test-sleep": {
+        "time.Sleep(time.Millisecond)": 1
+      }
+    },
+    "nfs/sidecar_flows_test.go": {
+      "test-sleep": {
+        "time.Sleep(25 * time.Millisecond)": 2,
+        "time.Sleep(5 * time.Millisecond)": 1
+      }
+    },
+    "nfs/speed5_fast_rename_test.go": {
+      "test-sleep": {
+        "time.Sleep(2 * time.Millisecond)": 1,
+        "time.Sleep(400 * time.Millisecond)": 1,
+        "time.Sleep(450 * time.Millisecond)": 1,
+        "time.Sleep(500 * time.Millisecond)": 1,
+        "time.Sleep(600 * time.Millisecond)": 2,
+        "time.Sleep(800 * time.Microsecond)": 1,
+        "time.Sleep(renameFinalizeIdle + 100*time.Millisecond)": 2,
+        "time.Sleep(renameFinalizeIdle + 150*time.Millisecond)": 1,
+        "time.Sleep(renameFinalizeIdle + 200*time.Millisecond)": 1
+      }
+    },
+    "nfs/spool_backpressure_test.go": {
+      "test-sleep": {
+        "time.Sleep(150 * time.Millisecond)": 1
+      }
+    },
+    "nfs/spool_delete_race_test.go": {
+      "test-sleep": {
+        "time.Sleep(150 * time.Millisecond)": 1
+      }
+    },
+    "nfs/spool_ended_test.go": {
+      "test-sleep": {
+        "time.Sleep(150 * time.Millisecond)": 2,
+        "time.Sleep(1500 * time.Millisecond)": 1,
+        "time.Sleep(2 * time.Millisecond)": 1,
+        "time.Sleep(250 * time.Millisecond)": 1,
+        "time.Sleep(time.Millisecond) // the local copies are named by the clock": 1
+      }
+    },
+    "nfs/spool_index_test.go": {
+      "test-sleep": {
+        "time.Sleep(duration)": 1
+      }
+    },
+    "nfs/spool_rename_test.go": {
+      "test-sleep": {
+        "time.Sleep(wait + time.Millisecond)": 1
+      }
+    },
+    "nfs/spool_resume_test.go": {
+      "test-sleep": {
+        "time.Sleep(2 * time.Millisecond)": 1
+      }
+    },
+    "nfs/spool_set_aside_test.go": {
+      "test-sleep": {
+        "time.Sleep(5 * time.Millisecond)": 2
+      }
+    },
+    "nfs/spool_start_faults_test.go": {
+      "test-sleep": {
+        "time.Sleep(3 * time.Millisecond)": 1
+      }
+    },
+    "nfs/spool_unread_name_test.go": {
+      "test-sleep": {
+        "time.Sleep(200 * time.Millisecond)": 1,
+        "time.Sleep(200 * time.Millisecond) // many looks at the queue": 1
+      }
+    },
+    "nfs/spool_unread_test.go": {
+      "test-sleep": {
+        "time.Sleep(200 * time.Millisecond) // four rounds of the drainer": 1,
+        "time.Sleep(300 * time.Millisecond) // many tries": 1
+      }
+    },
+    "nfs/stage_sweep_test.go": {
+      "test-sleep": {
+        "time.Sleep(150 * time.Millisecond)": 1,
+        "time.Sleep(50 * time.Millisecond)": 1
+      }
+    },
+    "nfs/still_date_test.go": {
+      "test-sleep": {
+        "time.Sleep(12 * time.Millisecond) // a tick of the disk's clock": 1,
+        "time.Sleep(pause)": 1
+      }
+    },
+    "nfs/take_back_test.go": {
+      "test-sleep": {
+        "time.Sleep(1500 * time.Millisecond)": 1,
+        "time.Sleep(20 * time.Millisecond)": 1,
+        "time.Sleep(20 * time.Millisecond) // the change time moves in steps of some ms": 1
+      }
+    },
+    "nfs/thumbwarm_test.go": {
+      "test-sleep": {
+        "time.Sleep(150 * time.Millisecond)": 2,
+        "time.Sleep(300 * time.Millisecond)": 1
+      }
+    },
+    "nfs/uploaded_file_test.go": {
+      "test-sleep": {
+        "time.Sleep(5 * time.Millisecond) // another change time": 1
+      }
+    },
+    "nfs/waiting_attrs_end_test.go": {
+      "test-sleep": {
+        "time.Sleep(20 * time.Millisecond)": 1
+      }
+    },
+    "nfs/waiting_attrs_test.go": {
+      "test-sleep": {
+        "time.Sleep(60 * time.Millisecond)": 1
+      }
+    },
+    "nfs/who_budget_test.go": {
+      "test-sleep": {
+        "time.Sleep(100 * time.Millisecond)": 4,
+        "time.Sleep(2 * time.Second)": 1,
+        "time.Sleep(2 * time.Second) // bank is full again": 1,
+        "time.Sleep(300 * time.Millisecond)": 10,
+        "time.Sleep(300 * time.Millisecond) // the goroutine's own walk after that is over": 1,
+        "time.Sleep(500 * time.Millisecond)": 1,
+        "time.Sleep(firstWait + 200*time.Millisecond)": 1
+      }
+    },
+    "nfs/who_closed_test.go": {
+      "test-sleep": {
+        "k.asked = func() error { time.Sleep(takes); return nil }": 1,
+        "time.Sleep(100 * time.Millisecond)": 1,
+        "time.Sleep(2 * testSettle)": 1,
+        "time.Sleep(2 * time.Second)": 1,
+        "time.Sleep(20 * time.Millisecond)": 1,
+        "time.Sleep(200 * time.Millisecond)": 2,
+        "time.Sleep(3 * testSettle)": 1,
+        "time.Sleep(300 * time.Millisecond)": 3,
+        "time.Sleep(300 * time.Millisecond) // the goroutine's walk after that is over": 1,
+        "time.Sleep(50 * time.Millisecond) // a walk of the goroutine books and gives back too": 1,
+        "time.Sleep(600 * time.Millisecond) // the kernel says \"open\" after that COMMIT": 1,
+        "time.Sleep(700 * time.Millisecond)": 1,
+        "time.Sleep(gone)": 1
+      }
+    },
+    "nfs/who_writes_test.go": {
+      "test-sleep": {
+        "time.Sleep(100 * time.Millisecond)": 1,
+        "time.Sleep(2 * testSettle)": 1,
+        "time.Sleep(4 * whoPoll)": 4,
+        "time.Sleep(6 * whoPoll)": 1,
+        "time.Sleep(takes)": 1,
+        "time.Sleep(testSettle + 4*whoPoll) // time enough for a look and its wait": 1,
+        "time.Sleep(time.Duration(m.rng.Int64N(int64(longest))))": 1
+      }
+    },
+    "nfs/write_gather_test.go": {
+      "test-sleep": {
+        "time.Sleep(2 * gatherLook) // past the patience of the second one": 1,
+        "time.Sleep(20 * time.Millisecond)": 1,
+        "time.Sleep(50 * time.Millisecond)": 1,
+        "time.Sleep(time.Duration(5+intn(30)) * time.Millisecond)": 1,
+        "time.Sleep(time.Millisecond)": 2
+      }
+    },
+    "nfs/write_rounds_speed15_test.go": {
+      "test-sleep": {
+        "onSent := func(mark uint64) { time.Sleep(10 * time.Millisecond) }": 1,
+        "onSent := func(mark uint64) { time.Sleep(15 * time.Millisecond) }": 1,
+        "time.Sleep(10 * time.Millisecond)": 1,
+        "time.Sleep(20 * time.Millisecond)": 1,
+        "time.Sleep(220 * time.Millisecond)": 1,
+        "time.Sleep(260 * time.Millisecond)": 1,
+        "time.Sleep(35 * time.Millisecond)": 1,
+        "time.Sleep(350 * time.Millisecond)": 1,
+        "time.Sleep(l.realDur(2 * l.rtt))": 1,
+        "time.Sleep(l.realDur(l.rtt))": 2,
+        "time.Sleep(tickDur)": 1
+      }
+    },
+    "nfs/write_rounds_test.go": {
+      "test-sleep": {
+        "first.Do(func() { time.Sleep(10 * time.Millisecond) })": 1,
+        "time.Sleep(100 * time.Millisecond)": 1,
+        "time.Sleep(5 * time.Millisecond)": 1,
+        "time.Sleep(50 * time.Millisecond)": 3,
+        "time.Sleep(time.Until(r.srv.Handler().store.LookupByPath(\"x\").Mtime.Add(time.Second)))": 1
+      }
+    },
+    "nfs/write_turn_test.go": {
+      "test-sleep": {
+        "time.Sleep(3 * each)": 1,
+        "time.Sleep(4 * time.Second)": 1,
+        "time.Sleep(lanFUSEStatTimeout + 400*time.Millisecond)": 1,
+        "x.p.srv.Handler().testBeforeInPlaceMutation = func(string, string) error { time.Sleep(d); return nil }": 1
+      }
+    },
+    "server/juicefarm/entrypoint_stop_test.go": {
+      "test-sleep": {
+        "time.Sleep(300 * time.Millisecond)": 1
+      }
+    },
+    "server/respproxy/handshake_h8b_test.go": {
+      "test-sleep": {
+        "time.Sleep(300 * time.Millisecond)": 1,
+        "time.Sleep(500 * time.Millisecond) // its first tick has rewritten the heartbeat": 1,
+        "time.Sleep(6500 * time.Millisecond) // past the 6 s heartbeat age": 1,
+        "time.Sleep(time.Duration(i) * 400 * time.Millisecond)": 1
+      }
+    },
+    "test/benchmark_suite_test.go": {
+      "test-sleep": {
+        "time.Sleep(time.Millisecond)": 1
+      }
+    },
+    "test/e2e_test.go": {
+      "test-sleep": {
+        "time.Sleep(2 * time.Second)": 1
+      }
+    },
+    "test/engine-direct-lab/mountprobe/main.go": {
+      "error-wrap": {
+        "refuse(fmt.Errorf(\"not a JuiceFS root (%v)\", err))": 1
+      }
+    },
+    "test/fault-lab/resume.go": {
+      "error-wrap": {
+        "return fmt.Errorf(\"the start with another database changed the waiting files: %s -\u003e %s, %v\", before, after, err)": 1
+      }
+    },
+    "test/fault-lab/run.go": {
+      "error-wrap": {
+        "return \"\", fmt.Errorf(\"app said %q (%v), see %s\", line, readErr, l.path(\"app.log\"))": 1
+      }
+    },
+    "test/fault-lab/scenarios.go": {
+      "error-wrap": {
+        "return fmt.Errorf(\"spool files: %v %v\", files, err)": 1
+      }
+    },
+    "test/fault-lab/stall.go": {
+      "error-wrap": {
+        "return fmt.Errorf(\"%s on the NAS is not the save: %v\", name, err)": 1
+      }
+    },
+    "test/feed-lab/main.go": {
+      "error-wrap": {
+        "return fmt.Errorf(\"redis-server: %v: %s\", err, out)": 1
+      }
+    },
+    "test/fresh-look/main.go": {
+      "error-wrap": {
+        "return fmt.Errorf(\"uploads still wait: %d, %v\", st.Pending, err)": 1
+      }
+    },
+    "test/remote-lab/peerprobe/playedit.go": {
+      "error-wrap": {
+        "return fmt.Errorf(\"no peer save: %v\", saveErr)": 1
+      }
+    },
+    "test/two-client/main.go": {
+      "error-wrap": {
+        "count(\"hidden_saves\", \"read by the open handle\", name, fmt.Errorf(\"%d bytes (%v)\", len(got), err))": 1
+      }
+    }
+  }
+}

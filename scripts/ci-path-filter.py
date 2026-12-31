@@ -77,6 +77,8 @@ SETUP_E2E_PREFIXES = (
 GO_VET_SCRIPTS = frozenset({
     "scripts/ci-path-filter.py",
     "scripts/check-repo-hygiene.py",
+    "scripts/tier0-proof.sh",
+    "scripts/tier0-proof-baseline.json",
 })
 
 SHARD_SCRIPTS = frozenset({

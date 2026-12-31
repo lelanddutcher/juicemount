@@ -4164,7 +4164,7 @@ func (e *SpoolEntry) ReleaseHandle() {
 // Exposed for an explicit end-of-write trigger (e.g. a future NFS COMMIT
 // hook) and for tests. The sweeper uses finalizeIfIdle instead.
 func (e *SpoolEntry) Finalize() error {
-	e.mu.Lock()
+	e.mu.Lock()               //tier0:allow lock-unlock: finalizeLocked releases e.mu
 	return e.finalizeLocked() // releases e.mu
 }
 
