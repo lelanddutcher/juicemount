@@ -227,7 +227,9 @@ func TestDrainerWorkerPoolBounded(t *testing.T) {
 	// Watch InFlight metric while DrainOnceForTest runs.
 	peak := int64(0)
 	stop := make(chan struct{})
+	done := make(chan struct{})
 	go func() {
+		defer close(done)
 		for {
 			select {
 			case <-stop:
@@ -245,6 +247,7 @@ func TestDrainerWorkerPoolBounded(t *testing.T) {
 	defer cancel()
 	_ = d.DrainOnceForTest(ctx)
 	close(stop)
+	<-done
 
 	// Peak InFlight should never have exceeded the worker cap.
 	if peak > 2 {
