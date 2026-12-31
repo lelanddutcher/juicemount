@@ -130,7 +130,7 @@ func (h *JuiceMountHandler) refuseOffline(what, name string) error {
 
 // removeOffline decides about a REMOVE or RMDIR without a link: local when this
 // Mac can do it alone, or the refusal. undo: see putMovesFor.
-func (h *JuiceMountHandler) removeOffline(name string, rmdir bool, save localSave) (local bool, undo func() error, err error) {
+func (h *JuiceMountHandler) removeOffline(name string, rmdir bool, save localSave, expectCtimeNs int64) (local bool, undo func() error, err error) {
 	undo = func() error { return nil }
 	if save.onlyHere(true) {
 		return true, undo, nil
@@ -154,7 +154,7 @@ func (h *JuiceMountHandler) removeOffline(name string, rmdir bool, save localSav
 		}
 		return false, undo, h.refuseOffline("remove", name)
 	}
-	if alone, back, err := h.deleteAlone(name, h.store.LookupByPath(name), save, false); alone || err != nil {
+	if alone, back, err := h.deleteAloneBounded(name, h.store.LookupByPath(name), save, false, expectCtimeNs); alone || err != nil {
 		return alone, back, err
 	}
 	if target, err := spool.Meta().GetPendingSymlink(name); err == nil && target != "" {

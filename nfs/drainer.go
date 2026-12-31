@@ -2224,7 +2224,20 @@ func (d *Drainer) drainRow(rt drainRoute, row *metadata.SpoolRow) {
 			return
 		}
 	}
-	pd := pendingDrain{row: row, dest: dest, n: n, mtime: drainedMtime, ctime: drainedCtime, exact: mtimeApplied, asked: asked, fd: retainedDst, engFD: engFD, sidecarBody: sidecarBody, backingIdentity: destIdentity, main: ph.main}
+	var postCtimeNs int64
+	if mtimeApplied && d.ns != nil && d.ns.tracksLateRename(row.NFSPath) {
+		var fi os.FileInfo
+		var statErr error
+		if retainedDst != nil {
+			fi, statErr = retainedDst.Stat()
+		} else {
+			fi, statErr = d.nsStat(rt, dest, true)
+		}
+		if statErr == nil && statInode(fi) == destIno && fi.Size() == n && fi.ModTime().Equal(drainedMtime) {
+			postCtimeNs = fileCtimeNs(fi)
+		}
+	}
+	pd := pendingDrain{row: row, dest: dest, n: n, mtime: drainedMtime, ctime: drainedCtime, exact: mtimeApplied, asked: asked, fd: retainedDst, engFD: engFD, sidecarBody: sidecarBody, backingIdentity: destIdentity, ctimeNs: postCtimeNs, main: ph.main}
 	if d.batch != nil {
 		d.batch.enqueue(pd)
 		retainedDst = nil

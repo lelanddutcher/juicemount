@@ -395,7 +395,7 @@ func (h *JuiceMountHandler) movedForASave(name string) (movedFile, bool) {
 // it is a teammate's version that a program moved away without having seen it. row
 // and save are what this Mac shows at name (delete_known.go). errTheirs: a teammate's
 // version has the name, and it stays.
-func (h *JuiceMountHandler) removeKnown(name string, row *metadata.Entry, save localSave) (err error) {
+func (h *JuiceMountHandler) removeKnown(name string, row *metadata.Entry, save localSave, expectCtimeNs int64) (err error) {
 	f, moved := h.movedForASave(name)
 	defer func() {
 		if !errors.Is(err, errFUSETimeout) { // else the next try has to know it too
@@ -406,7 +406,10 @@ func (h *JuiceMountHandler) removeKnown(name string, row *metadata.Entry, save l
 		return err
 	}
 	if !moved {
-		return h.removeShown(name, shownFile{entry: row, save: save})
+		if expectCtimeNs < 0 {
+			return errTheirs
+		}
+		return h.removeShown(name, shownFile{entry: row, save: save, ctimeNs: expectCtimeNs})
 	}
 	d := h.drainer.Load()
 	rt := d.nsRoute()
@@ -418,15 +421,31 @@ func (h *JuiceMountHandler) removeKnown(name string, row *metadata.Entry, save l
 		return errNotSent
 	}
 	if now.Mode&unix.S_IFMT != unix.S_IFREG {
+		if expectCtimeNs < 0 || f.theirs != 0 || f.shown.entry == nil || f.shown.entry.Mode.IsRegular() {
+			return errTheirs
+		}
 		return h.fsRemove(name)
 	}
-	if now.Size == 0 || h.isMoved(f, name, save, &now) {
-		// The file that was looked at, and no other (delete_known.go).
-		there := fileNow(&now)
-		if err = h.fsRemoveOver(name, &there); nameTaken(err) {
-			return errNotSent // it changed since the look: the next try looks again
+	if expectCtimeNs < 0 {
+		// Unprobed late retry on a moved-away file whose server entry diverged:
+		// never unlink it. Keep it under name if empty or if it matches f.shown
+		// (e.g., same-size preserved-mtime in-place edit); otherwise promote the
+		// moved-away teammate file to a conflict copy beside f.was.
+		if now.Size == 0 || h.isMoved(f, name, save, &now) {
+			return errTheirs
 		}
-		return err
+	} else {
+		if expectCtimeNs != 0 && now.Ctim.Nano() != expectCtimeNs {
+			return errTheirs
+		}
+		if now.Size == 0 || h.isMoved(f, name, save, &now) {
+			// The file that was looked at, and no other (delete_known.go).
+			there := fileNow(&now)
+			if err = h.fsRemoveOver(name, &there); nameTaken(err) {
+				return errNotSent // it changed since the look: the next try looks again
+			}
+			return err
+		}
 	}
 	for n := 1; n <= besideNames; n++ {
 		copied := conflictName(f.was, "teammate", n)

@@ -1244,6 +1244,11 @@ func (s *SpoolStore) StartSweeper(idle, tick time.Duration) (stop func()) {
 			} else if n > 0 {
 				jmlog.Info("spool done-GC", "deleted", n)
 			}
+			if h := s.handler.Load(); h != nil {
+				if _, err := h.pruneExpiredFirstTries(); err != nil {
+					jmlog.Warn("late rename expired-GC failed", "err", err)
+				}
+			}
 		}
 		runGC()
 		gcTick := time.NewTicker(gcInterval)

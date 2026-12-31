@@ -344,7 +344,7 @@ func anotherMacSavesTheMainFile(t *testing.T, h *JuiceMountHandler, root, name s
 	if h.store.Insert(e) != nil {
 		return false
 	}
-	if _, waits := h.firstTries.of((&juiceFS{handler: h}).mutationKey("rename", main+".tmp", main)); waits {
+	if _, waits := h.firstTries.of((&juiceFS{handler: h}).lateRenameKey(main+".tmp", main)); waits {
 		unseen.record(main, body)
 	} else {
 		h.used.is(main, usedFile{file: statInode(fi), size: fi.Size(), mtimeNs: fi.ModTime().UnixNano(), exact: true})

@@ -28,11 +28,12 @@ import (
 // errTheirs: the name on the server has a version that this Mac did not show.
 var errTheirs = errors.New("a teammate's version has the name")
 
-// shownFile is what a rename may replace.
+// shownFile is what a rename or delete may replace or remove.
 type shownFile struct {
-	entry *metadata.Entry // the row of the file list, nil: this Mac shows nothing there
-	save  localSave       // the save that waited there
-	late  bool            // a teammate's version came after the program asked (late_rename.go)
+	entry   *metadata.Entry // the row of the file list, nil: this Mac shows nothing there
+	save    localSave       // the save that waited there
+	late    bool            // a teammate's version came after the program asked (late_rename.go)
+	ctimeNs int64           // verified server ctime on a retried remove (0: unchecked)
 }
 
 // renameKnown renames the server's file from over the file that this Mac shows at

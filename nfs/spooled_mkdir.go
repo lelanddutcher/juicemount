@@ -674,13 +674,17 @@ func (h *JuiceMountHandler) onDirMaterialized(dirPath string, inode uint64) {
 	// client made it first. Its members arrive under the real one. The caller
 	// owns the name.
 	if e := h.store.LookupByPath(dirPath); e != nil && e.IsDir && inode != 0 && e.Inode != inode {
+		oldIno := e.Inode
 		real := *e
 		real.Inode, real.LocalOnly, real.Version = inode, false, metadata.MirrorToken{}
 		real.ResetGetAttrCache()
 		if err := h.store.Insert(&real); err != nil {
 			jmlog.Warn("folder created on the volume; its inode was not recorded", "path", dirPath, "error", err.Error())
-		} else if rc := h.redisClient.Load(); rc != nil {
-			rc.ReadFolderAgain(inode)
+		} else {
+			h.rekeyFolderFirstTries(oldIno, inode)
+			if rc := h.redisClient.Load(); rc != nil {
+				rc.ReadFolderAgain(inode)
+			}
 		}
 	}
 	h.publishEvent(metadata.MetadataEvent{Op: "create", Path: dirPath, Mtime: time.Now().Unix(), Inode: inode, IsDir: true})
@@ -1183,6 +1187,9 @@ func (d *Drainer) materializeDirOwned(rt drainRoute, p metadata.PendingDir, op *
 				if ferr := d.spool.folderMade(p.Path, realIno); ferr != nil {
 					return ferr
 				}
+				if d.ns != nil {
+					d.ns.rekeyFolderFirstTries(row, realIno)
+				}
 			}
 			if rerr := d.spool.removePendingDir(p); rerr != nil {
 				return rerr
@@ -1299,6 +1306,9 @@ func (d *Drainer) materializeDirOwned(rt drainRoute, p metadata.PendingDir, op *
 		// The saves inside know it by the number that it was to have.
 		if err := d.spool.folderMade(p.Path, realIno); err != nil {
 			return err
+		}
+		if d.ns != nil {
+			d.ns.rekeyFolderFirstTries(row, realIno)
 		}
 	}
 	if err := d.spool.removePendingDir(p); err != nil {
