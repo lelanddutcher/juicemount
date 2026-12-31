@@ -101,6 +101,11 @@ func truthfulRedis(t *testing.T, jfs *juiceFS, root string, events bool) {
 		t.Fatal(err)
 	}
 	t.Cleanup(truth.Stop)
+	// truthfulRedis stands in for an online Redis client backed by the local
+	// test host without running Start()/syncServerTime; anchor server time at
+	// zero offset so strict SAVE-71 ServerTimeAt guards see an online clock.
+	now := time.Now()
+	jfs.handler.store.NoteServerTime(now, now, now)
 	if !events {
 		jfs.handler.SetRedisClient(truth)
 		return

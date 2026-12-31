@@ -98,6 +98,9 @@ func (m *volumeRedis) serve(c net.Conn) {
 		switch cmd {
 		case "HELLO":
 			reply = "-ERR unknown command\r\n"
+		case "TIME":
+			now := time.Now()
+			reply = bulks(strconv.FormatInt(now.Unix(), 10), strconv.FormatInt(int64(now.Nanosecond()/1000), 10))
 		case "PING":
 			if m.subscribed(c) {
 				reply = bulks("pong", "")

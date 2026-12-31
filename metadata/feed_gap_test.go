@@ -21,19 +21,22 @@ type feedServer struct {
 	t  *testing.T
 	ln net.Listener
 
-	mu     sync.Mutex
-	conns  map[net.Conn]struct{}
-	feeds  map[net.Conn]*bufio.Writer // PSUBSCRIBE
-	chans  map[net.Conn]*bufio.Writer // SUBSCRIBE
-	subs   int                        // PSUBSCRIBEs answered
-	chSubs int                        // SUBSCRIBEs answered
-	pings  int                        // PINGs on a feed
-	pinged []time.Time                // when each of them came
-	slow   time.Duration              // before the answer to one
-	mute   bool                       // feeds: accept everything, answer nothing
-	down   bool                       // everything: accept, answer nothing
-	flags  string
-	config int
+	mu          sync.Mutex
+	conns       map[net.Conn]struct{}
+	feeds       map[net.Conn]*bufio.Writer // PSUBSCRIBE
+	chans       map[net.Conn]*bufio.Writer // SUBSCRIBE
+	subs        int                        // PSUBSCRIBEs answered
+	chSubs      int                        // SUBSCRIBEs answered
+	pings       int                        // PINGs on a feed
+	pinged      []time.Time                // when each of them came
+	slow        time.Duration              // before the answer to one
+	mute        bool                       // feeds: accept everything, answer nothing
+	down        bool                       // everything: accept, answer nothing
+	flags       string
+	config      int
+	clockOffset time.Duration // added to time.Now() for Redis TIME replies
+	noTime      bool          // return an error for Redis TIME
+	timeCalls   int           // TIME requests handled
 }
 
 func newFeedServer(t *testing.T) *feedServer {
@@ -119,6 +122,16 @@ func (s *feedServer) serve(c net.Conn) {
 		case "CONFIG":
 			s.config++
 			fmt.Fprintf(w, "*2\r\n$22\r\nnotify-keyspace-events\r\n$%d\r\n%s\r\n", len(s.flags), s.flags)
+		case "TIME":
+			s.timeCalls++
+			if s.noTime {
+				fmt.Fprint(w, "-ERR TIME disabled\r\n")
+			} else {
+				now := time.Now().Add(s.clockOffset)
+				sec := strconv.FormatInt(now.Unix(), 10)
+				usec := strconv.FormatInt(int64(now.Nanosecond()/1000), 10)
+				fmt.Fprintf(w, "*2\r\n$%d\r\n%s\r\n$%d\r\n%s\r\n", len(sec), sec, len(usec), usec)
+			}
 		case "HELLO":
 			fmt.Fprint(w, "-ERR unknown command 'HELLO'\r\n")
 		default:

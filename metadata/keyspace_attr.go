@@ -259,15 +259,18 @@ func (rc *RedisClient) reconcileFileAttrsOwned(inodes []uint64, generation uint6
 
 	var toUpsert []*Entry
 	var rights []seenRights
+	askedByInode := make(map[uint64]time.Time, len(known))
 	// After the writes below: a row that they changed has the rights already.
 	defer func() { rc.takeRights(rights) }()
 	for start := 0; start < len(known); start += attrMGetChunk {
 		chunk := known[start:min(start+attrMGetChunk, len(known))]
 		keys := make([]string, len(chunk))
 		files := make([]sliceQuery, len(chunk))
+		asked := time.Now()
 		for i, e := range chunk {
 			keys[i] = "i" + strconv.FormatUint(e.Inode, 10)
 			files[i] = sliceQuery{e.Inode, e.Size}
+			askedByInode[e.Inode] = asked
 		}
 		// One round trip: the attrs and the slice signatures, the latter
 		// for the cached size (mtime_span.go; review L1).
@@ -404,6 +407,8 @@ func (rc *RedisClient) reconcileFileAttrsOwned(inodes []uint64, generation uint6
 		refreshed++
 		if e.span != nil && e.span.again {
 			deferred = append(deferred, e.Inode)
+		} else if !e.inodeYielded && !StreamPartialName(e.Name) {
+			rc.noteFileHeard(e.Inode, askedByInode[e.Inode])
 		}
 		if e.span != nil && e.span.lateCommit {
 			late++

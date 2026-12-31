@@ -2,6 +2,7 @@ package metadata
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
 	"path/filepath"
 	"strconv"
@@ -91,7 +92,7 @@ func (l *feedLab) lastHeard() time.Time {
 
 func (l *feedLab) lastHeardOnDisk() time.Time {
 	l.t.Helper()
-	at, _ := l.rc.store.heardBefore(time.Now())
+	at, _, _, _, _, _ := l.rc.store.heardBefore(time.Now())
 	return time.Unix(0, at)
 }
 
@@ -462,5 +463,948 @@ func TestNoteVerifiedOwnChangePersistsAcrossRestart(t *testing.T) {
 			}
 			_ = s.Close()
 		})
+	}
+}
+
+// SAVE-71: last_heard is anchored to Redis TIME so +10m forward skew, -10m backward skew,
+// and same-clock runs all record and persist freshness in server time.
+func TestLastHeardServerTimeSkew(t *testing.T) {
+	for name, offset := range map[string]time.Duration{
+		"mac_10m_ahead_of_server": -10 * time.Minute,
+		"mac_10m_behind_server":   +10 * time.Minute,
+		"same_clock_as_server":    0,
+	} {
+		t.Run(name, func(t *testing.T) {
+			settleNetprofileLAN(t)
+			oldSilence, oldPing, oldPause, oldStep := testFeedSilence, testFeedPing, feedRetryPause, feedStepTimeout
+			oldSpread := catchUpSpread
+			catchUpSpread = func() time.Duration { return 0 }
+			feedStepTimeout = time.Second
+			testFeedSilence, testFeedPing, feedRetryPause = 400*time.Millisecond, 60*time.Millisecond, 20*time.Millisecond
+			t.Cleanup(func() {
+				testFeedSilence, testFeedPing, feedRetryPause, feedStepTimeout = oldSilence, oldPing, oldPause, oldStep
+				catchUpSpread = oldSpread
+			})
+			db := filepath.Join(t.TempDir(), "m.db")
+			s, err := Open(db)
+			if err != nil {
+				t.Fatal(err)
+			}
+			srv := newFeedServer(t)
+			srv.set(func(fs *feedServer) { fs.clockOffset = offset })
+			tree := &feedTree{dirs: map[uint64]map[string]feedChild{}}
+			tree.put(1, "media", feedChild{inode: 10, dir: true})
+			tree.put(10, "a.mov", feedChild{inode: 11, size: 100})
+			rc, err := NewRedisClient("redis://"+srv.ln.Addr().String()+"/0", s)
+			if err != nil {
+				t.Fatal(err)
+			}
+			rc.testScanBatch = func(_ context.Context, _ string, _ string) ([]string, error) {
+				return tree.rows(), nil
+			}
+			rc.testReadDirRaw = tree.readDir
+			rc.testReadAttrs = tree.readAttrs
+			rc.Start()
+
+			wait := func(what string, ok func() bool) {
+				t.Helper()
+				for end := time.Now().Add(15 * time.Second); !ok(); time.Sleep(5 * time.Millisecond) {
+					if time.Now().After(end) {
+						t.Fatalf("timed out waiting for: %s", what)
+					}
+				}
+			}
+			wait("feed enabled", func() bool { return keyspaceEngagement(rc.engaged.Load()) == keyspaceEnabled })
+			wait("last_heard anchored to server time", func() bool {
+				s.heard.mu.Lock()
+				whole, at := s.heard.whole, s.heard.at
+				s.heard.mu.Unlock()
+				return whole && at > neverHeard
+			})
+
+			if gotOff, ok := s.ServerClockOffset(); !ok || (gotOff-offset).Abs() > 2*time.Second {
+				t.Fatalf("ServerClockOffset() = (%v, %v), want ~%v", gotOff, ok, offset)
+			}
+
+			// HeardUntil must be in server time (~now + offset), even when since is local time.Now().
+			nowLocal := time.Now()
+			wantServer := nowLocal.Add(offset)
+			heard := s.HeardUntil(11, nowLocal)
+			if diff := heard.Sub(wantServer).Abs(); diff > 5*time.Second {
+				t.Fatalf("HeardUntil = %v, want within 5s of server time %v (diff %v)", heard, wantServer, diff)
+			}
+			if heard.After(wantServer.Add(50 * time.Millisecond)) {
+				t.Fatalf("HeardUntil %v lies ahead of server time %v", heard, wantServer)
+			}
+
+			// NoteOwnChange must work under both +10m and -10m skew (heardJust in server time).
+			s.NoteOwnChange(42)
+			ownUntil := s.HeardUntil(42, time.Now().Add(time.Minute))
+			if diff := ownUntil.Sub(wantServer).Abs(); diff > 5*time.Second {
+				t.Fatalf("NoteOwnChange under skew %v: HeardUntil = %v, want ~%v", offset, ownUntil, wantServer)
+			}
+
+			rc.Stop()
+			savedAt := s.HeardUntil(11, time.Now().Add(time.Hour))
+			if err := s.Close(); err != nil {
+				t.Fatal(err)
+			}
+
+			// Restart offline: persisted server time must survive even when server time is
+			// +10m ahead of Mac A's local wall clock (mac_10m_behind_server).
+			s2, err := Open(db)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer s2.Close()
+			rc2, err := NewRedisClientDeferred("redis://127.0.0.1:1/1", s2)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer rc2.Stop()
+
+			afterRestart := s2.HeardUntil(11, time.Now())
+			if !afterRestart.Equal(savedAt) {
+				t.Fatalf("after restart: HeardUntil = %v, want persisted server time %v", afterRestart, savedAt)
+			}
+			// If offline started 1 minute before savedAt in local time, HeardUntil clamps to that server time.
+			earlierLocal := time.Now().Add(-time.Minute)
+			wantEarlierServer := earlierLocal.Round(0).Add(offset)
+			if got := s2.HeardUntil(11, earlierLocal); (got.Sub(wantEarlierServer)).Abs() > 2*time.Second {
+				t.Fatalf("after restart with earlier since: got %v, want ~%v", got, wantEarlierServer)
+			}
+		})
+	}
+}
+
+// SAVE-71: when Redis TIME is unavailable, last_heard must fail safe (not advance using
+// unverified local wall clock) and recover cleanly once TIME succeeds again.
+func TestLastHeardFailsSafeWhenRedisTimeUnavailable(t *testing.T) {
+	l := newFeedLab(t)
+	l.srv.set(func(s *feedServer) { s.noTime = true })
+	l.start()
+	time.Sleep(8 * testFeedPing)
+
+	if h := l.lastHeard(); h.UnixNano() > neverHeard {
+		t.Fatalf("last_heard advanced to %v while Redis TIME was unavailable", h)
+	}
+	if got := l.rc.store.HeardUntil(11, time.Now()); got.UnixNano() != neverHeard {
+		t.Fatalf("HeardUntil = %v while Redis TIME unavailable, want neverHeard", got)
+	}
+
+	// Re-enable Redis TIME with a -10m offset; feed should self-heal and anchor to server time.
+	l.srv.set(func(s *feedServer) {
+		s.noTime = false
+		s.clockOffset = -10 * time.Minute
+	})
+	l.wait("last_heard recovers when Redis TIME returns", func() bool {
+		return l.lastHeard().UnixNano() > neverHeard
+	})
+	want := time.Now().Add(-10 * time.Minute)
+	if diff := l.lastHeard().Sub(want).Abs(); diff > 5*time.Second {
+		t.Fatalf("recovered last_heard = %v, want ~%v", l.lastHeard(), want)
+	}
+}
+
+// SAVE-71: deterministic bounds, drift, sleep, server rollback, and restart safety checks.
+func TestLastHeardServerTimeBoundsAndDrift(t *testing.T) {
+	t.Run("wide_rtt_rejected", func(t *testing.T) {
+		s := openTestStore(t)
+		s.followServer()
+		t0 := time.Now()
+		if ok := s.NoteServerTime(t0, t0, t0.Add(serverTimeMaxRTT+time.Second)); ok {
+			t.Fatal("expected NoteServerTime to reject RTT > serverTimeMaxRTT")
+		}
+		if s.NoteHeardLocal(t0) {
+			t.Fatal("expected NoteHeardLocal to fail safe without valid TIME sample")
+		}
+	})
+
+	t.Run("stale_anchor_stops_advancing", func(t *testing.T) {
+		s := openTestStore(t)
+		base := time.Unix(1_750_000_000, 0).UTC()
+		cur := base
+		s.heard.clockNow = func() time.Time { return cur }
+		s.followServer()
+
+		// Anchor with -10m offset (Mac +10m ahead of server).
+		if !s.NoteServerTime(base, base.Add(-10*time.Minute), base.Add(2*time.Millisecond)) {
+			t.Fatal("NoteServerTime failed")
+		}
+		if !s.NoteHeardLocal(base.Add(time.Second)) {
+			t.Fatal("NoteHeardLocal should succeed with fresh anchor")
+		}
+		first := s.HeardUntil(7, base.Add(time.Hour))
+
+		// Advance past serverTimeMaxAge without refreshing TIME.
+		cur = base.Add(serverTimeMaxAge + time.Minute)
+		if !s.ServerTimeNeedsRefresh() {
+			t.Fatal("expected ServerTimeNeedsRefresh after max age")
+		}
+		if s.NoteHeardLocal(cur) {
+			t.Fatal("expected NoteHeardLocal to fail safe when anchor is stale")
+		}
+		if got := s.HeardUntil(7, cur.Add(time.Hour)); !got.Equal(first) {
+			t.Fatalf("HeardUntil advanced to %v while stale, want %v", got, first)
+		}
+	})
+
+	t.Run("server_clock_rollback_resets_safely", func(t *testing.T) {
+		db := filepath.Join(t.TempDir(), "m.db")
+		s, err := Open(db)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer s.Close()
+		base := time.Unix(1_750_000_000, 0).UTC()
+		cur := base
+		s.heard.clockNow = func() time.Time { return cur }
+		s.followServer()
+
+		if !s.NoteServerTime(base, base, base.Add(time.Millisecond)) {
+			t.Fatal("initial NoteServerTime failed")
+		}
+		if !s.NoteHeardLocal(base.Add(time.Second)) {
+			t.Fatal("initial NoteHeardLocal failed")
+		}
+		s.SaveHeard()
+
+		// Server clock jumps backward by 10 minutes.
+		cur = base.Add(10 * time.Second)
+		if !s.NoteServerTime(cur, base.Add(-10*time.Minute), cur.Add(time.Millisecond)) {
+			t.Fatal("rollback NoteServerTime failed")
+		}
+		if got := s.HeardUntil(7, cur.Add(time.Hour)); got.UnixNano() != neverHeard {
+			t.Fatalf("after server clock rollback, HeardUntil = %v, want neverHeard", got)
+		}
+		// Disk must also hold neverHeard, not the stale future time.
+		at, _, _, _, _, _ := s.heardBefore(cur)
+		if at != neverHeard {
+			t.Fatalf("persisted last_heard after rollback = %d, want neverHeard (%d)", at, neverHeard)
+		}
+		// Next answer advances cleanly in the new server time.
+		if !s.NoteHeardLocal(cur.Add(time.Second)) {
+			t.Fatal("NoteHeardLocal after rollback failed")
+		}
+		want := base.Add(-10*time.Minute + time.Second - time.Millisecond)
+		if got := s.HeardUntil(7, cur.Add(time.Hour)); !got.Equal(want) {
+			t.Fatalf("HeardUntil after recovery = %v, want %v", got, want)
+		}
+	})
+
+	t.Run("upgrade_from_skewed_legacy_record_resets", func(t *testing.T) {
+		db := filepath.Join(t.TempDir(), "m.db")
+		s, err := Open(db)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Legacy version wrote Mac A's local clock (which was +10m ahead of Redis).
+		now := time.Now()
+		s.NoteHeard(now.Add(-time.Second))
+		s.SaveHeard()
+		_ = s.Close()
+
+		s2, err := Open(db)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer s2.Close()
+		s2.followServer()
+		// Redis TIME reveals the server clock is 10 minutes behind Mac A's wall clock.
+		t0 := time.Now()
+		if !s2.NoteServerTime(t0, t0.Add(-10*time.Minute), t0.Add(time.Millisecond)) {
+			t.Fatal("NoteServerTime failed")
+		}
+		if got := s2.HeardUntil(7, time.Now().Add(time.Hour)); got.UnixNano() != neverHeard {
+			t.Fatalf("legacy skewed record not reset: HeardUntil = %v, want neverHeard", got)
+		}
+	})
+
+	t.Run("restart_after_local_clock_stepped_back_fails_safe", func(t *testing.T) {
+		db := filepath.Join(t.TempDir(), "m.db")
+		s, err := Open(db)
+		if err != nil {
+			t.Fatal(err)
+		}
+		base := time.Unix(1_750_000_000, 0).UTC()
+		s.heard.clockNow = func() time.Time { return base }
+		s.followServer()
+		s.NoteServerTime(base, base.Add(10*time.Minute), base.Add(time.Millisecond))
+		s.NoteHeardLocal(base.Add(time.Second))
+		s.SaveHeard()
+		_ = s.Close()
+
+		s2, err := Open(db)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer s2.Close()
+		// Local clock stepped back 5 minutes between runs.
+		s2.heard.clockNow = func() time.Time { return base.Add(-5 * time.Minute) }
+		s2.followServer()
+		if got := s2.HeardUntil(7, base); got.UnixNano() != neverHeard {
+			t.Fatalf("after backward clock step: HeardUntil = %v, want neverHeard", got)
+		}
+	})
+
+	t.Run("corrupted_srv_record_fails_safe", func(t *testing.T) {
+		db := filepath.Join(t.TempDir(), "m.db")
+		s, err := Open(db)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer s.Close()
+		if err := s.SetMeta(metaKeyLastHeard, strconv.FormatInt(time.Now().Add(-time.Minute).UnixNano(), 10)+" srv=notanumber"); err != nil {
+			t.Fatal(err)
+		}
+		s.followServer()
+		if got := s.HeardUntil(7, time.Now()); got.UnixNano() != neverHeard {
+			t.Fatalf("corrupted srv record: HeardUntil = %v, want neverHeard", got)
+		}
+	})
+
+	t.Run("monotonic_protects_against_wall_forward_jump_and_sleep", func(t *testing.T) {
+		s := openTestStore(t)
+		s.followServer()
+		// Real time.Now() has monotonic readings.
+		t0 := time.Now()
+		srv := t0.Add(-10 * time.Minute)
+		t1 := time.Now()
+		if !s.NoteServerTime(t0, srv, t1) {
+			t.Fatal("NoteServerTime failed")
+		}
+		// Simulate wallAt being 10 minutes earlier (equivalent to a +10m local wall jump
+		// or a 10m sleep after the anchor while monotonic clock only advanced ~10ms).
+		s.heard.mu.Lock()
+		s.heard.clock.wallAt = s.heard.clock.wallAt.Add(-10 * time.Minute)
+		s.heard.mu.Unlock()
+
+		if !s.ServerTimeNeedsRefresh() {
+			t.Fatal("expected ServerTimeNeedsRefresh on wall-vs-monotonic drift")
+		}
+		asked := time.Now()
+		if !s.NoteHeardLocal(asked) {
+			t.Fatal("NoteHeardLocal should still produce conservative monotonic lower bound")
+		}
+		got := s.HeardUntil(7, time.Now().Add(time.Hour))
+		// Must NOT jump forward by +10m; must stay near srv (~now - 10m).
+		if got.After(srv.Add(5 * time.Second)) {
+			t.Fatalf("wall jump pushed last_heard ahead to %v (srv=%v)", got, srv)
+		}
+	})
+
+	t.Run("time_failed_clears_unverified_own", func(t *testing.T) {
+		s := openTestStore(t)
+		s.followServer()
+		s.NoteUploaded(7)
+		s.NoteServerTimeFailed()
+		if got := s.HeardUntil(7, time.Now()); got.UnixNano() != neverHeard {
+			t.Fatalf("after NoteServerTimeFailed without synced TIME, HeardUntil = %v, want neverHeard", got)
+		}
+	})
+
+	t.Run("wide_rtt_enters_server_domain_and_clears_unverified_own", func(t *testing.T) {
+		s := openTestStore(t)
+		s.followServer()
+		// Mac A is +10m ahead of server; NoteUploaded runs before first TIME probe.
+		s.NoteUploaded(7)
+		t0 := time.Now()
+		if ok := s.NoteServerTime(t0, t0.Add(-10*time.Minute), t0.Add(serverTimeMaxRTT+time.Second)); ok {
+			t.Fatal("expected wide RTT TIME sample to be rejected")
+		}
+		if got := s.HeardUntil(7, t0.Add(time.Hour)); got.UnixNano() != neverHeard {
+			t.Fatalf("after rejected wide-RTT TIME, HeardUntil = %v, want neverHeard", got)
+		}
+	})
+
+	t.Run("note_uploaded_rejects_stale_earlier_offset_after_restart", func(t *testing.T) {
+		db := filepath.Join(t.TempDir(), "m.db")
+		s, err := Open(db)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Run 1: Mac A was 10 minutes behind server (offset = +10m).
+		tRun1 := time.Unix(1_750_000_000, 0).UTC()
+		trueSrv1 := tRun1.Add(10 * time.Minute)
+		s.heard.clockNow = func() time.Time { return tRun1 }
+		s.followServer()
+		if !s.NoteServerTime(tRun1, trueSrv1, tRun1.Add(time.Millisecond)) {
+			t.Fatal("Run 1 NoteServerTime failed")
+		}
+		if !s.NoteHeardLocal(tRun1) {
+			t.Fatal("Run 1 NoteHeardLocal failed")
+		}
+		s.SaveHeard()
+		_ = s.Close()
+
+		// Between runs, NTP fixes Mac A's clock (+10m forward: now synced to server at trueSrv2).
+		s2, err := Open(db)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer s2.Close()
+		trueSrv2 := trueSrv1.Add(time.Minute)
+		s2.heard.clockNow = func() time.Time { return trueSrv2 }
+		s2.followServer()
+
+		// Before live TIME succeeds, drainer finishes uploading inode 42.
+		// Must NOT stamp h.own[42] with trueSrv2 + 10m from stale persisted earlierOffset!
+		s2.NoteUploaded(42)
+		teammateCtime := trueSrv2.Add(30 * time.Second)
+		heard := s2.HeardUntil(42, trueSrv2.Add(time.Hour))
+		if heard.After(trueSrv1.Add(time.Second)) || !heard.Before(teammateCtime) {
+			t.Fatalf("NoteUploaded trusted stale earlierOffset: HeardUntil=%v (trueSrv1=%v, teammate=%v)",
+				heard, trueSrv1, teammateCtime)
+		}
+	})
+
+	t.Run("legacy_upgrade_ahead_clock_stopped_earlier_resets", func(t *testing.T) {
+		db := filepath.Join(t.TempDir(), "m.db")
+		s, err := Open(db)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Run 1 (legacy local-clock): Mac A was +10m ahead and stopped 15m before T0,
+		// so persisted local-clock last_heard is T0 - 5m (<= T0, yet 10m ahead of true T0-15m).
+		t0 := time.Unix(1_750_000_000, 0).UTC()
+		s.heard.clockNow = func() time.Time { return t0.Add(-5 * time.Minute) }
+		s.NoteHeard(t0.Add(-5 * time.Minute))
+		s.NoteUploaded(9)
+		s.SaveHeard()
+		_ = s.Close()
+
+		s2, err := Open(db)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer s2.Close()
+		s2.heard.clockNow = func() time.Time { return t0.Add(10 * time.Minute) }
+		s2.followServer()
+
+		// Live Redis TIME at server T0 (local wall is T0+10m, offset=-10m).
+		if !s2.NoteServerTime(t0.Add(10*time.Minute), t0, t0.Add(10*time.Minute+time.Millisecond)) {
+			t.Fatal("NoteServerTime failed")
+		}
+		if got := s2.HeardUntil(7, t0.Add(time.Hour)); got.UnixNano() != neverHeard {
+			t.Fatalf("legacy earlier stopped before skew was not reset: HeardUntil=%v, want neverHeard", got)
+		}
+		if got := s2.HeardUntil(9, t0.Add(time.Hour)); got.UnixNano() != neverHeard {
+			t.Fatalf("legacy own entry was not cleared on upgrade: HeardUntil=%v, want neverHeard", got)
+		}
+		if at, _, _, _, _, _ := s2.heardBefore(t0.Add(10 * time.Minute)); at != neverHeard {
+			t.Fatalf("disk still held legacy last_heard %d after upgrade reset", at)
+		}
+	})
+
+	t.Run("sleep_does_not_persist_fake_offset_and_wall_only_subtracts_small_drift", func(t *testing.T) {
+		db := filepath.Join(t.TempDir(), "m.db")
+		s, err := Open(db)
+		if err != nil {
+			t.Fatal(err)
+		}
+		s.followServer()
+		t0 := time.Now()
+		srv := t0.Round(0)
+		t1 := time.Now()
+		if !s.NoteServerTime(t0, srv, t1) {
+			t.Fatal("NoteServerTime failed")
+		}
+		if !s.NoteHeardLocal(time.Now()) {
+			t.Fatal("NoteHeardLocal failed")
+		}
+
+		// Small forward wall drift (1s <= serverTimeDriftLimit): wall-only timestamp
+		// conversion must still subtract drift > 0.
+		s.heard.mu.Lock()
+		s.heard.clock.wallAt = s.heard.clock.wallAt.Add(-time.Second)
+		s.heard.mu.Unlock()
+		wallOnlyNow := time.Now().Round(0)
+		if conv, ok := s.ServerTimeFor(wallOnlyNow); !ok {
+			t.Fatal("ServerTimeFor failed on small drift")
+		} else if conv.After(srv.Add(500 * time.Millisecond)) {
+			t.Fatalf("wall-only ServerTimeFor did not subtract 1s forward drift: conv=%v srv=%v", conv, srv)
+		}
+
+		// Simulate 1-hour Mac sleep before shutdown SaveHeard().
+		s.heard.mu.Lock()
+		s.heard.clock.wallAt = s.heard.clock.wallAt.Add(-time.Hour)
+		s.heard.dirty = true
+		savedPreSleep := s.heard.at
+		s.heard.mu.Unlock()
+		if off, ok := s.ServerClockOffset(); ok {
+			t.Fatalf("ServerClockOffset after 1h sleep = (%v, %v), want (_, false)", off, ok)
+		}
+		s.SaveHeard()
+		_ = s.Close()
+
+		// After offline restart: pre-sleep server-time at is preserved, no bogus -1h
+		// offset is loaded, and ServerTimeFor fails safe until live TIME runs.
+		s2, err := Open(db)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer s2.Close()
+		s2.followServer()
+		if off, ok := s2.ServerClockOffset(); ok {
+			t.Fatalf("restarted ServerClockOffset after sleep = (%v, %v), want (_, false)", off, ok)
+		}
+		if got := s2.HeardUntil(7, time.Now().Add(-30*time.Second)); got.UnixNano() != savedPreSleep {
+			t.Fatalf("restarted HeardUntil = %v, want preserved pre-sleep server time %v", got, time.Unix(0, savedPreSleep))
+		}
+		if _, ok := s2.ServerTimeFor(time.Now()); ok {
+			t.Fatal("expected ServerTimeFor to fail safe across restart after unrefreshed sleep")
+		}
+	})
+
+	t.Run("concurrent_save_heard_serialized_across_rollback", func(t *testing.T) {
+		db := filepath.Join(t.TempDir(), "m.db")
+		s, err := Open(db)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer s.Close()
+		base := time.Unix(1_750_000_000, 0).UTC()
+		cur := base.Add(10 * time.Second)
+		s.heard.clockNow = func() time.Time { return cur }
+		s.followServer()
+		if !s.NoteServerTime(base, base, base.Add(time.Millisecond)) {
+			t.Fatal("initial NoteServerTime failed")
+		}
+		if !s.NoteHeardLocal(base.Add(time.Second)) {
+			t.Fatal("initial NoteHeardLocal failed")
+		}
+
+		var wg sync.WaitGroup
+		for range 8 {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for range 20 {
+					s.heard.mu.Lock()
+					s.heard.dirty = true
+					s.heard.mu.Unlock()
+					s.SaveHeard()
+				}
+			}()
+		}
+		// Trigger rollback while concurrent SaveHeard calls run.
+		if !s.NoteServerTime(cur, base.Add(-10*time.Minute), cur.Add(time.Millisecond)) {
+			t.Fatal("rollback NoteServerTime failed")
+		}
+		wg.Wait()
+
+		at, _, _, _, _, _ := s.heardBefore(cur)
+		if at != neverHeard {
+			t.Fatalf("concurrent SaveHeard overwrote rollback on disk: got %d, want neverHeard (%d)", at, neverHeard)
+		}
+	})
+}
+
+// SAVE-91 failing-first reproduction: refreshing a single file (via reconcileDir
+// or reconcileFileAttrsOwned) must advance HeardUntil for THAT file to the time
+// the server query was sent (never after!), never touch unrelated files, and
+// NEVER advance HeardUntil when the row was skipped because a local change owns it.
+func TestSingleFileRefreshAdvancesHeardUntil(t *testing.T) {
+	makeDirChild := func(inode uint32) string {
+		v := make([]byte, 9)
+		v[0] = jfsTypeFile
+		binary.BigEndian.PutUint32(v[5:], inode)
+		return string(v)
+	}
+
+	t.Run("reconcileDir records query-start time for updated file only", func(t *testing.T) {
+		db := filepath.Join(t.TempDir(), "m.db")
+		store, err := Open(db)
+		if err != nil {
+			t.Fatal(err)
+		}
+		store.followServer()
+		oldHeard := time.Now().Add(-5 * time.Second)
+		store.NoteHeard(oldHeard)
+
+		attr42 := encodeTestAttr(time.Now().Unix(), 4096)
+		var queryEntered time.Time
+		rc := &RedisClient{
+			store:  store,
+			stopCh: make(chan struct{}),
+			testReadDirRaw: func(uint64) (map[string]string, error) {
+				time.Sleep(25 * time.Millisecond)
+				queryEntered = time.Now()
+				time.Sleep(25 * time.Millisecond)
+				return map[string]string{"a.mov": makeDirChild(42)}, nil
+			},
+			testReadAttrs: func(keys []string) ([]interface{}, error) {
+				out := make([]interface{}, len(keys))
+				for i := range keys {
+					out[i] = string(attr42)
+				}
+				return out, nil
+			},
+		}
+		defer close(rc.stopCh)
+
+		before := time.Now()
+		if err := rc.reconcileDir(1); err != nil {
+			t.Fatal(err)
+		}
+		later := time.Now().Add(time.Hour)
+		got42 := store.HeardUntil(42, later)
+		if got42.Before(before) || got42.After(queryEntered) {
+			t.Fatalf("HeardUntil(42) = %v, want in [%v, %v] (oldHeard=%v)", got42, before, queryEntered, oldHeard)
+		}
+		if got99 := store.HeardUntil(99, later); !got99.Equal(oldHeard) {
+			t.Fatalf("unrelated file HeardUntil(99) = %v, want oldHeard %v", got99, oldHeard)
+		}
+
+		// Must survive SaveHeard + restart.
+		store.SaveHeard()
+		if err := store.Close(); err != nil {
+			t.Fatal(err)
+		}
+		reopened, err := Open(db)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer reopened.Close()
+		reopened.followServer()
+		if got := reopened.HeardUntil(42, later); !got.Equal(got42) {
+			t.Fatalf("after restart HeardUntil(42) = %v, want %v", got, got42)
+		}
+		if got := reopened.HeardUntil(99, later); !got.Equal(oldHeard) {
+			t.Fatalf("after restart HeardUntil(99) = %v, want %v", got, oldHeard)
+		}
+	})
+
+	t.Run("reconcileFileAttrsOwned records query-start time for refreshed file only", func(t *testing.T) {
+		store := openTestStore(t)
+		store.followServer()
+		attrA := encodeTestAttr(1700000000, 4096)
+		attrB := encodeTestAttr(1700000000, 4096)
+		var mu sync.Mutex
+		var delayRead bool
+		var queryEntered time.Time
+		rc := &RedisClient{
+			store:  store,
+			stopCh: make(chan struct{}),
+			testReadDirRaw: func(uint64) (map[string]string, error) {
+				return map[string]string{"a.mov": makeDirChild(42), "b.mov": makeDirChild(43)}, nil
+			},
+			testReadAttrs: func(keys []string) ([]interface{}, error) {
+				if delayRead {
+					time.Sleep(25 * time.Millisecond)
+					queryEntered = time.Now()
+					time.Sleep(25 * time.Millisecond)
+				}
+				mu.Lock()
+				defer mu.Unlock()
+				out := make([]interface{}, len(keys))
+				for i, k := range keys {
+					if k == "i42" {
+						out[i] = string(attrA)
+					} else {
+						out[i] = string(attrB)
+					}
+				}
+				return out, nil
+			},
+		}
+		defer close(rc.stopCh)
+		if err := rc.reconcileDir(1); err != nil {
+			t.Fatal(err)
+		}
+		oldHeard := time.Now().Add(time.Second) // strictly newer than initial reconcileDir
+		store.NoteHeard(oldHeard)
+		// Now set oldHeard back in time cleanly on a fresh store state by adjusting time base:
+		// Re-seed using past NoteHeard before attr refresh so NoteFileHeard advances past it.
+		store.heard.mu.Lock()
+		oldHeard = time.Now().Add(-5 * time.Second)
+		store.heard.at = oldHeard.UnixNano()
+		store.heard.own = map[uint64]int64{}
+		store.heard.mu.Unlock()
+
+		mu.Lock()
+		attrA = encodeTestAttr(1700000100, 8192)
+		delayRead = true
+		mu.Unlock()
+
+		gen, _, _ := rc.backendAdmission()
+		before := time.Now()
+		retry, deferred, err := rc.reconcileFileAttrsOwned([]uint64{42}, gen)
+		if err != nil || len(retry) != 0 || len(deferred) != 0 {
+			t.Fatalf("reconcileFileAttrsOwned: retry=%v deferred=%v err=%v", retry, deferred, err)
+		}
+		later := time.Now().Add(time.Hour)
+		got42 := store.HeardUntil(42, later)
+		if got42.Before(before) || got42.After(queryEntered) {
+			t.Fatalf("HeardUntil(42) = %v, want in [%v, %v]", got42, before, queryEntered)
+		}
+		if got43 := store.HeardUntil(43, later); !got43.Equal(oldHeard) {
+			t.Fatalf("untouched file HeardUntil(43) = %v, want oldHeard %v", got43, oldHeard)
+		}
+	})
+
+	t.Run("skipped locally-owned row never advances HeardUntil", func(t *testing.T) {
+		store := openTestStore(t)
+		store.followServer()
+		attr42 := encodeTestAttr(1700000000, 4096)
+		var mu sync.Mutex
+		rc := &RedisClient{
+			store:  store,
+			stopCh: make(chan struct{}),
+			testReadDirRaw: func(uint64) (map[string]string, error) {
+				return map[string]string{"a.mov": makeDirChild(42)}, nil
+			},
+			testReadAttrs: func(keys []string) ([]interface{}, error) {
+				mu.Lock()
+				defer mu.Unlock()
+				out := make([]interface{}, len(keys))
+				for i := range keys {
+					out[i] = string(attr42)
+				}
+				return out, nil
+			},
+		}
+		defer close(rc.stopCh)
+		if err := rc.reconcileDir(1); err != nil {
+			t.Fatal(err)
+		}
+		oldHeard := time.Now().Add(-5 * time.Second)
+		store.NoteHeard(oldHeard)
+		store.heard.mu.Lock()
+		store.heard.at = oldHeard.UnixNano()
+		store.heard.own = map[uint64]int64{}
+		store.heard.mu.Unlock()
+
+		// 1) Foreground-owned row skipped during reconcileDir.
+		store.SetForegroundOwner(func(p string) bool { return p == "a.mov" })
+		mu.Lock()
+		attr42 = encodeTestAttr(1700000100, 8192)
+		mu.Unlock()
+		if err := rc.reconcileDir(1); err != nil {
+			t.Fatal(err)
+		}
+		later := time.Now().Add(time.Hour)
+		if got := store.HeardUntil(42, later); !got.Equal(oldHeard) {
+			t.Fatalf("foreground-owned reconcileDir advanced HeardUntil(42) to %v, want %v", got, oldHeard)
+		}
+
+		// 2) Foreground-owned row skipped inside reconcileFileAttrsOwned (even when
+		// ownership is acquired mid-MGET, between the pre-check and SQLite write).
+		var midOwn sync.Once
+		store.SetForegroundOwner(nil)
+		ownedNow := false
+		store.SetForegroundOwner(func(p string) bool { return ownedNow && p == "a.mov" })
+		rc.testReadAttrs = func(keys []string) ([]interface{}, error) {
+			midOwn.Do(func() { ownedNow = true })
+			mu.Lock()
+			defer mu.Unlock()
+			return []interface{}{string(attr42)}, nil
+		}
+		gen, _, _ := rc.backendAdmission()
+		_, deferred, err := rc.reconcileFileAttrsOwned([]uint64{42}, gen)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(deferred) != 1 || deferred[0] != 42 {
+			t.Fatalf("expected inode 42 deferred, got %v", deferred)
+		}
+		if got := store.HeardUntil(42, later); !got.Equal(oldHeard) {
+			t.Fatalf("foreground-owned reconcileFileAttrsOwned advanced HeardUntil(42) to %v, want %v", got, oldHeard)
+		}
+
+		// 3) Pending spool upload guard skips row: must not advance HeardUntil.
+		ownedNow = false
+		rc.SetSpoolGuard(func(p string) bool { return p == "a.mov" })
+		rc.testReadAttrs = func(keys []string) ([]interface{}, error) {
+			return []interface{}{string(attr42)}, nil
+		}
+		if err := rc.reconcileDir(1); err != nil {
+			t.Fatal(err)
+		}
+		if got := store.HeardUntil(42, later); !got.Equal(oldHeard) {
+			t.Fatalf("spool-guarded reconcileDir advanced HeardUntil(42) to %v, want %v", got, oldHeard)
+		}
+	})
+
+	t.Run("offline mode never advances HeardUntil", func(t *testing.T) {
+		was := pin.IsUserOffline()
+		pin.SetOffline(true)
+		defer pin.SetOffline(was)
+
+		store := openTestStore(t)
+		store.followServer()
+		oldHeard := time.Now().Add(-5 * time.Second)
+		store.NoteHeard(oldHeard)
+
+		attr42 := encodeTestAttr(1700000100, 8192)
+		rc := &RedisClient{
+			store:  store,
+			stopCh: make(chan struct{}),
+			testReadDirRaw: func(uint64) (map[string]string, error) {
+				return map[string]string{"a.mov": makeDirChild(42)}, nil
+			},
+			testReadAttrs: func(keys []string) ([]interface{}, error) {
+				return []interface{}{string(attr42)}, nil
+			},
+		}
+		defer close(rc.stopCh)
+		if err := rc.reconcileDir(1); err != nil {
+			t.Fatal(err)
+		}
+		if got := store.HeardUntil(42, time.Now().Add(time.Hour)); !got.Equal(oldHeard) {
+			t.Fatalf("offline reconcileDir advanced HeardUntil(42) to %v, want %v", got, oldHeard)
+		}
+	})
+}
+
+func TestNoteFileHeardBoundsAndGuards(t *testing.T) {
+	store := openTestStore(t)
+	store.followServer()
+	base := time.Now().Add(-time.Minute)
+	store.NoteHeard(base)
+	later := time.Now().Add(time.Hour)
+
+	// Invalid / synthetic / stale timestamps must be ignored.
+	t1 := time.Now().Add(-10 * time.Second)
+	t2 := time.Now().Add(-5 * time.Second)
+	store.NoteFileHeard(0, t1)
+	store.NoteFileHeard((1<<63)|42, t1)
+	store.NoteFileHeard(42, time.Time{})
+	store.NoteFileHeard(42, base.Add(-time.Second))
+	if got := store.HeardUntil(42, later); !got.Equal(base) {
+		t.Fatalf("ignored inputs moved HeardUntil(42) to %v, want %v", got, base)
+	}
+	if got := store.HeardUntil((1<<63)|42, later); !got.Equal(base) {
+		t.Fatalf("synthetic inode moved HeardUntil to %v, want %v", got, base)
+	}
+
+	// Never moves backward for the same inode.
+	store.NoteFileHeard(42, t2)
+	store.NoteFileHeard(42, t1)
+	if got := store.HeardUntil(42, later); !got.Equal(t2) {
+		t.Fatalf("older NoteFileHeard moved HeardUntil(42) back to %v, want %v", got, t2)
+	}
+
+	// Bounded in RAM by ownKept even without a feed tick advancing base.
+	for i := 1; i <= ownKept+500; i++ {
+		store.NoteFileHeard(uint64(1000+i), base.Add(time.Duration(i)*time.Microsecond))
+	}
+	store.heard.mu.Lock()
+	n := len(store.heard.own)
+	store.heard.mu.Unlock()
+	if n > ownKept {
+		t.Fatalf("h.own grew to %d, exceeds ownKept=%d", n, ownKept)
+	}
+	// Newest entry is retained; oldest dropped safely falls back to base.
+	newestIno := uint64(1000 + ownKept + 500)
+	wantNewest := base.Add(time.Duration(ownKept+500) * time.Microsecond)
+	if got := store.HeardUntil(newestIno, later); !got.Equal(wantNewest) {
+		t.Fatalf("newest inode HeardUntil = %v, want %v", got, wantNewest)
+	}
+	if got := store.HeardUntil(1001, later); !got.Equal(base) {
+		t.Fatalf("evicted oldest inode HeardUntil = %v, want safe fallback %v", got, base)
+	}
+}
+
+// SAVE-91 (91-3): when yieldInode rewrites an incoming server entry to a
+// temporary synthetic inode inside bulkInsertBatchWithEpoch because a local save
+// still holds the server inode at another path, reconcileDir and
+// reconcileFileAttrsOwned must NEVER advance HeardUntil for that held inode.
+func TestYieldedInodeReconcileDoesNotAdvanceHeardUntil(t *testing.T) {
+	makeDirChild := func(inode uint32) string {
+		v := make([]byte, 9)
+		v[0] = jfsTypeFile
+		binary.BigEndian.PutUint32(v[5:], inode)
+		return string(v)
+	}
+	store := openTestStore(t)
+	store.followServer()
+
+	// Seed a local save holding server inode 42 at "a.mov".
+	localSave := MakeEntry("a.mov", false, 4096, time.Unix(1700000000, 0), 42)
+	localSave.LocalOnly = true
+	if err := store.Insert(localSave); err != nil {
+		t.Fatal(err)
+	}
+	oldHeard := time.Now().Add(-5 * time.Second)
+	store.NoteHeard(oldHeard)
+	store.heard.mu.Lock()
+	store.heard.at = oldHeard.UnixNano()
+	store.heard.own = map[uint64]int64{}
+	store.heard.mu.Unlock()
+
+	attr42 := encodeTestAttr(1700000100, 8192)
+	rc := &RedisClient{
+		store:  store,
+		stopCh: make(chan struct{}),
+		testReadDirRaw: func(uint64) (map[string]string, error) {
+			// Teammate renamed the server file to "b.mov" while our local save
+			// still holds inode 42 at "a.mov".
+			return map[string]string{"b.mov": makeDirChild(42)}, nil
+		},
+		testReadAttrs: func(keys []string) ([]interface{}, error) {
+			out := make([]interface{}, len(keys))
+			for i := range keys {
+				out[i] = string(attr42)
+			}
+			return out, nil
+		},
+	}
+	defer close(rc.stopCh)
+
+	if err := rc.reconcileDir(1); err != nil {
+		t.Fatal(err)
+	}
+	bRow := store.LookupByPath("b.mov")
+	if bRow == nil {
+		t.Fatal("expected b.mov to be inserted with a yielded synthetic inode")
+	}
+	if bRow.Inode == 42 || !syntheticInode(bRow.Inode) {
+		t.Fatalf("expected b.mov to receive a synthetic inode, got %d", bRow.Inode)
+	}
+	aRow := store.LookupByPath("a.mov")
+	if aRow == nil || aRow.Inode != 42 {
+		t.Fatalf("local save row at a.mov damaged: %+v", aRow)
+	}
+	later := time.Now().Add(time.Hour)
+	if got := store.HeardUntil(42, later); !got.Equal(oldHeard) {
+		t.Fatalf("yielded-inode reconcileDir advanced HeardUntil(42) to %v, want %v", got, oldHeard)
+	}
+	if got := store.HeardUntil(bRow.Inode, later); !got.Equal(oldHeard) {
+		t.Fatalf("yielded-inode reconcileDir advanced HeardUntil(synthetic %d) to %v, want %v", bRow.Inode, got, oldHeard)
+	}
+
+	// Also verify reconcileFileAttrsOwned when yieldInode fires: construct a
+	// non-LocalOnly server row for b.mov while a local save holds inode 42.
+	// Insert a second path "c.mov" holding inode 42 with a newer attr query on
+	// an entry mapped to inode 42 so yieldInode rewrites snapshots[i].Inode.
+	store.SetForegroundOwner(nil)
+	attr42New := encodeTestAttr(1700000200, 9000)
+	rc.testReadAttrs = func(keys []string) ([]interface{}, error) {
+		out := make([]interface{}, len(keys))
+		for i := range keys {
+			out[i] = string(attr42New)
+		}
+		return out, nil
+	}
+	// Simulate reconcileFileAttrsOwned with a row for b.mov whose snapshot yields
+	// inode 42 because a.mov holds it.
+	store.mu.Lock()
+	cRow := MakeEntry("c.mov", false, 100, time.Unix(1700000000, 0), 42)
+	store.pathCache["c.mov"] = cRow
+	store.mu.Unlock()
+	if err := store.Insert(cRow); err != nil {
+		t.Fatal(err)
+	}
+	// Restore a.mov as the inodeCache holder of 42 (local save).
+	if err := store.Insert(localSave); err != nil {
+		t.Fatal(err)
+	}
+	gen, _, _ := rc.backendAdmission()
+	if _, _, err := rc.reconcileFileAttrsOwned([]uint64{42}, gen); err != nil {
+		t.Fatal(err)
+	}
+	if got := store.HeardUntil(42, later); !got.Equal(oldHeard) {
+		t.Fatalf("yielded-inode reconcileFileAttrsOwned advanced HeardUntil(42) to %v, want %v", got, oldHeard)
 	}
 }
