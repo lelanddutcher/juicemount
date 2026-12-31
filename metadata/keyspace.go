@@ -1539,6 +1539,15 @@ func modeForFiletype(ft byte) (mode fs.FileMode, isDir bool) {
 // reconcileDir: single-dir incremental reconcile (NO scan).
 // ----------------------------------------------------------------------------
 
+// PublicationGeneration returns the monotonically increasing count of accepted
+// mirror publications (including unchanged directory reconciliations that do
+// not advance NFS directory visibility mtime).
+func (rc *RedisClient) PublicationGeneration() uint64 {
+	rc.lifecycleMu.Lock()
+	defer rc.lifecycleMu.Unlock()
+	return rc.publicationGeneration
+}
+
 // reconcileDir incrementally reconciles ONE directory identified by its inode:
 // HGETALL d{dirInode}, upsert-diff every child against the store, and prune
 // children that vanished from Redis — all guarded by the QA-30 pin/FUSE
