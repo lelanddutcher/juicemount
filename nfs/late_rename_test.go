@@ -3426,3 +3426,541 @@ func TestLateRenameRekeyFolderCollisionPreservesState(t *testing.T) {
 		t.Fatalf("oldKey did not resolve to merged entry: ok=%v got=%+v", okOld, gotViaOld)
 	}
 }
+
+// SAVE-94: late-rename first-try observations persist in the spool SQLite DB
+// across an app restart within their 2-minute TTL so a retry arriving after the
+// restart still recognizes a teammate's file and preserves both versions.
+func TestLateRenameSurvivesAppRestart(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		sent int
+	}{
+		{"the_upload_ended", fileSent},
+		{"no_upload", fileHere},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			askingApps(t, func(t *testing.T, a *offlineApp) {
+				a.onServer("/x", teamOld)
+				a.known("x")
+				free := a.newFile("x.tmp", teamMine, tc.sent)
+				// Wire client sends the first RENAME RPC and gets JUKEBOX.
+				c := a.dial()
+				rootFH := c.dir("/x.tmp")
+				if st := c.renameOnce(rootFH, "x.tmp", rootFH, "x"); st != stJukebox {
+					free()
+					t.Fatalf("first wire try: status=%d, want JUKEBOX (%d)", st, stJukebox)
+				}
+				if n, err := a.spool.Meta().CountLateRenames(); err != nil || n != 1 {
+					free()
+					t.Fatalf("persisted rows after JUKEBOX: n=%d err=%v, want 1", n, err)
+				}
+				// Teammate replaces x on the server before restart.
+				a.arrive("x", teamTheirs)
+				free()
+				if tc.sent == fileSent {
+					untilTrue(t, "x.tmp upload ends", func() bool { a.send(); return !a.spool.waitsForUpload("x.tmp") })
+				}
+
+				// Simulate an app restart mid-storm: close store/handler/spool and
+				// reopen everything from the same SQLite DB and spool directory.
+				a.kill()
+				if tc.sent == fileHere {
+					a.uploads(false)
+				}
+				// Fresh handler must have restored the observation from SQLite.
+				if a.srv.Handler().firstTries.none() {
+					t.Fatal("restarted handler did not load persisted late-rename observation")
+				}
+				// Retry arrives after restart via a fresh NFS client with the same
+				// AUTH_UNIX principal.
+				if st := a.c.renameStatus("/x.tmp", "/x"); st != stOK {
+					t.Fatalf("retry after restart: status=%d\n%s", st, strings.Join(a.c.log, "\n"))
+				}
+				a.uploads(true)
+				a.keeps(map[string][]byte{"x": teamTheirs}, teamMine)
+				if !a.srv.Handler().firstTries.none() {
+					t.Error("renames are still remembered after restart retry completed")
+				}
+				if n, err := a.spool.Meta().CountLateRenames(); err != nil || n != 0 {
+					t.Errorf("persisted rows after consumed retry: n=%d err=%v, want 0", n, err)
+				}
+			})
+		})
+	}
+
+	// Same-length, same-mtime in-place teammate overwrite across app restart:
+	// persisted ctimeNs and block/file digests must still catch the overwrite.
+	t.Run("same_length_same_mtime_inplace_across_restart", func(t *testing.T) {
+		askingApps(t, func(t *testing.T, a *offlineApp) {
+			a.onServer("/x", teamOld)
+			a.known("x")
+			a.hears("x")
+			a.onServer("/x.tmp", teamMine)
+			a.known("x.tmp")
+			orig := a.srv.Handler().shownRow("x")
+			c := a.dial()
+			rootFH := c.dir("/x.tmp")
+			op := a.own("x.tmp")
+			if st := c.renameOnce(rootFH, "x.tmp", rootFH, "x"); st != stJukebox {
+				op.finish(nil)
+				t.Fatalf("first wire try: status=%d, want JUKEBOX (%d)", st, stJukebox)
+			}
+			op.finish(nil)
+
+			// Teammate overwrites x in place keeping exact length and mtime.
+			same := patternedPayload(len(teamOld), 7)
+			a.writtenInto("x", same)
+			a.dated("x", orig.Mtime)
+			a.hears("x")
+
+			a.kill()
+			if st := a.c.renameStatus("/x.tmp", "/x"); st != stOK {
+				t.Fatalf("retry after restart: status=%d", st)
+			}
+			a.uploads(true)
+			a.keeps(map[string][]byte{"x": same}, teamMine)
+			if n, err := a.spool.Meta().CountLateRenames(); err != nil || n != 0 {
+				t.Errorf("persisted rows after consumed retry: n=%d err=%v, want 0", n, err)
+			}
+		})
+	})
+
+	// Control: app restarts mid-storm with NO teammate edit -> clean replace, 0 conflict copies.
+	t.Run("control_no_teammate_across_restart", func(t *testing.T) {
+		askingApps(t, func(t *testing.T, a *offlineApp) {
+			a.onServer("/x", teamOld)
+			a.known("x")
+			a.onServer("/x.tmp", teamMine)
+			a.known("x.tmp")
+			c := a.dial()
+			rootFH := c.dir("/x.tmp")
+			op := a.own("x.tmp")
+			if st := c.renameOnce(rootFH, "x.tmp", rootFH, "x"); st != stJukebox {
+				op.finish(nil)
+				t.Fatalf("first wire try: status=%d, want JUKEBOX (%d)", st, stJukebox)
+			}
+			op.finish(nil)
+
+			a.kill()
+			if st := a.c.renameStatus("/x.tmp", "/x"); st != stOK {
+				t.Fatalf("retry after restart: status=%d", st)
+			}
+			a.uploads(true)
+			a.keeps(map[string][]byte{"x": teamMine})
+			if n, err := a.spool.Meta().CountLateRenames(); err != nil || n != 0 {
+				t.Errorf("persisted rows after consumed retry: n=%d err=%v, want 0", n, err)
+			}
+		})
+	})
+
+	// Combined SAVE-94 + SAVE-95: parent folder renamed AND app restarted mid-storm.
+	t.Run("folder_renamed_and_app_restarted", func(t *testing.T) {
+		askingApps(t, func(t *testing.T, a *offlineApp) {
+			a.mkdirOnServer("d")
+			a.onServer("/d/x", teamOld)
+			a.known("d/x")
+			a.onServer("/d/x.tmp", teamMine)
+			a.known("d/x.tmp")
+			c := a.dial()
+			dirFH := c.dir("/d/x.tmp")
+			op := a.own("d/x.tmp")
+			if st := c.renameOnce(dirFH, "x.tmp", dirFH, "x"); st != stJukebox {
+				op.finish(nil)
+				t.Fatalf("first wire try: status=%d, want JUKEBOX (%d)", st, stJukebox)
+			}
+			op.finish(nil)
+
+			a.arriveIn("d/x", teamTheirs)
+			if !a.c.rename("/d", "/e") {
+				t.Fatalf("rename /d -> /e failed: %s", strings.Join(a.c.log, "\n"))
+			}
+			a.kill()
+			if st := a.c.renameStatus("/e/x.tmp", "/e/x"); st != stOK {
+				t.Fatalf("retry after folder rename + restart: status=%d", st)
+			}
+			a.uploads(true)
+			a.keepsIn("e", map[string][]byte{"x": teamTheirs}, teamMine)
+			if n, err := a.spool.Meta().CountLateRenames(); err != nil || n != 0 {
+				t.Errorf("persisted rows after consumed retry: n=%d err=%v, want 0", n, err)
+			}
+		})
+	})
+}
+
+// SAVE-94: expired observations are pruned after the 2-minute TTL on startup
+// and on explicit prune, and corrupted SQLite payload rows are dropped safely
+// without affecting valid observations or panicking.
+func TestLateRenamePersistedExpiryAndCorruptRows(t *testing.T) {
+	onBothEngines(t, func(t *testing.T, start func(*testing.T) *offlineApp) {
+		a := start(t)
+		a.asks()
+		a.onServer("/x", teamOld)
+		a.known("x")
+		a.onServer("/x.tmp", teamMine)
+		a.known("x.tmp")
+
+		now := time.Now()
+		h := a.srv.Handler()
+		h.firstTries.now = func() time.Time { return now }
+
+		op := a.own("x.tmp")
+		if err := a.fs().Rename("x.tmp", "x"); !errors.Is(err, errFUSETimeout) {
+			op.finish(nil)
+			t.Fatalf("first try: %v, want try later", err)
+		}
+		op.finish(nil)
+		if n, err := a.spool.Meta().CountLateRenames(); err != nil || n != 1 {
+			t.Fatalf("expected 1 persisted row, got n=%d err=%v", n, err)
+		}
+
+		// Inject two corrupted payload rows alongside the valid row: bad JSON
+		// and unsupported payload version.
+		badRows := []metadata.LateRenameRow{
+			{
+				Key:          metadata.LateRenameKey{Principal: "0:", FromParentIno: 1, FromName: "bad1.tmp", ToParentIno: 1, ToName: "bad1"},
+				ObservedAtNs: now.UnixNano(),
+				ExpiresAtNs:  now.Add(firstTryKept).UnixNano(),
+				Payload:      []byte("{truncated"),
+			},
+			{
+				Key:          metadata.LateRenameKey{Principal: "0:", FromParentIno: 1, FromName: "bad2.tmp", ToParentIno: 1, ToName: "bad2"},
+				ObservedAtNs: now.UnixNano(),
+				ExpiresAtNs:  now.Add(firstTryKept).UnixNano(),
+				Payload:      []byte(`{"v":99}`),
+			},
+		}
+		if err := a.spool.Meta().SyncLateRenames(badRows, nil, 0); err != nil {
+			t.Fatalf("inject corrupt rows: %v", err)
+		}
+
+		// Clear RAM and reload within TTL: corrupt rows must be deleted cleanly
+		// while the valid row is restored.
+		h.firstTries.mu.Lock()
+		h.firstTries.all = nil
+		h.firstTries.count.Store(0)
+		h.firstTries.mu.Unlock()
+		h.firstTries.persistMu.Lock()
+		h.firstTries.inDB = nil
+		h.firstTries.persistMu.Unlock()
+
+		h.loadFirstTries(a.spool)
+		if n, err := a.spool.Meta().CountLateRenames(); err != nil || n != 1 {
+			t.Fatalf("corrupt rows not cleaned on load: n=%d err=%v, want 1", n, err)
+		}
+		key := a.fs().lateRenameKey("x.tmp", "x")
+		if _, ok := h.firstTries.of(key); !ok {
+			t.Fatal("valid row lost when loading alongside corrupt rows")
+		}
+
+		// Advance past 2-minute TTL and verify expiry pruning clears both RAM and DB.
+		now = now.Add(firstTryKept + time.Second)
+		if _, ok := h.firstTries.of(key); ok {
+			t.Fatal("expired entry still returned by of()")
+		}
+		pruned, err := h.pruneExpiredFirstTries()
+		if err != nil || pruned != 1 {
+			t.Fatalf("pruneExpiredFirstTries: pruned=%d err=%v, want 1", pruned, err)
+		}
+		if n, err := a.spool.Meta().CountLateRenames(); err != nil || n != 0 {
+			t.Fatalf("CountLateRenames after TTL prune: n=%d err=%v, want 0", n, err)
+		}
+		if !h.firstTries.none() {
+			t.Fatal("RAM still holds entries after TTL prune")
+		}
+	})
+}
+
+// SAVE-94: concurrent persistence updates/deletes/prunes stay race-free and
+// never resurrect deleted entries, and DB write errors fail safely without
+// panicking or leaking locks.
+func TestLateRenamePersistConcurrentAndErrorSafe(t *testing.T) {
+	a := startOfflineApp(t)
+	h := a.srv.Handler()
+	a.mkdirOnServer("d")
+	dirIno := a.store.LookupByPath("d").Inode
+
+	var wg sync.WaitGroup
+	for i := range 6 {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			k := lateRenameKey{
+				from: lateRenameEnd{parentIno: dirIno, name: fmt.Sprintf("f%d.tmp", id)},
+				to:   lateRenameEnd{parentIno: dirIno, name: fmt.Sprintf("f%d", id)},
+			}
+			row := metadata.MakeEntry(fmt.Sprintf("d/f%d", id), false, 128, time.Now(), uint64(500+id))
+			for j := range 25 {
+				h.firstTries.put(k, firstTry{dest: row, firstInFlight: true}, 0, true)
+				_, needSync := h.firstTries.answeredTrack(k, errFUSETimeout)
+				if needSync {
+					h.syncLateRenames(false, k)
+				}
+				if h.firstTries.latchTheirs(k, false, uint64(j+1)) {
+					h.syncLateRenames(false, k)
+				}
+				if j%5 == 0 {
+					_, _ = h.pruneExpiredFirstTries()
+				}
+				_, needDel := h.firstTries.answeredTrack(k, nil)
+				if needDel {
+					h.syncLateRenames(false, k)
+				}
+			}
+		}(i)
+	}
+	wg.Wait()
+
+	if !h.firstTries.none() {
+		t.Fatalf("RAM not empty after concurrent persist/delete cycles")
+	}
+	if n, err := a.spool.Meta().CountLateRenames(); err != nil || n != 0 {
+		t.Fatalf("SQLite not empty after concurrent persist/delete cycles: n=%d err=%v", n, err)
+	}
+
+	// Force SQLite error by closing the underlying DB: sync/load/prune must fail
+	// safely without panicking or leaking any locks.
+	k := lateRenameKey{
+		from: lateRenameEnd{parentIno: 1, name: "err.tmp"},
+		to:   lateRenameEnd{parentIno: 1, name: "err"},
+	}
+	h.firstTries.put(k, firstTry{firstInFlight: true}, 0, true)
+	_, _ = h.firstTries.answeredTrack(k, errFUSETimeout)
+
+	// Open a separate closed store/spool so cleanup of `a` stays clean.
+	closedStore, err := metadata.Open(filepath.Join(t.TempDir(), "closed.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := metadata.InitSpoolSchema(closedStore.DB()); err != nil {
+		t.Fatal(err)
+	}
+	closedMeta := metadata.NewSpoolStore(closedStore.DB())
+	closedSpool, err := NewSpoolStore(filepath.Join(t.TempDir(), "closed-spool"), 1<<20, closedMeta)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(closedSpool.Stop)
+	if err := closedStore.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	prevSpool := h.spool.Swap(closedSpool)
+	defer h.spool.Store(prevSpool)
+
+	// None of these may panic or deadlock when DB is closed.
+	h.syncLateRenames(true, k)
+	h.loadFirstTries(closedSpool)
+	if _, err := h.pruneExpiredFirstTries(); err == nil {
+		t.Fatal("expected error from pruneExpiredFirstTries on closed DB")
+	}
+	// Verify locks were not leaked: normal RAM operations still succeed.
+	if _, ok := h.firstTries.of(k); !ok {
+		t.Fatal("RAM entry lost after DB write error")
+	}
+	h.firstTries.answered(k, nil)
+	if !h.firstTries.none() {
+		t.Fatal("failed to clear RAM entry after DB write error")
+	}
+}
+
+// SAVE-94 Finding 4 regression: concurrent expiry pruning (both production
+// syncLateRenames periodic/forced prune and pruneExpiredFirstTries) must never
+// wipe f.inDB entries for unexpired keys concurrently consumed/rekeyed in RAM,
+// which would skip SQLite DELETE and resurrect consumed renames across restart.
+func TestLateRenameConcurrentPruneNeverOrphansConsumedRows(t *testing.T) {
+	for _, mode := range []string{"syncLateRenames_prune", "pruneExpiredFirstTries"} {
+		t.Run(mode, func(t *testing.T) {
+			a := startOfflineApp(t)
+			h := a.srv.Handler()
+			a.mkdirOnServer("d")
+			dirIno := a.store.LookupByPath("d").Inode
+
+			const workers = 4
+			const iters = 40
+			otherKey := lateRenameKey{
+				from: lateRenameEnd{parentIno: dirIno, name: "other.tmp"},
+				to:   lateRenameEnd{parentIno: dirIno, name: "other"},
+			}
+			stopPruner := make(chan struct{})
+			var prunerWG sync.WaitGroup
+			prunerWG.Add(1)
+			go func() {
+				defer prunerWG.Done()
+				for {
+					select {
+					case <-stopPruner:
+						return
+					default:
+						if mode == "syncLateRenames_prune" {
+							h.syncLateRenames(true, otherKey)
+						} else {
+							_, _ = h.pruneExpiredFirstTries()
+						}
+					}
+				}
+			}()
+
+			var wg sync.WaitGroup
+			for w := range workers {
+				wg.Add(1)
+				go func(id int) {
+					defer wg.Done()
+					for i := range iters {
+						k := lateRenameKey{
+							from: lateRenameEnd{parentIno: dirIno, name: fmt.Sprintf("w%d_%d.tmp", id, i)},
+							to:   lateRenameEnd{parentIno: dirIno, name: fmt.Sprintf("w%d_%d", id, i)},
+						}
+						row := metadata.MakeEntry(fmt.Sprintf("d/w%d_%d", id, i), false, 64, time.Now(), uint64(1000+id*iters+i))
+						h.firstTries.put(k, firstTry{dest: row, firstInFlight: true}, 0, true)
+						if _, needSync := h.firstTries.answeredTrack(k, errFUSETimeout); needSync {
+							h.syncLateRenames(false, k)
+						}
+						if _, needDel := h.firstTries.answeredTrack(k, nil); needDel {
+							h.syncLateRenames(false, k)
+						}
+					}
+				}(w)
+			}
+			wg.Wait()
+			close(stopPruner)
+			prunerWG.Wait()
+
+			if !h.firstTries.none() {
+				t.Fatal("RAM not empty after all renames consumed")
+			}
+			if n, err := a.spool.Meta().CountLateRenames(); err != nil || n != 0 {
+				t.Fatalf("orphaned %d consumed row(s) in SQLite after concurrent %s (err=%v)", n, mode, err)
+			}
+			// Simulate restart reload: zero consumed rows may be resurrected.
+			h.loadFirstTries(a.spool)
+			if !h.firstTries.none() {
+				t.Fatalf("consumed row(s) resurrected after reload following concurrent %s", mode)
+			}
+		})
+	}
+}
+
+// SAVE-94 Finding 5 regression: a backward wall-clock jump across restart must
+// clamp BOTH RAM was.at AND persisted SQLite expires_at_ns so expiry pruning
+// deletes the row after firstTryKept (2m) and a second restart does not reload
+// the stale observation.
+func TestLateRenameBackwardClockJumpClampsPersistedExpiry(t *testing.T) {
+	onBothEngines(t, func(t *testing.T, start func(*testing.T) *offlineApp) {
+		a := start(t)
+		a.asks()
+		a.onServer("/x", teamOld)
+		a.known("x")
+		a.onServer("/x.tmp", teamMine)
+		a.known("x.tmp")
+
+		now := time.Now()
+		h := a.srv.Handler()
+		h.firstTries.now = func() time.Time { return now }
+
+		op := a.own("x.tmp")
+		if err := a.fs().Rename("x.tmp", "x"); !errors.Is(err, errFUSETimeout) {
+			op.finish(nil)
+			t.Fatalf("first try: %v, want try later", err)
+		}
+		op.finish(nil)
+		if n, err := a.spool.Meta().CountLateRenames(); err != nil || n != 1 {
+			t.Fatalf("expected 1 persisted row, got n=%d err=%v", n, err)
+		}
+
+		// Simulate a 10-minute backward wall-clock jump at restart 1.
+		now = now.Add(-10 * time.Minute)
+		h.firstTries.mu.Lock()
+		h.firstTries.all = nil
+		h.firstTries.count.Store(0)
+		h.firstTries.mu.Unlock()
+		h.firstTries.persistMu.Lock()
+		h.firstTries.inDB = nil
+		h.firstTries.persistMu.Unlock()
+
+		h.loadFirstTries(a.spool)
+		key := a.fs().lateRenameKey("x.tmp", "x")
+		if _, ok := h.firstTries.of(key); !ok {
+			t.Fatal("clamped row missing immediately after restart 1")
+		}
+
+		// Advance 3 minutes (> 2m TTL): SQLite expires_at_ns must have been
+		// clamped at restart 1 so prune deletes it and restart 2 loads 0 rows.
+		now = now.Add(firstTryKept + time.Minute)
+		pruned, err := h.pruneExpiredFirstTries()
+		if err != nil || pruned != 1 {
+			t.Fatalf("after backward clock jump + 3m, pruneExpiredFirstTries: pruned=%d err=%v, want 1", pruned, err)
+		}
+		if n, err := a.spool.Meta().CountLateRenames(); err != nil || n != 0 {
+			t.Fatalf("SQLite still holds %d row(s) after clamped TTL elapsed (err=%v)", n, err)
+		}
+
+		// Simulate restart 2: stale row must not reload.
+		h.firstTries.mu.Lock()
+		h.firstTries.all = nil
+		h.firstTries.count.Store(0)
+		h.firstTries.mu.Unlock()
+		h.firstTries.persistMu.Lock()
+		h.firstTries.inDB = nil
+		h.firstTries.persistMu.Unlock()
+		h.loadFirstTries(a.spool)
+		if !h.firstTries.none() {
+			t.Fatal("stale row reloaded on second restart after clamped TTL elapsed")
+		}
+	})
+}
+
+// SAVE-94 + SAVE-95 Finding 1 regression: when a pending folder materializes
+// during a JUKEBOX first try, the rekeyed observation is persisted to SQLite
+// under the real server inode and survives an app restart.
+func TestLateRenameMaterializedDuringJukeboxPersistsAcrossRestart(t *testing.T) {
+	askingApps(t, func(t *testing.T, a *offlineApp) {
+		h := a.srv.Handler()
+		a.offline()
+		synIno := h.nextSyntheticInode()
+		if err := a.spool.addPendingDir("p", synIno); err != nil {
+			t.Fatalf("addPendingDir: %v", err)
+		}
+		dirEntry := metadata.MakeEntry("p", true, 0, time.Now(), synIno)
+		dirEntry.Mode = os.ModeDir | 0o755
+		dirEntry.LocalOnly = true
+		if err := a.store.Insert(dirEntry); err != nil {
+			t.Fatalf("insert pending dir: %v", err)
+		}
+		if !a.c.save("/p/x.tmp", teamMine) {
+			t.Fatalf("save /p/x.tmp: %s", strings.Join(a.c.log, "\n"))
+		}
+		a.uploads(false)
+		a.online()
+
+		jfs := a.fs()
+		err := jfs.tries("p/x.tmp", "p/x", func() error {
+			a.uploads(true)
+			op := a.own("p/x.tmp")
+			defer op.finish(nil)
+			a.drainer.materializePendingDirs()
+			untilTrue(t, "p materialized inside try", func() bool {
+				e := a.store.LookupByPath("p")
+				return e != nil && e.IsDir && !e.LocalOnly && !syntheticInode(e.Inode)
+			})
+			return errFUSETimeout
+		})
+		if !errors.Is(err, errFUSETimeout) {
+			t.Fatalf("first try: %v, want errFUSETimeout", err)
+		}
+		if n, err := a.spool.Meta().CountLateRenames(); err != nil || n != 1 {
+			t.Fatalf("rekeyed JUKEBOX observation not persisted to SQLite: n=%d err=%v", n, err)
+		}
+		a.arriveIn("p/x", teamTheirs)
+		untilTrue(t, "p/x.tmp uploaded", func() bool { a.send(); return !a.spool.waitsForUpload("p/x.tmp") })
+
+		// Restart app and retry: persisted rekeyed observation must protect p/x.
+		a.kill()
+		if err := a.asksAgain(func() error { return a.fs().Rename("p/x.tmp", "p/x") }); err != nil {
+			t.Fatalf("retry after restart: %v", err)
+		}
+		a.keepsIn("p", map[string][]byte{"x": teamTheirs}, teamMine)
+		if n, err := a.spool.Meta().CountLateRenames(); err != nil || n != 0 {
+			t.Errorf("persisted rows after consumed retry: n=%d err=%v, want 0", n, err)
+		}
+	})
+}

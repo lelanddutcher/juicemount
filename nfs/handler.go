@@ -1627,6 +1627,7 @@ func (h *JuiceMountHandler) SetSpool(spool *SpoolStore, drainer *Drainer) {
 		// nil drainer (the drainer's hooks are wired separately by the caller).
 		h.store.SetSpoolStore(spool.Meta())
 		h.checkMoves(spool)
+		h.loadFirstTries(spool)
 		defer h.loadHolds(spool) // when the spool is there for everybody
 
 		// NFS closes the file after every WRITE RPC, so finalize is driven

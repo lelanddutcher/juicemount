@@ -65,11 +65,12 @@ type SpoolRow struct {
 // strictly necessary at the connection-pool level. (The DB itself
 // serializes writes via WAL; the mutex is a contention-tracking aid.)
 type SpoolStore struct {
-	db      *sql.DB
-	kept    keptRows
-	unsent  neverSent
-	writeMu sync.Mutex
-	owner   atomic.Pointer[Store]
+	db            *sql.DB
+	kept          keptRows
+	unsent        neverSent
+	writeMu       sync.Mutex
+	lateRenamesMu sync.Mutex
+	owner         atomic.Pointer[Store]
 	// Test-only reply-loss seam after a real READY COMMIT, before admission.
 	continuationPostCommit  func() error
 	shutdownReadyPostCommit func() error // test-only reply loss after durable finalization
