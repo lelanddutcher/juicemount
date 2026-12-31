@@ -8,6 +8,8 @@ import (
 	"slices"
 	"testing"
 	"time"
+
+	"github.com/lelanddutcher/juicemount/internal/openfiles"
 )
 
 // SPEED-5: a save by rename or move-away (swap) is visible on the server
@@ -474,5 +476,45 @@ func TestSpeed5WhoOpenMaybeRespectedAfterEarlyRename(t *testing.T) {
 			got, ok := a.atName("closed-maybe.bin")
 			return ok && bytes.Equal(got, body2)
 		})
+	})
+}
+
+// SPEED-5 + remount regression: a remount that empties the open-file table while a
+// program has reopened and renamed a >= 1 MiB save must never be mistaken for a
+// post-rename closed walk by whoHeard or fastRenameClosedLocked.
+func TestSpeed5RemountWalkDoesNotFastFinalizeReopenedSave(t *testing.T) {
+	eachPauseApp(t, func(t *testing.T, a *offlineApp) {
+		k := a.withKernel()
+		a.spool.who.settle.Store(int64(smallSpoolFinalizeIdle))
+
+		body := patternedPayload(2<<20, 73)
+		fh, e, p := a.begun(k, "remount.tmp", body)
+		p.closes()
+		if a.c.commit(fh) != stOK {
+			t.Fatalf("commit remount.tmp: %v", a.c.log)
+		}
+		// Reopen the file and simulate a remount before rename so the open-file table
+		// is empty on the new mount when a walk arrives.
+		p2 := k.opens(a.fileOf(fh))
+		defer p2.closes()
+		k.remount(func() time.Duration { return 0 })
+		if !a.c.rename("/remount.tmp", "/remount.bin") {
+			t.Fatalf("rename remount.tmp: %v", a.c.log)
+		}
+		// Even if a walk on the new mount observes zero holders after rename, whoHeard
+		// must forget the old mount's closed observation and clear fastRename.
+		a.spool.whoHeard([]*SpoolEntry{e}, openfiles.Look{Began: time.Now(), Whole: true}, time.Millisecond, a.spool.mountOf(k))
+		e.mu.RLock()
+		fast := e.rec.fastRename
+		seenZero := e.who.seen.IsZero()
+		e.mu.RUnlock()
+		if fast || !seenZero {
+			t.Fatalf("remount walk left stale fastRename=%v seenZero=%v", fast, seenZero)
+		}
+		time.Sleep(renameFinalizeIdle + 150*time.Millisecond)
+		a.spool.sweepOnce(usualIdle)
+		if e.IsClosed() {
+			t.Fatal("SAVE-69 violation: remount-emptied walk fast-finalized reopened save")
+		}
 	})
 }

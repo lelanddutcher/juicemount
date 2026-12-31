@@ -831,6 +831,13 @@ func (s *SpoolStore) whoNobodyBatch(match []commitWaiter, files OpenFiles, mount
 		}
 		return
 	}
+	if mountAfter := s.mountOf(files); mountAfter != mount {
+		s.whoForgetOtherMount(entries, mountAfter)
+		for _, wt := range match {
+			wt.q.closed <- false
+		}
+		return
+	}
 	s.whoHeard(entries, look, took, mount)
 	for _, wt := range match {
 		wt.e.mu.RLock()
@@ -1143,6 +1150,11 @@ func (s *SpoolStore) whoStep(now time.Time) (next time.Duration) {
 		return next
 	}
 	w.pause = 0
+	if mountAfter := s.mountOf(files); mountAfter != mount {
+		s.whoForgetOtherMount(saves, mountAfter)
+		sooner(time.Millisecond)
+		return next
+	}
 	s.whoHeard(saves, look, took, mount)
 	sooner(time.Millisecond) // what the answers ask for next
 	return next
@@ -1155,6 +1167,18 @@ func (s *SpoolStore) whoNoVolume(saves []*SpoolEntry) {
 	for _, e := range saves {
 		e.mu.Lock()
 		e.whoForgetLocked()
+		e.mu.Unlock()
+	}
+}
+
+// whoForgetOtherMount forgets open-file observations that belonged to a different
+// mount than mount, preventing a remount-emptied walk from being treated as a close.
+func (s *SpoolStore) whoForgetOtherMount(saves []*SpoolEntry, mount whoMount) {
+	for _, e := range saves {
+		e.mu.Lock()
+		if !e.who.seen.IsZero() && e.who.mount != mount {
+			e.whoForgetLocked()
+		}
 		e.mu.Unlock()
 	}
 }
@@ -1278,6 +1302,8 @@ func (s *SpoolStore) whoHeard(saves []*SpoolEntry, look openfiles.Look, took tim
 		holders := by[w.file]
 		switch {
 		case w.file == 0 || w.hidden || e.closed || w.since.After(look.Began):
+		case !w.seen.IsZero() && w.mount != mount:
+			e.whoForgetLocked()
 		case w.looked.After(look.Began) || w.told.After(look.Began):
 			// A COMMIT asks beside the goroutine, and that answer is the newer one.
 		case len(holders) != 0 && w.left.After(look.Began):
