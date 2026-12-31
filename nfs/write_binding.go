@@ -532,9 +532,9 @@ func (f *writeFile) prepareTruncateProof(oldEOF, size int64) *inPlaceProof {
 		return nil
 	}
 	preCtimeNs := fileCtimeNs(preInfo)
-	info, hasInfo := f.handler.firstTries.trackedEvidenceFor(f.name, before, preExact, f.handler.matchesTrackedBefore)
+	info, hasInfo := f.handler.trackedLateRenameEvidenceFor(f.name, before, preExact)
 	if hasInfo && !info.probed && info.wantEvidence && (info.trackedAtNs == 0 || preCtimeNs == 0 || preCtimeNs >= info.trackedAtNs) {
-		f.handler.firstTries.latchTheirsAll(f.name, f.handler.store.UploadSeq())
+		f.handler.latchLateRenameTheirsAll(f.name, f.handler.store.UploadSeq())
 		return nil
 	}
 	var baseBlocks *trackedBlocks
@@ -548,11 +548,11 @@ func (f *writeFile) prepareTruncateProof(oldEOF, size int64) *inPlaceProof {
 		}
 		if hasInfo {
 			if info.blocks != nil && !curBlocks.equal(info.blocks) {
-				f.handler.firstTries.latchTheirsAll(f.name, f.handler.store.UploadSeq())
+				f.handler.latchLateRenameTheirsAll(f.name, f.handler.store.UploadSeq())
 				return nil
 			}
 			if info.blocks == nil && info.hasHash && wholeHash != info.sha256 {
-				f.handler.firstTries.latchTheirsAll(f.name, f.handler.store.UploadSeq())
+				f.handler.latchLateRenameTheirsAll(f.name, f.handler.store.UploadSeq())
 				return nil
 			}
 		}
@@ -603,9 +603,9 @@ func (f *writeFile) prepareWriteProof(oldEOF, targetEOF int64, parts []*gatherPa
 		return nil
 	}
 	preCtimeNs := fileCtimeNs(preInfo)
-	info, hasInfo := f.handler.firstTries.trackedEvidenceFor(f.name, before, preExact, f.handler.matchesTrackedBefore)
+	info, hasInfo := f.handler.trackedLateRenameEvidenceFor(f.name, before, preExact)
 	if hasInfo && !info.probed && info.wantEvidence && (info.trackedAtNs == 0 || preCtimeNs == 0 || preCtimeNs >= info.trackedAtNs) {
-		f.handler.firstTries.latchTheirsAll(f.name, f.handler.store.UploadSeq())
+		f.handler.latchLateRenameTheirsAll(f.name, f.handler.store.UploadSeq())
 		return nil
 	}
 	var baseBlocks *trackedBlocks
@@ -621,11 +621,11 @@ func (f *writeFile) prepareWriteProof(oldEOF, targetEOF int64, parts []*gatherPa
 		}
 		if hasInfo {
 			if info.blocks != nil && !curBlocks.equal(info.blocks) {
-				f.handler.firstTries.latchTheirsAll(f.name, f.handler.store.UploadSeq())
+				f.handler.latchLateRenameTheirsAll(f.name, f.handler.store.UploadSeq())
 				return nil
 			}
 			if info.blocks == nil && info.hasHash && wholeHash != info.sha256 {
-				f.handler.firstTries.latchTheirsAll(f.name, f.handler.store.UploadSeq())
+				f.handler.latchLateRenameTheirsAll(f.name, f.handler.store.UploadSeq())
 				return nil
 			}
 		}
@@ -674,7 +674,7 @@ func (f *writeFile) prepareWriteProof(oldEOF, targetEOF int64, parts []*gatherPa
 				return nil
 			}
 			if baseUnverified && b < oldCount && sha256.Sum256(oldBytes) != baseBlocks.hashes[b] {
-				f.handler.firstTries.latchTheirsAll(f.name, f.handler.store.UploadSeq())
+				f.handler.latchLateRenameTheirsAll(f.name, f.handler.store.UploadSeq())
 				return nil
 			}
 			if newLen == oldLen {
@@ -709,7 +709,7 @@ func (f *writeFile) prepareWriteProof(oldEOF, targetEOF int64, parts []*gatherPa
 }
 
 func (f *writeFile) verifyAndAdvanceLateRename(m metadata.OnlineMutation, before, e *metadata.Entry, proof *inPlaceProof) {
-	if !f.handler.firstTries.tracks(f.name) {
+	if !f.handler.tracksLateRename(f.name) {
 		return
 	}
 	if proof == nil || !proof.hasExpected || proof.expectedBlocks == nil {
@@ -739,7 +739,7 @@ func (f *writeFile) verifyAndAdvanceLateRename(m metadata.OnlineMutation, before
 			return
 		}
 		if sha256.Sum256(got) != proof.expectedBlocks.hashes[b] {
-			f.handler.firstTries.latchTheirsAll(f.name, f.handler.store.UploadSeq())
+			f.handler.latchLateRenameTheirsAll(f.name, f.handler.store.UploadSeq())
 			return
 		}
 	}
@@ -1005,7 +1005,7 @@ func (f *writeFile) truncateOwned(size int64, op *namespaceOperation) error {
 		}
 	}
 	var proof *inPlaceProof
-	if f.handler.firstTries.tracks(f.name) {
+	if f.handler.tracksLateRename(f.name) {
 		proof = f.prepareTruncateProof(oldEOF, size)
 	}
 	from := time.Now()
@@ -1174,7 +1174,7 @@ func (f *writeFile) writeBound(p []byte, off int64, positioned bool) (n int, err
 		return f.writeRounds(op, m, lead, own, &writeRound{with: with, parts: parts, bytes: bytes, full: full, since: from}, from)
 	}
 	var proof *inPlaceProof
-	if f.handler.firstTries.tracks(f.name) {
+	if f.handler.tracksLateRename(f.name) {
 		proof = f.prepareWriteProof(oldEOF, m.TargetEOF, parts)
 	}
 	wrote, err := f.put(parts, !positioned)

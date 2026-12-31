@@ -1627,6 +1627,7 @@ func (h *JuiceMountHandler) SetSpool(spool *SpoolStore, drainer *Drainer) {
 		// nil drainer (the drainer's hooks are wired separately by the caller).
 		h.store.SetSpoolStore(spool.Meta())
 		h.checkMoves(spool)
+		h.loadFirstTries(spool)
 		defer h.loadHolds(spool) // when the spool is there for everybody
 
 		// NFS closes the file after every WRITE RPC, so finalize is driven
@@ -1743,7 +1744,9 @@ func (h *JuiceMountHandler) applyLegacyDrainEffects(item metadata.DrainCommitIte
 	observedMemBuf := h.memBuf.captureEntry(item.NFSPath)
 	// A chmod to the mode the file already has still costs JuiceFS a
 	// metadata transaction (two round trips on a far link); skip it.
+	chmodRan := false
 	if owned.Mode().Perm() != receipt.Mode.Perm() {
+		chmodRan = true
 		if err := fd.Chmod(receipt.Mode.Perm()); err != nil {
 			if !errors.Is(err, syscall.EPERM) {
 				return err
@@ -1757,6 +1760,9 @@ func (h *JuiceMountHandler) applyLegacyDrainEffects(item metadata.DrainCommitIte
 	fi, err := fd.Stat()
 	if err != nil || fi.Mode().Perm() != receipt.Mode.Perm() {
 		return metadata.ErrMirrorConflict
+	}
+	if chmodRan {
+		h.uploadedCtimeAdvanced(item.NFSPath, fileCtimeNs(owned), fileCtimeNs(fi))
 	}
 	if err := h.store.ApplyLegacyDrainEffects(item, receipt, func(metadata.DrainCommitResult) {
 		if len(body) != 0 && cacheableMetaName(path.Base(item.NFSPath)) {
@@ -5919,7 +5925,7 @@ func (jfs *juiceFS) rename(oldpath, newpath string, op *namespaceOperation) erro
 	save, offline := jfs.handler.localSave(oldpath), pin.IsOffline()
 	destSave := jfs.handler.localSave(newpath) // it ends below
 	if op != nil && op.waited && oldpath != newpath {
-		jfs.handler.firstTries.markWaited(jfs.mutationKey("rename", oldpath, newpath))
+		jfs.handler.firstTries.markWaited(jfs.lateRenameKey(oldpath, newpath))
 	}
 	// late: a teammate's version came to the new name after the program asked (late_rename.go).
 	late := false
@@ -6694,6 +6700,12 @@ func (jfs *juiceFS) rename(oldpath, newpath string, op *namespaceOperation) erro
 			}
 		}
 
+		if !oldEntry.IsDir && !skipFUSERename && syntheticInode(oldEntry.Inode) {
+			if ino := jfs.handler.numberOnServer(oldEntry); ino != 0 && !syntheticInode(ino) {
+				jfs.handler.store.AdoptFileInode(newpath, oldEntry.Inode, ino)
+			}
+		}
+
 		// Publish rename event. IsSymlink must ride along: applyEvent (self-write
 		// pub/sub AND peers) rebuilds the destination entry from the event alone,
 		// and without the discriminator it collapses a renamed symlink back to a
@@ -6770,12 +6782,18 @@ func (jfs *juiceFS) RemoveDirectory(dirname string) error {
 
 func (jfs *juiceFS) removeAs(proc, filename string) error {
 	filename = strings.TrimPrefix(filename, "/")
-	if err := jfs.handler.afterMoves(filename); err != nil {
-		return err
+	run := func() error {
+		if err := jfs.handler.afterMoves(filename); err != nil {
+			return err
+		}
+		return jfs.namespaceMutation([]string{filename}, func(op *namespaceOperation) error {
+			return jfs.removeOnce(proc, filename, op)
+		})
 	}
-	return jfs.namespaceMutation([]string{filename}, func(op *namespaceOperation) error {
-		return jfs.removeOnce(proc, filename, op)
-	})
+	if proc == "remove" && !sillyName(filename) {
+		return jfs.triesRemove(filename, run)
+	}
+	return run()
 }
 
 func (jfs *juiceFS) remove(filename string, rmdir bool, op *namespaceOperation) error {
@@ -6804,21 +6822,36 @@ func (jfs *juiceFS) remove(filename string, rmdir bool, op *namespaceOperation) 
 		return nil
 	}
 	save, offline := jfs.handler.localSave(filename), pin.IsOffline()
+	var late bool
+	var expectCtimeNs int64
+	if !rmdir && !sillyName(filename) {
+		if op != nil && op.waited {
+			jfs.handler.firstTries.markWaited(jfs.lateRemoveKey(filename))
+		}
+		var err error
+		late, expectCtimeNs, err = jfs.teammateSinceRemove(filename, save)
+		if err != nil {
+			return err
+		}
+	}
+	if !rmdir && !late && !save.waits && jfs.handler.isKeptUnshown(filename, jfs.handler.store.LookupByPath(filename)) {
+		late = true
+	}
 	skipBackendRemove := save.onlyHere(offline)
 	_, moved := jfs.handler.movedForASave(filename)
-	if beneath := jfs.handler.unseenBeneath(filename, save); beneath && !offline && !moved {
+	if beneath := jfs.handler.unseenBeneath(filename, save); beneath && !offline && !moved && !late {
 		// The user sees and deletes the own version only.
 		skipBackendRemove = true
 		defer jfs.handler.showAgain(filename)
 	}
 	stays := func() error { return nil }
-	if offline {
+	if offline && !late {
 		var err error
-		if skipBackendRemove, stays, err = jfs.handler.removeOffline(filename, rmdir, save); err != nil {
+		if skipBackendRemove, stays, err = jfs.handler.removeOffline(filename, rmdir, save, expectCtimeNs); err != nil {
 			return err
 		}
 	}
-	waits := offline && !save.onlyHere(offline) // the server follows later (waiting_moves.go)
+	waits := offline && !late && !save.onlyHere(offline) // the server follows later (waiting_moves.go)
 
 	// Invalidate both read caches BEFORE the entry is evicted below (so the
 	// inode is still resolvable for the slice-cache drop).
@@ -6877,6 +6910,14 @@ func (jfs *juiceFS) remove(filename string, rmdir bool, op *namespaceOperation) 
 	var removeErr error
 	taken := false // a teammate has a new file at the name by now
 	kept := false  // that file had the name already: the delete left it (delete_known.go)
+	movedLateConflict := late && moved && !offline && !save.waits && !jfs.removeWasProbed(filename)
+	if late && !movedLateConflict {
+		jfs.handler.moves.forget(filename)
+		if spool := jfs.handler.spool.Load(); spool != nil {
+			spool.forgetRecentMove(filename)
+		}
+		kept, taken, skipBackendRemove = true, true, true
+	}
 	if !skipBackendRemove {
 		var gone bool
 		done := jfs.handler.ownChange(filename)
@@ -6884,25 +6925,31 @@ func (jfs *juiceFS) remove(filename string, rmdir bool, op *namespaceOperation) 
 			if rmdir {
 				return jfs.handler.fsRemove(filename)
 			}
-			return jfs.handler.removeKnown(filename, e, save)
+			if movedLateConflict {
+				return jfs.handler.removeKnown(filename, e, save, -1)
+			}
+			return jfs.handler.removeKnown(filename, e, save, max(expectCtimeNs, 0))
 		}, func() (is became, _ error) {
 			is, taken = jfs.handler.deleteBecame(filename, e, jfs.handler.numberOf(filename, e, save))
 			return is, nil
 		})
 		if errors.Is(removeErr, errTheirs) {
+			if spool := jfs.handler.spool.Load(); spool != nil {
+				spool.forgetRecentMove(filename)
+			}
 			kept, taken, removeErr = true, true, nil
 		}
 		done(removeErr)
 		if save.doneAlone(gone, removeErr) {
 			skipBackendRemove, removeErr = true, nil
-		} else if endedOffline(gone, removeErr) && !os.IsNotExist(removeErr) {
+		} else if !late && endedOffline(gone, removeErr) && !os.IsNotExist(removeErr) {
 			// It can have happened. This Mac goes on, and the server follows.
 			var alone bool
 			var err error
 			if rmdir {
 				alone, _, err = jfs.handler.deleteEmptyDirAlone(filename, e, true)
 			} else {
-				alone, _, err = jfs.handler.deleteAlone(filename, e, save, true)
+				alone, _, err = jfs.handler.deleteAloneBounded(filename, e, save, true, expectCtimeNs)
 			}
 			if err != nil {
 				removeErr = errors.Join(removeErr, err)
@@ -6921,15 +6968,14 @@ func (jfs *juiceFS) remove(filename string, rmdir bool, op *namespaceOperation) 
 		jfs.handler.noteEnded(e)
 	}
 	op.checkpoint("publish", filename)
-	if skipBackendRemove {
+	if skipBackendRemove && !kept {
 		op.settle = func() error { return jfs.handler.store.Delete(filename) } // the volume has no part in it
 	}
 
-	if !kept {
-		// Evict the live namespace immediately AFTER the dentry is gone. The
-		// deleted shadow keeps a retained NFS handle safe without relisting the old
-		// generation; the durable delete can then serialize behind a bulk insert
-		// without exposing the name to a back-to-back CREATE.
+	if !kept || (pin.IsOffline() && save.waits && e != nil && e.LocalOnly) {
+		// Evict the live namespace immediately AFTER the dentry is gone (or when
+		// offline kept-delete cancelled a waiting LocalOnly save whose spool file
+		// is now deleted so offline LOOKUP cannot serve a dead LocalOnly row).
 		jfs.handler.store.DeleteFromCacheForUnlink(filename)
 		if err := jfs.handler.store.Delete(filename); err != nil {
 			return err
@@ -7390,6 +7436,8 @@ func (jc *juiceChange) Chmod(name string, mode os.FileMode) error {
 		}
 		defer func() { rights.settle(backendEligible && !result.spoolPending && !result.backendApplied) }()
 		if backendEligible && !result.spoolPending {
+			before := h.beforeChange(rel)
+			preCtimeNs := h.beforeChangeCtimeAny(rel, before)
 			// The ctime-only change this makes is not another client's
 			// commit (metadata/mtime_span.go, review M1 of #99).
 			h.store.NoteOwnAttrChange(rel)
@@ -7431,6 +7479,9 @@ func (jc *juiceChange) Chmod(name string, mode os.FileMode) error {
 				<-nfsLstatGate
 				metrics.Default().ObserveFUSECall(metrics.FUSESrcForeground, metrics.FUSEOpChmod, metrics.FUSEGateNFSLstat,
 					depth, gateWait, time.Since(start), metrics.FUSEOutcomeOK)
+			}
+			if chmodErr == nil && before != nil {
+				h.chmodHere(rel, before, preCtimeNs)
 			}
 			switch err := chmodErr; {
 			case err == nil, os.IsNotExist(err):

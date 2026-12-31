@@ -79,6 +79,12 @@ var (
 // removeShown deletes the server's file at name when it is the file that this Mac
 // shows there (dest). errTheirs: a teammate's version has the name, and it stays.
 func (h *JuiceMountHandler) removeShown(name string, dest shownFile) error {
+	// If a previous delete just kept a teammate's version (regular file or symlink)
+	// at name and refreshed it into the mirror, an immediate back-to-back REMOVE
+	// before the client has looked up or listed that refreshed version must keep it too.
+	if !dest.save.waits && h.isKeptUnshown(name, dest.entry) {
+		return errTheirs
+	}
 	d := h.drainer.Load()
 	if d == nil || pin.IsOffline() || !dest.namesAFile() {
 		if d != nil && !pin.IsOffline() && dest.entry != nil && dest.entry.Mode.IsRegular() {
@@ -88,15 +94,12 @@ func (h *JuiceMountHandler) removeShown(name string, dest shownFile) error {
 		}
 		return h.fsRemove(name)
 	}
-	// If a previous delete just kept a teammate's version at name and refreshed it
-	// into the mirror, an immediate back-to-back REMOVE before the client has looked
-	// up or listed that refreshed version must keep it too.
-	if !dest.save.waits && h.isKeptUnshown(name, dest.entry) {
-		return errTheirs
-	}
 	// A version that nobody here has read, but that the list shows, is what the person
 	// deletes: unlike a rename, a delete takes no bytes of this Mac over it.
 	over, known := dest.shown(h)
+	if known && over.Inode != 0 && dest.ctimeNs != 0 && over.CtimeNs == 0 {
+		over.CtimeNs = dest.ctimeNs
+	}
 	for looked := false; ; {
 		if !known {
 			if looked {
@@ -108,6 +111,9 @@ func (h *JuiceMountHandler) removeShown(name string, dest shownFile) error {
 					return errTheirs
 				}
 				return notSent(err)
+			}
+			if over.Inode != 0 && dest.ctimeNs != 0 && over.CtimeNs != dest.ctimeNs {
+				return errTheirs
 			}
 			looked = true
 		}
@@ -131,7 +137,7 @@ func (h *JuiceMountHandler) removeShown(name string, dest shownFile) error {
 		if !nameTaken(err) {
 			return err
 		}
-		if looked {
+		if looked || dest.ctimeNs != 0 {
 			return errTheirs
 		}
 		known = false
@@ -265,7 +271,7 @@ func (h *JuiceMountHandler) keptTheirs(name string) {
 	jmlog.Warn("remove: a teammate saved a version that this Mac had not shown; the delete leaves it under its name",
 		"path", name)
 	h.dropNameCaches(name)
-	if d := h.drainer.Load(); d != nil {
+	if d := h.drainer.Load(); d != nil && !pin.IsOffline() {
 		rt := d.nsRoute()
 		dest := d.backendPath(name)
 		if err := h.showServersFile(d, rt, name, dest); err != nil {
@@ -274,8 +280,14 @@ func (h *JuiceMountHandler) keptTheirs(name string) {
 			h.showAgain(name)
 			return
 		}
-		if row := h.store.LookupByPath(name); row != nil && row.Mode.IsRegular() {
-			h.noteKept(name, h.fileOf(row.Inode))
+		if row := h.store.LookupByPath(name); row != nil && (row.Mode.IsRegular() || row.Mode&os.ModeSymlink != 0) {
+			if !row.LocalOnly {
+				if ino := h.fileOf(row.Inode); ino != 0 && !syntheticInode(ino) {
+					h.noteKept(name, ino)
+					return
+				}
+			}
+			h.noteKept(name, 0)
 			return
 		}
 		// Server holds a non-regular entry (e.g., directory) or nothing: clear any
@@ -285,6 +297,14 @@ func (h *JuiceMountHandler) keptTheirs(name string) {
 		h.showAgain(name)
 		return
 	}
+	if row := h.store.LookupByPath(name); row != nil && !row.LocalOnly && (row.Mode.IsRegular() || row.Mode&os.ModeSymlink != 0) {
+		if ino := h.fileOf(row.Inode); ino != 0 && !syntheticInode(ino) {
+			h.noteKept(name, ino)
+			h.showAgain(name)
+			return
+		}
+	}
+	h.noteKept(name, 0)
 	h.showAgain(name)
 }
 

@@ -179,15 +179,21 @@ func (h *JuiceMountHandler) applyEngineDrainEffects(item metadata.DrainCommitIte
 		return metadata.ErrMirrorConflict
 	}
 	obsSidecar, obsMemBuf := h.sidecar.captureEntry(item.NFSPath), h.memBuf.captureEntry(item.NFSPath)
+	chmodRan := false
 	if owned.Mode().Perm() != receipt.Mode.Perm() {
+		chmodRan = true
 		if err := ef.Chmod(receipt.Mode.Perm()); err != nil {
 			if fi, serr := ef.Stat(); !errors.Is(err, syscall.EPERM) || serr != nil || fi.Mode().Perm() != receipt.Mode.Perm() {
 				return err
 			}
 		}
 	}
-	if fi, err := ef.Stat(); err != nil || fi.Mode().Perm() != receipt.Mode.Perm() {
+	fi, err := ef.Stat()
+	if err != nil || fi.Mode().Perm() != receipt.Mode.Perm() {
 		return metadata.ErrMirrorConflict
+	}
+	if chmodRan {
+		h.uploadedCtimeAdvanced(item.NFSPath, fileCtimeNs(owned), fileCtimeNs(fi))
 	}
 	return h.store.ApplyLegacyDrainEffects(item, receipt, func(metadata.DrainCommitResult) {
 		if len(body) != 0 && cacheableMetaName(path.Base(item.NFSPath)) {
@@ -254,6 +260,9 @@ func (d *Drainer) nsLstatUnixBounded(rt drainRoute, name string, timeout time.Du
 	defer cancel()
 	a, _, err := d.ns.metaResolve(ctx, rt.me, rel, false)
 	if err != nil {
+		if ctx.Err() != nil || errors.Is(err, context.DeadlineExceeded) {
+			return unix.Stat_t{}, errFUSETimeout
+		}
 		return unix.Stat_t{}, err
 	}
 	return engineUnixStat(a), nil
