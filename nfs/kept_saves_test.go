@@ -367,9 +367,15 @@ func TestMoveOverASaveBesideATeammate(t *testing.T) {
 		}
 		a.uploads(true)
 		a.online()
+		a.nothingWaits(20 * time.Second)
 		untilTrue(t, "this Mac lists both", func() bool {
 			infos, err := (&juiceFS{handler: a.srv.Handler()}).ReadDir("")
-			return err == nil && len(infos) == 2
+			if err != nil || len(infos) != 2 {
+				return false
+			}
+			return slices.ContainsFunc(infos, func(fi os.FileInfo) bool {
+				return fi.Name() == "x.json" && fi.Size() == int64(len(teamMine))
+			})
 		})
 		a.beside("x.json", teamMine, teamTheirs)
 		a.keptIs("at the end")

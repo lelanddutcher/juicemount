@@ -3038,10 +3038,33 @@ func (jfs *juiceFS) checkHandle(name string, inode uint64) error {
 
 // refuseOtherFile answers a write through a handle of another file than inode
 // (0: not known), which has name now. If the handle's file still exists, a
-// teammate renamed it, and the write follows it.
+// teammate renamed it, and the write follows it. When a local waiting save
+// (synthetic inode) shadows name, the handle's file may still be at name on
+// the server rather than moved away; returning errFileReplaced would loop
+// because SettleHandle finds it at name. Refuse with STALE instead.
 func (jfs *juiceFS) refuseOtherFile(name string, inode uint64) error {
-	if last, known := jfs.handler.store.FileOnVolume(jfs.file); known && jfs.handler.movedAway(&metadata.Entry{Path: name, Inode: last}, inode) {
-		return errFileReplaced // a teammate renamed the handle's file: SettleHandle finds it
+	clean := strings.TrimPrefix(name, "/")
+	if inode == 0 {
+		if spool := jfs.handler.spool.Load(); spool != nil {
+			if save, ok := spool.LookupActive(clean); ok {
+				inode = save.Inode()
+			}
+		}
+	}
+	if last, known := jfs.handler.store.FileOnVolume(jfs.file); known {
+		stillHere := false
+		if syntheticInode(inode) {
+			if pin.IsOffline() {
+				stillHere = true
+			} else if cur, ok := jfs.handler.inodeInRedis(clean); ok && cur == last {
+				stillHere = true
+			} else if fi, err := jfs.handler.volumeLstat(clean); err == nil && fi != nil && statInode(fi) == last {
+				stillHere = true
+			}
+		}
+		if !stillHere && jfs.handler.movedAway(&metadata.Entry{Path: name, Inode: last}, inode) {
+			return errFileReplaced // a teammate renamed the handle's file: SettleHandle finds it
+		}
 	}
 	jmlog.Warn("refusing a write through the handle of a file that was replaced",
 		"path", name, "handle_inode", fmt.Sprintf("%x", jfs.file), "inode", fmt.Sprintf("%x", inode))
@@ -6147,7 +6170,19 @@ func (jfs *juiceFS) rename(oldpath, newpath string, op *namespaceOperation) erro
 		absent := metadata.SpoolBase{Kind: metadata.SpoolBaseAbsent}
 		known = &knownFile{base: absent, epoch: save.epoch, waits: true, own: &absent}
 	}
+	if save.waits && oldEntry != nil && oldpath != newpath && mirrorIsAnother(jfs.handler.store, save.base, oldEntry) {
+		if known == nil {
+			known = &knownFile{offline: offline}
+		}
+		known.alone = true
+	}
+	var destActiveIno uint64
 	if spool := jfs.handler.spool.Load(); spool != nil {
+		if oldpath != newpath {
+			if active, ok := spool.LookupActive(newpath); ok {
+				destActiveIno = active.Inode()
+			}
+		}
 		if alone != nil {
 			written, undo, err := alone.record(newpath)
 			if err != nil {
@@ -6377,11 +6412,12 @@ func (jfs *juiceFS) rename(oldpath, newpath string, op *namespaceOperation) erro
 	// A save that goes beside a version that it did not see: that version keeps the name.
 	beside := save.waits && (late || save.base.Kind == metadata.SpoolBaseAtomicConflict) && uploaded == nil && migrated > 0
 	skipFUSERename = skipFUSERename || alone != nil || beside
-	if migrated > 0 && uploaded == nil && here {
+	if migrated > 0 && uploaded == nil && (here || (oldpath != newpath && oldEntry != nil && jfs.handler.rowOfAnother(newpath, oldEntry, save))) {
 		// The save made the name. A file that the server has there is a teammate's: it
 		// keeps the name, also when a listing has put its row there meanwhile.
 		skipFUSERename = true
 	}
+	afterFailedUnlock := func() {}
 	if !skipFUSERename {
 		// The rename's ctime change is this client's own, on every branch
 		// below (metadata/mtime_span.go; review N2 of #99).
@@ -6421,14 +6457,19 @@ func (jfs *juiceFS) rename(oldpath, newpath string, op *namespaceOperation) erro
 			if err = jfs.handler.leaveUploaded(oldpath, newpath, save); err != nil {
 				return err
 			}
+			save.base = metadata.SpoolBase{Kind: metadata.SpoolBaseAtomicConflict}
 			uploaded, skipFUSERename, beside = nil, true, true
 		}
 		if migrated > 0 && uploaded == nil && save.doneAlone(gone, err) {
 			here, skipFUSERename, err = true, true, os.ErrNotExist // as when the volume says that it has no such file
 		}
-		if endedOffline(gone, err) && !os.IsNotExist(err) && jfs.handler.afterFailedRename(oldpath, newpath, oldEntry, destEntry, save) {
-			here, skipFUSERename, err = true, true, nil
-			alone = &serverChange{}
+		if endedOffline(gone, err) && !os.IsNotExist(err) {
+			if unlock, ok := jfs.handler.afterFailedRename(oldpath, newpath, oldEntry, destEntry, save, destSave, migrated > 0); ok {
+				defer unlock()
+				afterFailedUnlock = unlock
+				here, skipFUSERename, err = true, true, nil
+				alone = &serverChange{}
+			}
 		}
 		if errors.Is(err, errNotSent) && migrated == 0 && !op.mutated {
 			return err // nothing has changed, here or there; the client comes back
@@ -6493,15 +6534,20 @@ func (jfs *juiceFS) rename(oldpath, newpath string, op *namespaceOperation) erro
 		jfs.handler.store.NoteOwnChange(jfs.handler.numberOnServer(oldEntry)) // the new name moved its change time
 	}
 	if migrated == 0 && alone != nil {
-		if err := jfs.handler.keepReplaced(newpath); err != nil {
+		err := jfs.handler.keepReplaced(newpath)
+		afterFailedUnlock()
+		if err != nil {
 			op.mutated = !offline // then the record is of a rename that the server can have made
 			stays()
 			return err
 		}
 	} else if migrated == 0 {
+		afterFailedUnlock()
 		if err := jfs.handler.endReplaced(newpath); err != nil {
 			return err
 		}
+	} else {
+		afterFailedUnlock()
 	}
 	if !late && (oldEntry == nil || (destEntry != nil && !jfs.handler.store.SameFile(oldEntry.Inode, destEntry.Inode))) {
 		jfs.handler.noteEnded(destEntry)
@@ -6592,6 +6638,18 @@ func (jfs *juiceFS) rename(oldpath, newpath string, op *namespaceOperation) erro
 	jfs.handler.noteSingleChildInsert(newpath)
 
 	// Update visibility and durable rows while both names remain reserved.
+	forgetReplacedDest := func() {
+		if oldpath == newpath {
+			return
+		}
+		if destActiveIno != 0 && (oldEntry == nil || !jfs.handler.store.SameFile(oldEntry.Inode, destActiveIno)) {
+			jfs.handler.forgetUnuploadedSynthetic(destActiveIno, newpath, false)
+		}
+		if destEntry != nil && (oldEntry == nil || !jfs.handler.store.SameFile(oldEntry.Inode, destEntry.Inode)) {
+			jfs.handler.forgetUnuploadedSynthetic(destEntry.Inode, newpath, destEntry.IsDir)
+		}
+	}
+
 	// oldEntry was resolved above (the pooled-fd invalidation needs its type);
 	// nothing between there and here mutates the mirror.
 	if oldEntry != nil {
@@ -6612,6 +6670,7 @@ func (jfs *juiceFS) rename(oldpath, newpath string, op *namespaceOperation) erro
 				}
 				moved, settleErr := settle()
 				if settleErr != nil || !moved {
+					forgetReplacedDest()
 					op.mutated = settleErr != nil
 					op.settle = func() error {
 						_, err := settle()
@@ -6651,6 +6710,14 @@ func (jfs *juiceFS) rename(oldpath, newpath string, op *namespaceOperation) erro
 		// pub/sub AND peers) rebuilds the destination entry from the event alone,
 		// and without the discriminator it collapses a renamed symlink back to a
 		// 0644 regular file — re-clobbering the type the clone above preserved.
+		forgetReplacedDest()
+		if syntheticInode(oldEntry.Inode) && oldpath != newpath {
+			jfs.handler.store.RecordSyntheticHandle(oldEntry.Inode, newpath)
+		}
+		if migrated > 0 && uploaded == nil && skipFUSERename && oldpath != newpath && jfs.handler.rowOfAnother(newpath, oldEntry, save) {
+			op.settle = func() error { return jfs.handler.settleMovedSave(oldpath, newpath, oldEntry) }
+			return op.settle()
+		}
 		if alone != nil || beside {
 			return nil // it has not happened for anybody else yet
 		}
@@ -6659,10 +6726,6 @@ func (jfs *juiceFS) rename(oldpath, newpath string, op *namespaceOperation) erro
 				spool.noteRecentMove(oldpath, newpath)
 			}
 			return nil
-		}
-		if migrated > 0 && uploaded == nil && here && jfs.handler.rowOfAnother(newpath, oldEntry, save) {
-			op.settle = func() error { return jfs.handler.settleName(newpath) }
-			return op.settle()
 		}
 		jfs.handler.publishEvent(metadata.MetadataEvent{
 			Op: "rename", Path: newpath, OldPath: oldpath,
@@ -6683,13 +6746,27 @@ func (jfs *juiceFS) rename(oldpath, newpath string, op *namespaceOperation) erro
 		// the volume then failed the rename for good: the file is not there yet.
 		// settleName does not follow a link: a renamed symlink stays one.
 		if err := jfs.handler.settleName(newpath); err != nil {
+			forgetReplacedDest()
 			return err
 		}
+		forgetReplacedDest()
 		if jfs.handler.store.LookupByPath(newpath) == nil {
 			return &os.PathError{Op: "rename", Path: newpath, Err: syscall.ENOENT}
 		}
 	}
 	return nil
+}
+
+// forgetUnuploadedSynthetic drops a synthetic handle mapping when an unuploaded
+// regular file is removed or replaced, so stale handles cannot later fall back
+// to a different file at its old path.
+func (h *JuiceMountHandler) forgetUnuploadedSynthetic(inode uint64, name string, isDir bool) {
+	if !syntheticInode(inode) || isDir || isSidecarName(path.Base(name)) {
+		return
+	}
+	if _, uploaded := h.store.FileOnVolume(inode); !uploaded {
+		h.store.ForgetSyntheticHandle(inode)
+	}
 }
 
 func (jfs *juiceFS) Remove(filename string) error {
@@ -6784,7 +6861,11 @@ func (jfs *juiceFS) remove(filename string, rmdir bool, op *namespaceOperation) 
 	// mid-flight drain can't resurrect the file we're about to delete. A
 	// drain already copying to FUSE undoes its write when it finds the row
 	// gone at MarkDrainComplete.
+	var activeIno uint64
 	if spool := jfs.handler.spool.Load(); spool != nil && !held {
+		if active, ok := spool.LookupActive(filename); ok {
+			activeIno = active.Inode()
+		}
 		changed, err := spool.cancelForDelete(filename)
 		op.mutated = changed
 		if err != nil {
@@ -6922,6 +7003,8 @@ func (jfs *juiceFS) remove(filename string, rmdir bool, op *namespaceOperation) 
 	// Rename already carries/clears the mark (see Rename); Remove never did.
 	jfs.handler.clearWriteSize(filename)
 	jfs.handler.inPlaceHoles.forget(filename)
+	jfs.handler.forgetUnuploadedSynthetic(removedIno, filename, e != nil && e.IsDir)
+	jfs.handler.forgetUnuploadedSynthetic(activeIno, filename, false)
 	if spool := jfs.handler.spool.Load(); spool != nil && !skipBackendRemove && !kept {
 		spool.conflicts.over(filename, true)
 	}

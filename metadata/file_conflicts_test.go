@@ -135,3 +135,84 @@ func TestRetireConflictCopies(t *testing.T) {
 		t.Errorf("failed saves: %q %v", left, err)
 	}
 }
+
+// An unread teammate file with no conflict copy yet is stored in unread_files
+// (separate from file_conflicts), so it never appears in ListFileConflicts,
+// never pollutes or evicts real conflict history, follows renames, and is
+// atomically superseded when a real conflict is recorded.
+func TestUnreadFileWithoutCopyIsUnseenAndNotListed(t *testing.T) {
+	s := NewSpoolStore(openTestDB(t))
+	if err := s.NoteUnreadFile("d/x", 42); err != nil {
+		t.Fatal(err)
+	}
+	if list, err := s.ListUnreadFiles(); err != nil || len(list) != 1 || list[0].Path != "d/x" || list[0].There != 42 {
+		t.Fatalf("ListUnreadFiles = %+v, %v; want one unread marker for d/x", list, err)
+	}
+	if list := openConflicts(t, s); len(list) != 0 {
+		t.Fatalf("UnseenFileConflicts = %+v, want empty (separate table)", list)
+	}
+	if listed, err := s.ListFileConflicts(20); err != nil || len(listed) != 0 {
+		t.Fatalf("ListFileConflicts = %+v, %v; want empty", listed, err)
+	}
+	// Moving follows parent/file rename cleanly.
+	if err := s.MoveUnreadFile("d/x", "e/x"); err != nil {
+		t.Fatal(err)
+	}
+	if list, err := s.ListUnreadFiles(); err != nil || len(list) != 1 || list[0].Path != "e/x" || list[0].There != 42 {
+		t.Fatalf("ListUnreadFiles after move = %+v, %v", list, err)
+	}
+	// A real conflict atomically supersedes the unread marker and appears in the menu.
+	if err := s.NoteFileConflict(FileConflict{Path: "e/x", Copy: "e/x (conflict 1)", There: 42, Unseen: true, RowID: 7}); err != nil {
+		t.Fatal(err)
+	}
+	if list, err := s.ListUnreadFiles(); err != nil || len(list) != 0 {
+		t.Fatalf("ListUnreadFiles after real conflict = %+v, %v; want empty", list, err)
+	}
+	if list := openConflicts(t, s); len(list) != 1 || list[0].Copy != "e/x (conflict 1)" {
+		t.Fatalf("unseen after real conflict = %+v", list)
+	}
+	if listed, err := s.ListFileConflicts(20); err != nil || len(listed) != 1 || listed[0].Copy != "e/x (conflict 1)" {
+		t.Fatalf("ListFileConflicts after real conflict = %+v, %v", listed, err)
+	}
+	if err := s.FileConflictOver("e/x"); err != nil {
+		t.Fatal(err)
+	}
+	if list := openConflicts(t, s); len(list) != 0 {
+		t.Fatalf("unseen after FileConflictOver = %+v, want empty", list)
+	}
+}
+
+// Many unread-file mark/clear cycles must never pollute file_conflicts or evict
+// real conflict history from the 200-row retention window.
+func TestUnreadFilesNeverEvictRealConflictHistory(t *testing.T) {
+	s := NewSpoolStore(openTestDB(t))
+	if err := s.NoteFileConflict(FileConflict{Path: "real.txt", Copy: "real (conflict 1).txt", There: 99, Unseen: false, RowID: 1}); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < fileConflictsKept+10; i++ {
+		p := fmt.Sprintf("u%d.txt", i)
+		if err := s.NoteUnreadFile(p, uint64(1000+i)); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.UnreadFileOver(p); err != nil {
+			t.Fatal(err)
+		}
+	}
+	listed, err := s.ListFileConflicts(20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(listed) != 1 || listed[0].Path != "real.txt" {
+		t.Fatalf("ListFileConflicts = %+v, want [real.txt]", listed)
+	}
+	if unread, err := s.ListUnreadFiles(); err != nil || len(unread) != 0 {
+		t.Fatalf("ListUnreadFiles = %+v, %v; want empty", unread, err)
+	}
+	var emptyRows int
+	if err := s.db.QueryRow(`SELECT COUNT(*) FROM file_conflicts WHERE copy=''`).Scan(&emptyRows); err != nil {
+		t.Fatal(err)
+	}
+	if emptyRows != 0 {
+		t.Fatalf("empty-copy rows in file_conflicts = %d, want 0", emptyRows)
+	}
+}
