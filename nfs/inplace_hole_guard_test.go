@@ -425,3 +425,174 @@ func TestThePagesThatSQLiteReservesAreRead(t *testing.T) {
 		}
 	})
 }
+
+// SAVE-47: a program reserves space with SETATTR{size} (ftruncate-to-grow) and
+// writes a small part in the newly extended region. Reading the zero-extended
+// space before that write must succeed immediately (no 90 s JUKEBOX hold) on
+// both FUSE and direct engines, while out-of-order writes past the extended
+// size remain guarded.
+func TestPreExtendedFileWithWriteInExtendedRegionDoesNotStallReads(t *testing.T) {
+	const (
+		seedLen  = 4096
+		growSize = 256 << 10
+		writeOff = 128 << 10
+		readOff  = 32 << 10
+		oooOff   = 512 << 10
+		oooRead  = 384 << 10
+		grow2    = 1 << 20
+	)
+	seed := bytes.Repeat([]byte{'A'}, seedLen)
+	tail := bytes.Repeat([]byte{'B'}, seedLen)
+	far := bytes.Repeat([]byte{'C'}, seedLen)
+
+	eachEngine(t, func(t *testing.T, a *offlineApp) {
+		a.onServer("/sparse.dat", seed)
+		a.known("sparse.dat")
+
+		st, fh := a.c.lookup("/sparse.dat")
+		if st != stOK {
+			t.Fatalf("lookup /sparse.dat: %d", st)
+		}
+
+		// 1. Program explicitly extends the file via SETATTR{size}.
+		if !a.c.cutAt(fh, growSize) {
+			t.Fatalf("SETATTR{size=%d} failed: %v", growSize, a.c.log)
+		}
+		if got := a.srv.Handler().inPlaceHoles.holes.Load(); got != 0 {
+			t.Fatalf("SETATTR grow armed holes=%d, want 0", got)
+		}
+
+		// 2. Program writes a small part in the newly extended region.
+		if st := a.c.writeOnceAt(fh, writeOff, tail); st != stOK {
+			t.Fatalf("WRITE at %d: %d", writeOff, st)
+		}
+		if got := a.srv.Handler().inPlaceHoles.holes.Load(); got != 0 {
+			t.Fatalf("write inside SETATTR-extended region armed holes=%d, want 0", got)
+		}
+
+		readAt := func(off uint64, count uint32) (uint32, []byte) {
+			t.Helper()
+			r, err := a.c.v.Call(&struct {
+				rpc.Header
+				FH     []byte
+				Offset uint64
+				Count  uint32
+			}{hdr(6), fh, off, count})
+			if err != nil {
+				t.Fatal(err)
+			}
+			code, _ := xdr.ReadUint32(r)
+			if code != stOK {
+				return code, nil
+			}
+			// Skip post_op_attr (bool + 84 bytes when present), count, eof.
+			if hasAttr, _ := xdr.ReadUint32(r); hasAttr != 0 {
+				var skip [84]byte
+				_, _ = r.Read(skip[:])
+			}
+			_, _ = xdr.ReadUint32(r) // count
+			_, _ = xdr.ReadUint32(r) // eof
+			data, _ := xdr.ReadOpaque(r)
+			return code, data
+		}
+
+		// 3. Reading BEFORE the small write (in the zero-extended gap) succeeds immediately.
+		code, data := readAt(readOff, seedLen)
+		if code != stOK {
+			t.Fatalf("READ of zero-extended gap at %d returned status %d (want %d, not JUKEBOX %d)", readOff, code, stOK, stJukebox)
+		}
+		if len(data) != seedLen || !allZero(data) {
+			t.Fatalf("READ of zero-extended gap returned %d bytes (allZero=%v), want %d zero bytes", len(data), allZero(data), seedLen)
+		}
+
+		// 4. Reading the small write itself returns the written bytes.
+		code, data = readAt(writeOff, seedLen)
+		if code != stOK || !bytes.Equal(data, tail) {
+			t.Fatalf("READ at written offset %d: status=%d len=%d match=%v", writeOff, code, len(data), bytes.Equal(data, tail))
+		}
+
+		// 5. Reading straddling seed + zero-extended space returns both immediately.
+		code, data = readAt(0, seedLen*2)
+		if code != stOK || len(data) != seedLen*2 || !bytes.Equal(data[:seedLen], seed) || !allZero(data[seedLen:]) {
+			t.Fatalf("straddling READ: status=%d len=%d", code, len(data))
+		}
+
+		// 6. An out-of-order WRITE PAST the extended size STILL guards the new gap.
+		if st := a.c.writeOnceAt(fh, oooOff, far); st != stOK {
+			t.Fatalf("out-of-order WRITE at %d: %d", oooOff, st)
+		}
+		if got := a.srv.Handler().inPlaceHoles.holes.Load(); got == 0 {
+			t.Fatal("out-of-order write past SETATTR-extended size did not arm hole guard")
+		}
+		if code, _ := readAt(oooRead, seedLen); code != stJukebox {
+			t.Fatalf("READ inside out-of-order gap past extended size returned %d, want JUKEBOX (%d)", code, stJukebox)
+		}
+		// Valid prefix [0, growSize) remains immediately readable.
+		if code, data := readAt(readOff, seedLen); code != stOK || len(data) != seedLen || !allZero(data) {
+			t.Fatalf("READ of previously extended valid prefix failed while out-of-order hole exists: status=%d len=%d", code, len(data))
+		}
+
+		// 7. Program explicitly extends past the out-of-order write via SETATTR{size}: wait ends.
+		if !a.c.cutAt(fh, grow2) {
+			t.Fatalf("second SETATTR{size=%d} failed: %v", grow2, a.c.log)
+		}
+		if got := a.srv.Handler().inPlaceHoles.holes.Load(); got != 0 {
+			t.Fatalf("holes=%d after second SETATTR grow, want 0", got)
+		}
+		if code, data := readAt(oooRead, seedLen); code != stOK || len(data) != seedLen || !allZero(data) {
+			t.Fatalf("READ after second SETATTR grow: status=%d len=%d allZero=%v", code, len(data), allZero(data))
+		}
+	})
+}
+
+// SAVE-47 unit invariants for inPlaceTracker.noteTruncate: grow advances the
+// readable prefix (including against stale-mirror baseSize on subsequent writes),
+// ends an active out-of-order hold, and shrink clamps down so a later
+// out-of-order write above the shrunk size is still guarded.
+func TestSetattrGrowEndsOutOfOrderHoldAndShrinkPreservesGuard(t *testing.T) {
+	var tr inPlaceTracker
+
+	// Grow from 4 KiB to 8 MiB, then write a small chunk at 2 MiB with a stale base=4 KiB.
+	tr.noteTruncate("sparse.bin", 4096, 8<<20)
+	if got := tr.holes.Load(); got != 0 {
+		t.Fatalf("holes=%d after grow, want 0", got)
+	}
+	tr.noteWrite("sparse.bin", 4096, 2<<20, 2<<20+4096)
+	if got := tr.holes.Load(); got != 0 {
+		t.Fatalf("holes=%d after write inside grown region with stale base, want 0", got)
+	}
+	if limit, hold := tr.inPlaceReadBound("sparse.bin", 64<<10, 4096); hold || limit != 4096 {
+		t.Fatalf("read inside grown region: limit=%d hold=%v, want (4096, false)", limit, hold)
+	}
+
+	// Out-of-order write past 8 MiB (at 10 MiB) arms a hold on [8 MiB, 10 MiB).
+	tr.noteWrite("sparse.bin", 8<<20, 10<<20, 10<<20+4096)
+	if got := tr.holes.Load(); got != 1 {
+		t.Fatalf("holes=%d after out-of-order write past grown size, want 1", got)
+	}
+	if _, hold := tr.inPlaceReadBound("sparse.bin", 9<<20, 4096); !hold {
+		t.Fatal("out-of-order gap past grown size was not held")
+	}
+	if limit, hold := tr.inPlaceReadBound("sparse.bin", 64<<10, 4096); hold || limit != 4096 {
+		t.Fatalf("valid grown prefix held during later out-of-order write: limit=%d hold=%v", limit, hold)
+	}
+
+	// Explicit grow past 10 MiB+4 KiB ends the hold.
+	tr.noteTruncate("sparse.bin", 8<<20, 12<<20)
+	if got := tr.holes.Load(); got != 0 {
+		t.Fatalf("holes=%d after grow past out-of-order write, want 0", got)
+	}
+	if limit, hold := tr.inPlaceReadBound("sparse.bin", 9<<20, 4096); hold || limit != 4096 {
+		t.Fatalf("read after grow past out-of-order write: limit=%d hold=%v, want (4096, false)", limit, hold)
+	}
+
+	// Shrink back to 1 MiB, then out-of-order write at 4 MiB must be held on [1 MiB, 4 MiB).
+	tr.noteTruncate("sparse.bin", 12<<20, 1<<20)
+	tr.noteWrite("sparse.bin", 1<<20, 4<<20, 4<<20+4096)
+	if got := tr.holes.Load(); got != 1 {
+		t.Fatalf("holes=%d after shrink + out-of-order write, want 1", got)
+	}
+	if _, hold := tr.inPlaceReadBound("sparse.bin", 2<<20, 4096); !hold {
+		t.Fatal("out-of-order gap above shrunk size was not held")
+	}
+}

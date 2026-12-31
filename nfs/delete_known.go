@@ -143,8 +143,7 @@ func (h *JuiceMountHandler) removeShown(name string, dest shownFile) error {
 // saves with an unknown legacy base go by the name.
 func (s shownFile) namesAFile() bool {
 	if s.save.waits {
-		return fileOfBaseKnown(s.save.base) || s.save.base.Kind == metadata.SpoolBaseClaimed ||
-			s.save.base.Kind == metadata.SpoolBaseWeak || s.save.base.Kind == metadata.SpoolBaseAtomicConflict
+		return s.save.base.Kind != metadata.SpoolBaseUnknown
 	}
 	return s.entry == nil || s.entry.Mode.IsRegular()
 }

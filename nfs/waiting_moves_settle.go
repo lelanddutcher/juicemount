@@ -289,7 +289,7 @@ func (d *Drainer) keepName(ino uint64) error {
 	if !ok {
 		return nil
 	}
-	op := d.ns.namespace.begin(moveNames(m))
+	op := d.ns.namespace.beginDrain(moveNames(m))
 	if op == nil {
 		return errSentBusy
 	}
@@ -482,7 +482,7 @@ func (d *Drainer) settleStep(rt drainRoute, ino uint64, leave bool) (again bool,
 	if !ok {
 		return false, nil
 	}
-	op := d.ns.namespace.begin(moveNames(m))
+	op := d.ns.namespace.beginDrain(moveNames(m))
 	if op == nil {
 		return false, errSentBusy
 	}

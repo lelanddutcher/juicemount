@@ -329,7 +329,7 @@ func (d *Drainer) drainDirect(rt drainRoute, row *metadata.SpoolRow, src *os.Fil
 	}
 	ph.mark_(&ph.identity)
 
-	op, ok := d.beginInstallLease(row)
+	op, ok := d.beginFinishLease(row)
 	if !ok {
 		return true
 	}

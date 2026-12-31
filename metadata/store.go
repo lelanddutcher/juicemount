@@ -459,6 +459,8 @@ type Store struct {
 
 	// fileInodes: the numbers one file has had (file_identity.go).
 	fileInodes fileIdentities
+	// fileIdentitiesCount tracks rows persisted in file_identities (guarded by writeMu).
+	fileIdentitiesCount int
 	// clientsKept: this start serves the NFS export of the start before, which
 	// ended without a stop. A client of that time can still hold open files.
 	clientsKept atomic.Bool
@@ -572,6 +574,29 @@ func (s *Store) SyntheticHandlePath(inode uint64) (string, bool) {
 	defer s.mu.RUnlock()
 	p, ok := s.syntheticHandles[inode]
 	return p, ok
+}
+
+// ForgetSyntheticHandle drops a synthetic handle mapping that no longer refers
+// to a live file (for example after an unuploaded local file is removed or
+// replaced). Any stale inodeCache alias pointing at a different inode is also
+// removed so the old handle cannot resolve to the replacing file.
+func (s *Store) ForgetSyntheticHandle(inode uint64) {
+	if inode&(1<<63) == 0 {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if cur := s.inodeCache[inode]; cur != nil && cur.Inode != inode {
+		delete(s.inodeCache, inode)
+	}
+	if _, ok := s.syntheticHandles[inode]; !ok {
+		return
+	}
+	delete(s.syntheticHandles, inode)
+	s.fileInodes.forget(inode)
+	s.logHandleLocked(logHandleDrop, inode, 0, "")
+	s.logHandleLocked(logLocalDrop, inode, 0, "")
+	s.logHandleLocked(logApartDrop, inode, 0, "")
 }
 
 // stagePinnedForEviction is called by BulkInsert/rebuildCaches BEFORE they
@@ -1303,6 +1328,10 @@ func OpenWithMaxCacheSize(dbPath string, maxCacheSize int) (*Store, error) {
 		db.Close()
 		return nil, fmt.Errorf("rebuild caches: %w", err)
 	}
+	if err := s.loadFileIdentities(); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("load file identities: %w", err)
+	}
 	s.openedAt = time.Now()
 
 	// Do not unconditionally rebuild FTS on every app launch. Every ordinary
@@ -1531,6 +1560,10 @@ func (s *Store) Insert(e *Entry) error {
 // insertWriteLocked is Insert's durable write and RAM publication. The caller
 // holds writeMu (InsertFromFeed checks foreground ownership inside it).
 func (s *Store) insertWriteLocked(e *Entry) error {
+	return s.insertWriteLockedWithIdentities(e, nil)
+}
+
+func (s *Store) insertWriteLockedWithIdentities(e *Entry, idChanges []identityChange) error {
 	s.mu.RLock()
 	persisted := &Entry{
 		Path:           e.Path,
@@ -1564,8 +1597,16 @@ func (s *Store) insertWriteLocked(e *Entry) error {
 		tx.Rollback()
 		return err
 	}
+	nextIDCount, err := s.persistAndMaybePruneFileIdentitiesTx(tx, idChanges)
+	if err != nil {
+		tx.Rollback()
+		return err
+	}
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("insert commit %q: %w", e.Path, err)
+	}
+	if len(idChanges) > 0 {
+		s.fileIdentitiesCount = nextIDCount
 	}
 
 	s.mu.Lock()
@@ -1887,6 +1928,30 @@ func (s *Store) evictPathOrphanLocked(old, new *Entry) {
 // eviction, a RAM miss falls back to SQLite because the durable mirror is still
 // complete; JM_DURABLE_SERVE_FALLBACK=0 restores strict RAM-only misses.
 func (s *Store) LookupByInode(inode uint64) *Entry {
+	if !syntheticInode(inode) {
+		if now, shown, born := s.supersededInodeOf(inode); now != inode {
+			// When the file was born under a synthetic shown handle that still
+			// has a live row (under shown or now), ShownInode hands out inode
+			// itself for a distinct row sitting directly at inode (e.g. a refused
+			// offline move restored to its original name). Resolve that row
+			// directly so its own handle does not go STALE or misdirect.
+			if born && shown != inode && (s.lookupByOneInode(shown) != nil || s.lookupByOneInode(now) != nil) {
+				if e := s.lookupByOneInode(inode); e != nil {
+					return e
+				}
+			}
+			if e := s.lookupByOneInode(now); e != nil {
+				return e
+			}
+			// inode was superseded by now, and now is gone. Only fall back to
+			// a row still carrying inode if it is a pending/local save of ours,
+			// never a stale downgrade row of a teammate's former version.
+			if e := s.lookupByOneInode(inode); e != nil && (e.LocalOnly || s.saveKept(e.Path) || s.SavedOver(inode, e.Path)) {
+				return e
+			}
+			return nil
+		}
+	}
 	e := s.lookupByOneInode(inode)
 	if e == nil {
 		// The row left the cache, and what led there from the number that
@@ -2513,11 +2578,27 @@ func (s *Store) bulkInsertBatchWithFence(batch []*Entry, incremental bool, expec
 	}
 	// Incoming aliases must be refused before callbacks or cache publication.
 	// First, a name whose inode a save of this client holds gets another one
-	// (saved_names.go): it is no alias then.
+	// (saved_names.go): it is no alias then. Defer RAM/SQLite mutation until
+	// the entry actually passes protected/foreground filters and commits.
+	var fgOwned []bool
+	if expected != nil {
+		fgOwned = make([]bool, len(snapshots))
+		for i, e := range snapshots {
+			fgOwned[i] = s.ForegroundOwned(e.Path)
+		}
+	}
 	selected := make(map[string]struct{}, len(batch))
-	for _, e := range snapshots {
-		if expected != nil {
-			s.yieldInodeTx(tx, e)
+	var plannedAparts map[string]plannedApart
+	for i, e := range snapshots {
+		if expected != nil && !StreamPartialName(e.Name) {
+			if _, pathProtected := protected.paths[e.Path]; !pathProtected && !fgOwned[i] {
+				if pa, ok := s.planYieldInodeTx(tx, e); ok {
+					if plannedAparts == nil {
+						plannedAparts = make(map[string]plannedApart)
+					}
+					plannedAparts[e.Path] = pa
+				}
+			}
 		}
 		if _, held := protected.inodes[e.Inode]; held {
 			protected.paths[e.Path] = struct{}{}
@@ -2536,7 +2617,7 @@ func (s *Store) bulkInsertBatchWithFence(batch []*Entry, incremental bool, expec
 	if expected != nil {
 		for i, e := range snapshots {
 			old := cached[e.Path]
-			held := s.ForegroundOwned(e.Path)
+			held := fgOwned[i]
 			gone := deletedSince[i]
 			if !held && !gone && !old.present && e.span != nil && e.span.fenced && !e.span.from.IsZero() {
 				// The row left RAM during the read: evicted, or renamed or
@@ -2764,6 +2845,39 @@ func (s *Store) bulkInsertBatchWithFence(batch []*Entry, incremental bool, expec
 			return StoreEpoch{}, err
 		}
 	}
+	var batchIDChanges []identityChange
+	var persistedOld map[uint64]bool
+	if expected != nil {
+		for _, e := range committed {
+			if pa, ok := plannedAparts[e.Path]; ok && pa.localInode&localInode != 0 && pa.volumeInode > 1 && pa.volumeInode&localInode == 0 {
+				batchIDChanges = append(batchIDChanges,
+					identityChange{logLocalDrop, pa.localInode, 0},
+					identityChange{logApartSet, pa.localInode, pa.volumeInode},
+				)
+			}
+		}
+		s.mu.RLock()
+		for _, e := range committed {
+			if old := cached[e.Path]; old.present && !old.isDir && !old.local && !e.IsDir {
+				if _, known := s.fileInodes.onVolume(old.inode); !known && old.inode > 1 && e.Inode > 1 && e.Inode&localInode == 0 {
+					changes := s.fileInodes.sameFile(old.inode, e.Inode, s.hasRowLocked(old.inode))
+					_, held := s.syntheticHandles[old.inode]
+					if len(changes) > 0 && (changes[0].kind != logLocalSet || held) {
+						batchIDChanges = append(batchIDChanges, changes...)
+						if persistedOld == nil {
+							persistedOld = make(map[uint64]bool)
+						}
+						persistedOld[old.inode] = true
+					}
+				}
+			}
+		}
+		s.mu.RUnlock()
+	}
+	nextIDCount, err := s.persistAndMaybePruneFileIdentitiesTx(tx, batchIDChanges)
+	if err != nil {
+		return StoreEpoch{}, err
+	}
 	if fn := invalidate; fn != nil {
 		for _, old := range oldContentRows {
 			fn(old.path, old.inode)
@@ -2771,6 +2885,9 @@ func (s *Store) bulkInsertBatchWithFence(batch []*Entry, incremental bool, expec
 	}
 	if err := tx.Commit(); err != nil {
 		return StoreEpoch{}, fmt.Errorf("commit: %w", err)
+	}
+	if len(batchIDChanges) > 0 {
+		s.fileIdentitiesCount = nextIDCount
 	}
 	for i, e := range snapshots {
 		batch[i].inodeYielded = e.Inode != batch[i].Inode
@@ -2788,8 +2905,12 @@ func (s *Store) bulkInsertBatchWithFence(batch []*Entry, incremental bool, expec
 	for _, o := range observations {
 		s.attrObs.put(o.inode, o.obs, o.keepNewer)
 	}
+	var extraIDChanges []identityChange
 	s.mu.Lock()
 	for _, e := range committed {
+		if pa, ok := plannedAparts[e.Path]; ok {
+			s.noteApartLocked(pa.path, pa.localInode, pa.volumeInode)
+		}
 		if s.onFreshSize != nil && expected != nil && !e.IsDir {
 			span := unproven[e.Path]
 			if again := s.onFreshSize(e.Path, e.Size, span == nil); again && span != nil {
@@ -2799,7 +2920,9 @@ func (s *Store) bulkInsertBatchWithFence(batch []*Entry, incremental bool, expec
 		if old := cached[e.Path]; expected != nil && old.present && !old.isDir && !old.local && !e.IsDir {
 			// The row had a local number from another client's event.
 			if _, known := s.fileInodes.onVolume(old.inode); !known {
-				s.noteFileLocked("", old.inode, e.Inode)
+				if postChanges := s.noteFileLocked("", old.inode, e.Inode); len(postChanges) > 0 && !persistedOld[old.inode] {
+					extraIDChanges = append(extraIDChanges, postChanges...)
+				}
 			}
 		}
 		if e.span != nil {
@@ -2817,6 +2940,11 @@ func (s *Store) bulkInsertBatchWithFence(batch []*Entry, incremental bool, expec
 		dirFence.gen = s.dirMutationGenLocked(dirFence.dir)
 	}
 	s.mu.Unlock()
+	if len(extraIDChanges) > 0 {
+		// RecordSyntheticHandle raced between the pre-commit RLock and post-commit Lock;
+		// persist under the still-held writeMu so SQLite and RAM stay identical.
+		s.persistFileIdentitiesWriteLocked(extraIDChanges)
+	}
 	s.wakeFTSCompactor()
 	return next, nil
 }

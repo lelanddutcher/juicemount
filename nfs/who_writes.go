@@ -305,7 +305,7 @@ type whoWatch struct {
 	commitDone    time.Time    // when the last COMMIT walk batch finished (brief tail so markCommitted lands before settle walk)
 	commitNext    *commitBatch // at most one booked shared follow-up walk waiting behind it
 	commitRest    atomic.Int64 // whoClock: no COMMIT asks before this
-	commitLate atomic.Int64 // COMMITs that waited for whoCommitWait in vain
+	commitLate    atomic.Int64 // COMMITs that waited for whoCommitWait in vain
 	// paid is the settled budget of every look, of the goroutine and of COMMITs (whoClock):
 	// when the completed looks so far are down to 1/whoShare of the time. Up to whoBank of
 	// look time ahead of now is allowed, less in-flight booked walks (bankAt). payAt is the
@@ -453,6 +453,13 @@ func (w *whoWatch) settleTime() time.Duration {
 	return whoSettle
 }
 
+// whoTrackingLocked reports that open-file tracking is actively monitoring this
+// save (>= 1 MiB, known file number, non-hidden user, active walker).
+// The caller holds e.mu.
+func (e *SpoolEntry) whoTrackingLocked() bool {
+	return e.store != nil && e.store.who.ask.Load() != nil && e.who.file != 0 && !e.who.hidden && e.whoCountsLocked()
+}
+
 // whoAwaitsFirstLookLocked reports that open-file tracking is active for this save and no
 // walk has answered about it yet. While so, a 1–16 MiB save defers its 5 s small-file
 // silence finalize (up to whoFirstCap) so a program that flushed and paused is seen first.
@@ -512,6 +519,7 @@ func (e *SpoolEntry) whoForgetLocked() {
 	}
 	w.seen, w.looked, w.left, w.nobody, w.sure = time.Time{}, time.Time{}, time.Time{}, time.Time{}, time.Time{}
 	w.holders, w.pids, w.ofClose, w.again = nil, nil, false, true
+	e.rec.fastRename = false
 }
 
 // writtenByLocked notes a WRITE of the save, before it changes anything. The caller holds e.mu.
@@ -538,6 +546,7 @@ func (e *SpoolEntry) writtenByLocked(from writeSender) {
 		w.again, w.looked, w.since = false, time.Time{}, time.Now() // on the mount that is there now, a program can have it
 	}
 	w.wrote = time.Now()
+	e.rec.fastRename = false
 	if e.store != nil {
 		w.awake = time.Duration(e.store.who.awake.Load())
 	}
@@ -822,6 +831,13 @@ func (s *SpoolStore) whoNobodyBatch(match []commitWaiter, files OpenFiles, mount
 		}
 		return
 	}
+	if mountAfter := s.mountOf(files); mountAfter != mount {
+		s.whoForgetOtherMount(entries, mountAfter)
+		for _, wt := range match {
+			wt.q.closed <- false
+		}
+		return
+	}
 	s.whoHeard(entries, look, took, mount)
 	for _, wt := range match {
 		wt.e.mu.RLock()
@@ -934,6 +950,9 @@ func (e *SpoolEntry) whoNextLocked(now time.Time, poll time.Duration) (ask whoAs
 	case !w.seen.IsZero() && w.ofClose && w.sure.IsZero():
 		if !e.coveredLocked() {
 			return whoAskLater, whoSoon
+		}
+		if e.fastRenameClosedLocked() && !w.looked.After(w.signed) {
+			return whoAskAll, 0
 		}
 		if since := now.Sub(w.nobody); !w.nobody.IsZero() && since < e.store.who.settleTime() {
 			return whoAskLater, e.store.who.settleTime() - since
@@ -1131,6 +1150,11 @@ func (s *SpoolStore) whoStep(now time.Time) (next time.Duration) {
 		return next
 	}
 	w.pause = 0
+	if mountAfter := s.mountOf(files); mountAfter != mount {
+		s.whoForgetOtherMount(saves, mountAfter)
+		sooner(time.Millisecond)
+		return next
+	}
 	s.whoHeard(saves, look, took, mount)
 	sooner(time.Millisecond) // what the answers ask for next
 	return next
@@ -1144,6 +1168,97 @@ func (s *SpoolStore) whoNoVolume(saves []*SpoolEntry) {
 		e.mu.Lock()
 		e.whoForgetLocked()
 		e.mu.Unlock()
+	}
+}
+
+// whoForgetOtherMount forgets open-file observations that belonged to a different
+// mount than mount, preventing a remount-emptied walk from being treated as a close.
+func (s *SpoolStore) whoForgetOtherMount(saves []*SpoolEntry, mount whoMount) {
+	for _, e := range saves {
+		e.mu.Lock()
+		if !e.who.seen.IsZero() && e.who.mount != mount {
+			e.whoForgetLocked()
+		}
+		e.mu.Unlock()
+	}
+}
+
+// confirmFastRenameIfTracked checks synchronously, before RENAME returns to the
+// NFS client, that no program holds a tracked (>= 1 MiB) save open. A program
+// that closed, reopened, and renamed before an async walk would otherwise leave
+// a stale w.ofClose observation and fast-finalize if it closed again shortly
+// after RENAME (e.g. with late WRITEs still buffered in the kernel).
+func (s *SpoolStore) confirmFastRenameIfTracked(newPath string) {
+	if s == nil {
+		return
+	}
+	ask := s.who.ask.Load()
+	if ask == nil {
+		return
+	}
+	e, ok := s.LookupActive(newPath)
+	if !ok {
+		return
+	}
+	e.mu.RLock()
+	candidate := !e.closed && e.whoTrackingLocked() && e.rec.renamed && !e.rec.fastRename &&
+		!isSillyRenameTarget(e.nfsPath) && (e.committed || e.writtenEnd == 0) && e.wrongEnds == 0 &&
+		len(e.who.holders) == 0 && !e.who.seen.IsZero() && e.who.ofClose && !e.who.left.IsZero() &&
+		!e.who.seen.After(e.who.left) && !e.who.told.After(e.who.left) &&
+		!e.who.wrote.After(e.who.looked) && e.coveredLocked()
+	e.mu.RUnlock()
+	if !candidate {
+		return
+	}
+	files := (*ask)()
+	if files == nil {
+		return
+	}
+	mountBefore := s.mountOf(files)
+	type walkRes struct {
+		look openfiles.Look
+		took time.Duration
+		err  error
+	}
+	ch := make(chan walkRes, 1)
+	go func() {
+		look, err := files.Writers()
+		took := look.Took
+		if took <= 0 {
+			took = time.Since(look.Began)
+		}
+		ch <- walkRes{look: look, took: took, err: err}
+	}()
+	wait := min(whoCommitWait, 200*time.Millisecond)
+	select {
+	case res := <-ch:
+		if res.err != nil {
+			if errors.Is(res.err, openfiles.ErrNoVolume) {
+				s.whoNoVolume([]*SpoolEntry{e})
+			}
+			return
+		}
+		mountAfter := s.mountOf(files)
+		if mountAfter != mountBefore {
+			s.whoForgetOtherMount([]*SpoolEntry{e}, mountAfter)
+			return
+		}
+		s.whoHeard([]*SpoolEntry{e}, res.look, res.took, mountBefore)
+		if !res.look.Whole || res.took > whoLookLimit {
+			return
+		}
+		e.mu.Lock()
+		if !e.closed && e.rec.renamed && !isSillyRenameTarget(e.nfsPath) &&
+			len(e.who.holders) == 0 && !e.who.seen.IsZero() && e.who.ofClose &&
+			!e.who.left.IsZero() && e.who.signed.After(e.who.left) &&
+			!e.who.seen.After(e.who.left) && !e.who.told.After(e.who.left) &&
+			!e.who.wrote.After(res.look.Began) && e.who.looked.After(e.who.signed) &&
+			!e.who.maybe.After(e.who.signed) && e.coveredLocked() {
+			e.rec.fastRename = true
+		}
+		e.mu.Unlock()
+	case <-time.After(wait):
+		// Walk did not finish within bound: fail closed (fastRename stays false).
 	}
 }
 
@@ -1266,12 +1381,15 @@ func (s *SpoolStore) whoHeard(saves []*SpoolEntry, look openfiles.Look, took tim
 		holders := by[w.file]
 		switch {
 		case w.file == 0 || w.hidden || e.closed || w.since.After(look.Began):
+		case !w.seen.IsZero() && w.mount != mount:
+			e.whoForgetLocked()
 		case w.looked.After(look.Began) || w.told.After(look.Began):
 			// A COMMIT asks beside the goroutine, and that answer is the newer one.
 		case len(holders) != 0 && w.left.After(look.Began):
 			w.looked = look.Began // a later question found it closed
 		case len(holders) != 0:
 			w.looked, w.seen, w.holders, w.mount = look.Began, look.Began, holders, mount
+			e.rec.fastRename = false
 			if look.Began.After(w.told) {
 				w.told, w.maybe = look.Began, look.Began
 			}
@@ -1299,11 +1417,23 @@ func (s *SpoolStore) whoHeard(saves []*SpoolEntry, look openfiles.Look, took tim
 				w.sure = look.Began
 				s.whoSweepNow()
 			}
+			if e.fastRenameClosedLocked() && w.looked.After(w.signed) {
+				if rem := e.fastRenameRemainingLocked(renameFinalizeIdle); rem <= 0 {
+					s.whoSweepNow()
+				} else {
+					s.scheduleRenameSweep(rem + 5*time.Millisecond)
+				}
+			}
 		case w.looked.IsZero():
 			w.looked = look.Began // nobody had it when it began; a WRITE came since
 		}
 		if wasUnlooked && !w.looked.IsZero() && len(w.holders) == 0 && e.coveredLocked() {
 			s.whoSweepNow()
+			if e.fastRenameLocked() && w.maybe.IsZero() && !e.whoTrackingLocked() {
+				if rem := e.fastRenameRemainingLocked(renameFinalizeIdle); rem > 0 {
+					s.scheduleRenameSweep(rem + 5*time.Millisecond)
+				}
+			}
 		}
 		e.whoSayLocked()
 		e.mu.Unlock()

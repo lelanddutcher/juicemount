@@ -597,7 +597,7 @@ func TestCreateOfASaveWithoutARowMakesTheRow(t *testing.T) {
 		t.Fatal(err)
 	}
 	entry.ReleaseHandle()
-	if row := jfs.handler.store.LookupByPath("a.mov"); row != nil || entry.Inode() != 0 {
+	if row := jfs.handler.store.LookupByPath("a.mov"); row != nil || entry.Inode() == 0 {
 		t.Fatalf("precondition: row %+v, inode %d", row, entry.Inode())
 	}
 	if st := newWireClient(t, jfs).create("a.mov"); st != nfslib.NFSStatusExist {

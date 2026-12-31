@@ -879,3 +879,238 @@ func TestNameOfAConflictCopy(t *testing.T) {
 		}
 	}
 }
+
+// SAVE-18: even when juicefs does not support patch 0048 (errControlUnsupported),
+// renaming an already-uploaded temp file over a document that a teammate modified
+// must check the live destination via lookNow and preserve both versions instead
+// of silently overwriting the teammate's file.
+func TestSlowTempFileRenameChecksDestinationWithoutPatch0048(t *testing.T) {
+	const size = 64 << 10
+	ours, theirs := patternedPayload(size, 2), patternedPayload(size+128, 7)
+	cases := map[string]func(dest string){
+		"by rename": func(dest string) { swapFile(t, dest, theirs) },
+		"in place":  func(dest string) { overwrite(t, dest, theirs, false) },
+		"none":      nil,
+	}
+	for what, change := range cases {
+		t.Run(what, func(t *testing.T) {
+			e := startTwoEditors(t, size)
+			tellRename = func(*JuiceMountHandler, byte, ...uint64) error { return errControlUnsupported }
+
+			// Slow temp-file write finishes uploading before the rename.
+			simulateNFSCreateThenWrite(t, e.jfs, e.name+".tmp", ours, 1<<20)
+			e.spool.sweepOnce(0)
+			e.drain()
+
+			if change != nil {
+				e.k.change(e.dest, change)
+			}
+			if err := e.jfs.Rename(e.name+".tmp", e.name); err != nil {
+				t.Fatalf("Rename(%s.tmp -> %s): %v", e.name, e.name, err)
+			}
+			if change == nil {
+				e.k.forget(e.dest)
+				e.ends(ours)
+			} else {
+				e.ends(theirs, ours)
+				if got := e.read(path.Base(wentBeside(t, e.spool, e.name).Copy)); !bytes.Equal(got, ours) {
+					t.Error("conflict copy does not hold our bytes")
+				}
+			}
+		})
+	}
+}
+
+// SAVE-18 on the direct engine: a slow temp file already uploaded to the server
+// checks the destination before renaming over it (both with patch 0048 and without
+// it), even when no separate Redis client is attached to the handler.
+func TestSlowTempFileRenameDirectEnginePreservesTeammate(t *testing.T) {
+	for _, patch0048 := range []bool{true, false} {
+		t.Run(fmt.Sprintf("patch0048=%v", patch0048), func(t *testing.T) {
+			a := startOfflineDirectApp(t)
+			if !patch0048 {
+				orig := tellRename
+				tellRename = func(*JuiceMountHandler, byte, ...uint64) error { return errControlUnsupported }
+				t.Cleanup(func() { tellRename = orig })
+			}
+			a.onServer("/clip.mov", teamOld)
+			a.known("clip.mov")
+
+			// Slow temp-file write completes its upload and is finalized before rename.
+			if !a.c.save("/clip.tmp", teamMine) {
+				t.Fatal(a.c.log)
+			}
+			untilTrue(t, "clip.tmp is uploaded", func() bool { a.send(); return a.waiting() == 0 })
+
+			// Teammate modifies clip.mov on the server before this Mac's mirror hears of it.
+			a.teammate("clip.mov", teamTheirs)
+
+			if !a.c.rename("/clip.tmp", "/clip.mov") {
+				t.Fatalf("rename clip.tmp -> clip.mov failed: %v", a.c.log)
+			}
+			a.beside("clip.mov", teamTheirs, teamMine)
+		})
+	}
+}
+
+// SAVE-18 false-conflict invariant: a single Mac working alone performing consecutive
+// slow temp-file saves (uploaded and finalized before rename) must produce zero
+// false conflict copies on both FUSE and direct engines.
+func TestSingleMacConsecutiveSlowTempSavesProduceZeroFalseConflicts(t *testing.T) {
+	t.Run("fuse/1000_renames_and_20_full_drains", func(t *testing.T) {
+		e := startTwoEditors(t, 4096)
+		root := filepath.Dir(e.dest)
+		var last []byte
+		// 20 full end-to-end spool write -> drain -> finalize -> rename cycles.
+		for i := range 20 {
+			body := patternedPayload(4096+(i%5)*128, byte(i+1))
+			simulateNFSCreateThenWrite(t, e.jfs, e.name+".tmp", body, 1<<20)
+			e.spool.sweepOnce(0)
+			e.drain()
+			if err := e.jfs.Rename(e.name+".tmp", e.name); err != nil {
+				t.Fatalf("full drain cycle %d: Rename: %v", i, err)
+			}
+			last = body
+		}
+		// 1,000 consecutive already-uploaded temp-file renames (alternating exact and coarse mtime).
+		for i := range 1000 {
+			body := patternedPayload(4096+(i%3)*64, byte(i))
+			tmpPath := filepath.Join(root, e.name+".tmp")
+			putListed(t, e.jfs, tmpPath, e.name+".tmp", body)
+			if i%7 == 0 {
+				if row := e.jfs.handler.store.LookupByPath(e.name); row != nil {
+					cp := *row
+					cp.MtimeNsecKnown = false
+					if err := e.jfs.handler.store.Insert(&cp); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			if err := e.jfs.Rename(e.name+".tmp", e.name); err != nil {
+				t.Fatalf("rename %d: %v", i, err)
+			}
+			last = body
+		}
+		e.k.forget(e.dest)
+		e.ends(last)
+		if list, err := e.spool.Meta().ListFileConflicts(10); err != nil || len(list) != 0 {
+			t.Fatalf("unexpected conflicts on single Mac (fuse): %+v (%v)", list, err)
+		}
+	})
+
+	t.Run("direct/1000_renames_and_20_full_drains", func(t *testing.T) {
+		a := startOfflineDirectApp(t)
+		a.onServer("/clip.mov", teamOld)
+		a.known("clip.mov")
+		var last []byte
+		// 20 full end-to-end spool write -> drain -> finalize -> rename cycles over NFS.
+		for i := range 20 {
+			body := patternedPayload(4096+(i%5)*128, byte(i+1))
+			if !a.c.save("/clip.tmp", body) {
+				t.Fatalf("full drain cycle %d: save: %v", i, a.c.log)
+			}
+			untilTrue(t, "clip.tmp uploaded", func() bool { a.send(); return a.waiting() == 0 })
+			if !a.c.rename("/clip.tmp", "/clip.mov") {
+				t.Fatalf("full drain cycle %d: rename: %v", i, a.c.log)
+			}
+			last = body
+		}
+		// 1,000 consecutive already-uploaded temp-file renames on the direct engine.
+		jfs := a.fs()
+		for i := range 1000 {
+			body := patternedPayload(4096+(i%3)*64, byte(i))
+			a.teammate("clip.tmp", body)
+			a.cl.mu.Lock()
+			ino := a.cl.children[1]["clip.tmp"]
+			attr := a.cl.attrs[ino]
+			a.cl.mu.Unlock()
+			row := metadata.MakeEntry("clip.tmp", false, int64(attr.Size), time.Unix(0, attr.Mtime), ino)
+			row.MtimeNsecKnown = i%7 != 0
+			if err := a.store.Insert(row); err != nil {
+				t.Fatal(err)
+			}
+			if err := jfs.Rename("clip.tmp", "clip.mov"); err != nil {
+				t.Fatalf("direct rename %d: %v", i, err)
+			}
+			last = body
+		}
+		a.ends(map[string][]byte{"clip.mov": last})
+		if list, err := a.spool.Meta().ListFileConflicts(10); err != nil || len(list) != 0 {
+			t.Fatalf("unexpected conflicts on single Mac (direct): %+v (%v)", list, err)
+		}
+	})
+}
+
+// SAVE-18 review fix: renaming a server file over a waiting SpoolBasePresent or
+// SpoolBaseMoved save without patch 0048 (errControlUnsupported) must validate
+// via saveIsAbout — succeeding with zero false conflicts when the server file
+// is unchanged, and preserving both versions when a teammate changed it.
+func TestServerRenameOverWaitingSaveWithoutPatch0048(t *testing.T) {
+	kinds := map[string]metadata.SpoolBaseKind{
+		"SpoolBasePresent": metadata.SpoolBasePresent,
+		"SpoolBaseMoved":   metadata.SpoolBaseMoved,
+	}
+	for kindName, kind := range kinds {
+		for _, teammate := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/teammate=%v", kindName, teammate), func(t *testing.T) {
+				eachEngine(t, func(t *testing.T, a *offlineApp) {
+					orig := tellRename
+					tellRename = func(*JuiceMountHandler, byte, ...uint64) error { return errControlUnsupported }
+					t.Cleanup(func() { tellRename = orig })
+
+					a.onServer("/mine.json", teamMine)
+					a.onServer("/x.json", teamOld)
+					a.known("mine.json")
+					a.known("x.json")
+
+					st, err := a.drainer.lookNow(a.drainer.nsRoute(), a.drainer.backendPath("x.json"))
+					if err != nil {
+						t.Fatalf("lookNow x.json: %v", err)
+					}
+
+					a.uploads(false)
+					a.saveByRename("x.json", []byte("notes "))
+					row, err := a.spool.Meta().LookupByPath("x.json")
+					if err != nil || row == nil {
+						t.Fatalf("waiting row missing: %v %v", row, err)
+					}
+					wantBase := metadata.SpoolBase{
+						Kind:    kind,
+						Ino:     uint64(st.Ino), //nolint:unconvert // int types differ on Darwin
+						MtimeNs: st.Mtim.Nano(),
+						Len:     st.Size,
+					}
+					if kind == metadata.SpoolBasePresent {
+						wantBase.CtimeNs = st.Ctim.Nano()
+					}
+					if err := a.spool.Meta().SetWaitingBase(row.ID, wantBase); err != nil {
+						t.Fatalf("SetWaitingBase(%s): %v", kindName, err)
+					}
+					gotBase, _, err := a.spool.Meta().DrainBase(row.ID)
+					if err != nil || gotBase.Kind != kind {
+						t.Fatalf("precondition: base=%+v (err=%v), want Kind=%v", gotBase, err, kind)
+					}
+					if _, known := fileOfBase(gotBase); !known {
+						t.Fatalf("precondition: fileOfBase(%+v) not known", gotBase)
+					}
+
+					if teammate {
+						a.teammate("x.json", teamTheirs)
+					}
+					if code := a.c.renameStatus("/mine.json", "/x.json"); code != stOK {
+						t.Fatalf("rename /mine.json -> /x.json: status %d (%v)", code, a.c.log)
+					}
+					a.uploads(true)
+					if teammate {
+						a.beside("x.json", teamTheirs, teamMine)
+					} else {
+						a.ends(map[string][]byte{"x.json": teamMine})
+						if list, err := a.spool.Meta().ListFileConflicts(10); err != nil || len(list) != 0 {
+							t.Fatalf("spurious conflict copy on single Mac (%s): %+v (%v)", kindName, list, err)
+						}
+					}
+				})
+			})
+		}
+	}
+}

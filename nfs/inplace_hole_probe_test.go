@@ -206,12 +206,17 @@ func TestInPlaceFUSEPreallocateServesHoleAsZeros(t *testing.T) {
 	if !guarded {
 		t.Fatalf("ARM B: read handle %T lost its hole guard", handle)
 	}
-	if !pin.IsSpoolIncomplete(rerr) {
-		t.Fatalf("ARM B REGRESSION: preallocated hole served instead of held => n=%d err=%v "+
-			"allZero=%v. This hole needs no write race — it persists for as long as the app "+
-			"takes to fill it", got, rerr, allZero(buf[:got]))
+	// SAVE-47: an explicit SETATTR{size} grow defines POSIX zero-filled sparse
+	// space and must NOT stall reads for 90 s with ErrSpoolIncomplete. Out-of-order
+	// WRITE holes (ARM A, ARM C, ARM D) remain guarded.
+	if rerr != nil || got != readSize || !allZero(buf[:got]) {
+		t.Fatalf("ARM B REGRESSION (SAVE-47): explicit SETATTR{size} grow did not serve POSIX zeros immediately => n=%d err=%v allZero=%v",
+			got, rerr, allZero(buf[:got]))
 	}
-	t.Logf("ARM B RESULT: preallocated hole refused with %v.", rerr)
+	if n := jfs.handler.inPlaceHoles.holes.Load(); n != 0 {
+		t.Fatalf("ARM B REGRESSION (SAVE-47): explicit SETATTR{size} grow armed holes=%d, want 0", n)
+	}
+	t.Logf("ARM B RESULT: explicit SETATTR{size} grow served %d zero bytes immediately.", got)
 }
 
 // TestSpoolDisabledNewFileCopyServesHoleAsZeros is ARM D — the one that decides

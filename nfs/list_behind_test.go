@@ -51,6 +51,15 @@ var rowStates = map[string]func(t *testing.T, a *offlineApp, restart func()){
 	},
 	"that note after a restart": func(t *testing.T, a *offlineApp, restart func()) {
 		restart()
+		if e := a.store.LookupByPath("x"); !e.LocalOnly || syntheticInode(a.srv.Handler().fileOf(e.Inode)) {
+			t.Fatalf("persisted identity lost after restart: %+v", e)
+		}
+	},
+	"that note without persisted identity": func(t *testing.T, a *offlineApp, restart func()) {
+		if _, err := a.store.DB().Exec(`DELETE FROM file_identities`); err != nil {
+			t.Fatalf("clear file_identities: %v", err)
+		}
+		restart()
 		if e := a.store.LookupByPath("x"); !e.LocalOnly || !syntheticInode(a.srv.Handler().fileOf(e.Inode)) {
 			t.Fatalf("not a note without a number: %+v", e)
 		}
@@ -207,8 +216,8 @@ func TestSaveOverAVersionWithTheSameDate(t *testing.T) {
 	for state, reach := range rowStates {
 		for how, save := range waysToSave {
 			for _, exact := range []bool{true, false} {
-				if exact && state == "that note after a restart" {
-					continue // length and date are all that this Mac knows
+				if exact && state == "that note without persisted identity" {
+					continue // length and date are all that this Mac knows without persisted identity
 				}
 				t.Run(state+", "+how+map[bool]string{true: "", false: ", the date is not exact"}[exact], func(t *testing.T) {
 					askingEngines(t, func(t *testing.T, a *offlineApp, restart func()) {

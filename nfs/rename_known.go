@@ -42,16 +42,30 @@ func (h *JuiceMountHandler) renameKnown(from, to string, dest shownFile, guess r
 	if dest.late && d != nil {
 		return errTheirs
 	}
-	if d == nil || (h.redisClient.Load() == nil && !dest.save.waits) || pin.IsOffline() {
+	if d == nil || (!d.nsRoute().active() && h.redisClient.Load() == nil && !dest.save.waits) || pin.IsOffline() {
 		return ends.rename(0) // a folder that stands for the volume (tests), or a refusal
 	}
-	if spool := h.spool.Load(); spool != nil && !dest.save.waits && (spool.conflicts.unseen(to, h) != nil || h.unopened(dest.entry)) {
+	if spool := h.spool.Load(); spool != nil && !dest.save.waits && h.unopened(dest.entry) {
 		return errTheirs
 	}
 	var src uint64
 	var err error
-	over, known := dest.shown(h)
-	for looked := false; ; {
+	var over metadata.FileNow
+	known, looked := false, false
+	if spool := h.spool.Load(); spool != nil && !dest.save.waits && spool.conflicts.unseen(to, h) != nil {
+		if _, err = d.lookNow(d.nsRoute(), d.backendPath(to)); errors.Is(err, os.ErrNotExist) {
+			spool.conflicts.over(to, false)
+			known, looked = true, true
+		} else if err != nil {
+			return notSent(err)
+		} else {
+			return errTheirs
+		}
+	}
+	if !known {
+		over, known = dest.shown(h)
+	}
+	for {
 		if !known {
 			if looked {
 				return errTheirs
@@ -89,7 +103,10 @@ func (h *JuiceMountHandler) renameKnown(from, to string, dest shownFile, guess r
 				preParentIno = p
 			}
 		}
-		if err = h.renameOver(src, over, func() error { return ends.rename(0) }); !nameTaken(err) {
+		if err = h.renameOverChecked(src, over, !looked, func() error { return ends.rename(0) }); errors.Is(err, errControlUnsupported) {
+			known = false
+			continue
+		} else if !nameTaken(err) {
 			if errors.Is(err, errExpectNotSaid) {
 				return errNotSent
 			}
@@ -159,10 +176,8 @@ func (s shownFile) lookedAt(d *Drainer, name string) (over metadata.FileNow, err
 		return over, errFUSETimeout
 	}
 	if s.save.waits {
-		if b := s.save.base; !fileOfBaseKnown(b) || b.Kind == metadata.SpoolBaseReplace || b.Kind == metadata.SpoolBaseAbsent {
-			if d.saveIsAbout(rt, s.save, d.backendPath(name), &now, false) {
-				return fileNow(&now), nil
-			}
+		if d.saveIsAbout(rt, s.save, d.backendPath(name), &now, false) {
+			return fileNow(&now), nil
 		}
 		return over, errTheirs
 	}
@@ -182,10 +197,16 @@ func (s shownFile) lookedAt(d *Drainer, name string) (over metadata.FileNow, err
 	if !known {
 		return over, errTheirs
 	}
+	// If the server already holds a different file than what this Mac showed,
+	// fail closed immediately (essential when patch 0048 is absent and cannot
+	// bounce the rename with EBUSY, and avoids a doomed rename round trip even
+	// when patch 0048 is present).
+	there := fileNow(&now)
+	if !sameButForCtime(over, there) || (over.CtimeNs != 0 && over.CtimeNs != there.CtimeNs) {
+		return over, errTheirs
+	}
 	return over, nil
 }
-
-func fileOfBaseKnown(b metadata.SpoolBase) bool { _, known := fileOfBase(b); return known }
 
 // comparedInACall is the longest file whose bytes are compared while a program waits
 // for its rename or delete. A longer one counts as a teammate's.
@@ -244,18 +265,82 @@ func (h *JuiceMountHandler) fsRenameNew(from, to string) error {
 	return h.renameEnds(from, to, renameGuess{}).rename(wire.RenameFlagNoReplace)
 }
 
-// rowOfAnother reports that row, which came to name with a save that only this Mac has,
-// is of a teammate's file: a listing had put it at the save's former name. That file stays
-// there on the server. The save needs a row of its own (settleName). Else two names have
-// one number as soon as the list shows that file again: memory then drops this name, the
-// database keeps it, and the upload of the save cannot end. Nobody else hears of the
-// rename either: the event would take that file's name away in their lists.
+// rowOfAnother reports that row, which came to name with a waiting save (a new
+// file, one going beside a version this Mac never showed, or one whose base
+// inode differs from row), is of a teammate's file: a listing had put it at the
+// save's former name. That file stays there on the server. The save needs a row
+// of its own (settleName), and the former name needs the teammate's row back.
+// Else two names have one number as soon as the list shows that file again:
+// memory then drops this name, the database keeps it, and the upload of the
+// save cannot end. Nobody else hears of the rename either: the event would take
+// that file's name away in their lists.
 func (h *JuiceMountHandler) rowOfAnother(name string, row *metadata.Entry, save localSave) bool {
-	if save.base.Kind != metadata.SpoolBaseAbsent || !row.Mode.IsRegular() || syntheticInode(row.Inode) {
+	if !mirrorIsAnother(h.store, save.base, row) {
 		return false
 	}
-	now, ok := h.spool.Load().LookupActive(name)
-	return ok && now.Inode() != 0 && !h.store.SameFile(now.Inode(), row.Inode)
+	spool := h.spool.Load()
+	if spool == nil {
+		return false
+	}
+	now, ok := spool.LookupActive(name)
+	return ok && now.Inode() != 0
+}
+
+// settleMovedSave gives the moved save at newpath a mirror row of its own and
+// restores the teammate's file at oldpath immediately, marking it unread so a
+// following rename into oldpath (such as Blender's second step) goes beside it
+// instead of overwriting a version nobody on this Mac has seen.
+func (h *JuiceMountHandler) settleMovedSave(oldpath, newpath string, former *metadata.Entry) error {
+	if spool := h.spool.Load(); spool != nil {
+		if save, ok := spool.LookupActive(newpath); ok {
+			if !syntheticInode(save.Inode()) {
+				save.inode.Store(h.nextSyntheticInode())
+			}
+			h.store.RecordSyntheticHandle(save.Inode(), newpath)
+		}
+	}
+	if err := h.settleName(newpath); err != nil {
+		return err
+	}
+	if oldpath == newpath {
+		return nil
+	}
+	restored := false
+	if !pin.IsOffline() {
+		if err := h.settleName(oldpath); err == nil {
+			restored = true
+		} else {
+			jmlog.Info("rename: could not look at the teammate's file at the old name; keeping its row until the folder is read",
+				"path", oldpath, "error", err.Error())
+		}
+	}
+	if !restored && former != nil {
+		e := metadata.MakeEntry(oldpath, former.IsDir, former.Size, former.Mtime, former.Inode)
+		e.MtimeNsecKnown, e.Mode, e.LocalOnly = former.MtimeNsecKnown, former.Mode, former.LocalOnly
+		if err := h.settledRow(e); err != nil {
+			jmlog.Info("rename: could not restore the teammate's row at the old name", "path", oldpath, "error", err.Error())
+		} else if !pin.IsOffline() {
+			h.showAgain(oldpath)
+		}
+	}
+	if now := h.store.LookupByPath(oldpath); now != nil && now.Mode.IsRegular() && (!restored || now.Size > 0) {
+		h.noteUnseen(oldpath, now.Inode)
+	}
+	return nil
+}
+
+// noteUnseen records that the server's file at name has not been read on this
+// Mac yet, without creating a conflict-copy entry in the menu.
+func (h *JuiceMountHandler) noteUnseen(name string, ino uint64) {
+	spool := h.spool.Load()
+	if spool == nil || spool.conflicts.unseen(name, h) != nil {
+		return
+	}
+	if err := spool.Meta().NoteUnreadFile(name, ino); err != nil {
+		jmlog.Warn("spool: an unread file is not recorded", "path", name, "error", err.Error())
+		return
+	}
+	spool.conflicts.reload(spool.Meta())
 }
 
 // renameBeside gives the server's file from, which cannot have the name to, a
@@ -334,8 +419,10 @@ func (h *JuiceMountHandler) leaveUploaded(from, to string, save localSave) error
 	spool := h.spool.Load()
 	spool.sent.mu.Lock() // until the row says that the save does not go on with the file
 	defer spool.sent.mu.Unlock()
-	if err := spool.noteSent(from, save, true); err != nil {
-		return err
+	if save.base.Ino != 0 {
+		if err := spool.noteSent(from, save, true); err != nil {
+			return err
+		}
 	}
 	row, err := spool.Meta().LookupByPath(to)
 	if err != nil {

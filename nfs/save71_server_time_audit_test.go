@@ -38,9 +38,11 @@ func TestAuditFinding3WaitingMoveEndedNsAndTrackedAtServerTimeSkew(t *testing.T)
 		if src == nil {
 			t.Fatal("missing row for a")
 		}
-		if ok := h.afterFailedRename("a", "b", src, nil, localSave{}); !ok {
+		unlock, ok := h.afterFailedRename("a", "b", src, nil, localSave{}, localSave{}, false)
+		if !ok {
 			t.Fatal("afterFailedRename returned ok=false")
 		}
+		unlock()
 		moves, err := a.spool.Meta().WaitingMoves()
 		if err != nil || len(moves) != 1 {
 			t.Fatalf("WaitingMoves = (%d, %v), want 1 move", len(moves), err)
@@ -76,9 +78,11 @@ func TestAuditFinding3WaitingMoveEndedNsAndTrackedAtServerTimeSkew(t *testing.T)
 
 		h := a.srv.Handler()
 		src := a.store.LookupByPath("a")
-		if ok := h.afterFailedRename("a", "b", src, nil, localSave{}); !ok {
+		unlock, ok := h.afterFailedRename("a", "b", src, nil, localSave{}, localSave{}, false)
+		if !ok {
 			t.Fatal("afterFailedRename returned ok=false")
 		}
+		unlock()
 		moves, err := a.spool.Meta().WaitingMoves()
 		if err != nil || len(moves) != 1 {
 			t.Fatalf("WaitingMoves = (%d, %v), want 1 move", len(moves), err)

@@ -181,7 +181,7 @@ func (d *Drainer) reserveBoth(a, b string) (*namespaceOperation, bool) {
 		op := d.onDrainAdmission(a)
 		return op, op != nil
 	}
-	op := d.ns.namespace.begin([]string{a, b})
+	op := d.ns.namespace.beginDrain([]string{a, b})
 	if op != nil {
 		op.what = "conflict copy"
 	}

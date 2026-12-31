@@ -29,14 +29,40 @@ func (s *Store) noteOwnDate(old *Entry, inode uint64, size int64, date time.Time
 	}
 }
 
+// noteOwnMtimeDone is noteOwnDate for a metadata-only mtime change (SetOwnMtime):
+// bytes did not change, so seed the mark with the pre-syscall slice signature
+// (falling back to attrObs if no pre-syscall mark was passed) and record the
+// verified post-Chtimes ctime when known.
+func (s *Store) noteOwnMtimeDone(old *Entry, inode uint64, size int64, date, ctime time.Time, pre OwnMtimeMark) {
+	sig := pre.sig
+	if !pre.set {
+		obs, _ := s.attrObs.get(inode)
+		sig = obs.sig
+	}
+	s.own.noteMtimeDone(inode, size, date, ctime, sig)
+	if old.Inode == inode {
+		s.attrObs.noteAsIs(inode, old.NFSMtime().UnixNano())
+	}
+}
+
 // SetOwnMtime records the date that an application of this client set on the
 // server's file. It does nothing when the name has another file by now.
 func (s *Store) SetOwnMtime(entryPath string, inode uint64, mtime time.Time) error {
+	return s.SetOwnMtimeObserved(entryPath, inode, mtime, time.Time{}, OwnMtimeMark{})
+}
+
+// SetOwnMtimeObserved is SetOwnMtime with the verified post-Chtimes ctime (zero
+// when the server file was not verified unchanged before Chtimes) and the
+// pre-syscall slice snapshot from NoteOwnMtime.
+func (s *Store) SetOwnMtimeObserved(entryPath string, inode uint64, mtime, ctime time.Time, pre OwnMtimeMark) error {
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
-	ctime := time.Now()
+	rowCtime := ctime
+	if rowCtime.IsZero() {
+		rowCtime = time.Now()
+	}
 	res, err := s.db.Exec(`UPDATE entries SET mtime=?, mtime_nsec=?, ctime_ns=? WHERE path=? AND inode=? AND is_dir=0`,
-		mtime.Unix(), mtime.Nanosecond(), ctime.UnixNano(), entryPath, int64(inode))
+		mtime.Unix(), mtime.Nanosecond(), rowCtime.UnixNano(), entryPath, int64(inode))
 	if err != nil {
 		return fmt.Errorf("set the date of %q: %w", entryPath, err)
 	}
@@ -50,9 +76,9 @@ func (s *Store) SetOwnMtime(entryPath string, inode uint64, mtime time.Time) err
 		if mapped, ok := s.fileInodes.onVolume(inode); ok {
 			s.uploaded.forget(mapped)
 		}
-		s.noteOwnDate(e, inode, e.Size, mtime)
+		s.noteOwnMtimeDone(e, inode, e.Size, mtime, ctime, pre)
 		e.Mtime, e.MtimeNsecKnown = mtime, true
-		e.Ctime = ctime
+		e.Ctime = rowCtime
 		e.ResetGetAttrCache()
 		if !e.Version.IsZero() {
 			e.Version.Revision++

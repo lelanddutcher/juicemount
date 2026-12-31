@@ -189,6 +189,13 @@ type SpoolStore struct {
 	wakeMu      sync.RWMutex
 	wakeDrainer func()
 
+	// renameSweepTimer coalesces short-idle sweeper wakeups for saves that were
+	// renamed into place (SPEED-5) so teammates do not wait for the 1 s sweeper tick.
+	renameSweepMu    sync.Mutex
+	renameSweepAt    time.Time
+	renameSweepTimer *time.Timer
+	renameSweepGen   uint64
+
 	// manifest is the append-only JSONL audit log under <root>/manifest.log.
 	// May be nil if open failed at construction; that case becomes a
 	// no-op for the audit path (drain still proceeds normally).
@@ -623,6 +630,13 @@ func (s *SpoolStore) Index() *SpoolIndex { return s.index }
 // one spool file. A closed save goes on, also when its upload has begun
 // (take_back.go): the caller owns the name.
 func (s *SpoolStore) OpenWrite(nfsPath string) (*SpoolEntry, error) {
+	entry, _, err := s.openWriteCreated(nfsPath)
+	return entry, err
+}
+
+// openWriteCreated is OpenWrite that also reports whether a fresh spool entry
+// was created (created=true) versus reusing an existing active/closed entry.
+func (s *SpoolStore) openWriteCreated(nfsPath string) (*SpoolEntry, bool, error) {
 	// waited counts the rare wait for a closed save that cannot go on at this moment
 	// (waitForEnd). A second save beside it would race two uploads to one name.
 	var waited time.Duration
@@ -648,16 +662,16 @@ func (s *SpoolStore) OpenWrite(nfsPath string) (*SpoolEntry, error) {
 
 	for {
 		if s.closed.Load() {
-			return nil, fmt.Errorf("spool: store is closed")
+			return nil, false, fmt.Errorf("spool: store is closed")
 		}
 		shard.Lock()
 		if s.closed.Load() {
 			shard.Unlock()
-			return nil, fmt.Errorf("spool: store is closed")
+			return nil, false, fmt.Errorf("spool: store is closed")
 		}
 		if s.hasPendingBoundContinuationPath(nfsPath) {
 			shard.Unlock()
-			return nil, &metadata.PendingSpoolContinuation{Cause: metadata.ErrSpoolContinuationConflict}
+			return nil, false, &metadata.PendingSpoolContinuation{Cause: metadata.ErrSpoolContinuationConflict}
 		}
 
 		if existing, ok := s.index.Lookup(nfsPath); ok {
@@ -665,18 +679,18 @@ func (s *SpoolStore) OpenWrite(nfsPath string) (*SpoolEntry, error) {
 			if existing.replacement != nil {
 				existing.mu.Unlock()
 				shard.Unlock()
-				return nil, fmt.Errorf("accepted replacement requires a fresh temp save: %w", metadata.ErrMirrorConflict)
+				return nil, false, fmt.Errorf("accepted replacement requires a fresh temp save: %w", metadata.ErrMirrorConflict)
 			}
 			if s.hasPendingBoundContinuation(existing.id) {
 				existing.mu.Unlock()
 				shard.Unlock()
-				return nil, &metadata.PendingSpoolContinuation{Cause: metadata.ErrSpoolContinuationConflict}
+				return nil, false, &metadata.PendingSpoolContinuation{Cause: metadata.ErrSpoolContinuationConflict}
 			}
 			continuation, inspectErr := s.meta.InspectSpoolContinuation(existing.id, existing.nfsPath, existing.spoolFile)
 			if inspectErr != nil {
 				existing.mu.Unlock()
 				shard.Unlock()
-				return nil, inspectErr
+				return nil, false, inspectErr
 			}
 			if !existing.closed {
 				// Active writing entry: a per-RPC reopen during the same
@@ -698,9 +712,9 @@ func (s *SpoolStore) OpenWrite(nfsPath string) (*SpoolEntry, error) {
 				existing.mu.Unlock()
 				shard.Unlock()
 				if admitErr != nil {
-					return nil, admitErr
+					return nil, false, admitErr
 				}
-				return existing, nil
+				return existing, false, nil
 			}
 
 			// The save seemed to have ended, and a WRITE comes for it. It goes on, also
@@ -712,7 +726,7 @@ func (s *SpoolStore) OpenWrite(nfsPath string) (*SpoolEntry, error) {
 				existing.mu.Unlock()
 				shard.Unlock()
 				if err != nil {
-					return nil, err
+					return nil, false, err
 				}
 				if goesOn {
 					// Before the WRITE is answered: with the old row a power cut would
@@ -722,11 +736,11 @@ func (s *SpoolStore) OpenWrite(nfsPath string) (*SpoolEntry, error) {
 							jmlog.Warn("the database's log could not be flushed; a power cut now can set aside a save that goes on", "path", nfsPath, "error", err.Error())
 						}
 					}
-					return existing, nil
+					return existing, false, nil
 				}
 				sawClosed = true
 				if !s.waitForEnd(nfsPath, busyID, &waited) {
-					return nil, ErrSpoolBusy
+					return nil, false, ErrSpoolBusy
 				}
 				continue
 			}
@@ -735,7 +749,7 @@ func (s *SpoolStore) OpenWrite(nfsPath string) (*SpoolEntry, error) {
 				if openErr != nil {
 					existing.mu.Unlock()
 					shard.Unlock()
-					return nil, openErr
+					return nil, false, openErr
 				}
 				transition := s.boundReadyTransition
 				if transition == nil {
@@ -751,7 +765,7 @@ func (s *SpoolStore) OpenWrite(nfsPath string) (*SpoolEntry, error) {
 					}
 					existing.mu.Unlock()
 					shard.Unlock()
-					return nil, reopenErr
+					return nil, false, reopenErr
 				}
 				if reopened {
 					if s.boundReadyTransition != nil {
@@ -762,12 +776,12 @@ func (s *SpoolStore) OpenWrite(nfsPath string) (*SpoolEntry, error) {
 							existing.refcount = 0
 							existing.mu.Unlock()
 							shard.Unlock()
-							return nil, clearErr
+							return nil, false, clearErr
 						}
 					}
 					existing.mu.Unlock()
 					shard.Unlock()
-					return existing, nil
+					return existing, false, nil
 				}
 				_ = f.Close()
 			}
@@ -780,7 +794,7 @@ func (s *SpoolStore) OpenWrite(nfsPath string) (*SpoolEntry, error) {
 			existing.mu.Unlock()
 			shard.Unlock()
 			if !s.waitForEnd(nfsPath, busyID, &waited) {
-				return nil, ErrSpoolBusy
+				return nil, false, ErrSpoolBusy
 			}
 			continue
 		}
@@ -797,7 +811,7 @@ func (s *SpoolStore) OpenWrite(nfsPath string) (*SpoolEntry, error) {
 			shard.Unlock()
 			jmlog.Info("spool: OpenWrite reopen after drain-evict — deferring to in-place FUSE path (no destructive fresh entry)",
 				"path", nfsPath, "waited_ms", waited.Milliseconds())
-			return nil, ErrSpoolBusy
+			return nil, false, ErrSpoolBusy
 		}
 
 		// No entry for this path — create a fresh one under the path shard.
@@ -810,14 +824,14 @@ func (s *SpoolStore) OpenWrite(nfsPath string) (*SpoolEntry, error) {
 		if ec := s.effectiveCapacity(); ec > 0 && s.used.Load() >= ec {
 			shard.Unlock()
 			if err := s.waitForHeadroom(nfsPath); err != nil {
-				return nil, err
+				return nil, false, err
 			}
 			continue
 		}
 
 		entry, err := s.newEntryLocked(nfsPath, probedBase, probedEpoch, false, false)
 		shard.Unlock()
-		return entry, err
+		return entry, err == nil, err
 	}
 }
 
@@ -893,6 +907,14 @@ func (s *SpoolStore) newEntryLocked(nfsPath string, base metadata.SpoolBase, epo
 	entry.lastWrite.Store(time.Now())
 	entry.readDateLocked()
 	entry.noteChange(entry.ModTime())
+	// Assign the inode before entering the index so a concurrent LOOKUP/ToHandle
+	// in the middle of CREATE gets the same inode-bound handle as CREATE rather
+	// than a path handle (REVIEW-197 F3).
+	if h := s.handler.Load(); h != nil {
+		if ino := h.inodeForNewSave(nfsPath); ino != 0 {
+			entry.SetInode(ino)
+		}
+	}
 	s.index.Insert(nfsPath, entry)
 	return entry, nil
 }
@@ -1058,6 +1080,11 @@ func (s *SpoolStore) OpenWriteSeeded(nfsPath string, seed []byte) (*SpoolEntry, 
 		entry.lastWrite.Store(time.Now())
 		entry.readDateLocked()
 		entry.noteChange(entry.ModTime())
+		if h := s.handler.Load(); h != nil {
+			if ino := h.inodeForNewSave(nfsPath); ino != 0 {
+				entry.SetInode(ino)
+			}
+		}
 		s.index.Insert(nfsPath, entry)
 		shard.Unlock()
 		return entry, nil
@@ -1109,6 +1136,7 @@ func (s *SpoolStore) sweepOnce(idle time.Duration) int {
 	}
 	entries := s.index.Snapshot()
 	n := 0
+	var nextRename time.Duration
 	for _, e := range entries {
 		if _, edit := s.editTemps.Load(path.Base(e.NFSPath())); edit {
 			continue // the edit renames it or takes it away
@@ -1117,11 +1145,69 @@ func (s *SpoolStore) sweepOnce(idle time.Duration) int {
 			n++
 			continue
 		}
+		if rem := e.renameSweepRemaining(idle); rem > 0 && (nextRename == 0 || rem < nextRename) {
+			nextRename = rem
+		}
 		if e.escalateIfStuck(s.escalateAfter) {
 			n++
 		}
 	}
+	if nextRename > 0 {
+		s.scheduleRenameSweep(nextRename + 5*time.Millisecond)
+	}
 	return n
+}
+
+// scheduleRenameSweep schedules a coalesced sweeper wakeup after delay so
+// renamed saves finalize near renameFinalizeIdle instead of waiting for the 1 s
+// sweeper tick. Stops cleanly in Stop().
+func (s *SpoolStore) scheduleRenameSweep(delay time.Duration) {
+	if s == nil || s.closed.Load() {
+		return
+	}
+	if delay < 0 {
+		delay = 0
+	}
+	target := time.Now().Add(delay)
+	s.renameSweepMu.Lock()
+	defer s.renameSweepMu.Unlock()
+	if s.closed.Load() {
+		return
+	}
+	if s.renameSweepTimer != nil && !s.renameSweepAt.IsZero() && !target.Before(s.renameSweepAt) {
+		return
+	}
+	if s.renameSweepTimer != nil {
+		s.renameSweepTimer.Stop()
+	}
+	s.renameSweepGen++
+	gen := s.renameSweepGen
+	s.renameSweepAt = target
+	s.renameSweepTimer = time.AfterFunc(delay, func() {
+		s.renameSweepMu.Lock()
+		if s.renameSweepGen != gen {
+			s.renameSweepMu.Unlock()
+			return
+		}
+		s.renameSweepAt = time.Time{}
+		s.renameSweepTimer = nil
+		closed := s.closed.Load()
+		s.renameSweepMu.Unlock()
+		if !closed {
+			s.whoSweepNow()
+		}
+	})
+}
+
+func (s *SpoolStore) stopRenameSweep() {
+	s.renameSweepMu.Lock()
+	s.renameSweepGen++
+	if s.renameSweepTimer != nil {
+		s.renameSweepTimer.Stop()
+		s.renameSweepTimer = nil
+	}
+	s.renameSweepAt = time.Time{}
+	s.renameSweepMu.Unlock()
 }
 
 // StartSweeper launches the background idle-finalize loop and returns a stop
@@ -1387,6 +1473,7 @@ func (s *SpoolStore) Meta() *metadata.SpoolStore { return s.meta }
 // must close them first. Idempotent.
 func (s *SpoolStore) Stop() {
 	s.closed.Store(true)
+	s.stopRenameSweep()
 	s.whoStop()
 	s.ended.stop()
 	if s.manifest != nil {
@@ -1909,8 +1996,19 @@ func (s *SpoolStore) RecoverOnBoot(ctx context.Context) (RecoveryReport, error) 
 			// a receipt nothing proves that removal is safe: keep the bytes.
 			if fileExists && completing[r.ID] {
 				s.countLocal(r.SpoolFile, r.Size)
+			} else if completing[r.ID] {
+				// Local file was already unlinked before the hold delete failed
+				// or the process stopped: nothing was counted in s.used, so keep
+				// post-boot cleanup from subtracting r.Size from other queued files.
+				s.markUncountedLocal(r.SpoolFile)
 			} else if fileExists {
-				if _, err := s.setAsideFile(r.SpoolFile, r.NFSPath, "This file was uploaded, but this Mac has no receipt for it, so this copy was not deleted."); err != nil {
+				reason := "This file was uploaded, but this Mac has no receipt for it, so this copy was not deleted."
+				if prev, ok, err := s.meta.SetAsideFileByPath(r.SpoolFile); err != nil {
+					return report, fmt.Errorf("recover: %w", err)
+				} else if ok && prev.Reason != "" {
+					reason, _, _ = strings.Cut(prev.Reason, " It is kept at ")
+				}
+				if _, err := s.setAsideFile(r.SpoolFile, r.NFSPath, reason); err != nil {
 					return report, fmt.Errorf("recover: %w", err)
 				}
 				report.SetAside++
@@ -2404,7 +2502,7 @@ func (s *SpoolStore) completeAcknowledged(item metadata.DrainCommitItem, result 
 	if s.hasPendingBoundContinuation(item.SpoolID) || s.hasPendingBoundContinuationPath(item.NFSPath) {
 		return &metadata.PendingSpoolContinuation{Cause: metadata.ErrSpoolContinuationConflict}
 	}
-	return s.meta.CleanupDrainCompletion(item, result, func() error {
+	if err = s.meta.CleanupDrainCompletion(item, result, func() error {
 		e, ok := s.index.Lookup(item.NFSPath)
 		evicted := ok && e.ID() == item.SpoolID && s.index.DeleteIfMatches(item.NFSPath, e)
 		if evicted {
@@ -2419,12 +2517,19 @@ func (s *SpoolStore) completeAcknowledged(item metadata.DrainCommitItem, result 
 			}
 			return fmt.Errorf("retain completion after source cleanup failure: %w", err)
 		}
-		s.releaseLocal(item.SpoolFile, item.Size)
-		nfslib.NoteDrainProgress()
-		s.roomMoves()
-		s.recordDrainDone(item.SpoolID, item.NFSPath, item.SpoolFile, item.Size)
 		return nil
-	})
+	}); err != nil {
+		return err
+	}
+	// Release capacity and record completion only after the SQL hold deletion
+	// commits: CleanupDrainCompletion succeeds at most once per receipt, so a
+	// failed SQL delete followed by a retry never double-frees spool capacity.
+	s.releaseLocal(item.SpoolFile, item.Size)
+	s.forgetLocal(item.SpoolFile)
+	nfslib.NoteDrainProgress()
+	s.roomMoves()
+	s.recordDrainDone(item.SpoolID, item.NFSPath, item.SpoolFile, item.Size)
+	return nil
 }
 
 // CancelForDelete cancels any in-flight spool entry for nfsPath so a pending
@@ -2603,9 +2708,10 @@ func (s *SpoolStore) renameOver(oldPath, newPath string, known *knownFile) (move
 		if exact && known != nil && known.own != nil {
 			return *known.own, oldEpoch // the file that it replaces moves with it
 		}
-		if exact && known != nil && known.offline && old.Kind == metadata.SpoolBaseClaimed {
-			// Its upload began and the link is gone. The claim is of a file under the
-			// old name; it says nothing about the one that has the new name.
+		if exact && known != nil && (known.alone || (known.offline && old.Kind == metadata.SpoolBaseClaimed)) {
+			// Either a teammate's file took the old name so the save moves alone,
+			// or its upload began and the link is gone: the old base says nothing
+			// about the file at the new name.
 			old = metadata.SpoolBase{Kind: metadata.SpoolBaseAbsent}
 		}
 		base := renamedSpoolBase(exact, old, destBase)
@@ -2653,7 +2759,8 @@ func (s *SpoolStore) renameOver(oldPath, newPath string, known *knownFile) (move
 			requeued = true
 		}
 		s.index.keepFormer(m.OldPath)
-		s.followMigration(m)
+		exact := m.OldPath == oldPath && m.NewPath == newPath && oldPath != newPath
+		s.followMigrationRenamed(m, exact)
 	}
 	// The new save has the name already. In the other order, a program that opens the
 	// file meanwhile finds no save, and the volume has no such file yet.
@@ -2699,6 +2806,10 @@ func (s *SpoolStore) renameOver(oldPath, newPath string, known *knownFile) (move
 // followMigration gives the open save of a moved row its new name, and returns it.
 // The caller holds every shard.
 func (s *SpoolStore) followMigration(m metadata.SpoolPathMigration) *SpoolEntry {
+	return s.followMigrationRenamed(m, false)
+}
+
+func (s *SpoolStore) followMigrationRenamed(m metadata.SpoolPathMigration, ownRename bool) *SpoolEntry {
 	s.clearReadFault(m.OldPath, m.OldID)
 	s.clearReadFault(m.NewPath, m.NewID)
 	e, ok := s.index.Lookup(m.OldPath)
@@ -2709,11 +2820,12 @@ func (s *SpoolStore) followMigration(m metadata.SpoolPathMigration) *SpoolEntry 
 		return nil
 	}
 	s.index.Rotate([]spoolIndexRotate{{
-		oldID:   m.OldID,
-		newID:   m.NewID,
-		oldPath: m.OldPath,
-		newPath: m.NewPath,
-		entry:   e,
+		oldID:     m.OldID,
+		newID:     m.NewID,
+		oldPath:   m.OldPath,
+		newPath:   m.NewPath,
+		entry:     e,
+		ownRename: ownRename,
 	}})
 
 	// Close the eviction race: if a drain for this row completed in
@@ -3358,9 +3470,9 @@ func (e *SpoolEntry) NFSPath() string {
 func (e *SpoolEntry) adoptRename(newPath string, newID int64) {
 	e.mu.Lock()
 	// A sign of its end (endSignLocked): its own new name. Not the new name of a folder above
-	// it, which somebody else can give while the program pauses (as in endedBefore).
-	e.rec.renamed = e.rec.renamed || path.Base(e.nfsPath) != path.Base(newPath)
-	e.who.signed = time.Now()
+	// it, which somebody else can give while the program pauses (as in endedBefore), and
+	// never a sillyrename to a hidden .nfs name.
+	e.markRenamedLocked(false, newPath)
 	e.nfsPath = newPath
 	e.id = newID
 	e.cohortID.Store(newID)
@@ -4076,6 +4188,95 @@ func effectiveSmallSpoolFinalizeIdle() time.Duration {
 	return smallSpoolFinalizeIdle
 }
 
+// renameFinalizeIdle (SPEED-5): a save that was renamed into its final name
+// (atomic save-by-rename or move-away) is already complete when no program holds
+// it open for writing. Waiting 200 ms instead of 5 s makes atomic saves visible
+// to teammates in under a second while still absorbing immediate post-rename
+// SETATTRs or a program that writes immediately after its rename.
+const renameFinalizeIdle = 200 * time.Millisecond
+
+// isSillyRenameTarget reports whether name is an NFS client sillyrename target
+// (macOS/Linux .nfs.* / .nfs<24-hex>). Such renames mean an open file was
+// unlinked/replaced, never that a program finished saving into its final name.
+func isSillyRenameTarget(name string) bool {
+	return sillyName(name) || strings.HasPrefix(path.Base(name), gonePrefix)
+}
+
+// markRenamedLocked records a rename into newPath. Only saves renamed while no
+// open writer holds them qualify for SPEED-5 fast finalize; when open-file
+// tracking monitors the save (>= 1 MiB), fastRename stays false until
+// confirmFastRenameIfTracked verifies synchronously during RENAME that no
+// writer reopened the file. The caller holds e.mu.
+func (e *SpoolEntry) markRenamedLocked(ownRename bool, newPath string) {
+	if isSillyRenameTarget(newPath) {
+		e.rec.renamed = false
+		e.rec.fastRename = false
+		return
+	}
+	if ownRename || path.Base(e.nfsPath) != path.Base(newPath) {
+		e.rec.renamed = true
+		e.who.signed = time.Now()
+		e.rec.fastRename = !e.whoTrackingLocked()
+	}
+}
+
+// fastRenameLocked reports that this save was renamed into its final name while
+// no open writer held it, every written byte is committed with no pending
+// writes, and no earlier end guess was proved wrong by a later WRITE. The caller
+// holds e.mu.
+func (e *SpoolEntry) fastRenameLocked() bool {
+	return e.rec.fastRename && e.rec.renamed && !isSillyRenameTarget(e.nfsPath) && (e.committed || e.writtenEnd == 0) && e.wrongEnds == 0 &&
+		!e.rec.open && len(e.rec.fresh) == 0 && e.parked == 0 &&
+		!e.writeInLineLocked()
+}
+
+// fastRenameClosedLocked reports that this save was closed by its writer BEFORE
+// its atomic rename (w.signed after w.left, with no subsequent open-writer
+// observation) and a walk saw nobody holding it. Files renamed while still open
+// keep the full SAVE-69 whoSettle window so a close-and-reopen within half a
+// second never exposes a half file. The caller holds e.mu.
+func (e *SpoolEntry) fastRenameClosedLocked() bool {
+	return e.fastRenameLocked() && !e.who.nobody.IsZero() && len(e.who.holders) == 0 &&
+		e.who.ofClose && !e.who.left.IsZero() && e.who.signed.After(e.who.left) &&
+		!e.who.seen.After(e.who.left) && !e.who.told.After(e.who.left) && !e.who.maybe.After(e.who.signed)
+}
+
+// fastRenameRemainingLocked returns how long remains before a fast-rename entry
+// has been quiet past quiet since its rename sign, last write, and last possible
+// open-writer observation (who.maybe). Returns 0 if already elapsed. The caller holds e.mu.
+func (e *SpoolEntry) fastRenameRemainingLocked(quiet time.Duration) time.Duration {
+	rem := max(quiet-time.Since(e.who.signed), quiet-time.Since(e.lastWrite.Load()))
+	if !e.who.maybe.IsZero() {
+		rem = max(rem, quiet-time.Since(e.who.maybe))
+	}
+	if rem <= 0 {
+		return 0
+	}
+	return rem
+}
+
+// renameSweepRemaining returns how long until a renamed entry eligible for
+// fast-finalize will cross renameFinalizeIdle, or 0 if not applicable.
+func (e *SpoolEntry) renameSweepRemaining(idle time.Duration) time.Duration {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	if e.closed || e.refcount != 0 || !e.fastRenameLocked() || e.whoAwaitsFirstLookLocked() {
+		return 0
+	}
+	switch e.whoLocked() {
+	case whoOpen:
+		if !e.fastRenameClosedLocked() || !e.who.looked.After(e.who.signed) {
+			return 0
+		}
+	case whoNotKnown:
+		if !e.who.maybe.IsZero() || e.whoTrackingLocked() {
+			return 0
+		}
+	}
+	quiet := min(renameFinalizeIdle, idle)
+	return e.fastRenameRemainingLocked(quiet)
+}
+
 // MarkCommitted records that the client issued an NFS COMMIT for this entry —
 // an explicit durability request that lets the sweeper finalize it on the short
 // idle even when large (#105). Idempotent; safe under concurrent COMMITs.
@@ -4142,9 +4343,20 @@ func (e *SpoolEntry) endIfIdle(idle time.Duration) {
 func (e *SpoolEntry) idleLocked(idle time.Duration) bool {
 	switch e.whoLocked() {
 	case whoClosed:
+		if e.fastRenameLocked() {
+			quiet := min(renameFinalizeIdle, idle)
+			return e.silentLocked(quiet) && time.Since(e.who.signed) >= quiet && time.Since(e.who.maybe) >= quiet
+		}
 		// Its program closed it, and nothing came since: no more silence is needed.
 		return e.silentLocked(e.store.who.settleTime())
 	case whoOpen:
+		// If open-file tracking confirmed the program closed this file BEFORE
+		// its atomic rename and a post-rename walk confirmed nobody reopened it,
+		// finalize on renameFinalizeIdle instead of waiting the full 5 s whoSettle.
+		if e.fastRenameClosedLocked() && e.who.looked.After(e.who.signed) {
+			quiet := min(renameFinalizeIdle, idle)
+			return e.silentLocked(quiet) && time.Since(e.who.signed) >= quiet && time.Since(e.who.maybe) >= quiet
+		}
 		if e.endSignLocked() && !e.writeInLineLocked() {
 			// It has its last name or its date, and the program keeps it open, as an
 			// editor does with its project. Teammates must not wait for the next close.
@@ -4158,6 +4370,9 @@ func (e *SpoolEntry) idleLocked(idle time.Duration) bool {
 	// The silence begins after the last moment at which a program had it open. The last
 	// WRITEs of its close can still be on their way.
 	quiet := e.quietLocked(idle)
+	if e.fastRenameLocked() && quiet == min(renameFinalizeIdle, idle) {
+		return e.silentLocked(quiet) && time.Since(e.who.signed) >= quiet && time.Since(e.who.maybe) >= quiet
+	}
 	return e.silentLocked(quiet) && time.Since(e.who.maybe) >= quiet
 }
 
@@ -4191,6 +4406,9 @@ func (e *SpoolEntry) quietLocked(idle time.Duration) time.Duration {
 // earlyLocked is the usual silence: after it a save has ended, or, if it waits for its
 // name, its bytes go up ahead. The caller holds e.mu.
 func (e *SpoolEntry) earlyLocked(idle time.Duration) time.Duration {
+	if e.fastRenameLocked() && e.who.maybe.IsZero() && !e.whoTrackingLocked() {
+		return min(renameFinalizeIdle, idle)
+	}
 	// #105 fast finalize: a COMMITted entry (the client explicitly asked for
 	// durability — a Premiere save/export close) OR a SMALL file (written in one
 	// burst) finalizes on the SHORT idle. This cuts a large export's close from

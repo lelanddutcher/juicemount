@@ -511,7 +511,7 @@ func (d *Drainer) reserveMany(paths []string) (*namespaceOperation, bool) {
 		op := d.onDrainAdmission(paths[0])
 		return op, op != nil
 	}
-	op := d.ns.namespace.begin(paths)
+	op := d.ns.namespace.beginDrain(paths)
 	if op != nil {
 		op.what = "folder follow cycle"
 	}

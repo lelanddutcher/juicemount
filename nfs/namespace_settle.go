@@ -336,6 +336,10 @@ func (h *JuiceMountHandler) endReplaced(name string) error {
 	if spool == nil {
 		return nil
 	}
+	var activeIno uint64
+	if active, ok := spool.LookupActive(name); ok {
+		activeIno = active.Inode()
+	}
 	had, remove, err := spool.cancelSave(name)
 	if err != nil {
 		return err
@@ -343,6 +347,7 @@ func (h *JuiceMountHandler) endReplaced(name string) error {
 	if (&juiceFS{handler: h}).flushNames(had, name) {
 		_ = remove() // it says so in the log
 	}
+	h.forgetUnuploadedSynthetic(activeIno, name, false)
 	return nil
 }
 
@@ -356,7 +361,14 @@ func (h *JuiceMountHandler) keepReplaced(name string) error {
 	if _, moved := spool.movedTo(name); !moved {
 		return h.endReplaced(name) // the server has the file under this name
 	}
+	var activeIno uint64
+	if active, ok := spool.LookupActive(name); ok {
+		activeIno = active.Inode()
+	}
 	_, err := spool.keepReplaced(name)
+	if err == nil {
+		h.forgetUnuploadedSynthetic(activeIno, name, false)
+	}
 	return err
 }
 
@@ -431,11 +443,14 @@ func (h *JuiceMountHandler) settleName(name string) error {
 	row := h.store.LookupByPath(name)
 	if spool := h.spool.Load(); spool != nil {
 		if save, ok := spool.LookupActive(name); ok {
-			if row != nil && !row.IsDir && row.Inode == save.Inode() {
-				return h.keepRow(row)
-			}
 			if save.Inode() == 0 {
 				save.SetInode(h.nextSyntheticInode())
+			}
+			if syntheticInode(save.Inode()) {
+				h.store.RecordSyntheticHandle(save.Inode(), name)
+			}
+			if row != nil && !row.IsDir && row.Inode == save.Inode() {
+				return h.keepRow(row)
 			}
 			e := metadata.MakeEntry(name, false, save.WrittenEnd(), save.ModTime(), save.Inode())
 			e.LocalOnly = true

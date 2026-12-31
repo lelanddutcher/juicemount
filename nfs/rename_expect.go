@@ -72,9 +72,23 @@ var (
 // renameOver runs rename, which must rename the file src over the file that was
 // looked at. It returns errNameTaken when the name holds something else by then.
 func (h *JuiceMountHandler) renameOver(src uint64, over metadata.FileNow, rename func() error) error {
+	return h.renameOverChecked(src, over, false, rename)
+}
+
+// renameOverChecked is renameOver with optional enforcement that juicefs accepts
+// the expectation (patch 0048). When requireExpect is true and juicefs answers
+// errControlUnsupported, it returns errControlUnsupported without running rename
+// so the caller can compare against the live server state via lookNow first.
+func (h *JuiceMountHandler) renameOverChecked(src uint64, over metadata.FileNow, requireExpect bool, rename func() error) error {
 	err := tellRename(h, renameExpectSet, src, over.Inode, uint64(over.MtimeNs), uint64(over.CtimeNs), uint64(over.Size)) //nolint:gosec // two's complement on the wire
-	if err != nil && !errors.Is(err, errControlUnsupported) {
-		return fmt.Errorf("%w: %w", errExpectNotSaid, err)
+	if err != nil {
+		if errors.Is(err, errControlUnsupported) {
+			if requireExpect {
+				return errControlUnsupported
+			}
+		} else {
+			return fmt.Errorf("%w: %w", errExpectNotSaid, err)
+		}
 	}
 	said := err == nil
 	if betweenLookAndRename != nil {

@@ -923,8 +923,9 @@
 - A teammate's new file takes a name at which a save of this Mac waits for its upload, and
   a program here (Blender, for example) then moves "the old file" away. The save that moved
   could be missing in Finder, with "server copy incomplete" in the menu, until the folder was
-  read again. All versions were on the server. Now the save has a row of its own, except
-  when the app was started again in between.
+  read again. All versions were on the server. Now the save has a row of its own, also after
+  a restart or when it waits to go beside a version this Mac has not read, and the teammate's
+  file shows at the former name right away.
 - For a moment a file could look empty while a save took its name: a program that opened it
   then read nothing. This happened when two programs saved the same file by turns, and on a
   slow link the moment was longer. A program that reads its notes, changes them and saves

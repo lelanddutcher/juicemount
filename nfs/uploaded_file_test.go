@@ -712,4 +712,7 @@ func TestOfflineRenameDoesNotAskTheVolume(t *testing.T) {
 	if got, err := os.ReadFile(filepath.Join(u.root, "final.mov")); err != nil || !bytes.Equal(got, u.first) {
 		t.Errorf("our save is not under its new name: %d bytes, %v", len(got), err)
 	}
+	if _, err := os.Lstat(u.dest); !os.IsNotExist(err) {
+		t.Errorf("the old name %q still remains on the server after back online: %v", u.name, err)
+	}
 }

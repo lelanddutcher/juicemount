@@ -567,11 +567,12 @@ func readOnce(ctx context.Context, w *response, userHandle Handler, obj nfsReadA
 		return &NFSStatusError{NFSStatusServerFault, err}
 	}
 	// QA-31 (2026-05-25): prefer the cached attrs from the open handle
-	// over a fresh tryStat. NFS post-op attrs are documented as advisory
-	// (clients use a separate GETATTR for fresh state); skipping the
-	// per-RPC Lstat here is a measured win on cached-read throughput.
-	postAttrs := tryCachedStat(fh, fs.Join(path...))
-	if postAttrs == nil {
+	// over a fresh tryStat. Handles that implement CachedInfoProvider own
+	// their descriptor/snapshot attributes: if they cannot supply one, omit
+	// post_op_attr instead of issuing a separate path Lstat that could pair
+	// this open file's bytes with another file's length and date.
+	postAttrs, provided := tryCachedStat(fh, fs.Join(path...))
+	if !provided {
 		postAttrs = tryStat(fs, path)
 	}
 	if err := WritePostOpAttrs(writer, postAttrs); err != nil {

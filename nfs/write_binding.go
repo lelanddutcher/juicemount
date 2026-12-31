@@ -1029,9 +1029,7 @@ func (f *writeFile) truncateOwned(size int64, op *namespaceOperation) error {
 	f.handler.refusedWrites.worked(f.file)
 	f.writtenEnd = size
 	f.handler.inPlaceHoles.noteTruncate(f.name, f.baseSize, size)
-	if f.baseSize > size {
-		f.baseSize = size
-	}
+	f.baseSize = size
 	op.poison = false
 	return nil
 }

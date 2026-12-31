@@ -48,8 +48,31 @@ func (s *Store) saveHoldsQ(q versionQuerier, inode uint64, name string) bool {
 	// Our save over the file is uploaded, as the file now. The volume has the
 	// former one all the same: a teammate had renamed it before the upload.
 	now, _ := s.fileInodes.onVolume(inode)
-	if row := s.inodeCache[now]; now != inode && row != nil && row.Inode == now && s.pathCache[row.Path] == row && row.Path != name {
-		s.savedOver[inode] = row.Path
+	if now != inode {
+		if row := s.inodeCache[now]; row != nil && row.Inode == now && s.pathCache[row.Path] == row {
+			if row.Path != name {
+				s.savedOver[inode] = row.Path
+				s.savedMu.Unlock()
+				s.mu.RUnlock()
+				return true
+			}
+			s.savedMu.Unlock()
+			s.mu.RUnlock()
+			return false
+		}
+		// Our save superseded inode with now, and now is absent (deleted or evicted).
+		// Any non-local row still carrying inode is a former version (including a
+		// stale downgrade row) and must yield to a temporary apart inode.
+		if at := s.inodeCache[inode]; at != nil && at.Inode == inode && s.pathCache[at.Path] == at && !at.IsDir {
+			if at.Path == name && (at.LocalOnly || s.saveKept(at.Path)) {
+				s.savedMu.Unlock()
+				s.mu.RUnlock()
+				return false
+			}
+			if at.Path != name {
+				s.savedOver[inode] = at.Path
+			}
+		}
 		s.savedMu.Unlock()
 		s.mu.RUnlock()
 		return true
@@ -199,6 +222,44 @@ func (s *Store) yieldInodeTx(q versionQuerier, e *Entry) {
 	}
 }
 
+// yieldInodeCollect performs yieldInode in memory and returns any identity
+// changes so a caller holding s.writeMu / a SQLite transaction can persist them
+// atomically in that transaction.
+func (s *Store) yieldInodeCollect(e *Entry) []identityChange {
+	if at := s.lookupByPathRAM(e.Path); at != nil && at.LocalOnly && !e.IsDir && s.saveKept(e.Path) {
+		e.LocalOnly = true
+	}
+	if !e.IsDir && (s.saveHolds(e.Inode, e.Path) || (s.hasTemporaryInode(e.Path) && s.linkHolds(e.Inode, e.Path))) {
+		var changes []identityChange
+		e.Inode, changes = s.temporaryInodeOfCollect(e)
+		return changes
+	}
+	return nil
+}
+
+// plannedApart is a deferred apart mapping chosen during batch admission without
+// mutating RAM or SQLite until the row actually commits.
+type plannedApart struct {
+	path        string
+	localInode  uint64
+	volumeInode uint64
+}
+
+// planYieldInodeTx chooses a temporary inode for e without mutating s.fileInodes
+// or syntheticHandles; callers commit the mapping only for admitted rows.
+func (s *Store) planYieldInodeTx(q versionQuerier, e *Entry) (plannedApart, bool) {
+	if at := s.lookupByPathRAM(e.Path); at != nil && at.LocalOnly && !e.IsDir && s.saveKept(e.Path) {
+		e.LocalOnly = true
+	}
+	if !e.IsDir && (s.saveHoldsQ(q, e.Inode, e.Path) || (s.hasTemporaryInode(e.Path) && s.linkHolds(e.Inode, e.Path))) {
+		vol := e.Inode
+		local := s.pickTemporaryInode(e)
+		e.Inode = local
+		return plannedApart{path: e.Path, localInode: local, volumeInode: vol}, true
+	}
+	return plannedApart{}, false
+}
+
 // linkHolder returns the row at another name that holds inode in the RAM mirror.
 // A file with several links has one name with the volume's inode and the others
 // with a temporary one, or the mirror would list only one of them.
@@ -282,16 +343,33 @@ func (s *Store) YieldInode(e *Entry, links uint64) {
 // records which file it is (file_identity.go). The name keeps the one it has
 // unless that is of a former file at the name.
 func (s *Store) temporaryInodeOf(e *Entry) uint64 {
+	if s.db == nil {
+		inode, _ := s.temporaryInodeOfCollect(e)
+		return inode
+	}
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+	inode, changes := s.temporaryInodeOfCollect(e)
+	s.persistFileIdentitiesWriteLocked(changes)
+	return inode
+}
+
+func (s *Store) pickTemporaryInode(e *Entry) uint64 {
 	inode := NewSyntheticInode()
 	if at := s.lookupByPathRAM(e.Path); at != nil && syntheticInode(at.Inode) {
 		if file, known := s.FileOnVolume(at.Inode); !known || syntheticInode(e.Inode) || s.SameFile(file, e.Inode) {
 			inode = at.Inode
 		}
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.noteApartLocked(e.Path, inode, e.Inode)
 	return inode
+}
+
+func (s *Store) temporaryInodeOfCollect(e *Entry) (uint64, []identityChange) {
+	inode := s.pickTemporaryInode(e)
+	s.mu.Lock()
+	changes := s.noteApartLocked(e.Path, inode, e.Inode)
+	s.mu.Unlock()
+	return inode, changes
 }
 
 func (s *Store) savePending(name string) bool {
