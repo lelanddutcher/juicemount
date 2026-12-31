@@ -36,9 +36,14 @@ type Entry struct {
 	// MtimeNsecKnown is true only for a full filesystem/Redis attr observation.
 	// A legacy seconds-only timestamp is not an exact zero-nanosecond value.
 	MtimeNsecKnown bool
-	Inode          uint64
-	Mode           fs.FileMode
-	LocalOnly      bool // true = created locally, not yet confirmed in Redis
+	// Ctime is the inode status change time (zero when unknown, in which case
+	// NFSCtime falls back to NFSMtime). Preserving true ctime prevents macOS
+	// XNU from misclassifying freshly copied AppleDouble sidecars with old
+	// preserved mtimes as stale and deleting them.
+	Ctime     time.Time
+	Inode     uint64
+	Mode      fs.FileMode
+	LocalOnly bool // true = created locally, not yet confirmed in Redis
 	// Version identifies the durable mirror observation carried by this entry.
 	// Zero means an unversioned legacy producer, not a newly captured observation.
 	Version MirrorToken
@@ -158,6 +163,15 @@ func (fi *FileInfo) ModTime() time.Time {
 		return fi.mtimeOverride
 	}
 	return fi.entry.NFSMtime()
+}
+func (fi *FileInfo) ChangeTime() time.Time {
+	if !validCtime(fi.entry.Ctime) {
+		return fi.ModTime()
+	}
+	if !fi.mtimeOverride.IsZero() && fi.mtimeOverride.After(fi.entry.Ctime) {
+		return fi.mtimeOverride
+	}
+	return fi.entry.Ctime
 }
 func (fi *FileInfo) IsDir() bool { return fi.entry.IsDir }
 

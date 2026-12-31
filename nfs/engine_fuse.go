@@ -286,7 +286,7 @@ func (r *fuseReadHandle) Stat(ctx context.Context) (EngineAttr, error) {
 		return EngineAttr{}, err
 	}
 	return EngineAttr{Ino: uint64(st.Ino), Dev: uint64(st.Dev), Mode: fuseFileMode(uint32(st.Mode)), Size: st.Size, //nolint:unconvert
-		Mtime: time.Unix(st.Mtim.Unix())}, nil
+		Mtime: time.Unix(st.Mtim.Unix()), Ctime: unixTimespecNonZero(st.Ctim)}, nil
 }
 
 var fuseTypeModes = map[uint32]fs.FileMode{

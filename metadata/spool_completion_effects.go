@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"strings"
 	"syscall"
+	"time"
 
 	"golang.org/x/sys/unix"
 )
@@ -627,8 +628,8 @@ func (s *Store) updateBoundSidecarModeLocked(name string, mode fs.FileMode) (han
 		}
 		release(discard)
 	}()
-	res, err := tx.Exec(`UPDATE entries SET mode=(mode & ~511)|? WHERE path=? AND incarnation=? AND revision=? AND size=? AND inode=?`,
-		uint32(mode&fs.ModePerm), name, incarnation, revision, size, inode)
+	res, err := tx.Exec(`UPDATE entries SET mode=(mode & ~511)|?,ctime_ns=? WHERE path=? AND incarnation=? AND revision=? AND size=? AND inode=?`,
+		uint32(mode&fs.ModePerm), time.Now().UnixNano(), name, incarnation, revision, size, inode)
 	if err != nil {
 		return true, err
 	}

@@ -554,10 +554,11 @@ func (c *pubDoorClient) ControlBulk(_ context.Context, cmd uint32, payload []byt
 			ino = c.next
 		}
 		mt := sec*1e9 + nsec
+		now := time.Now().UnixNano()
 		a := wire.Attr{
 			Inode: ino, Type: 1, Mode: mode & 0o7777,
 			Uid: uint32(os.Geteuid()), Gid: uint32(os.Getegid()),
-			Nlink: 1, Size: uint64(len(data)), Atime: mt, Mtime: mt, Ctime: mt,
+			Nlink: 1, Size: uint64(len(data)), Atime: mt, Mtime: mt, Ctime: now,
 		}
 		c.attrs[ino] = a
 		c.children[parent][name] = ino

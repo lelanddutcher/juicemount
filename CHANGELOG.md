@@ -4,6 +4,13 @@
 
 ### App
 
+- Deleting a folder that contains macOS metadata sidecars (`._*`) no longer fails partway
+  through with "No such file or directory" during recursive deletes (`rm -rf`, Python
+  `shutil.rmtree`) across user accounts. Directory listings now place each `._` companion
+  before its file or folder, NFS attributes report true change time (`ctime`) separately
+  from modification time (`mtime`) so copying files with preserved historical timestamps
+  keeps their extended attributes intact, and list-order per-entry rename loops preserve
+  moved `._` sidecars.
 - When you deleted a file in the same moment in which a teammate saved a new version
   of it, the delete removed the teammate's new version, which you had never seen. Now a
   delete removes only the version that your Mac showed you, or one that your Mac made

@@ -390,8 +390,8 @@ func (g *CachePathEligibility) settleSpoolReplacement(expected SpoolReplacementP
 			continue
 		}
 		if i < len(captured.Chain)-1 {
-			result, err := tx.Exec(`UPDATE entries SET size=?,mtime=?,mtime_nsec=?,revision=revision+1 WHERE path=? AND incarnation=? AND revision=?`,
-				target.Chain[i].Size, target.Chain[i].MtimeSec, target.Chain[i].MtimeNsec, n.Path, n.Token.Incarnation, n.Token.Revision)
+			result, err := tx.Exec(`UPDATE entries SET size=?,mtime=?,mtime_nsec=?,ctime_ns=?,revision=revision+1 WHERE path=? AND incarnation=? AND revision=?`,
+				target.Chain[i].Size, target.Chain[i].MtimeSec, target.Chain[i].MtimeNsec, time.Now().UnixNano(), n.Path, n.Token.Incarnation, n.Token.Revision)
 			if err != nil {
 				return nil, err
 			}
@@ -399,8 +399,12 @@ func (g *CachePathEligibility) settleSpoolReplacement(expected SpoolReplacementP
 				return nil, err
 			}
 		} else {
-			result, err := tx.Exec(`UPDATE entries SET inode=?,size=?,mtime=?,mtime_nsec=?,local_only=0,revision=revision+1 WHERE path=? AND incarnation=? AND revision=? AND local_only=1`,
-				int64(remote.Stage.Inode), w.Image.Size, target.Chain[i].MtimeSec, target.Chain[i].MtimeNsec, n.Path, n.Token.Incarnation, n.Token.Revision)
+			leafCtime := remote.Stage.CtimeNS
+			if leafCtime == 0 {
+				leafCtime = time.Now().UnixNano()
+			}
+			result, err := tx.Exec(`UPDATE entries SET inode=?,size=?,mtime=?,mtime_nsec=?,ctime_ns=?,local_only=0,revision=revision+1 WHERE path=? AND incarnation=? AND revision=? AND local_only=1`,
+				int64(remote.Stage.Inode), w.Image.Size, target.Chain[i].MtimeSec, target.Chain[i].MtimeNsec, leafCtime, n.Path, n.Token.Incarnation, n.Token.Revision)
 			if err != nil {
 				return nil, err
 			}

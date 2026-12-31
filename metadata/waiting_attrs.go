@@ -165,11 +165,21 @@ func (s *Store) ChangeWaitingAttrs(inode uint64, change func(w *WaitingAttrs)) e
 // ShownDate is the date that a program here gave the file of inode, while it waits.
 // The row keeps the server's: a save over the file is compared with that one.
 func (s *Store) ShownDate(inode uint64) (time.Time, bool) {
+	mtime, _, ok := s.ShownDateWithChange(inode)
+	return mtime, ok
+}
+
+// ShownDateWithChange also returns the timestamp when that waiting date was
+// set, so NFS ctime stays fresh when a file is backdated offline.
+func (s *Store) ShownDateWithChange(inode uint64) (mtime, ctime time.Time, ok bool) {
 	w, ok := s.WaitingAttrsOf(inode)
 	if !ok || !w.SetsDate || w.Dir {
-		return time.Time{}, false
+		return time.Time{}, time.Time{}, false
 	}
-	return time.Unix(0, w.Date), true
+	if w.DateAt > 0 {
+		ctime = time.Unix(0, w.DateAt)
+	}
+	return time.Unix(0, w.Date), ctime, true
 }
 
 // UploadWaitsBelow reports whether a save, a folder or a link below dir is still to
