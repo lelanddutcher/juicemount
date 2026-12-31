@@ -9,6 +9,10 @@ on:
     branches:
       - main
       - 'codex/**'
+  schedule:
+    # Nightly full-matrix run on main (07:17 UTC) so path-filtered PRs still get
+    # full cross-platform coverage on a predictable daily cadence.
+    - cron: '17 7 * * *'
   workflow_dispatch:
 
 permissions:
@@ -29,9 +33,12 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     outputs:
-      run_code: ${{ steps.paths.outputs.run_code }}
       run_go_vet: ${{ steps.paths.outputs.run_go_vet }}
+      run_linux: ${{ steps.paths.outputs.run_linux }}
+      run_mac_app: ${{ steps.paths.outputs.run_mac_app }}
       run_nfs_and_race: ${{ steps.paths.outputs.run_nfs_and_race }}
+      run_mac_nfs: ${{ steps.paths.outputs.run_mac_nfs }}
+      run_linux_tagged: ${{ steps.paths.outputs.run_linux_tagged }}
       run_setup_e2e: ${{ steps.paths.outputs.run_setup_e2e }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -58,6 +65,15 @@ jobs:
           python3 scripts/check-repo-hygiene.py "${commit_args[@]}"
           python3 scripts/test_check_repo_hygiene.py
           python3 scripts/test_ci_path_filter.py
+          python3 scripts/test_go_test_shard.py
+          python3 scripts/test_ci_test_budget.py
+      - name: Enforce per-PR test-line budget
+        env:
+          GITHUB_EVENT_NAME: ${{ github.event_name }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PR_BODY: ${{ github.event.pull_request.body }}
+        run: python3 scripts/ci-test-budget.py --pr-body-env PR_BODY
       - name: Verify all local JuiceFS fork tests are wired in CI
         run: |
           python3 scripts/check-fork-tests-wired.py
@@ -94,7 +110,7 @@ jobs:
 
   linux:
     needs: [hygiene]
-    if: needs.hygiene.outputs.run_code == 'true'
+    if: needs.hygiene.outputs.run_linux == 'true'
     runs-on: ubuntu-latest
     services:
       redis:
@@ -299,7 +315,7 @@ jobs:
   # finds them, and fails when one is run by no job.
   linux-tagged:
     needs: [hygiene]
-    if: needs.hygiene.outputs.run_nfs_and_race == 'true'
+    if: needs.hygiene.outputs.run_linux_tagged == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 35
     services:
@@ -448,7 +464,7 @@ jobs:
   mac-nfs:
     name: mac-nfs (${{ matrix.part }})
     needs: [hygiene]
-    if: needs.hygiene.outputs.run_nfs_and_race == 'true'
+    if: needs.hygiene.outputs.run_mac_nfs == 'true'
     runs-on: macos-26
     timeout-minutes: 45
     strategy:
@@ -466,7 +482,7 @@ jobs:
 
   mac-app:
     needs: [hygiene]
-    if: needs.hygiene.outputs.run_code == 'true'
+    if: needs.hygiene.outputs.run_mac_app == 'true'
     runs-on: macos-26
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -759,8 +775,11 @@ jobs:
           MAC_NFS_RESULT: ${{ needs.mac-nfs.result }}
           MAC_APP_RESULT: ${{ needs.mac-app.result }}
           SETUP_E2E_RESULT: ${{ needs.setup-e2e.result }}
-          RUN_CODE: ${{ needs.hygiene.outputs.run_code }}
+          RUN_LINUX: ${{ needs.hygiene.outputs.run_linux }}
+          RUN_LINUX_TAGGED: ${{ needs.hygiene.outputs.run_linux_tagged }}
           RUN_NFS_AND_RACE: ${{ needs.hygiene.outputs.run_nfs_and_race }}
+          RUN_MAC_NFS: ${{ needs.hygiene.outputs.run_mac_nfs }}
+          RUN_MAC_APP: ${{ needs.hygiene.outputs.run_mac_app }}
           RUN_SETUP_E2E: ${{ needs.hygiene.outputs.run_setup_e2e }}
         run: |
           if [ "$HYGIENE_RESULT" != "success" ]; then
@@ -784,11 +803,11 @@ jobs:
               exit 1
             fi
           }
-          check_job linux "$LINUX_RESULT" "$RUN_CODE"
-          check_job linux-tagged "$LINUX_TAGGED_RESULT" "$RUN_NFS_AND_RACE"
+          check_job linux "$LINUX_RESULT" "$RUN_LINUX"
+          check_job linux-tagged "$LINUX_TAGGED_RESULT" "$RUN_LINUX_TAGGED"
           check_job linux-race "$LINUX_RACE_RESULT" "$RUN_NFS_AND_RACE"
           check_job linux-nfs "$LINUX_NFS_RESULT" "$RUN_NFS_AND_RACE"
-          check_job mac-nfs "$MAC_NFS_RESULT" "$RUN_NFS_AND_RACE"
-          check_job mac-app "$MAC_APP_RESULT" "$RUN_CODE"
+          check_job mac-nfs "$MAC_NFS_RESULT" "$RUN_MAC_NFS"
+          check_job mac-app "$MAC_APP_RESULT" "$RUN_MAC_APP"
           check_job setup-e2e "$SETUP_E2E_RESULT" "$RUN_SETUP_E2E"
-          echo "CI gate passed (run_code=$RUN_CODE run_nfs_and_race=$RUN_NFS_AND_RACE run_setup_e2e=$RUN_SETUP_E2E)"
+          echo "CI gate passed (run_linux=$RUN_LINUX run_linux_tagged=$RUN_LINUX_TAGGED run_nfs_and_race=$RUN_NFS_AND_RACE run_mac_nfs=$RUN_MAC_NFS run_mac_app=$RUN_MAC_APP run_setup_e2e=$RUN_SETUP_E2E)"
