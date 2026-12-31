@@ -119,6 +119,9 @@ func TestLIFE30StopHandlerSharesSingleDeadlineAcrossStages(t *testing.T) {
 	})
 
 	jfs, spool, drainer, _ := newSpoolWiredHandlerNoDrain(t)
+	jfs.handler.drainer.Store(drainer)
+	drainer.ns = jfs.handler
+	t.Cleanup(func() { drainer.Stop(2 * time.Second) })
 
 	// Block stage 1 (in-flight namespace op) and stage 2 (drainer worker).
 	op := jfs.handler.namespace.begin([]string{"staged.bin"})
