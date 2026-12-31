@@ -95,6 +95,11 @@ jobs:
         with:
           go-version-file: go.mod
           cache: true
+      - name: Tier-0 Go static proof
+        if: steps.paths.outputs.run_go_vet == 'true'
+        run: |
+          go test -count=1 ./internal/tier0proof
+          bash scripts/tier0-proof.sh
       - name: Go static lint (go vet + PR diff gofmt)
         if: steps.paths.outputs.run_go_vet == 'true'
         env:
