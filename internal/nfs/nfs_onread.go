@@ -527,6 +527,10 @@ func readOnce(ctx context.Context, w *response, userHandle Handler, obj nfsReadA
 		if errors.Is(ioErr, syscall.EAGAIN) || errors.Is(ioErr, context.DeadlineExceeded) {
 			return readAdmissionStatusError(w, ioErr)
 		}
+		var statusErr *NFSStatusError
+		if errors.As(ioErr, &statusErr) {
+			return statusErr
+		}
 		return &NFSStatusError{NFSStatusIO, ioErr}
 	}
 	resp.Count = uint32(cnt)

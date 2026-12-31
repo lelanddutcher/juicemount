@@ -373,6 +373,7 @@ func (h *JuiceMountHandler) showServersFileIgnoring(d *Drainer, rt drainRoute, n
 	if err := h.journalHolds(name); err != nil {
 		return err
 	}
+	asked := time.Now()
 	st, err := d.lookNow(rt, dest)
 	if err != nil || st.Mode&unix.S_IFMT != unix.S_IFREG {
 		if err != nil && !errors.Is(err, os.ErrNotExist) {
@@ -400,6 +401,9 @@ func (h *JuiceMountHandler) showServersFileIgnoring(d *Drainer, rt drainRoute, n
 	}
 	if err := h.settledRow(e); err != nil {
 		return err
+	}
+	if (rt.active() || h.redisClient.Load() != nil) && !metadata.StreamPartialName(e.Name) {
+		h.store.NoteFileHeard(e.Inode, asked)
 	}
 	h.store.NotifyPathInvalidated(name, false)
 	if rc := h.redisClient.Load(); rc != nil && ignoreSpoolID == 0 {
