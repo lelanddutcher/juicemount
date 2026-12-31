@@ -61,12 +61,24 @@ func (s *Store) SetOwnMtimeObserved(entryPath string, inode uint64, mtime, ctime
 	if rowCtime.IsZero() {
 		rowCtime = time.Now()
 	}
-	res, err := s.db.Exec(`UPDATE entries SET mtime=?, mtime_nsec=?, ctime_ns=? WHERE path=? AND inode=? AND is_dir=0`,
-		mtime.Unix(), mtime.Nanosecond(), rowCtime.UnixNano(), entryPath, int64(inode))
-	if err != nil {
-		return fmt.Errorf("set the date of %q: %w", entryPath, err)
+	update := func(inode uint64) (int64, error) {
+		res, err := s.db.Exec(`UPDATE entries SET mtime=?, mtime_nsec=?, ctime_ns=? WHERE path=? AND inode=? AND is_dir=0`,
+			mtime.Unix(), mtime.Nanosecond(), rowCtime.UnixNano(), entryPath, int64(inode))
+		if err != nil {
+			return 0, fmt.Errorf("set the date of %q: %w", entryPath, err)
+		}
+		return res.RowsAffected()
 	}
-	if n, err := res.RowsAffected(); err != nil || n == 0 {
+	n, err := update(inode)
+	if err == nil && n == 0 {
+		// The end of the upload can give the row the volume's inode of the
+		// file after the caller read its local number: the date is still for it.
+		if now := s.numberAtNameOf(entryPath, inode); now != 0 {
+			inode = now
+			n, err = update(inode)
+		}
+	}
+	if err != nil || n == 0 {
 		return err
 	}
 	s.mu.Lock()
@@ -86,6 +98,22 @@ func (s *Store) SetOwnMtimeObserved(entryPath string, inode uint64, mtime, ctime
 	}
 	s.noteDirMutatedLocked(parentKeyOf(entryPath))
 	return nil
+}
+
+// numberAtNameOf returns the inode of the file row at entryPath when it is
+// another number of inode's file, or 0. The caller holds writeMu.
+func (s *Store) numberAtNameOf(entryPath string, inode uint64) uint64 {
+	var raw int64
+	if err := s.db.QueryRow(`SELECT inode FROM entries WHERE path=? AND is_dir=0`, entryPath).Scan(&raw); err != nil {
+		return 0
+	}
+	now := uint64(raw) //nolint:gosec // the bits of the column
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if now == inode || !s.sameFileLocked(inode, now) {
+		return 0
+	}
+	return now
 }
 
 // SetOwnDirMtime records the date that an application of this client set on

@@ -61,6 +61,37 @@ func TestSetOwnMtime(t *testing.T) {
 	_ = s.Close()
 }
 
+// The end of an upload gives the row the volume's inode after SETATTR read its
+// local number. The date still goes to that file, and never to another one.
+func TestSetOwnMtimeAfterTheRowTookTheVolumeInode(t *testing.T) {
+	s, err := Open(filepath.Join(t.TempDir(), "meta.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	local, was := uint64(localInode|7), time.Unix(100, 1)
+	if err := s.Insert(MakeEntry("f", false, 5, was, local)); err != nil {
+		t.Fatal(err)
+	}
+	s.NoteFileInode("f", local, 9)
+	if err := s.Insert(MakeEntry("f", false, 5, was, 9)); err != nil { // the upload ends
+		t.Fatal(err)
+	}
+	if err := s.SetOwnMtime("f", localInode|8, time.Unix(1, 1)); err != nil { // another file
+		t.Fatal(err)
+	}
+	if got := s.LookupByPath("f"); got == nil || !got.Mtime.Equal(was) {
+		t.Fatalf("another file's date reached the row: %+v", got)
+	}
+	want := time.Unix(50, 123456789)
+	if err := s.SetOwnMtime("f", local, want); err != nil {
+		t.Fatal(err)
+	}
+	if got := s.LookupByPath("f"); got == nil || got.Inode != 9 || !got.Mtime.Equal(want) || !got.MtimeNsecKnown {
+		t.Errorf("the row is %+v, want inode 9 with the date %v", got, want)
+	}
+}
+
 // A folder reconcile records a file without its slice signature. The attr push
 // that follows completes it, so a teammate's rename is not a late commit; a
 // commit after the reconcile still is one.
