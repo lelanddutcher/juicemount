@@ -166,7 +166,7 @@ func (s *Store) CompleteSpool(row *SpoolRow, expected MirrorToken, mtime time.Ti
 	if err := exactlyOneRow(res); err != nil {
 		return err
 	}
-	res, err = tx.Exec(`UPDATE entries SET size=?,mtime=?,mtime_nsec=NULL,revision=revision+1 WHERE path=? AND incarnation=? AND revision=?`, row.Size, mtime.Unix(), expected.Path, expected.Incarnation, expected.Revision)
+	res, err = tx.Exec(`UPDATE entries SET size=?,mtime=?,mtime_nsec=NULL,ctime_ns=?,revision=revision+1 WHERE path=? AND incarnation=? AND revision=?`, row.Size, mtime.Unix(), time.Now().UnixNano(), expected.Path, expected.Incarnation, expected.Revision)
 	if err != nil {
 		return err
 	}

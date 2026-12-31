@@ -206,11 +206,13 @@ type Drainer struct {
 	ns          *JuiceMountHandler
 	symlinkWake atomic.Bool
 	// Rights and dates that wait (waiting_attrs.go).
-	settlingAttrs  atomic.Bool
-	attrsNotBefore atomic.Int64
-	attrsRetry     dirRetryBackoff
-	makingFolders  atomic.Bool // spooled_mkdir.go
-	oneFolder      sync.Mutex  // see mkdirReserved
+	settlingAttrs   atomic.Bool
+	attrsNotBefore  atomic.Int64
+	attrsRetry      dirRetryBackoff
+	makingFolders   atomic.Bool // spooled_mkdir.go
+	oneFolder       sync.Mutex  // see mkdirReserved
+	pinnedRootReg   bool
+	pinnedUnregOnce sync.Once
 
 	// onSidecarSkip is retained for compatibility with diagnostic fixtures.
 	// Completion never invokes the former unqualified elision hook.
@@ -455,6 +457,10 @@ func NewDrainer(spool *SpoolStore, cfg DrainerConfig) (*Drainer, error) {
 	}
 	spool.fronts.dirty.Store(true) // of an earlier process
 	spool.fronts.drainer.Store(d)
+	if d.fuseRoot != "" {
+		registerPinnedRoot(d.fuseRoot)
+		d.pinnedRootReg = true
+	}
 	return d, nil
 }
 
@@ -597,6 +603,7 @@ func (d *Drainer) Stop(deadline time.Duration) bool {
 
 	select {
 	case <-d.shutdownDone:
+		d.unregisterPinnedRoot()
 		return true
 	default:
 	}
@@ -608,10 +615,18 @@ func (d *Drainer) Stop(deadline time.Duration) bool {
 	defer timer.Stop()
 	select {
 	case <-d.shutdownDone:
+		d.unregisterPinnedRoot()
 		return true
 	case <-timer.C:
 		return false
 	}
+}
+
+func (d *Drainer) unregisterPinnedRoot() {
+	if !d.pinnedRootReg {
+		return
+	}
+	d.pinnedUnregOnce.Do(func() { unregisterPinnedRoot(d.fuseRoot) })
 }
 
 func (d *Drainer) awaitShutdown() {
@@ -2119,6 +2134,7 @@ func (d *Drainer) drainRow(rt drainRoute, row *metadata.SpoolRow) {
 	// time.Now instead, a complete cached AppleDouble body would immediately fail
 	// validation and Finder's next offline range write would surface ACCES.
 	drainedMtime := time.Now()
+	var drainedCtime time.Time
 	var asked time.Time
 	mtimeApplied := false // the server has drainedMtime to the nanosecond
 	// An in-place drain keeps the file's inode: its echo is this client's own
@@ -2134,10 +2150,10 @@ func (d *Drainer) drainRow(rt drainRoute, row *metadata.SpoolRow) {
 	}
 	if !spoolMtime.IsZero() {
 		markOwn(spoolMtime)
-		if got, err := d.dateUploaded(rt, retainedDst, tgt.path, destIno, spoolMtime); err != nil {
+		if got, gotCtime, err := d.dateUploadedTimes(rt, retainedDst, tgt.path, destIno, spoolMtime); err != nil {
 			log.Printf("drain: preserve client mtime failed (non-fatal) path=%s: %v", row.NFSPath, err)
 		} else {
-			drainedMtime, asked = got, spoolMtime
+			drainedMtime, drainedCtime, asked = got, gotCtime, spoolMtime
 			mtimeApplied = true
 			if !got.Equal(spoolMtime) {
 				markOwn(got)
@@ -2150,6 +2166,7 @@ func (d *Drainer) drainRow(rt drainRoute, row *metadata.SpoolRow) {
 		// backend inode so the mirror still agrees with the next reconcile.
 		if fi, statErr := d.nsStat(rt, tgt.path, true); statErr == nil {
 			drainedMtime = time.Unix(fi.ModTime().Unix(), 0)
+			drainedCtime = fileInfoCtime(fi)
 			markOwn(fi.ModTime()) // known only after the fact
 		}
 	}
@@ -2198,7 +2215,7 @@ func (d *Drainer) drainRow(rt drainRoute, row *metadata.SpoolRow) {
 			return
 		}
 	}
-	pd := pendingDrain{row: row, dest: dest, n: n, mtime: drainedMtime, exact: mtimeApplied, asked: asked, fd: retainedDst, engFD: engFD, sidecarBody: sidecarBody, backingIdentity: destIdentity, main: ph.main}
+	pd := pendingDrain{row: row, dest: dest, n: n, mtime: drainedMtime, ctime: drainedCtime, exact: mtimeApplied, asked: asked, fd: retainedDst, engFD: engFD, sidecarBody: sidecarBody, backingIdentity: destIdentity, main: ph.main}
 	if d.batch != nil {
 		d.batch.enqueue(pd)
 		retainedDst = nil

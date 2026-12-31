@@ -350,7 +350,7 @@ func TestAFolderListMissesNoFileAtRandom(t *testing.T) {
 	})
 }
 
-// The order in a list: each "._name" directly after its "name".
+// The order in a list: each "._name" directly before its "name".
 func TestAFolderListKeepsItsOrder(t *testing.T) {
 	f := newListedFolder(t, "b.mov", "._b.mov", "a.mov", "._a.mov", "c.mov", "._alone")
 	l := f.program(false, ownVerifier, nil)
@@ -359,7 +359,7 @@ func TestAFolderListKeepsItsOrder(t *testing.T) {
 	for _, e := range l.seen {
 		got = append(got, e.name)
 	}
-	if want := ". .. a.mov ._a.mov ._alone b.mov ._b.mov c.mov"; strings.Join(got, " ") != want {
+	if want := ". .. ._a.mov a.mov ._alone ._b.mov b.mov c.mov"; strings.Join(got, " ") != want {
 		t.Fatalf("order %q, want %q", strings.Join(got, " "), want)
 	}
 }

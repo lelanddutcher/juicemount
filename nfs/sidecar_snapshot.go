@@ -33,6 +33,7 @@ type sidecarSnapshotHandle struct {
 	identity   metadata.CachedFileIdentity
 	generation uint64
 	snapshot   sidecarSnapshot
+	ctime      time.Time
 	data       []byte
 }
 
@@ -84,7 +85,7 @@ func (h *JuiceMountHandler) beginSidecarSnapshotRead(name string) *sidecarSnapsh
 	if entry == nil || !entry.snapshot.matches(name, row, volume) || int64(len(entry.data)) != entry.snapshot.Size {
 		return nil
 	}
-	return &sidecarSnapshotHandle{entry: entry, identity: row.Identity, generation: h.activeWriterGen[name], snapshot: *entry.snapshot, data: entry.data}
+	return &sidecarSnapshotHandle{entry: entry, identity: row.Identity, generation: h.activeWriterGen[name], snapshot: *entry.snapshot, ctime: row.Ctime, data: entry.data}
 }
 
 // activeWritersMu is held. Every current-process mutation changes the RAM
@@ -157,6 +158,7 @@ func (handle *sidecarSnapshotHandle) fileInfo() *snapshotFileInfo {
 		// The mtime the NFS layer reports for this inode and true mtime
 		// (metadata/mtime_span.go), as GETATTR of the live row does.
 		mtime: metadata.ReportedMtime(handle.snapshot.Inode, time.Unix(0, handle.snapshot.MtimeNS)),
+		ctime: handle.ctime,
 		inode: handle.snapshot.Inode,
 	}
 }

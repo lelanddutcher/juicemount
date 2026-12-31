@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"time"
 )
 
 // BoundModeObservation is a durable, exact bound-row and mirror observation.
@@ -132,11 +133,11 @@ func (s *Store) applyBoundMode(expected BoundModeObservation, mode fs.FileMode, 
 		release(discard)
 	}()
 	perm := uint32(mode & fs.ModePerm)
-	res, err := tx.Exec(`UPDATE entries SET mode=(mode & ~511)|?,revision=revision+1 WHERE path=? AND incarnation=? AND revision=?
+	res, err := tx.Exec(`UPDATE entries SET mode=(mode & ~511)|?,ctime_ns=?,revision=revision+1 WHERE path=? AND incarnation=? AND revision=?
 	 AND EXISTS (SELECT 1 FROM spool_entries r JOIN spool_bindings b ON b.spool_id=r.id
 	 WHERE r.id=? AND r.nfs_path=entries.path AND r.spool_file=? AND r.drain_state='draining' AND r.punched_end=0
 	 AND b.birth_id=? AND b.birth_path=? AND b.birth_file=? AND b.birth_identity=? AND b.phase='bound' AND b.incarnation=entries.incarnation)`,
-		perm, expected.Path, expected.Token.Incarnation, expected.Token.Revision, expected.SpoolID, expected.SpoolFile,
+		perm, time.Now().UnixNano(), expected.Path, expected.Token.Incarnation, expected.Token.Revision, expected.SpoolID, expected.SpoolFile,
 		expected.BirthID, expected.Path, expected.SpoolFile, expected.FileIdentity)
 	if err != nil {
 		return out, err

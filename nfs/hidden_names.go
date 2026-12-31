@@ -501,19 +501,46 @@ func (h *JuiceMountHandler) linkHidden(k *hiddenHold) error {
 func (h *JuiceMountHandler) linkHiddenOnce(k *hiddenHold) error {
 	me, we := h.writeRoute()
 	if we == nil {
-		full := path.Join(h.fusePath, k.name)
-		var st, folder unix.Stat_t
-		if err := kernelLstat(full, &st); err != nil {
+		nameRel, err := writeRel(k.name, false)
+		if err != nil {
 			return &os.PathError{Op: "link", Path: k.name, Err: err}
 		}
-		if st.Ino != k.file || st.Mode&unix.S_IFMT != unix.S_IFREG {
+		hiddenRel, err := writeRel(k.hidden, false)
+		if err != nil {
+			return &os.PathError{Op: "link", Path: k.hidden, Err: err}
+		}
+		ensurePinnedRoot(h.fusePath)
+		srcDir, srcBase, err := splitPinnedRel(nameRel, false)
+		if err != nil {
+			return &os.PathError{Op: "link", Path: k.name, Err: err}
+		}
+		srcFD, folder, rootDev, err := openPinnedDir(h.fusePath, srcDir)
+		if err != nil {
+			return &os.PathError{Op: "link", Path: k.name, Err: err}
+		}
+		var st unix.Stat_t
+		err = ignoringEINTR(func() error {
+			return unix.Fstatat(srcFD, srcBase, &st, unix.AT_SYMLINK_NOFOLLOW)
+		})
+		_ = unix.Close(srcFD)
+		if err != nil {
+			return &os.PathError{Op: "link", Path: k.name, Err: err}
+		}
+		if uint64(st.Dev) != rootDev { //nolint:unconvert // int32 on Darwin
+			return &os.PathError{Op: "link", Path: k.name, Err: syscall.EXDEV}
+		}
+		full := path.Join(h.fusePath, nameRel)
+		if lstat := kernelLstat; !isDefaultHook(lstat, defaultKernelLstatPtr) {
+			if err := lstat(full, &st); err != nil {
+				return &os.PathError{Op: "link", Path: k.name, Err: err}
+			}
+		}
+		if uint64(st.Ino) != k.file || uint32(st.Mode)&unix.S_IFMT != unix.S_IFREG { //nolint:unconvert // int types differ on Darwin
 			return errNotThatFile
 		}
-		if err := kernelLstat(path.Dir(full), &folder); err == nil {
-			k.folder = folder.Ino
-		}
+		k.folder = uint64(folder.Ino) //nolint:unconvert // int types differ on Darwin
 		k.checkBeforeLink(h, &st)
-		return mountLink(full, path.Join(h.fusePath, k.hidden))
+		return mountLink(full, path.Join(h.fusePath, hiddenRel))
 	}
 	ctx, cancel := foregroundCtx()
 	defer cancel()
@@ -1281,4 +1308,4 @@ func (h *JuiceMountHandler) endHiddenAll() {
 }
 
 // mountLink is os.Link through the mount (tests replace it).
-var mountLink = os.Link
+var mountLink = defaultMountLink

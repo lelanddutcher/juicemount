@@ -43,6 +43,7 @@ type EngineAttr struct {
 	Mode     fs.FileMode
 	Size     int64
 	Mtime    time.Time
+	Ctime    time.Time
 }
 
 // ControlClass picks the control channel of a JuiceMount control message.

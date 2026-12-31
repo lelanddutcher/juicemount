@@ -11,3 +11,7 @@ func renameStreamNoReplace(oldPath, newPath string) error {
 func renameatNoReplace(dirfd int, oldName, newName string) error {
 	return unix.RenameatxNp(dirfd, oldName, dirfd, newName, unix.RENAME_EXCL)
 }
+
+func renameat2NoReplace(oldDirFD int, oldName string, newDirFD int, newName string) error {
+	return unix.RenameatxNp(oldDirFD, oldName, newDirFD, newName, unix.RENAME_EXCL)
+}

@@ -54,7 +54,7 @@ func readdirPaginatedEnabled() bool {
 // row scanned here is byte-for-byte the Entry that rebuildCaches builds from the
 // same row — this is what makes the SQLite path a true parity substitute for the
 // RAM maps (LocalOnly, high-bit inode reinterpret, ModeDir OR-in, mtime).
-const serveColumns = `path, name, parent_path, is_dir, size, mtime, inode, mode, local_only, incarnation, revision, mtime_nsec`
+const serveColumns = `path, name, parent_path, is_dir, size, mtime, inode, mode, local_only, incarnation, revision, mtime_nsec, ctime_ns`
 
 type serveStmts struct {
 	once        sync.Once
@@ -119,6 +119,7 @@ type scanScratch struct {
 	isDir     int
 	mtimeUnix int64
 	mtimeNsec sql.NullInt64
+	ctimeNs   sql.NullInt64
 	inodeRaw  int64
 	mode      uint32
 	localOnly int
@@ -138,13 +139,14 @@ func scanEntryPooled(rows *sql.Rows) (*Entry, error) {
 	if err := rows.Scan(
 		&e.Path, &e.Name, &e.ParentPath,
 		&sc.isDir, &e.Size, &sc.mtimeUnix, &sc.inodeRaw, &sc.mode, &sc.localOnly,
-		&e.Version.Incarnation, &e.Version.Revision, &sc.mtimeNsec,
+		&e.Version.Incarnation, &e.Version.Revision, &sc.mtimeNsec, &sc.ctimeNs,
 	); err != nil {
 		return nil, err
 	}
 	e.Inode = uint64(sc.inodeRaw) // reinterpret bits — negative int64 → high-bit uint64
 	e.IsDir = sc.isDir != 0
 	e.restoreMtime(sc.mtimeUnix, sc.mtimeNsec)
+	e.restoreCtime(sc.ctimeNs)
 	e.Mode = fs.FileMode(sc.mode)
 	if e.IsDir {
 		e.Mode |= fs.ModeDir

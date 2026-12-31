@@ -1395,11 +1395,12 @@ func decodeInodeAttrCtime(attr []byte) (time.Time, bool) {
 	if len(attr) < 59 {
 		return time.Time{}, false
 	}
+	sec := int64(be64(attr, 35))
 	ns := be32(attr, 43)
-	if ns >= 1e9 {
+	if ns >= 1e9 || (sec <= 0 && ns == 0) {
 		return time.Time{}, false
 	}
-	return time.Unix(int64(be64(attr, 35)), int64(ns)), true
+	return time.Unix(sec, int64(ns)), true
 }
 
 // decodeInodeParent is the folder that a juicefs attr names as its own
@@ -1478,6 +1479,7 @@ func buildReconcileChildEntries(children []dirChild, attrByInode map[uint64][]by
 			Size:           size,
 			Mtime:          mtime,
 			MtimeNsecKnown: attrOK,
+			Ctime:          ctime,
 			Inode:          c.inode,
 			Mode:           mode,
 			span:           &attrSpan{ctime: ctime, sig: unknownSig},

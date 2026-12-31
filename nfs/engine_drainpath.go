@@ -114,6 +114,14 @@ func (d *Drainer) nsChtimes(r drainRoute, rel string, inode uint64, at time.Time
 
 func (d *Drainer) nsUnlink(r drainRoute, rel string) error {
 	if !r.active() {
+		if d != nil && d.fuseRoot != "" {
+			cleanRel, err := d.engineRel(rel)
+			if err != nil {
+				return &os.PathError{Op: "remove", Path: d.backendPath(rel), Err: err}
+			}
+			ensurePinnedRoot(d.fuseRoot)
+			return mountRemove(filepath.Join(d.fuseRoot, cleanRel))
+		}
 		return mountRemove(d.backendPath(rel))
 	}
 	ctx, cancel := writeCtx()

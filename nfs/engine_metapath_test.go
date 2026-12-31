@@ -458,7 +458,7 @@ func TestMetaPathEngineFileInfoAndDirEntryAttributes(t *testing.T) {
 		{"lnk", fs.ModeSymlink | 0o777, unix.S_IFLNK, false},
 		{"suid", 0o755 | fs.ModeSetuid, unix.S_IFREG, false},
 	} {
-		a := EngineMetaAttr{EngineAttr: EngineAttr{Ino: 4242, Mode: tc.mode, Size: 99, Mtime: mt}, Uid: 501, Gid: 20, Nlink: 3, Atime: at, Ctime: ct}
+		a := EngineMetaAttr{EngineAttr: EngineAttr{Ino: 4242, Mode: tc.mode, Size: 99, Mtime: mt, Ctime: ct}, Uid: 501, Gid: 20, Nlink: 3, Atime: at}
 		var fi os.FileInfo = engineFileInfo{name: tc.name, a: a}
 		if fi.Name() != tc.name || fi.Size() != 99 || fi.Mode() != tc.mode || !fi.ModTime().Equal(mt) || fi.IsDir() != tc.dir {
 			t.Fatalf("%s: %v", tc.name, fi)
