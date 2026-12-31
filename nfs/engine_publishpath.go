@@ -260,6 +260,9 @@ func (d *Drainer) nsLstatUnixBounded(rt drainRoute, name string, timeout time.Du
 	defer cancel()
 	a, _, err := d.ns.metaResolve(ctx, rt.me, rel, false)
 	if err != nil {
+		if ctx.Err() != nil || errors.Is(err, context.DeadlineExceeded) {
+			return unix.Stat_t{}, errFUSETimeout
+		}
 		return unix.Stat_t{}, err
 	}
 	return engineUnixStat(a), nil

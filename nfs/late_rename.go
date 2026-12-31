@@ -1787,8 +1787,8 @@ func (h *JuiceMountHandler) contentChangedOnServerCtime(key lateRenameKey, name 
 // in doubt, it probes the server's ctime: a ctime strictly older than
 // trackedAtNs proves the file has not changed since before the first try (even
 // if a feed echo or scan re-delivered the unchanged row), while a ctime at or
-// after trackedAtNs (or a stat mismatch/timeout) fails closed. During link
-// doubt it asks the caller to retry (errFUSETimeout) without latching theirs.
+// after trackedAtNs (or a stat mismatch) fails closed. On link doubt or a stat
+// timeout it asks the caller to retry (errFUSETimeout) without latching theirs.
 // Offline, it falls back to FeedTouchSeq.
 func (h *JuiceMountHandler) unprobedChangedOnServer(name string, first *metadata.Entry, info trackedInfo) (bool, error) {
 	changed, _, err := h.unprobedChangedOnServerCtime(name, first, info, false, false)
@@ -1821,7 +1821,7 @@ func (h *JuiceMountHandler) unprobedChangedOnServerCtime(name string, first *met
 		if errors.Is(err, os.ErrNotExist) || (retryOnStatErr && errors.Is(err, syscall.ENOTDIR)) {
 			return false, 0, nil
 		}
-		if retryOnStatErr {
+		if retryOnStatErr || errors.Is(err, errFUSETimeout) {
 			return false, 0, errFUSETimeout
 		}
 		return true, 0, nil
