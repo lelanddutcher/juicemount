@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"path/filepath"
 	"slices"
+	"sync"
 	"testing"
 	"time"
 
@@ -112,5 +113,26 @@ func TestPinnedFilesReturnToRAMWhenThePinStoreIsWired(t *testing.T) {
 	}
 	if bytes, files := s.subtreeBytes["d"], s.subtreeFiles["d"]; s.subtreeOn && (files != 4 || bytes != 28) {
 		t.Fatalf("folder totals %d files, %d bytes", files, bytes)
+	}
+}
+
+// A pass that began without the pins is between two chunks of removals when the
+// pin store is wired. The file that it still has to drop stays.
+func TestPinRecallWaitsForARunningEviction(t *testing.T) {
+	s := newBoundedEvictionFixture(t, 1024, 200, true)
+	const pinned = "known/file-0800" // in the last chunk
+	paused, release := make(chan struct{}), make(chan struct{})
+	var once sync.Once
+	s.evictionAfterApplyChunkHook = func() { once.Do(func() { close(paused); <-release }) }
+	var running sync.WaitGroup
+	running.Add(2)
+	go func() { defer running.Done(); s.evictWithPinnedSet() }()
+	<-paused
+	go func() { defer running.Done(); s.SetPinChecker(&fakePinChecker{paths: map[string]struct{}{pinned: {}}}) }()
+	time.Sleep(100 * time.Millisecond) // a recall that does not wait has looked by now
+	close(release)
+	running.Wait()
+	if s.lookupByPathRAM(pinned) == nil {
+		t.Fatal("the running eviction dropped the pinned file")
 	}
 }

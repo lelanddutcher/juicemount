@@ -173,3 +173,26 @@ func TestPinReportIsOfOneMoment(t *testing.T) {
 		t.Fatalf("repinned during the report: %+v %v", a, err)
 	}
 }
+
+// A repin that fails halfway changes nothing: the old row stays with the
+// admission and the counts that belong to it.
+func TestFailedRepinLeavesTheRowAndItsAdmission(t *testing.T) {
+	s := newTestStore(t)
+	if err := s.Pin("/r/f", 100, "/r"); err != nil {
+		t.Fatal(err)
+	}
+	markTestPinReady(t, s, "/r/f")
+	if _, err := s.db.Exec(`CREATE TRIGGER no_root BEFORE INSERT ON pinned_roots BEGIN SELECT RAISE(ABORT, 'no'); END`); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Pin("/r/f", 7, "/other"); err == nil {
+		t.Fatal("the repin did not fail")
+	}
+	a, err := s.AggregateStats()
+	if err != nil || a.TotalBytes != 100 || a.CachedBytes != 100 || a.ReadyFiles != 1 || a.PendingFiles != 0 {
+		t.Fatalf("after the failed repin: %+v %v", a, err)
+	}
+	if e, ok := s.Get("/r/f"); !ok || e.Size != 100 || e.PinRoot != "/r" || !s.IsPinnedReady("/r/f") {
+		t.Fatalf("row %+v", e)
+	}
+}

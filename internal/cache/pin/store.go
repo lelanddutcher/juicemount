@@ -284,8 +284,15 @@ func (s *Store) Pin(path string, size int64, root string) error {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	// One transaction: a row that was replaced while its admission stays
+	// would be reported, and counted, as the old one.
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
 	now := time.Now().UnixMilli()
-	_, err = s.db.Exec(`
+	_, err = tx.Exec(`
 		INSERT INTO pinned_files (path, size, status, pinned_at, pin_root, pin_generation)
 		VALUES (?, ?, ?, ?, ?, ?)
 		ON CONFLICT(path) DO UPDATE SET
@@ -302,9 +309,12 @@ func (s *Store) Pin(path string, size int64, root string) error {
 		return fmt.Errorf("pin %q: %w", path, err)
 	}
 	if root != "" {
-		if _, err := s.db.Exec(`INSERT OR IGNORE INTO pinned_roots (root_path, root_inode, created_at) VALUES (?, 0, ?)`, root, now); err != nil {
+		if _, err := tx.Exec(`INSERT OR IGNORE INTO pinned_roots (root_path, root_inode, created_at) VALUES (?, 0, ?)`, root, now); err != nil {
 			return fmt.Errorf("pin root %q: %w", root, err)
 		}
+	}
+	if err := tx.Commit(); err != nil {
+		return err
 	}
 	s.RevokeReady(path)
 	return nil

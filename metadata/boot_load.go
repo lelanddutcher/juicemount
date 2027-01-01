@@ -94,8 +94,13 @@ func (m mirrorPins) PinnedPaths() (map[string]struct{}, error) {
 }
 
 // recallPinned brings the pinned files that are only in SQLite into RAM, and
-// then trims the other files back to the bound.
+// then trims the other files back to the bound. It holds evictionMu throughout:
+// a pass that began without the pins would otherwise drop, after the look for
+// missing files, one that the look found in RAM. Such a pass may not have
+// dropped anything yet, so cacheEvicted is read under the lock too.
 func (s *Store) recallPinned() {
+	s.evictionMu.Lock()
+	defer s.evictionMu.Unlock()
 	if !s.cacheEvicted.Load() {
 		return
 	}
@@ -119,7 +124,7 @@ func (s *Store) recallPinned() {
 			return
 		}
 	}
-	s.evictWithPinnedSet()
+	s.evictCacheChunks()
 }
 
 func (s *Store) recallRows(paths []string) error {
