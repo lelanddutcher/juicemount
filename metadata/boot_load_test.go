@@ -129,7 +129,8 @@ func TestPinRecallWaitsForARunningEviction(t *testing.T) {
 	go func() { defer running.Done(); s.evictWithPinnedSet() }()
 	<-paused
 	go func() { defer running.Done(); s.SetPinChecker(&fakePinChecker{paths: map[string]struct{}{pinned: {}}}) }()
-	time.Sleep(100 * time.Millisecond) // a recall that does not wait has looked by now
+	//tier0:allow test-sleep: a recall that waits for the lock gives no signal; one that does not has looked by now
+	time.Sleep(100 * time.Millisecond)
 	close(release)
 	running.Wait()
 	if s.lookupByPathRAM(pinned) == nil {
