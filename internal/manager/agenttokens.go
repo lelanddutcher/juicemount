@@ -11,11 +11,13 @@ package manager
 //
 // Minting. A person mints a token from one of their own approved Macs, with
 // the Mac authentication collections use: POST /api/agent-tokens {name,
-// expires_in_days?}. A token lives 90 days at most (the default); a person
+// expires_in_days? or expires_at? (RFC3339), projects?, write_budget_bytes?}.
+// A token lives 90 days at most (the default). A person
 // holds at most agentTokensPerPerson live tokens. The answer carries the
 // token once: "jma_", its ID (16 hex), "_" and 32 random bytes in hex. The
-// principal store keeps only a SHA-256 of it (the secret is 256 random bits,
-// so a slow hash adds nothing), written as every other store change.
+// store keeps a Manager verifier and an Argon2id proxy verifier. For a
+// project-scoped token, AUTH <proxy_login> <token> uses that same one-time
+// secret. Older tokens without a proxy verifier remain Manager-only.
 //
 // Binding. A token belongs to its person and to the Mac that minted it, as
 // that Mac was enrolled and approved then (its request and decision times).
@@ -113,6 +115,7 @@ type AgentToken struct {
 	Mac            string `json:"mac"`
 	MacRequestedAt int64  `json:"mac_requested_at_ms"`
 	MacDecidedAt   int64  `json:"mac_decided_at_ms"`
+	ProxyArgon2id  string `json:"proxy_argon2id,omitempty"`
 	SecretSHA256   string `json:"secret_sha256"`
 	CreatedAt      int64  `json:"created_at_ms"`
 	ExpiresAt      int64  `json:"expires_at_ms"`
@@ -126,6 +129,7 @@ type AgentToken struct {
 
 // AgentTokenView is a token as the API lists it (no hash).
 type AgentTokenView struct {
+	ProxyLogin string `json:"proxy_login,omitempty"`
 	ID         string `json:"id"`
 	Name       string `json:"name"`
 	Person     string `json:"person"`
@@ -136,7 +140,7 @@ type AgentTokenView struct {
 	// Scoped: limited to Projects (none: it may touch nothing).
 	Scoped   bool     `json:"scoped,omitempty"`
 	Projects []string `json:"projects,omitempty"`
-	// WriteBudgetEnforced is false whenever there is a budget (agentscope.go).
+	// WriteBudgetEnforced applies only to writes using ProxyLogin.
 	WriteBudgetBytes    int64 `json:"write_budget_bytes,omitempty"`
 	WriteBudgetEnforced *bool `json:"write_budget_enforced,omitempty"`
 	// Ended: "revoked" or "expired", in a list that asked for those.
@@ -238,7 +242,19 @@ func (s *PrincipalStore) agentTokensToKeepLocked() []AgentToken {
 }
 
 // mintAgentToken records a token the Mac mac of person personID mints.
-func (s *PrincipalStore) mintAgentToken(mac, personID, id, token, name string, days int, scope agentScope) (AgentToken, error) {
+func (s *PrincipalStore) mintAgentToken(mac, personID, id, token, name string, days int, until time.Time, scope agentScope) (AgentToken, error) {
+	// Prepare a verifier even for an unscoped token so a later narrowing
+	// can provision it without asking for the plaintext again.
+	select {
+	case s.hashSem <- struct{}{}:
+	default:
+		return AgentToken{}, failf(http.StatusServiceUnavailable, "credential hashing busy; retry")
+	}
+	hash, err := hashSecretPHC(token)
+	<-s.hashSem
+	if err != nil {
+		return AgentToken{}, err
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	rec := s.recs[mac]
@@ -264,9 +280,16 @@ func (s *PrincipalStore) mintAgentToken(mac, personID, id, token, name string, d
 	if err := checkProjectsLocked(s.people[personID], t.Projects); err != nil {
 		return AgentToken{}, err
 	}
+	if !until.IsZero() {
+		if until.UnixMilli() <= now.UnixMilli() || until.After(now.Add(agentTokenMaxDays*24*time.Hour)) {
+			return AgentToken{}, fmt.Errorf("%w: expires_at must be in the next %d days", errCollectionInput, agentTokenMaxDays)
+		}
+		t.ExpiresAt = until.UnixMilli()
+	}
+	t.ProxyArgon2id = hash
 	t.SecretSHA256 = t.secretHash(token)
 	s.agentTokens[id] = t
-	if err := s.saveStoreLocked(); err != nil {
+	if err := s.commitLocked(t.scoped()); err != nil {
 		delete(s.agentTokens, id)
 		return AgentToken{}, err
 	}
@@ -316,8 +339,12 @@ func (s *PrincipalStore) agentPerson(token string) (string, Person, AgentToken, 
 func (s *PrincipalStore) viewLocked(t *AgentToken) AgentTokenView {
 	v := AgentTokenView{ID: t.ID, Name: t.Name, Person: t.Person, Mac: t.Mac, CreatedAt: t.CreatedAt, ExpiresAt: t.ExpiresAt,
 		Scoped: t.scoped(), Projects: slices.Clone(t.Projects), WriteBudgetBytes: t.WriteBudgetBytes}
+	if t.ProxyArgon2id != "" && len(t.Projects) > 0 && s.agentProxyWritten && s.agentTokenProblemLocked(t, s.opts.Now()) == nil {
+		v.ProxyLogin = t.proxyLogin()
+	}
 	if v.WriteBudgetBytes != 0 {
 		v.WriteBudgetEnforced = new(bool)
+		*v.WriteBudgetEnforced = v.ProxyLogin != "" && s.agentReloadAppliedLocked()
 	}
 	if p := s.people[t.Person]; p != nil {
 		v.PersonName = p.Name
@@ -376,7 +403,7 @@ func (s *PrincipalStore) revokeAgentToken(id, personID string) (AgentToken, erro
 	next := *t
 	next.RevokedAt = s.opts.Now().UnixMilli()
 	s.agentTokens[id] = &next
-	if err := s.saveStoreLocked(); err != nil {
+	if err := s.commitLocked(t.scoped()); err != nil {
 		s.agentTokens[id] = t
 		return AgentToken{}, err
 	}
@@ -531,7 +558,7 @@ func (h *collectionsAPI) serveAgentTokens(w http.ResponseWriter, r *http.Request
 //	GET    /api/agent-tokens              list (a person: theirs; the admin: all)
 //	POST   /api/agent-tokens              mint {name, expires_in_days?, projects?,
 //	                                      write_budget_bytes?} (a person's Mac only)
-//	POST   /api/agent-tokens/{id}/scope   narrow it (agentscope.go)
+//	PATCH  /api/agent-tokens/{id}/scope   narrow it (POST also accepted)
 //	POST   /api/agent-tokens/{id}/revoke  revoke
 //	DELETE /api/agent-tokens/{id}         revoke
 func (h *collectionsAPI) routeAgentTokens(w http.ResponseWriter, r *http.Request, _ *continuityService, actor collectionActor, parts []string) error {
@@ -558,8 +585,8 @@ func (h *collectionsAPI) routeAgentTokens(w http.ResponseWriter, r *http.Request
 		return failf(http.StatusNotFound, "no such agent token")
 	case len(parts) == 1 && r.Method == http.MethodDelete,
 		len(parts) == 2 && parts[1] == "revoke" && r.Method == http.MethodPost:
-		return h.revokeAgentToken(w, actor, parts[0])
-	case len(parts) == 2 && parts[1] == "scope" && r.Method == http.MethodPost:
+		return h.revokeAgentToken(w, r, actor, parts[0])
+	case len(parts) == 2 && parts[1] == "scope" && (r.Method == http.MethodPost || r.Method == http.MethodPatch):
 		return h.narrowAgentToken(w, r, actor, parts[0])
 	case len(parts) <= 2:
 		return failf(http.StatusMethodNotAllowed, "POST .../revoke or DELETE only")
@@ -573,6 +600,7 @@ func (h *collectionsAPI) mintAgentToken(w http.ResponseWriter, r *http.Request, 
 	}
 	var b struct {
 		Name          string          `json:"name"`
+		ExpiresAt     json.RawMessage `json:"expires_at"`
 		ExpiresInDays int             `json:"expires_in_days"`
 		Projects      json.RawMessage `json:"projects"`
 		Budget        json.RawMessage `json:"write_budget_bytes"`
@@ -585,6 +613,10 @@ func (h *collectionsAPI) mintAgentToken(w http.ResponseWriter, r *http.Request, 
 	name := strings.ToValidUTF8(cleanText(b.Name, agentTokenNameBytes), "")
 	if name == "" || !utf8.ValidString(name) {
 		return fmt.Errorf("%w: name the token (1-%d bytes), e.g. the agent that will use it", errCollectionInput, agentTokenNameBytes)
+	}
+	var until time.Time
+	if b.ExpiresAt != nil && (b.ExpiresInDays != 0 || json.Unmarshal(b.ExpiresAt, &until) != nil || until.IsZero()) {
+		return fmt.Errorf("%w: use RFC3339 expires_at or expires_in_days", errCollectionInput)
 	}
 	days := b.ExpiresInDays
 	if days == 0 {
@@ -607,21 +639,30 @@ func (h *collectionsAPI) mintAgentToken(w http.ResponseWriter, r *http.Request, 
 	who := actor.auditWho()
 	rec := who
 	rec.Action, rec.Detail = "agent-token-mint", fmt.Sprintf("agent token %s %q, expires in %d days", id, name, days)+scope.describe()
+	if !until.IsZero() {
+		rec.Detail = fmt.Sprintf("agent token %s %q, expires at %s", id, name, until.Format(time.RFC3339Nano)) + scope.describe()
+	}
 	unit, err := h.audit.intent(rec)
 	if err != nil {
 		return err
 	}
-	t, err := h.people.mintAgentToken(actor.mac, actor.person.ID, id, token, name, days, scope)
+	t, err := h.people.mintAgentToken(actor.mac, actor.person.ID, id, token, name, days, until, scope)
 	h.audit.outcome(unit, who, err)
 	if err != nil {
 		return err
 	}
 	log.Printf("manager: agent token %s (%q) minted by %s (%s) from %s", t.ID, t.Name, actor.person.ID, actor.person.Name, actor.mac)
-	writeJSON(w, http.StatusOK, map[string]any{"token": token, "agent_token": h.people.viewOf(t)})
+	// Always deliver the one-time secret, including during a proxy outage.
+	reply := map[string]any{"token": token}
+	if !h.people.awaitAgentReload(r, t) {
+		reply["proxy_pending"] = true
+	}
+	reply["agent_token"] = h.people.viewOf(t)
+	writeJSON(w, http.StatusOK, reply)
 	return nil
 }
 
-func (h *collectionsAPI) revokeAgentToken(w http.ResponseWriter, actor collectionActor, id string) error {
+func (h *collectionsAPI) revokeAgentToken(w http.ResponseWriter, r *http.Request, actor collectionActor, id string) error {
 	personID := ""
 	if actor.person != nil {
 		personID = actor.person.ID
@@ -644,6 +685,79 @@ func (h *collectionsAPI) revokeAgentToken(w http.ResponseWriter, actor collectio
 		return err
 	}
 	log.Printf("manager: agent token %s (%q) of person %s revoked by %s", t.ID, t.Name, t.Person, actor.id())
+	if !h.people.awaitAgentReload(r, t) {
+		return failf(http.StatusServiceUnavailable, "token revoked in Manager, proxy reload still pending")
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"revoked": t.ID})
 	return nil
+}
+
+func (t AgentToken) proxyLogin() string { return "agent-" + t.ID }
+
+// appendAgentsLocked mirrors only live project tokens. The proxy checks the
+// deadline independently, even when Manager is offline between syncs.
+func (s *PrincipalStore) appendAgentsLocked(file *proxyPrincipalsFile) int64 {
+	now := s.opts.Now()
+	var ids []string
+	for id, t := range s.agentTokens {
+		if t.ProxyArgon2id != "" && len(t.Projects) > 0 && s.agentTokenProblemLocked(t, now) == nil {
+			ids = append(ids, id)
+		}
+	}
+	sort.Strings(ids)
+	var first int64
+	for _, id := range ids {
+		t := s.agentTokens[id]
+		if first == 0 || t.ExpiresAt < first {
+			first = t.ExpiresAt
+		}
+		expires, err := time.UnixMilli(t.ExpiresAt).UTC().MarshalJSON()
+		if err != nil {
+			continue
+		} // a malformed store row must never become a perpetual login
+		file.Principals = append(file.Principals, proxyPrincipalEntry{
+			Name: t.proxyLogin(), Kind: "agent", Agent: t.ID, AgentName: t.Name, Person: t.Person,
+			Projects: t.Projects, WriteBudgetBytes: t.WriteBudgetBytes, ExpiresAt: expires, Argon2id: t.ProxyArgon2id,
+		})
+	}
+	return first
+}
+
+// The proxy ticks every two seconds. Do not acknowledge a restriction while
+// the previous table can still authorize commands. A newer applied snapshot
+// also contains the change, since tokens can only narrow or be revoked.
+func (s *PrincipalStore) awaitAgentReload(r *http.Request, t AgentToken) bool {
+	if !t.scoped() || t.ProxyArgon2id == "" {
+		return true
+	}
+	if _, ok := s.opts.Signal.(fileSignaler); !ok {
+		return true
+	}
+	deadline := time.NewTimer(5 * time.Second)
+	defer deadline.Stop()
+	tick := time.NewTicker(25 * time.Millisecond)
+	defer tick.Stop()
+	for {
+		s.mu.Lock()
+		applied := !s.agentProxyWritten || s.agentReloadAppliedLocked()
+		s.mu.Unlock()
+		if applied {
+			return true
+		}
+		select {
+		case <-r.Context().Done():
+			return false
+		case <-deadline.C:
+			return false
+		case <-tick.C:
+		}
+	}
+}
+
+func (s *PrincipalStore) agentReloadAppliedLocked() bool {
+	if s.proxyDirty || len(s.issued) == 0 {
+		return false
+	}
+	ack := requestLine(filepath.Join(s.opts.ProxyDir, reloadAckName))
+	return ack == s.issued[len(s.issued)-1].line && ack == requestLine(filepath.Join(s.opts.ProxyDir, reloadRequestName))
 }

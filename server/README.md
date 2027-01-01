@@ -181,7 +181,7 @@ their Mac) find files and edit collections as them. They mint an agent token
 from one of their own approved Macs (`POST /api/agent-tokens` with the Mac's
 collection credentials, `{name, expires_in_days}`; at most 90 days, the
 default, and 10 live tokens a person). The token (`jma_...`) is shown once;
-the principal store keeps only its hash. It is sent as
+the principal store keeps only hashes. It is sent to the Manager as
 `Authorization: Bearer jma_...` and works only on an allowlist: listing and
 reading collections and their members, creating and renaming collections and
 adding or removing members (within the person's grants, as for their Mac),
@@ -207,6 +207,23 @@ every agent edit are recorded in the catalog audit log (`catalog-audit/`
 beside the principal store; `GET /api/audit?log=catalog`) with the person,
 the minting Mac and the token; a mint or an agent edit is refused if the log
 cannot record it first.
+
+For project access, include `projects` (for example `["/Clients/A"]`) and
+optionally a positive `write_budget_bytes` in the mint request. An RFC3339
+`expires_at` may replace `expires_in_days`. Use `PATCH /api/agent-tokens/{id}/scope`
+to narrow the projects or lower the budget. POST also works. A new token
+with projects gets an `agent_token.proxy_login` on an expiry-aware proxy.
+Use Redis `AUTH <proxy_login> <token>` with the same one-time token.
+Older tokens without a proxy verifier need to be replaced for proxy access.
+
+The proxy limits writes under that login to the intersection of the projects
+and the person's grants. The byte budget applies across connections. Proxy
+reads and access through the Mac's own login are outside these limits.
+The proxy enforces expiry even if Manager is offline. A mint response with
+`proxy_pending: true` means the proxy has yet to confirm the change. Keep the
+one-time token. If Manager has saved a restriction or revocation but cannot
+confirm the reload within five seconds, it reports HTTP 503 and the previous
+proxy permissions may still apply until reload.
 
 `GET /api/continuity/find` pages through the catalogued files (admin key, a
 Mac's credentials or an agent token) with filters `name` (a fragment,

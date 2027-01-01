@@ -130,8 +130,8 @@ func TestReloadHeartbeatAdvertisesFormat(t *testing.T) {
 		t.Fatal(err)
 	}
 	f := strings.Fields(string(b))
-	if len(f) != 2 || f[1] != HeartbeatFormatToken+"2" {
-		t.Fatalf("heartbeat = %q, want \"<time> principals-format=2\"", b)
+	if len(f) != 3 || f[1] != HeartbeatFormatToken+"2" || f[2] != "agent-expiry=1" {
+		t.Fatalf("heartbeat = %q, want \"<time> principals-format=2 agent-expiry=1\"", b)
 	}
 }
 

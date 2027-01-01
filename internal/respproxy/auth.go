@@ -133,7 +133,7 @@ func (a *Authenticator) Swap(ps *Principals) {
 }
 
 func samePrincipalRecord(a, b principalRec) bool {
-	return a.p == b.p && a.hash.time == b.hash.time &&
+	return a.expires.Equal(b.expires) && a.p == b.p && a.hash.time == b.hash.time &&
 		a.hash.memory == b.hash.memory && a.hash.threads == b.hash.threads &&
 		bytes.Equal(a.hash.salt, b.hash.salt) && bytes.Equal(a.hash.key, b.hash.key)
 }
@@ -145,14 +145,36 @@ func (a *Authenticator) bind(c *conn, ticket authTicket) bool {
 	defer a.mu.Unlock()
 	c.transportMu.Lock()
 	defer c.transportMu.Unlock()
-	if c.inactive || c.revoked.Load() || a.epoch != ticket.epoch || a.table.Load() != ticket.table ||
+	if (!ticket.rec.expires.IsZero() && !a.Now().Before(ticket.rec.expires)) || c.inactive || c.revoked.Load() || a.epoch != ticket.epoch || a.table.Load() != ticket.table ||
 		(c.authOwner != nil && c.authOwner != a) {
 		return false
 	}
 	pr := ticket.rec.p
 	c.principal = &pr // command goroutine only
+	c.expires = ticket.rec.expires
 	c.authOwner = a
 	a.sessions[c] = ticket.rec
+	// Wake blocked commands and pub/sub even if no further command arrives.
+	// Re-AUTH can replace this timer while its callback waits for the lock.
+	if c.expiryTimer != nil {
+		c.expiryTimer.Stop()
+		c.expiryTimer = nil
+	}
+	if !c.expires.IsZero() {
+		var timer *time.Timer
+		timer = time.AfterFunc(c.expires.Sub(a.Now()), func() {
+			a.mu.Lock()
+			current := c.expiryTimer == timer
+			if current {
+				c.revoked.Store(true)
+			}
+			a.mu.Unlock()
+			if current {
+				c.revokeTransport()
+			}
+		})
+		c.expiryTimer = timer
+	}
 	return true
 }
 
@@ -161,6 +183,10 @@ func (a *Authenticator) unbind(c *conn) {
 	c.transportMu.Lock()
 	c.inactive = true // the handle cannot re-register after cleanup begins
 	c.transportMu.Unlock()
+	if c.expiryTimer != nil {
+		c.expiryTimer.Stop()
+		c.expiryTimer = nil
+	}
 	delete(a.sessions, c)
 	a.mu.Unlock()
 }
@@ -241,7 +267,7 @@ func (a *Authenticator) authenticateTicket(remote, user, pass string) (authTicke
 		// Swap won while Argon2 (or a cached result) was in flight.
 		return authTicket{}, AuthBad
 	}
-	if ok {
+	if ok && (rec.expires.IsZero() || a.Now().Before(rec.expires)) {
 		delete(a.fails, key)
 		if len(a.verified) >= verifyCacheMax {
 			a.verified = map[[32]byte]string{}

@@ -22,8 +22,9 @@ agents:
 		if a.Kind != KindAgent || a.Disabled {
 			continue
 		}
+		expiry, valid := a.expiry()
 		owner := owners[a.Person]
-		if owner == nil || names[a.Name] != 1 || a.Name == "" || strings.ContainsAny(a.Name, " \t\r\n@") ||
+		if !valid || owner == nil || names[a.Name] != 1 || a.Name == "" || strings.ContainsAny(a.Name, " \t\r\n@") ||
 			ps.people[a.Name] != nil || !personIDRe.MatchString(a.Agent) || ids[a.Agent] != 1 ||
 			strings.TrimSpace(a.AgentName) == "" || len(a.AgentName) > 256 || strings.ContainsAny(a.AgentName, "\r\n\x00") ||
 			a.WriteBudgetBytes < 0 || len(a.Projects) == 0 || len(a.Projects) > 16 {
@@ -64,7 +65,7 @@ agents:
 			ps.people = map[string]*Person{}
 		}
 		ps.people[a.Name] = p
-		ps.byName[a.Name] = principalRec{p: Principal{Name: a.Name, Kind: KindAgent, Host: a.Host, Agent: a.Agent, AgentName: a.AgentName, WriteBudgetBytes: a.WriteBudgetBytes}, hash: hash}
+		ps.byName[a.Name] = principalRec{expires: expiry, p: Principal{Name: a.Name, Kind: KindAgent, Host: a.Host, Agent: a.Agent, AgentName: a.AgentName, WriteBudgetBytes: a.WriteBudgetBytes}, hash: hash}
 	}
 }
 

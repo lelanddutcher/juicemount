@@ -4,7 +4,9 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"fmt"
+	"net"
 	"testing"
+	"time"
 
 	"github.com/lelanddutcher/juicemount/internal/auditlog"
 )
@@ -262,9 +264,17 @@ func TestAgentInvalidRows(t *testing.T) {
 		t.Fatal(err)
 	}
 	f := principalsFile{Version: 2, People: []PersonEntry{{ID: "owner", Access: AccessAll}}, Principals: []PrincipalEntry{{Name: "mac", Kind: KindMac, Argon2id: hash}}}
-	for _, name := range []string{"valid", "orphan", "empty", "invalid", "badHash", "dup1", "dup2"} {
+	for _, name := range []string{"valid", "expired", "badDate", "null", "wrongType", "orphan", "empty", "invalid", "badHash", "dup1", "dup2"} {
 		e := PrincipalEntry{Name: name, Kind: KindAgent, Argon2id: hash, Agent: name, AgentName: name, Person: "owner", Projects: []string{"/Projects/A"}}
 		switch name {
+		case "expired":
+			e.ExpiresAt = json.RawMessage(`"2000-01-01T00:00:00Z"`)
+		case "badDate":
+			e.ExpiresAt = json.RawMessage(`"tomorrow"`)
+		case "null":
+			e.ExpiresAt = json.RawMessage("null")
+		case "wrongType":
+			e.ExpiresAt = json.RawMessage("{}")
 		case "orphan":
 			e.Person = "gone"
 		case "empty":
@@ -292,5 +302,34 @@ func TestAgentInvalidRows(t *testing.T) {
 		if (result == AuthOK) != (e.Name == "valid" || e.Name == "mac") {
 			t.Errorf("login %s: %v", e.Name, result)
 		}
+	}
+}
+
+// No command arrives to trigger the command-loop check on a subscribed or
+// blocked transport. Its deadline must still retire the session.
+func TestAgentIdleExpiry(t *testing.T) {
+	ps := agentTable(t, `["/Projects/A"]`, `["/Projects/A"]`)
+	rec := ps.byName["mac1"]
+	now := time.Now()
+	rec.expires = now.Add(50 * time.Millisecond)
+	ps.byName["mac1"] = rec
+	a := NewAuthenticator(ps)
+	a.Now = func() time.Time { return now }
+	ticket, result := a.authenticateTicket("localhost", "mac1", passOf("mac1"))
+	server, client := net.Pipe()
+	defer client.Close()
+	defer server.Close()
+	c := &conn{client: server, dead: make(chan struct{})}
+	if result != AuthOK || !a.bind(c, ticket) {
+		t.Fatal("bind failed")
+	}
+	defer a.unbind(c)
+	select {
+	case <-c.dead:
+		if !c.revoked.Load() {
+			t.Fatal("idle connection closed without expiry")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("idle connection survived expiry")
 	}
 }
