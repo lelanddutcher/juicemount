@@ -3,6 +3,7 @@ package nfscustody
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -51,8 +52,8 @@ func TestHelperMountpointOutcomes(t *testing.T) {
 	}{
 		{"refused", uncertain(client.ErrMountpointRefused), helperNoEffect},
 		{"older helper", uncertain(&client.DaemonError{Code: client.CodeBadRequest}), helperNoEffect},
-		{"timeout", uncertain(client.ErrTimeout), helperUncertain},
-		{"interrupted", uncertain(client.ErrInterrupted), helperUncertain},
+		{"before send", uncertain(client.ErrUnavailable), helperNoEffect},
+		{"after send", uncertain(fmt.Errorf("%w: after send: %v", client.ErrMountpointUncertain, client.ErrUnavailable)), helperUncertain},
 		{"uncorrelated", func(a client.MountpointArgs) (client.MountpointResult, error) {
 			r, _ := created(a)
 			r.Path = "/Volumes/Other"
@@ -77,7 +78,7 @@ func TestHelperMountpointOutcomes(t *testing.T) {
 // no administrator prompt races it, and Stop does not drop the operation.
 func TestHelperUncertainRetainsCustody(t *testing.T) {
 	c, f, _ := helperRig(t, true, func(client.MountpointArgs) (client.MountpointResult, error) {
-		return client.MountpointResult{}, client.ErrTimeout
+		return client.MountpointResult{}, fmt.Errorf("%w: after send: %v", client.ErrMountpointUncertain, client.ErrTimeout)
 	})
 	var startErr error
 	<-c.createOperation(context.Background(), func(r mountbroker.Record) error { startErr = c.startCommand(r); return startErr })
@@ -97,5 +98,9 @@ func TestHelperTriedWithoutInteraction(t *testing.T) {
 	})
 	if err := c.startCommand(rec); err == nil || errors.Is(err, client.ErrMountpointRefused) || len(f.calls) != 1 || c.provisionAttempted {
 		t.Fatalf("err %v calls %d attempted %v", err, len(f.calls), c.provisionAttempted)
+	}
+	c.spec.MountPath = "/Volumes/Data" // directVolumesLeaf accepts it, the helper's name rule does not
+	if got, _ := c.prepareWithHelper(rec); got != helperNoEffect || len(f.calls) != 1 || c.provisionAttempted {
+		t.Fatalf("reserved name reached the helper: %d", got)
 	}
 }

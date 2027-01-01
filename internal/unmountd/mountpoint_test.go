@@ -16,8 +16,7 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// mpRig is the real daemon core, transport and client over a test parent
-// directory (standing in for /Volumes) owned by the test user.
+// mpRig: the real core, transport and client over a test-user-owned stand-in for /Volumes.
 type mpRig struct {
 	parent  string
 	kernel  *fakeKernel
@@ -78,21 +77,12 @@ func newMPRig(t *testing.T) *mpRig {
 	return r
 }
 
-func (r *mpRig) entries(t *testing.T) []string {
-	t.Helper()
-	des, err := os.ReadDir(r.parent)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var names []string
-	for _, d := range des {
-		names = append(names, d.Name())
-	}
-	return names
+func (r *mpRig) entries(*testing.T) []string {
+	m, _ := filepath.Glob(filepath.Join(r.parent, "*")) // names are never hidden
+	return m
 }
 
-// E-11: the service's own uid gets an empty 0700 directory through the real
-// transport, and the helper's log says who asked for what.
+// E-11: the caller's uid gets an empty 0700 directory, and the log says who asked.
 func TestPrepareMountpointCreatesOwnedEmptyDirectory(t *testing.T) {
 	r := newMPRig(t)
 	res, err := r.client(lService).PrepareMountpoint(context.Background(), r.args)
@@ -156,6 +146,15 @@ func TestPrepareMountpointRefusals(t *testing.T) {
 				_ = os.Mkdir(filepath.Join(r.parent, fmt.Sprint("v", i)), 0o700)
 			}
 		}, client.ErrMountpointRefused},
+		// Mounted children count by mount owner, never by a stat (which sees a symlink).
+		{"quota by mounts", func(r *mpRig, a *client.MountpointArgs) {
+			es := []Entry{{FSID: FSID{1, 1}, Type: "apfs", MntOnName: "/"}}
+			for i := 0; i < MaxMountpointsPerUID; i++ {
+				_ = os.Symlink("/", filepath.Join(r.parent, fmt.Sprint("v", i)))
+				es = append(es, Entry{FSID: FSID{3, int32(i)}, Owner: uint32(os.Getuid()), Type: "smbfs", MntOnName: filepath.Join(r.parent, fmt.Sprint("V", i))})
+			}
+			r.kernel.setEntries(es...)
+		}, client.ErrMountpointRefused},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -163,7 +162,7 @@ func TestPrepareMountpointRefusals(t *testing.T) {
 			args := r.args
 			tc.set(r, &args)
 			before := r.entries(t)
-			if tc.name == "symlink name" && len(before) != 1 || tc.name == "quota" && len(before) != MaxMountpointsPerUID {
+			if tc.name == "symlink name" && len(before) != 1 || strings.HasPrefix(tc.name, "quota") && len(before) != MaxMountpointsPerUID {
 				t.Fatal("fixture not planted")
 			}
 			l := lService
@@ -187,9 +186,7 @@ func TestPrepareMountpointRefusals(t *testing.T) {
 	}
 }
 
-// Finding 1 of the E-11 review: another root process swaps the new folder
-// before the handover. The helper must not remove the stranger's folder and
-// must not claim "no effect".
+// Another root process swaps the new folder: never remove it, never claim "no effect".
 func TestPrepareMountpointNeverRemovesAForeignDirectory(t *testing.T) {
 	r := newMPRig(t)
 	path := filepath.Join(r.parent, r.args.Name)
@@ -242,8 +239,7 @@ func TestPrepareMountpointNameRule(t *testing.T) {
 	}
 }
 
-// A daemon from before E-11 answers bad_request and changed nothing; the
-// caller keeps its administrator route (nfscustody falls back on any error).
+// A daemon from before E-11 answers bad_request: no effect, the caller falls back.
 func TestPrepareMountpointAgainstOlderDaemon(t *testing.T) {
 	c := client.New(client.Options{CallTimeout: time.Second, Dial: func(string, string) (client.Conn, error) {
 		return oldDaemonConn{}, nil
@@ -259,11 +255,12 @@ func TestPrepareMountpointAgainstOlderDaemon(t *testing.T) {
 type oldDaemonConn struct{}
 
 func (oldDaemonConn) RoundTrip(_ context.Context, v int64, body []byte) (int64, []byte, error) {
-	b, _ := client.EncodeResponse(client.Response{Code: client.CodeBadRequest, Message: "unmountd wire: malformed message: unknown op \"prepare_mountpoint\""})
-	if !strings.Contains(string(body), `"op":"prepare_mountpoint"`) {
-		return 0, nil, errors.New("unexpected request")
+	r := client.Response{Code: client.CodeBadRequest, Message: "unmountd wire: malformed message: unknown op"}
+	if strings.Contains(string(body), `"op":"ping"`) {
+		r = client.Response{Code: client.CodeOK, Ping: &client.PingInfo{Protocol: 1}}
 	}
-	return v, b, nil
+	b, err := client.EncodeResponse(r)
+	return v, b, err
 }
 func (oldDaemonConn) Events() <-chan client.Event { return nil }
 func (oldDaemonConn) Close()                      {}

@@ -506,7 +506,23 @@ var ErrMountpointRefused = errors.New("unmountd: mountpoint preparation refused 
 // error after sending (ErrTimeout, ErrInterrupted) leaves the effect
 // unknown, like ErrMountpointUncertain. It is not retried: one call, one
 // mkdir.
+//
+// Errors split at the send. Before it (validation, dial, and a read-only
+// Ping, which also finds an uninstalled or unapproved helper, since libxpc
+// connects lazily) nothing was asked, and the error is returned as is. After
+// it, only a daemon's own answer (a *DaemonError, e.g. ErrBadRequest from an
+// older daemon, ErrBusy) proves what happened; every transport or framing
+// error (ErrUnavailable, ErrInterrupted, ErrTimeout, a context error, a
+// malformed reply) is wrapped in ErrMountpointUncertain and does NOT match
+// its transport sentinel.
 func (c *Client) PrepareMountpoint(ctx context.Context, args MountpointArgs) (MountpointResult, error) {
+	req := Request{Op: OpPrepareMountpoint, Mountpoint: &args}
+	if err := req.Validate(); err != nil {
+		return MountpointResult{}, err
+	}
+	if _, err := c.Ping(ctx); err != nil {
+		return MountpointResult{}, err
+	}
 	conn, err := c.sharedConn()
 	if err != nil {
 		return MountpointResult{}, err
@@ -519,9 +535,13 @@ func (c *Client) PrepareMountpoint(ctx context.Context, args MountpointArgs) (Mo
 			extra = d
 		}
 	}
-	resp, err := c.call(ctx, conn, Request{Op: OpPrepareMountpoint, Mountpoint: &args}, extra)
+	resp, err := c.call(ctx, conn, req, extra)
 	if errors.Is(err, ErrUnavailable) || errors.Is(err, ErrPeerRejected) {
 		c.dropShared(conn)
+	}
+	var daemon *DaemonError
+	if err != nil && !errors.As(err, &daemon) {
+		return MountpointResult{}, fmt.Errorf("%w: after send: %v", ErrMountpointUncertain, err)
 	}
 	if err != nil {
 		return MountpointResult{}, err

@@ -98,7 +98,8 @@ func (s *Service) prepareMountpoint(c Caller, args client.MountpointArgs, res *c
 		return false, mpRefusal("name is not one direct child")
 	}
 	res.Path = path
-	if err := s.mountpointSnapshotOK(cfg, args.Boot, path); err != nil {
+	snap, err := s.mountpointSnapshotOK(cfg, args.Boot, path)
+	if err != nil {
 		return false, err
 	}
 	parent, err := unix.Open(cfg.Parent, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
@@ -136,7 +137,7 @@ func (s *Service) prepareMountpoint(c Caller, args client.MountpointArgs, res *c
 	if err := unix.Fstatat(parent, name, &before, unix.AT_SYMLINK_NOFOLLOW); !errors.Is(err, unix.ENOENT) {
 		return false, mpRefusal("name already exists or cannot be checked")
 	}
-	if n, err := ownedChildren(parent, c.UID); err != nil || n >= MaxMountpointsPerUID {
+	if n, err := ownedChildren(parent, cfg.Parent, c.UID, snap); err != nil || n >= MaxMountpointsPerUID {
 		return false, mpRefusal("caller already owns the maximum number of volumes directories")
 	}
 
@@ -183,7 +184,8 @@ func (s *Service) prepareMountpoint(c Caller, args client.MountpointArgs, res *c
 		if err := sameNamedDir(cfg.Parent, ps); err != nil {
 			return err
 		}
-		return s.mountpointSnapshotOK(cfg, args.Boot, path)
+		_, err := s.mountpointSnapshotOK(cfg, args.Boot, path)
+		return err
 	}
 	if err := check(uint32(os.Geteuid())); err != nil {
 		return rollbackMkdir(parent, name, cfg.Parent, ps, ours, err)
@@ -231,8 +233,17 @@ func rollbackMkdir(parent int, name, parentPath string, ps, ours unix.Stat_t, ca
 	return false, cause
 }
 
-// ownedChildren counts the directories directly in parent owned by uid.
-func ownedChildren(parent int, uid uint32) (int, error) {
+// ownedChildren counts the directories directly in parent owned by uid. A
+// child that the snapshot shows mounted is counted by its mount owner and
+// never stat'ed: a stat there reaches the mounted filesystem's root, and a
+// dead SMB or NFS server would hang it while the lock is held.
+func ownedChildren(parent int, parentPath string, uid uint32, snap Snapshot) (int, error) {
+	mounted := map[string]uint32{}
+	for _, e := range snap.Entries {
+		if on := strings.ToLower(e.MntOnName); filepath.Dir(on) == strings.ToLower(parentPath) {
+			mounted[filepath.Base(on)] = e.Owner
+		}
+	}
 	dup, err := unix.Openat(parent, ".", unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
 	if err != nil {
 		return 0, err
@@ -245,6 +256,12 @@ func ownedChildren(parent int, uid uint32) (int, error) {
 	}
 	n := 0
 	for _, name := range names {
+		if owner, ok := mounted[strings.ToLower(name)]; ok {
+			if owner == uid {
+				n++
+			}
+			continue
+		}
 		var st unix.Stat_t
 		if unix.Fstatat(parent, name, &st, unix.AT_SYMLINK_NOFOLLOW) == nil && st.Uid == uid && st.Mode&unix.S_IFMT == unix.S_IFDIR {
 			n++
@@ -286,7 +303,7 @@ func dirEmpty(fd int) error {
 // boot is the caller's, the table has a local root, nothing is mounted on or
 // under path, and every mount containing path is local. Paths compare
 // case-insensitively (APFS default), which only ever refuses more.
-func (s *Service) mountpointSnapshotOK(cfg *MountpointConfig, boot, path string) error {
+func (s *Service) mountpointSnapshotOK(cfg *MountpointConfig, boot, path string) (Snapshot, error) {
 	var snap Snapshot
 	var err error
 	for try := 0; try < 3; try++ {
@@ -296,27 +313,27 @@ func (s *Service) mountpointSnapshotOK(cfg *MountpointConfig, boot, path string)
 		<-s.clock.After(50 * time.Millisecond) // an unmount job's snapshot may be in flight
 	}
 	if err != nil {
-		return mpRefusal("mount table unavailable")
+		return snap, mpRefusal("mount table unavailable")
 	}
 	if snap.Boot != boot {
-		return mpRefusal("boot changed")
+		return snap, mpRefusal("boot changed")
 	}
 	lower := strings.ToLower(path)
 	root := false
 	for _, e := range snap.Entries {
 		on := strings.ToLower(e.MntOnName)
 		if on == lower || strings.HasPrefix(on, lower+"/") {
-			return mpRefusal("something is mounted on or under the mountpoint")
+			return snap, mpRefusal("something is mounted on or under the mountpoint")
 		}
 		if on == "/" || strings.HasPrefix(lower, on+"/") {
 			if !localTypes[e.Type] {
-				return mpRefusal("mountpoint ancestry is not local")
+				return snap, mpRefusal("mountpoint ancestry is not local")
 			}
 			root = root || on == "/"
 		}
 	}
 	if !root {
-		return mpRefusal("mount table has no local root")
+		return snap, mpRefusal("mount table has no local root")
 	}
-	return nil
+	return snap, nil
 }

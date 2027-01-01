@@ -200,9 +200,14 @@ const (
 var classifyForHelper = classifyProvision
 
 // helperNoEffectErrors are the helper answers that prove the request had no
-// effect. Every other error is uncertain.
+// effect. client.PrepareMountpoint returns transport errors unwrapped only
+// before its send (validation, dial, its read-only Ping); after the send
+// every transport or framing error arrives as ErrMountpointUncertain without
+// its transport sentinel, so it never matches here. Every other error
+// (including a reply that fails correlation or the receipt rule) is uncertain.
 var helperNoEffectErrors = []error{client.ErrMountpointRefused, client.ErrBadRequest, client.ErrNotAuthorized,
-	client.ErrBusy, client.ErrUnavailable, client.ErrUnsupported, client.ErrPeerRejected, client.ErrClosed}
+	client.ErrBusy, client.ErrUnavailable, client.ErrUnsupported, client.ErrPeerRejected, client.ErrClosed,
+	client.ErrTimeout, client.ErrInterrupted, client.ErrFraming, context.Canceled, context.DeadlineExceeded}
 
 // prepareWithHelper asks the root eject helper (E-11) to create a missing
 // direct /Volumes child without an administrator prompt.
@@ -227,6 +232,9 @@ func (c *Controller) prepareWithHelper(rec mountbroker.Record) (helperOutcome, e
 	req := provisionRequest{Version: 1, Mode: mode, Nonce: hex.EncodeToString(nonce), Boot: rec.BootID, Operation: rec.OperationID, Path: c.spec.MountPath, UID: c.targetUID, GID: c.targetGID, ExpectedParentDev: pd, ExpectedParentIno: pi}
 	if !req.valid() {
 		return helperNoEffect, errors.New("invalid NFS provision request")
+	}
+	if !client.ValidMountpointName(filepath.Base(req.Path)) {
+		return helperNoEffect, errors.New("volume name outside the unmount helper's name rule")
 	}
 	args := client.MountpointArgs{Name: filepath.Base(req.Path), Nonce: req.Nonce, Operation: req.Operation, Boot: req.Boot, GID: req.GID, ExpectedParentDev: pd, ExpectedParentIno: pi}
 	ctx, cancel := context.WithTimeout(context.Background(), helperPrepareTimeout)
