@@ -491,3 +491,42 @@ func (l *Lease) rebind() error {
 		}
 	}
 }
+
+// ErrMountpointUncertain: the daemon may have changed the directory but did
+// not prove the result. Never mount on it without re-validating it yourself.
+var ErrMountpointUncertain = errors.New("unmountd: mountpoint preparation outcome uncertain")
+
+// ErrMountpointRefused: the daemon refused and proved it changed nothing.
+var ErrMountpointRefused = errors.New("unmountd: mountpoint preparation refused with no effect")
+
+// PrepareMountpoint asks the daemon (E-11) to create /Volumes/<args.Name>
+// as an empty 0700 directory owned by this connection's uid. It returns the
+// daemon's receipt; only a nil error means State "created". A daemon that
+// predates the op answers ErrBadRequest and changed nothing. A transport
+// error after sending (ErrTimeout, ErrInterrupted) leaves the effect
+// unknown, like ErrMountpointUncertain. It is not retried: one call, one
+// mkdir.
+func (c *Client) PrepareMountpoint(ctx context.Context, args MountpointArgs) (MountpointResult, error) {
+	conn, err := c.sharedConn()
+	if err != nil {
+		return MountpointResult{}, err
+	}
+	resp, err := c.call(ctx, conn, Request{Op: OpPrepareMountpoint, Mountpoint: &args}, 0)
+	if errors.Is(err, ErrUnavailable) || errors.Is(err, ErrPeerRejected) {
+		c.dropShared(conn)
+	}
+	if err != nil {
+		return MountpointResult{}, err
+	}
+	if resp.Mountpoint == nil || resp.Mountpoint.Request != args {
+		return MountpointResult{}, fmt.Errorf("%w: reply missing or not correlated", ErrMountpointUncertain)
+	}
+	switch r := *resp.Mountpoint; {
+	case r.State == MountpointCreated && !r.NoEffects:
+		return r, nil
+	case r.State == MountpointRefused && r.NoEffects:
+		return r, fmt.Errorf("%w: %s", ErrMountpointRefused, r.Reason)
+	default:
+		return r, fmt.Errorf("%w: %s", ErrMountpointUncertain, r.Reason)
+	}
+}
