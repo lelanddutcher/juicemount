@@ -74,6 +74,12 @@ type Prefetcher struct {
 	testBeforeReady  func()
 	testBeforeClaim  func(Entry)
 	testAfterEnqueue func(Entry)
+
+	// Pinned roots follow their folders (rootsync.go): files each root's
+	// clean walks no longer find, with when a walk first missed them.
+	rootSyncMu   sync.Mutex
+	rootMissing  map[string]map[string]time.Time
+	rootSyncKick chan struct{}
 }
 
 // OwnedAuthorityProvider is installed before workers start. It is implemented
@@ -143,6 +149,7 @@ func NewPrefetcher(store *Store, fusePath, mountPoint string, workers int, provi
 		ctx:                    ctx,
 		cancel:                 cancel,
 		wakeCh:                 make(chan struct{}, 1), // buffered+coalesced: one pending wake is enough
+		rootSyncKick:           make(chan struct{}, 1),
 		refuseFUSEContentReads: testguard.RefuseFUSEContentReads(),
 	}
 	if len(provider) == 1 {
@@ -955,36 +962,9 @@ func stripVolumePrefix(path string) string {
 }
 
 // CountFilesUnder walks a directory in the JuiceMount volume and returns
-// every regular file path + size. Used by Pin() when the user pins a
-// whole subtree.
+// every file path + size. Used by Pin() when the user pins a whole subtree.
+// A *WalkError comes with the files of a walk that could not read every
+// folder (rootsync.go).
 func CountFilesUnder(rootPath string) ([]Entry, error) {
-	var out []Entry
-	err := filepath.Walk(rootPath, func(path string, info os.FileInfo, err error) error {
-		if err != nil {
-			return nil // best effort — keep going past permission errors etc.
-		}
-		if info.IsDir() {
-			return nil
-		}
-		// Skip Apple-Double and other macOS bookkeeping files
-		base := filepath.Base(path)
-		if len(base) >= 2 && base[:2] == "._" {
-			return nil
-		}
-		switch base {
-		case ".DS_Store", ".Spotlight-V100", ".Trashes", ".fseventsd",
-			".TemporaryItems":
-			return nil
-		}
-		out = append(out, Entry{
-			Path:    path,
-			Size:    info.Size(),
-			PinRoot: rootPath,
-		})
-		return nil
-	})
-	if err != nil {
-		return nil, fmt.Errorf("walk %q: %w", rootPath, err)
-	}
-	return out, nil
+	return WalkPinRoot(rootPath, nil)
 }

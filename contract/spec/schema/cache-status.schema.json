@@ -15,7 +15,12 @@
         "allOf": [{ "$ref": "#/$defs/rootStats" }],
         "type": "object",
         "required": ["root"],
-        "properties": { "root": { "type": "string", "description": "Absolute pin-root path." } }
+        "properties": {
+          "root": { "type": "string", "description": "Absolute pin-root path." },
+          "walk_error": { "type": "string", "description": "Why the last walk of the folder could not read all of it; absent when it could. The folder's files in unreadable subfolders are not pinned and not counted. ADDITIVE/optional (C-H6)." },
+          "unreadable_folders": { "type": "integer", "minimum": 0, "description": "Subfolders the last walk could not read; absent when 0. ADDITIVE/optional (C-H6)." },
+          "last_walk_at": { "type": "integer", "minimum": 0, "description": "Unix seconds when the last walk of the folder ended; pinned folders are walked again (default every 5 min) so files added later are pinned. Absent before the first walk. ADDITIVE/optional (C-H6)." }
+        }
       }
     },
     "live": {

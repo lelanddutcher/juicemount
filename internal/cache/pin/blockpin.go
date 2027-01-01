@@ -518,6 +518,7 @@ func (p *Prefetcher) PinGuardLoop(ctx context.Context, interval time.Duration) {
 			return
 		case <-moveCh:
 			p.drainMovedPins(ctx)
+			p.KickRootSync() // a moved root is walked at its new path
 		case <-retryC:
 			retryC = nil
 			runProve()

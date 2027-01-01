@@ -140,6 +140,10 @@ func Open(dbPath string) (*Store, error) {
 		db.Close()
 		return nil, err
 	}
+	if err := migrateRootWalk(db); err != nil {
+		db.Close()
+		return nil, err
+	}
 	s := &Store{db: db}
 	if err := s.initTotals(); err != nil {
 		db.Close()
@@ -1010,6 +1014,11 @@ type RootSummary struct {
 	FailedFiles      int    `json:"failed_files"`
 	TotalBytes       int64  `json:"total_bytes"`
 	CachedBytes      int64  `json:"cached_bytes"`
+	// The last walk of the folder (rootsync.go): what it could not read, and
+	// when it ended (Unix seconds; 0 before the first walk of this build).
+	WalkError         string `json:"walk_error,omitempty"`
+	UnreadableFolders int    `json:"unreadable_folders,omitempty"`
+	LastWalkAt        int64  `json:"last_walk_at,omitempty"`
 }
 
 func (s *Store) PinRoots() ([]RootSummary, error) {
@@ -1044,6 +1053,17 @@ func (s *Store) PinRoots() ([]RootSummary, error) {
 			r.CachedBytes += t.cached
 		case StatusFailed:
 			r.FailedFiles += t.files
+		}
+	}
+	if len(out) > 0 {
+		walks, err := s.rootWalks()
+		if err != nil {
+			return nil, err
+		}
+		for i := range out {
+			if w, ok := walks[out[i].Root]; ok {
+				out[i].WalkError, out[i].UnreadableFolders, out[i].LastWalkAt = w.Err, w.UnreadableFolders, w.At.Unix()
+			}
 		}
 	}
 	return out, nil

@@ -2401,6 +2401,9 @@ func nfsServerStartSerialized(configJSON *C.char, recovery *servingDesiredRecord
 					pf.PinGuardLoop(pinCtx, time.Minute)
 				})
 				pf.Go(func() { pf.PullPending(pinCtx, 100) })
+				// C-H6: each pinned folder is walked again, so files added
+				// to it later are pinned and unreadable subfolders show.
+				pf.Go(func() { pf.RootSyncLoop(pinCtx, pin.RootSyncInterval(), pinRootWalker) })
 				// Failed pins are retried with backoff (30 s doubling to 30 min).
 				pf.Go(func() { pf.RetryFailedLoop(pinCtx, 15*time.Second) })
 				pf.Go(func() { pf.ReWarmupLoop(pinCtx, 6*time.Hour, 50) })
@@ -5649,11 +5652,20 @@ func recordPinRootInode(ps *pin.Store, store *metadata.Store, root, mountPath st
 }
 
 func schedulePinWalkWithStore(pf *pin.Prefetcher, ps *pin.Store, rc *metadata.RedisClient, store *metadata.Store, root, walkPath, mountPath, fusePath string) bool {
-	return schedulePinWalkWith(pf, root, walkPath, mountPath, fusePath, pin.CountFilesUnder,
+	// The walk and the insert run one after the other on the walk goroutine.
+	var walked pin.RootWalk
+	return schedulePinWalkWith(pf, root, walkPath, mountPath, fusePath,
+		func(p string) ([]pin.Entry, error) {
+			entries, err := pin.CountFilesUnder(p)
+			walked = pin.WalkResult(err, time.Now())
+			return entries, err
+		},
 		func(entries []pin.Entry) error {
 			if err := ps.PinMany(entries); err != nil {
 				return err
 			}
+			// Folders the walk could not read show on the root (C-H6).
+			_ = ps.RecordRootWalk(root, walked)
 			recordPinRootInode(ps, store, root, mountPath)
 			return nil
 		},
@@ -5684,7 +5696,11 @@ func schedulePinWalkWith(pf *pin.Prefetcher, root, walkPath, mountPath, fusePath
 			return
 		}
 		entries, err := countFiles(walkPath)
-		if err != nil {
+		var partial *pin.WalkError
+		if errors.As(err, &partial) {
+			// Pin what was read; the root shows the rest as unreadable.
+			jmlog.Warn("pin walk could not read every folder", "root", root, "unreadable", partial.Count, "error", err.Error())
+		} else if err != nil {
 			jmlog.Warn("pin walk failed", "root", root, "error", err.Error())
 			return
 		}
