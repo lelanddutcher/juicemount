@@ -304,7 +304,7 @@ func dispatchServingRequest(req servicecontrol.Request) servicecontrol.Response 
 		return result
 	}
 	shapes := map[string][2]int{
-		"ready": {}, "auto-start-eligible": {}, "recovery-status": {}, "start": {1, 0}, "start-automatic": {1, 0}, "link-test": {1, 0}, "stop": {}, "stop-mount": {},
+		"ready": {}, "auto-start-eligible": {}, "recovery-status": {}, "start": {1, 0}, "start-automatic": {1, 0}, startSavedMethod: {}, startSavedCheckMethod: {}, "link-test": {1, 0}, "stop": {}, "stop-mount": {},
 		"shutdown": {}, "shutdown-forced": {}, "is-running": {}, "stats": {}, "metrics": {},
 		"sync": {}, "search": {2, 1}, "pin": {1, 0}, "unpin": {1, 0}, "cache-status": {},
 		"set-offline": {0, 1}, "is-offline": {}, "network-cost": {0, 2}, "log": {1, 0},
@@ -362,6 +362,14 @@ func dispatchServingRequest(req servicecontrol.Request) servicecontrol.Response 
 			return result
 		}
 		text(NFSServerStartAutomatic(args[0]))
+	case startSavedCheckMethod:
+		if _, err := startSavedPreflight(); err != nil {
+			result.Error = err.Error()
+			return result
+		}
+		result.Int = 1
+	case startSavedMethod:
+		return dispatchStartSaved()
 	case "link-test":
 		if err := validateIsolatedRaw(req.Strings[0]); err != nil {
 			result.Error = err.Error()
