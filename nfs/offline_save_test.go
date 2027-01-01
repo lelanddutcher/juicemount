@@ -37,6 +37,10 @@ type offlineApp struct {
 	looks atomic.Int64 // looks (lstat) that went to the mount without a link
 	hang  time.Duration
 	cl    *cutClient // the engine without a mount, or nil
+	// sendMu holds a send of untilStep, and came says that the step of the last atStep
+	// has come: from then on untilStep sends no more (take_back_test.go).
+	sendMu sync.Mutex
+	came   *atomic.Bool
 	// late, when set, is what the engine without a mount says to a rename at the
 	// deadline of the call.
 	late error

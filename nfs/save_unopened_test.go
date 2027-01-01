@@ -100,6 +100,13 @@ func (a *offlineApp) ensureDirectDirLocked(dir string) uint64 {
 // teammate's version, and nobody on this Mac has opened or read it).
 func (a *offlineApp) teammateEdit(rel string, body []byte, inPlace bool) {
 	a.t.Helper()
+	a.teammateChanges(rel, body, inPlace)
+	a.syncMirror(rel)
+}
+
+// teammateChanges is teammateEdit on the server alone: this Mac hears nothing of it.
+func (a *offlineApp) teammateChanges(rel string, body []byte, inPlace bool) {
+	a.t.Helper()
 	rel = strings.TrimPrefix(rel, "/")
 	if a.cl == nil {
 		full := filepath.Join(a.nas, rel)
@@ -166,7 +173,6 @@ func (a *offlineApp) teammateEdit(rel string, body []byte, inPlace bool) {
 		}
 		a.cl.mu.Unlock()
 	}
-	a.syncMirror(rel)
 }
 
 // syncMirror updates this Mac's metadata mirror for rel to match the server

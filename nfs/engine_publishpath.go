@@ -337,6 +337,11 @@ func (d *Drainer) nsCreateOrOpenWrite(rt drainRoute, name string, mode uint16) (
 	return d.nsOpenWriteNoFollow(rt, name, wire.OpenFlagWrite)
 }
 func (d *Drainer) nsRename(rt drainRoute, oldPath, newPath string, flags uint32) error {
+	return d.nsRenameChecked(rt, oldPath, newPath, flags, nil)
+}
+
+// nsRenameChecked is nsRename with check directly before each rename call (renameGuess).
+func (d *Drainer) nsRenameChecked(rt drainRoute, oldPath, newPath string, flags uint32, check func() error) error {
 	if !rt.active() {
 		oldP, newP := d.backendPath(oldPath), d.backendPath(newPath)
 		if d.fuseRoot != "" {
@@ -350,6 +355,9 @@ func (d *Drainer) nsRename(rt drainRoute, oldPath, newPath string, flags uint32)
 			}
 			ensurePinnedRoot(d.fuseRoot)
 			oldP, newP = filepath.Join(d.fuseRoot, oldRel), filepath.Join(d.fuseRoot, newRel)
+		}
+		if err := checked(check); err != nil {
+			return err
 		}
 		if flags&wire.RenameFlagNoReplace != 0 {
 			return drainRenameNoReplace(oldP, newP)
@@ -373,6 +381,9 @@ func (d *Drainer) nsRename(rt drainRoute, oldPath, newPath string, flags uint32)
 		}
 		np, nb, err := d.ns.writeParent(ctx, rt.me, newRel)
 		if err != nil {
+			return err
+		}
+		if err := checked(check); err != nil {
 			return err
 		}
 		return rt.we.Rename(ctx, op, ob, np, nb, flags)
