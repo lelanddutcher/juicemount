@@ -27,11 +27,17 @@ import (
 // The hash is a PHC string (RawStdEncoding base64), as produced by
 // HashPassword or `jm-respproxy hash`.
 type PrincipalEntry struct {
-	Name     string `json:"name"`
-	Kind     Kind   `json:"kind"`
-	Host     string `json:"host,omitempty"`
-	Argon2id string `json:"argon2id"`
-	Disabled bool   `json:"disabled,omitempty"`
+	// Agent logins use the Manager token ID, display name and owning person ID.
+	Agent            string   `json:"agent,omitempty"`
+	AgentName        string   `json:"agent_name,omitempty"`
+	Person           string   `json:"person,omitempty"`
+	Projects         []string `json:"projects,omitempty"`
+	WriteBudgetBytes int64    `json:"write_budget_bytes,omitempty"`
+	Name             string   `json:"name"`
+	Kind             Kind     `json:"kind"`
+	Host             string   `json:"host,omitempty"`
+	Argon2id         string   `json:"argon2id"`
+	Disabled         bool     `json:"disabled,omitempty"`
 }
 
 type principalsFile struct {
@@ -182,9 +188,12 @@ func ParsePrincipals(data []byte) (*Principals, error) {
 			return nil, fmt.Errorf("principals[%d]: bad name %q", i, e.Name)
 		}
 		switch e.Kind {
-		case KindMac, KindFarm, KindManager, KindBG, KindWebDAV, KindAdmin:
+		case KindAgent, KindMac, KindFarm, KindManager, KindBG, KindWebDAV, KindAdmin:
 		default:
 			return nil, fmt.Errorf("principals[%d] %s: unknown kind %q", i, e.Name, e.Kind)
+		}
+		if e.Kind != KindAgent && (e.Agent != "" || e.AgentName != "" || e.Person != "" || e.Projects != nil || e.WriteBudgetBytes != 0) {
+			return nil, fmt.Errorf("principals[%d]: agent fields require agent kind", i)
 		}
 		if _, dup := ps.byName[e.Name]; dup {
 			return nil, fmt.Errorf("principals[%d]: duplicate name %q", i, e.Name)
@@ -196,7 +205,7 @@ func ParsePrincipals(data []byte) (*Principals, error) {
 		if e.Disabled {
 			continue
 		}
-		ps.byName[e.Name] = principalRec{p: Principal{Name: e.Name, Kind: e.Kind, Host: e.Host}, hash: h}
+		ps.byName[e.Name] = principalRec{p: Principal{Name: e.Name, Kind: e.Kind, Host: e.Host, Agent: e.Agent, AgentName: e.AgentName, WriteBudgetBytes: e.WriteBudgetBytes}, hash: h}
 	}
 	if err := ps.parsePeople(f.People, f.Principals); err != nil {
 		return nil, err
