@@ -54,6 +54,8 @@ func serviceDeadline(method string) time.Duration {
 		return 100 * time.Millisecond
 	case "start", "start-automatic", "link-test", "stop", "stop-mount", "shutdown", "shutdown-forced", "sync":
 		return 240 * time.Second
+	case "archive-metadata":
+		return 30 * time.Second
 	case "enroll-verify":
 		// The serving process's login check is bounded by principalAuthTimeout
 		// (5 s, a slow or cold Link); the 2 s default dropped its answer
@@ -306,7 +308,7 @@ func dispatchServingRequest(req servicecontrol.Request) servicecontrol.Response 
 		"shutdown": {}, "shutdown-forced": {}, "is-running": {}, "stats": {}, "metrics": {},
 		"sync": {}, "search": {2, 1}, "pin": {1, 0}, "unpin": {1, 0}, "cache-status": {},
 		"set-offline": {0, 1}, "is-offline": {}, "network-cost": {0, 2}, "log": {1, 0},
-		"shutdown-outcome": {}, "enroll-verify": {3, 0}, enrollHTTPMethod: {3, 0},
+		"shutdown-outcome": {}, "archive-metadata": {1, 0}, "enroll-verify": {3, 0}, enrollHTTPMethod: {3, 0},
 	}
 	shape, ok := shapes[req.Method]
 	if !ok || len(req.Strings) != shape[0] || len(req.Ints) != shape[1] {
@@ -410,6 +412,8 @@ func dispatchServingRequest(req servicecontrol.Request) servicecontrol.Response 
 		NFSServerLog(args[0])
 	case "shutdown-outcome":
 		text(NFSServerLastShutdownOutcome())
+	case "archive-metadata":
+		text(NFSServerArchiveMetadata(args[0]))
 	case "enroll-verify":
 		// The approved-step login check over this process's mount route
 		// (bridge/enrollment.go). The strings carry the enrollment secret,

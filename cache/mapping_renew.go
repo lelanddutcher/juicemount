@@ -277,7 +277,7 @@ func (r *Reader) askMappings(asked []*mappingQuestion) {
 	persist := false
 	for i, q := range asked {
 		rows, err := cmds[i].StringSlice()
-		if err = classifyMappingError(err); errors.Is(err, ErrVolumeBinding) {
+		if err = r.classifyMappingError(ctx, rdb, err); errors.Is(err, ErrVolumeBinding) {
 			fail(err)
 			break
 		}
