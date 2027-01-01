@@ -1,19 +1,30 @@
 import Foundation
 import Darwin
 
-/// Guards against orphaned JuiceMount temporary directories accumulating in
-/// `TMPDIR` (such as Foundation `TemporaryDirectory.*` directories or stale
-/// diagnostics staging trees).
+/// Guards against orphaned JuiceMount-owned temporary directories accumulating
+/// on disk (such as Foundation `TemporaryDirectory.*` directories inside
+/// JuiceMount's app/thumbnail temp containers or stale diagnostics staging trees).
+///
+/// Scope boundary: this sweep ONLY manages JuiceMount-owned temp containers and
+/// explicit JuiceMount prefixes (`<TMPDIR>/com.juicemount.app/`,
+/// `~/Library/Containers/com.juicemount.app.thumbnails/Data/tmp/`,
+/// `JuiceMount-diagnostics-*`, `JuiceMount-tmp-*`, and
+/// `com.juicemount.app.TemporaryDirectory.*`). Bare `TemporaryDirectory.*`
+/// orphans left directly in shared host `$TMPDIR` by Xcode or other processes
+/// belong to host build-machine maintenance, never the shipped Mac app.
 ///
 /// Safety invariants:
-/// - Strictly scoped to JuiceMount-owned containers/prefixes: never touches
-///   bare `TemporaryDirectory.*` entries directly inside shared `/var/folders/.../T/`
-///   where unrelated macOS apps write.
-/// - Requires entries to be older than 24 hours (checking the entry and its
-///   descendants via `lstat`, never following symlinks).
+/// - Never touches bare `TemporaryDirectory.*` entries directly inside shared
+///   `/var/folders/.../T/` where unrelated macOS apps write.
+/// - Requires entries to be older than 24 hours via `lstat`-only inspection
+///   (never following symlinks, refusing cross-device mount crossings, and
+///   failing safe if the recursive entry cap is exceeded).
 /// - Requires `/usr/sbin/lsof` to confirm zero open file descriptors or working
-///   directories inside the candidate before removal; any probe failure, timeout,
-///   unexpected exit code, or non-empty output fails safe and skips deletion.
+///   directories inside the candidate before removal; any launch failure,
+///   timeout, pipe-drain timeout, signal, non-empty stdout/stderr, or
+///   unexpected exit code fails safe and skips deletion. A timeout also aborts
+///   the remainder of the current pass so a stalled mount cannot hang repeated
+///   candidates.
 /// - Re-verifies `(st_dev, st_ino, st_uid, fileType)` immediately before removal.
 enum TempDirectorySweep {
     static let defaultMaxAge: TimeInterval = 24 * 60 * 60
@@ -28,7 +39,8 @@ enum TempDirectorySweep {
     static let foundationTempPrefix = "TemporaryDirectory."
 
     /// Upper bound on recursive entries walked per candidate to determine the
-    /// newest mtime so a huge stale tree cannot hang a background sweep.
+    /// newest mtime. Exceeding this cap fails safe (skips deletion) rather than
+    /// assuming unseen entries are older than `maxAge`.
     static let maxWalkEntries = 16_384
 
     struct TargetRoot: Equatable {
@@ -47,6 +59,7 @@ enum TempDirectorySweep {
     enum OpenFDStatus: Equatable {
         case unused
         case inUse
+        case timedOut(String)
         case unknown(String)
     }
 
@@ -59,6 +72,7 @@ enum TempDirectorySweep {
         var skippedUnsafe: Int = 0
         var skippedProbeError: Int = 0
         var removeFailures: Int = 0
+        var abortedOnTimeout: Bool = false
     }
 
     /// JuiceMount's own temp container under `TMPDIR` (or `AppIsolation`'s
@@ -148,8 +162,9 @@ enum TempDirectorySweep {
 
     /// Checks whether any process currently has an open descriptor or working
     /// directory referencing `path` (or anything under it when `isDirectory`).
-    /// Strictly fails safe: any launch failure, timeout, signal, non-empty
-    /// output, or unexpected status returns `.inUse` or `.unknown`.
+    /// Strictly fails safe: any launch failure, timeout, pipe-drain timeout,
+    /// signal, non-empty output/stderr, or unexpected status returns `.inUse`,
+    /// `.timedOut`, or `.unknown`.
     static func checkOpenWithLsof(
         path: String,
         isDirectory: Bool,
@@ -227,12 +242,16 @@ enum TempDirectorySweep {
             _ = doneSem.wait(timeout: .now() + 2.0)
             try? outPipe.fileHandleForReading.close()
             try? errPipe.fileHandleForReading.close()
-            return .unknown("lsof timed out")
+            return .timedOut("lsof timed out")
         }
 
-        _ = ioGroup.wait(timeout: .now() + 2.0)
+        // Fail closed if pipe drain itself times out (could hide stdout/stderr).
+        let drainResult = ioGroup.wait(timeout: .now() + 2.0)
         try? outPipe.fileHandleForReading.close()
         try? errPipe.fileHandleForReading.close()
+        if drainResult == .timedOut {
+            return .unknown("lsof output drain timed out")
+        }
 
         guard proc.terminationReason == .exit else {
             return .unknown("lsof terminated by signal")
@@ -247,6 +266,7 @@ enum TempDirectorySweep {
     }
 
     /// Pure classifier for `lsof` outcomes, separated for unit probes.
+    /// Fails closed on any non-empty stderr (since `-w` suppresses benign warnings).
     static func classifyLsofOutcome(exitCode: Int32, stdout: String, stderr: String) -> OpenFDStatus {
         let out = stdout.trimmingCharacters(in: .whitespacesAndNewlines)
         let err = stderr.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -256,15 +276,7 @@ enum TempDirectorySweep {
         guard exitCode == 1 else {
             return .unknown("lsof exit \(exitCode)")
         }
-        // Exit 1 with empty stdout means no matching open files, unless lsof
-        // reported a fatal error inspecting the target path itself.
-        let lowerErr = err.lowercased()
-        if lowerErr.contains("status error")
-            || lowerErr.contains("permission denied")
-            || lowerErr.contains("cannot")
-            || lowerErr.contains("can't stat")
-            || lowerErr.contains("no such file")
-            || lowerErr.contains("illegal option") {
+        if !err.isEmpty {
             return .unknown(err)
         }
         return .unused
@@ -292,6 +304,7 @@ enum TempDirectorySweep {
         now: Date = Date(),
         maxAge: TimeInterval = defaultMaxAge,
         expectedUID: uid_t = geteuid(),
+        maxWalkEntries: Int = TempDirectorySweep.maxWalkEntries,
         openCheck: (String, Bool) -> OpenFDStatus = { checkOpenWithLsof(path: $0, isDirectory: $1) }
     ) -> SweepReport {
         var report = SweepReport()
@@ -343,6 +356,11 @@ enum TempDirectorySweep {
                     report.skippedUnsafe += 1
                     continue
                 }
+                // Candidate must stay on the same filesystem device as its root.
+                guard st.st_dev == rootStat.st_dev else {
+                    report.skippedUnsafe += 1
+                    continue
+                }
                 let isDir: Bool
                 switch kind {
                 case .directoryOnly:
@@ -370,7 +388,13 @@ enum TempDirectorySweep {
                 }
 
                 let identity = CandidateIdentity(dev: st.st_dev, ino: st.st_ino, uid: st.st_uid, fileType: fileType)
-                let inspection = inspectTree(path: childPath, rootStat: st, isDirectory: isDir, expectedUID: expectedUID)
+                let inspection = inspectTree(
+                    path: childPath,
+                    rootStat: st,
+                    isDirectory: isDir,
+                    expectedUID: expectedUID,
+                    maxWalkEntries: maxWalkEntries
+                )
                 guard inspection.readable else {
                     report.skippedUnsafe += 1
                     continue
@@ -384,12 +408,18 @@ enum TempDirectorySweep {
                 }
 
                 // Open-FD guard (lsof): fail safe on in-use or any error.
+                // Abort the rest of this pass on timeout so a stalled mount
+                // cannot hang repeated candidates.
                 switch openCheck(childPath, isDir) {
                 case .unused:
                     break
                 case .inUse:
                     report.skippedInUse += 1
                     continue
+                case .timedOut:
+                    report.skippedProbeError += 1
+                    report.abortedOnTimeout = true
+                    return report
                 case .unknown:
                     report.skippedProbeError += 1
                     continue
@@ -424,9 +454,22 @@ enum TempDirectorySweep {
 
     /// Walks up to `maxWalkEntries` items inside `path` using `lstat` only
     /// (never following symlinks) to compute the newest modification time and
-    /// approximate byte size. Fails safe (`readable: false`) if any directory
-    /// cannot be enumerated or contains an entry owned by another UID.
-    private static func inspectTree(path: String, rootStat: stat, isDirectory: Bool, expectedUID: uid_t) -> TreeInspection {
+    /// approximate byte size.
+    ///
+    /// Fails safe (`readable: false`) if:
+    /// - Any directory cannot be enumerated or an entry cannot be `lstat`'d,
+    /// - Any entry is owned by another UID,
+    /// - Any entry resides on a different device (`st_dev != rootStat.st_dev`),
+    ///   preventing removal across nested mount points, or
+    /// - The tree exceeds `maxWalkEntries` (never assume unseen entries are old).
+    private static func inspectTree(
+        path: String,
+        rootStat: stat,
+        isDirectory: Bool,
+        expectedUID: uid_t,
+        maxWalkEntries: Int
+    ) -> TreeInspection {
+        let rootDev = rootStat.st_dev
         var newest = mtimeDate(of: rootStat)
         var bytes: UInt64 = rootStat.st_size > 0 ? UInt64(rootStat.st_size) : 0
         guard isDirectory else {
@@ -447,14 +490,16 @@ enum TempDirectorySweep {
             for name in children {
                 visited += 1
                 if visited > maxWalkEntries {
-                    return TreeInspection(newestMtime: newest, totalBytes: bytes, readable: true)
+                    // Fail safe: cannot prove unseen entries are older than maxAge
+                    // or on the same filesystem device.
+                    return TreeInspection(newestMtime: newest, totalBytes: bytes, readable: false)
                 }
                 let entryPath = (dir as NSString).appendingPathComponent(name)
                 var st = stat()
                 guard lstat(entryPath, &st) == 0 else {
                     return TreeInspection(newestMtime: newest, totalBytes: bytes, readable: false)
                 }
-                if st.st_uid != expectedUID {
+                if st.st_uid != expectedUID || st.st_dev != rootDev {
                     return TreeInspection(newestMtime: newest, totalBytes: bytes, readable: false)
                 }
                 let entryMtime = mtimeDate(of: st)

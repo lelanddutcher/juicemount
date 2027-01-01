@@ -14,7 +14,6 @@ final class PreviousVersionsModel {
         case missingManagerURL
         case authRequired
         case unavailable(String)
-        case historyOff
         case error(String)
         case ready
     }
@@ -29,6 +28,12 @@ final class PreviousVersionsModel {
 
     var phase: Phase = .idle
     var summary: PreviousVersions.StatusSummary?
+    /// Manager's configured `destination` prefix from `GET /api/sources`
+    /// (nil = not fetched yet, falls back to `/jfs`).
+    var destMount: String?
+    /// Non-nil when history is currently switched off for new saves, while
+    /// still letting the editor browse/restore any versions captured earlier.
+    var historySwitchedOffNotice: String?
     var trail: [PreviousVersions.TrailItem] = []
     var currentList: PreviousVersions.ListResponse?
     var selectedFile: PreviousVersions.FileEntry?
@@ -70,8 +75,12 @@ final class PreviousVersionsModel {
         server.preferences.mountPoint
     }
 
+    var isBusyLoading: Bool {
+        isRefreshing || phase == .loading
+    }
+
     var canGoBack: Bool {
-        selectedFile != nil || !trail.isEmpty
+        !isBusyLoading && (selectedFile != nil || !trail.isEmpty)
     }
 
     func cancelAll() {
@@ -82,6 +91,7 @@ final class PreviousVersionsModel {
     func loadInitial() {
         banner = nil
         authErrorText = nil
+        historySwitchedOffNotice = nil
         guard let baseURL = managerURL else {
             phase = .missingManagerURL
             return
@@ -90,6 +100,7 @@ final class PreviousVersionsModel {
         selectedFile = nil
         versionsResponse = nil
         currentList = nil
+        destMount = nil
         phase = .loading
         runLoad(baseURL: baseURL, fetchStatusFirst: true)
     }
@@ -115,6 +126,7 @@ final class PreviousVersionsModel {
     }
 
     func refresh() {
+        guard !isBusyLoading else { return }
         banner = nil
         guard let baseURL = managerURL else {
             phase = .missingManagerURL
@@ -133,6 +145,10 @@ final class PreviousVersionsModel {
     }
 
     func openFolder(_ folder: PreviousVersions.Folder) {
+        // Prevent double-clicks or clicks during an in-flight load from pushing
+        // duplicate breadcrumbs or desynchronizing the view.
+        guard !isBusyLoading else { return }
+        guard trail.last?.ino != folder.ino else { return }
         banner = nil
         guard let baseURL = managerURL else {
             phase = .missingManagerURL
@@ -146,6 +162,7 @@ final class PreviousVersionsModel {
     }
 
     func navigateToRoot() {
+        guard !isBusyLoading else { return }
         banner = nil
         guard let baseURL = managerURL else {
             phase = .missingManagerURL
@@ -159,6 +176,7 @@ final class PreviousVersionsModel {
     }
 
     func navigateToTrailIndex(_ index: Int) {
+        guard !isBusyLoading else { return }
         guard index >= 0 && index < trail.count else { return }
         banner = nil
         guard let baseURL = managerURL else {
@@ -173,6 +191,7 @@ final class PreviousVersionsModel {
     }
 
     func navigateBack() {
+        guard !isBusyLoading else { return }
         if selectedFile != nil {
             selectedFile = nil
             versionsResponse = nil
@@ -194,6 +213,7 @@ final class PreviousVersionsModel {
     }
 
     func openFile(_ file: PreviousVersions.FileEntry) {
+        guard !isBusyLoading else { return }
         guard file.canInspect, let folder = trail.last else { return }
         banner = nil
         guard let baseURL = managerURL else {
@@ -217,24 +237,39 @@ final class PreviousVersionsModel {
         let key = activeAdminKey.isEmpty ? nil : activeAdminKey
         let currentMount = mountPoint
         let mounted = volumeMounted
+        let currentDestMount = destMount
         let client = PreviousVersions.Client(baseURL: baseURL, adminKey: key)
 
         Task { [weak self] in
             do {
-                let result = try await client.restore(versionID: version.id, savedAtMS: version.savedAtMS)
+                let outcome = try await client.restore(versionID: version.id, savedAtMS: version.savedAtMS)
                 guard let self else { return }
-                let displayPath = PreviousVersions.displayVolumePath(result.restoredAt)
-                var text = displayPath.isEmpty
-                    ? "Restored a copy on the volume."
-                    : "Restored a copy at \(displayPath)."
-                if result.folderGone {
-                    text += " Its original folder is gone, so it was placed in “Restored versions”."
-                }
-                let localURL = mounted
-                    ? PreviousVersions.localFileURL(forRestoredPath: result.restoredAt, mountPoint: currentMount)
-                    : nil
                 self.restoringVersionID = nil
-                self.banner = Banner(message: text, isError: false, revealURL: localURL)
+                switch outcome {
+                case .completed(let result):
+                    let effectiveDest = currentDestMount ?? PreviousVersions.fallbackDestMount
+                    let displayPath = PreviousVersions.displayVolumePath(result.rawRestoredAt, destMount: effectiveDest)
+                    var text = displayPath.isEmpty
+                        ? "Restored a copy on the volume."
+                        : "Restored a copy at \(displayPath)."
+                    if result.folderGone {
+                        text += " Its original folder is gone, so it was placed in “Restored versions”."
+                    }
+                    let localURL = mounted
+                        ? PreviousVersions.localFileURL(
+                            forRestoredPath: result.rawRestoredAt,
+                            mountPoint: currentMount,
+                            destMount: effectiveDest
+                        )
+                        : nil
+                    self.banner = Banner(message: text, isError: false, revealURL: localURL)
+                case .inProgress:
+                    self.banner = Banner(
+                        message: "Restore is still running on the server. Check the folder shortly.",
+                        isError: false,
+                        revealURL: nil
+                    )
+                }
             } catch let err as PreviousVersions.ClientError {
                 guard let self else { return }
                 self.restoringVersionID = nil
@@ -253,10 +288,12 @@ final class PreviousVersionsModel {
         }
     }
 
-    func localBesideURL(for besideName: String) -> URL? {
+    /// Resolves a beside copy using the raw volume-relative path from
+    /// `/api/history/list` (never stripping `/jfs`, preserving ZWJ/emoji names).
+    func localBesideURL(for beside: PreviousVersions.BesideEntry) -> URL? {
         guard volumeMounted, let list = currentList else { return nil }
-        let base = list.path.hasSuffix("/") ? list.path : list.path + "/"
-        return PreviousVersions.localFileURL(forRestoredPath: base + besideName, mountPoint: mountPoint)
+        let base = list.rawPath.hasSuffix("/") ? list.rawPath : list.rawPath + "/"
+        return PreviousVersions.localFileURL(forVolumePath: base + beside.rawName, mountPoint: mountPoint)
     }
 
     // MARK: - Private loaders
@@ -284,16 +321,23 @@ final class PreviousVersionsModel {
                         self.phase = .unavailable(PreviousVersions.userMessage(for: .unavailable("")))
                         return
                     }
+                    if self.destMount == nil {
+                        self.destMount = await client.fetchDestMount()
+                        guard !Task.isCancelled, seq == self.requestSeq else { return }
+                    }
                 }
                 let list = try await client.fetchList(folderIno: folderIno)
                 guard let self, !Task.isCancelled, seq == self.requestSeq else { return }
                 self.currentList = list
                 self.isRefreshing = false
-                if folderIno == nil, let st = self.summary, PreviousVersions.isHistorySwitchedOff(summary: st, rootList: list) {
-                    self.phase = .historyOff
-                } else {
-                    self.phase = .ready
+                if folderIno == nil, let st = self.summary {
+                    if PreviousVersions.isHistorySwitchedOff(summary: st, rootList: list) {
+                        self.historySwitchedOffNotice = "Version history is currently switched off for new saves. You can still browse and restore any versions saved earlier, or turn it on in the Manager."
+                    } else {
+                        self.historySwitchedOffNotice = nil
+                    }
                 }
+                self.phase = .ready
             } catch let err as PreviousVersions.ClientError {
                 guard let self, !Task.isCancelled, seq == self.requestSeq else { return }
                 self.handleLoadError(err)
@@ -406,6 +450,7 @@ struct PreviousVersionsWindowView: View {
                         model.navigateToRoot()
                     }
                     .buttonStyle(.plain)
+                    .disabled(model.isBusyLoading)
                     .font(.callout.weight(model.trail.isEmpty && model.selectedFile == nil ? .semibold : .regular))
                     .foregroundStyle(model.trail.isEmpty && model.selectedFile == nil ? HierarchicalShapeStyle.primary : HierarchicalShapeStyle.secondary)
 
@@ -418,6 +463,7 @@ struct PreviousVersionsWindowView: View {
                             model.navigateToTrailIndex(idx)
                         }
                         .buttonStyle(.plain)
+                        .disabled(model.isBusyLoading)
                         .font(.callout.weight(isCurrent ? .semibold : .regular))
                         .foregroundStyle(isCurrent ? HierarchicalShapeStyle.primary : HierarchicalShapeStyle.secondary)
                         .lineLimit(1)
@@ -456,7 +502,7 @@ struct PreviousVersionsWindowView: View {
             }
             .buttonStyle(.bordered)
             .controlSize(.small)
-            .disabled(model.isRefreshing || model.phase == .loading)
+            .disabled(model.isBusyLoading)
             .help("Refresh")
         }
         .padding(.horizontal, 14)
@@ -527,20 +573,6 @@ struct PreviousVersionsWindowView: View {
                 message: message
             ) {
                 Button("Retry") { model.loadInitial() }
-            }
-
-        case .historyOff:
-            emptyState(
-                icon: "clock.arrow.circlepath",
-                title: "Version history is switched off",
-                message: "Turn on version history for a project folder in the Manager web interface to keep previous saves."
-            ) {
-                HStack(spacing: 10) {
-                    if let url = model.managerURL {
-                        Button("Open Manager…") { NSWorkspace.shared.open(url) }
-                    }
-                    Button("Refresh") { model.loadInitial() }
-                }
             }
 
         case .error(let message):
@@ -653,6 +685,28 @@ struct PreviousVersionsWindowView: View {
         let isRoot = model.trail.isEmpty
         return ScrollView {
             LazyVStack(alignment: .leading, spacing: 0) {
+                if isRoot, let offNotice = model.historySwitchedOffNotice {
+                    HStack(spacing: 8) {
+                        Image(systemName: "info.circle")
+                            .foregroundStyle(.secondary)
+                        Text(offNotice)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                        Spacer()
+                        if let url = model.managerURL {
+                            Button("Open Manager…") {
+                                NSWorkspace.shared.open(url)
+                            }
+                            .controlSize(.small)
+                        }
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 8)
+                    .background(Color.secondary.opacity(0.06))
+                    Divider()
+                }
+
                 if let note = PreviousVersions.listNote(for: list) {
                     Text(note)
                         .font(.caption)
@@ -719,6 +773,7 @@ struct PreviousVersionsWindowView: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .disabled(model.isBusyLoading)
     }
 
     private func fileRow(_ file: PreviousVersions.FileEntry) -> some View {
@@ -767,7 +822,7 @@ struct PreviousVersionsWindowView: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .disabled(!file.canInspect)
+        .disabled(!file.canInspect || model.isBusyLoading)
     }
 
     private func fileSubtitle(_ file: PreviousVersions.FileEntry) -> String {
@@ -852,7 +907,7 @@ struct PreviousVersionsWindowView: View {
                     .foregroundStyle(.secondary)
             }
             Spacer()
-            if let localURL = model.localBesideURL(for: beside.name) {
+            if let localURL = model.localBesideURL(for: beside) {
                 Button("Reveal in Finder") {
                     NSWorkspace.shared.activateFileViewerSelecting([localURL])
                 }

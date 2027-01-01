@@ -3,20 +3,22 @@ import Foundation
 /// Manager version history client and pure state helpers (M2 V-5).
 ///
 /// Talks to the Manager's existing `/api/history`, `/api/history/list`,
-/// `/api/history/versions`, `/api/history/restore`, and `/api/trash/op`
-/// endpoints (`internal/manager/history_api.go`, `trash_volume.go`).
+/// `/api/history/versions`, `/api/history/restore`, and `/api/sources`
+/// endpoints (`internal/manager/history_api.go`, `api.go`, `trash_volume.go`).
 ///
 /// Auth note: on `origin/main`, all `/api/history*` routes use `a.auth`
 /// (`X-JuiceMount-Admin-Key` when configured, or open when `adminKey == ""`).
 /// This client never sends Mac enrollment tokens to endpoints that do not
-/// accept them and never persists an admin key to disk.
+/// accept them, never persists an admin key to disk, and strips
+/// `X-JuiceMount-Admin-Key` on cross-origin or scheme-downgrade HTTP redirects.
 enum PreviousVersions {
     static let adminKeyHeader = "X-JuiceMount-Admin-Key"
-    static let defaultDestMountPrefixes = ["/jfs"]
+    static let fallbackDestMount = "/jfs"
 
     /// Strips Unicode format characters (bidi overrides, zero-width spaces)
     /// and turns control characters into spaces so untrusted Manager text
-    /// cannot reorder or spoof UI labels.
+    /// cannot reorder or spoof UI labels. Use raw strings (not this helper)
+    /// when constructing filesystem/Finder paths so ZWJ/emoji names match disk.
     static func cleanText(_ s: String) -> String {
         var out = String.UnicodeScalarView()
         for u in s.unicodeScalars {
@@ -213,7 +215,10 @@ enum PreviousVersions {
 
     /// GET /api/history/list response (`historyListJSON`).
     struct ListResponse: Decodable, Equatable, Sendable {
+        /// Sanitized folder path for UI display.
         var path: String
+        /// Unsanitized volume-relative folder path (preserves ZWJ/emoji for Finder reveal).
+        var rawPath: String
         var state: String
         var skip: String
         var folders: [Folder]
@@ -228,6 +233,7 @@ enum PreviousVersions {
 
         init(
             path: String = "/",
+            rawPath: String? = nil,
             state: String = "",
             skip: String = "",
             folders: [Folder] = [],
@@ -236,7 +242,8 @@ enum PreviousVersions {
             kinds: [String: Int] = [:],
             more: Bool = false
         ) {
-            self.path = path
+            self.rawPath = rawPath ?? path
+            self.path = PreviousVersions.cleanText(path)
             self.state = state
             self.skip = skip
             self.folders = folders
@@ -248,7 +255,9 @@ enum PreviousVersions {
 
         init(from decoder: Decoder) throws {
             let c = try decoder.container(keyedBy: CodingKeys.self)
-            path = PreviousVersions.cleanText(try c.decodeIfPresent(String.self, forKey: .path) ?? "/")
+            let raw = try c.decodeIfPresent(String.self, forKey: .path) ?? "/"
+            rawPath = raw
+            path = PreviousVersions.cleanText(raw)
             state = PreviousVersions.cleanText(try c.decodeIfPresent(String.self, forKey: .state) ?? "")
             skip = PreviousVersions.cleanText(try c.decodeIfPresent(String.self, forKey: .skip) ?? "")
             folders = try c.decodeIfPresent([Folder].self, forKey: .folders) ?? []
@@ -310,11 +319,14 @@ enum PreviousVersions {
 
     /// One ordinary beside-save kept by the app (`besideJSON`).
     struct BesideEntry: Decodable, Equatable, Identifiable, Sendable {
+        /// Sanitized display name.
         var name: String
+        /// Unsanitized on-disk filename (preserves ZWJ/emoji for Finder reveal).
+        var rawName: String
         var size: Int64
         var savedAtMS: Int64
 
-        var id: String { name }
+        var id: String { rawName }
         var savedAt: Date { Date(timeIntervalSince1970: Double(savedAtMS) / 1000.0) }
 
         enum CodingKeys: String, CodingKey {
@@ -322,15 +334,18 @@ enum PreviousVersions {
             case savedAtMS = "saved_at"
         }
 
-        init(name: String, size: Int64, savedAtMS: Int64) {
-            self.name = name
+        init(name: String, rawName: String? = nil, size: Int64, savedAtMS: Int64) {
+            self.rawName = rawName ?? name
+            self.name = PreviousVersions.cleanText(name)
             self.size = size
             self.savedAtMS = savedAtMS
         }
 
         init(from decoder: Decoder) throws {
             let c = try decoder.container(keyedBy: CodingKeys.self)
-            name = PreviousVersions.cleanText(try c.decodeIfPresent(String.self, forKey: .name) ?? "")
+            let raw = try c.decodeIfPresent(String.self, forKey: .name) ?? ""
+            rawName = raw
+            name = PreviousVersions.cleanText(raw)
             size = try c.decodeIfPresent(Int64.self, forKey: .size) ?? 0
             savedAtMS = try c.decodeIfPresent(Int64.self, forKey: .savedAtMS) ?? 0
         }
@@ -388,7 +403,10 @@ enum PreviousVersions {
     /// POST /api/history/restore 200 OK response (`restoredJSON`).
     struct RestoreResult: Decodable, Equatable, Sendable {
         var id: String
+        /// Sanitized display path.
         var restoredAt: String
+        /// Unsanitized Manager `restored_at` path (preserves ZWJ/emoji for Finder reveal).
+        var rawRestoredAt: String
         var renamed: Bool
         var folderGone: Bool
         var nameCut: Bool
@@ -409,6 +427,7 @@ enum PreviousVersions {
         init(
             id: String = "",
             restoredAt: String = "",
+            rawRestoredAt: String? = nil,
             renamed: Bool = false,
             folderGone: Bool = false,
             nameCut: Bool = false,
@@ -419,7 +438,8 @@ enum PreviousVersions {
             error: String = ""
         ) {
             self.id = id
-            self.restoredAt = restoredAt
+            self.rawRestoredAt = rawRestoredAt ?? restoredAt
+            self.restoredAt = PreviousVersions.cleanText(restoredAt)
             self.renamed = renamed
             self.folderGone = folderGone
             self.nameCut = nameCut
@@ -433,7 +453,9 @@ enum PreviousVersions {
         init(from decoder: Decoder) throws {
             let c = try decoder.container(keyedBy: CodingKeys.self)
             id = try c.decodeIfPresent(String.self, forKey: .id) ?? ""
-            restoredAt = PreviousVersions.cleanText(try c.decodeIfPresent(String.self, forKey: .restoredAt) ?? "")
+            let raw = try c.decodeIfPresent(String.self, forKey: .restoredAt) ?? ""
+            rawRestoredAt = raw
+            restoredAt = PreviousVersions.cleanText(raw)
             renamed = try c.decodeIfPresent(Bool.self, forKey: .renamed) ?? false
             folderGone = try c.decodeIfPresent(Bool.self, forKey: .folderGone) ?? false
             nameCut = try c.decodeIfPresent(Bool.self, forKey: .nameCut) ?? false
@@ -445,30 +467,23 @@ enum PreviousVersions {
         }
     }
 
-    /// 202 Accepted response from POST /api/history/restore and GET /api/trash/op (`trashOp`).
-    struct AsyncOpStatus: Decodable, Equatable, Sendable {
-        var id: String
-        var kind: String
-        var running: Bool
-        var done: Int
-        var total: Int
-        var result: RestoreResult?
-        var error: String
+    /// Outcome of POST /api/history/restore.
+    ///
+    /// Note: Manager starts history restores with `long=false`
+    /// (`internal/manager/history_api.go:517`), so `GET /api/trash/op` does not
+    /// publish history-restore status. On HTTP 202 we therefore report
+    /// `.inProgress` directly instead of polling `/api/trash/op`.
+    enum RestoreOutcome: Equatable, Sendable {
+        case completed(RestoreResult)
+        case inProgress(opID: String)
+    }
 
-        enum CodingKeys: String, CodingKey {
-            case id, kind, running, done, total, result, error
-        }
+    private struct AcceptedOpBody: Decodable {
+        var id: String?
+    }
 
-        init(from decoder: Decoder) throws {
-            let c = try decoder.container(keyedBy: CodingKeys.self)
-            id = try c.decodeIfPresent(String.self, forKey: .id) ?? ""
-            kind = PreviousVersions.cleanText(try c.decodeIfPresent(String.self, forKey: .kind) ?? "")
-            running = try c.decodeIfPresent(Bool.self, forKey: .running) ?? false
-            done = try c.decodeIfPresent(Int.self, forKey: .done) ?? 0
-            total = try c.decodeIfPresent(Int.self, forKey: .total) ?? 0
-            result = try c.decodeIfPresent(RestoreResult.self, forKey: .result)
-            error = PreviousVersions.cleanText(try c.decodeIfPresent(String.self, forKey: .error) ?? "")
-        }
+    private struct SourcesBody: Decodable {
+        var destination: String?
     }
 
     struct TrailItem: Equatable, Identifiable, Sendable {
@@ -515,15 +530,15 @@ enum PreviousVersions {
         }
     }
 
-    /// True when the Manager has version history available, none of the
-    /// top-level folders are enabled, and there are no preserved folders
-    /// from earlier runs.
+    /// True when version history is available on the Manager, but no folder is
+    /// currently switched on for capturing new saves. Callers still allow
+    /// browsing existing folders so previously saved versions remain accessible.
     static func isHistorySwitchedOff(summary: StatusSummary, rootList: ListResponse) -> Bool {
         guard summary.available else { return false }
         let anyEnabled = !summary.settings.folders.isEmpty
             || summary.folders.contains(where: { $0.on })
             || rootList.folders.contains(where: { $0.on })
-        return !anyEnabled && rootList.gone.isEmpty
+        return !anyEnabled
     }
 
     static func skipReasonText(_ code: String) -> String {
@@ -582,7 +597,7 @@ enum PreviousVersions {
         return parts.isEmpty ? nil : parts.joined(separator: " ")
     }
 
-    // MARK: - URL, auth, timezone, and Finder path helpers
+    // MARK: - URL, auth, redirect, timezone, and Finder path helpers
 
     static func normalizedBaseURL(_ raw: String?) -> URL? {
         guard let raw else { return nil }
@@ -604,6 +619,31 @@ enum PreviousVersions {
         return host != "localhost" && host != "::1" && !host.hasPrefix("127.")
     }
 
+    /// Strips `X-JuiceMount-Admin-Key` whenever an HTTP redirect changes scheme,
+    /// host, or effective port (including `https` → `http` downgrade).
+    static func sanitizedRedirectRequest(from original: URLRequest, to redirected: URLRequest) -> URLRequest {
+        guard let origURL = original.url, let newURL = redirected.url else {
+            var copy = redirected
+            copy.setValue(nil, forHTTPHeaderField: adminKeyHeader)
+            return copy
+        }
+        if isSameOrigin(origURL, newURL) {
+            return redirected
+        }
+        var copy = redirected
+        copy.setValue(nil, forHTTPHeaderField: adminKeyHeader)
+        return copy
+    }
+
+    private static func isSameOrigin(_ a: URL, _ b: URL) -> Bool {
+        guard let sA = a.scheme?.lowercased(), let sB = b.scheme?.lowercased(), sA == sB,
+              let hA = a.host?.lowercased(), let hB = b.host?.lowercased(), hA == hB else {
+            return false
+        }
+        let defaultPort: (String) -> Int? = { $0 == "https" ? 443 : ($0 == "http" ? 80 : nil) }
+        return (a.port ?? defaultPort(sA)) == (b.port ?? defaultPort(sB))
+    }
+
     /// Minutes east of UTC at `savedAtMS`, clamped to Manager's accepted
     /// `-1440...1440` window (`internal/manager/history_api.go:520`).
     static func restoreZoneMinutes(savedAtMS: Int64, timeZone: TimeZone = .current) -> Int {
@@ -612,30 +652,49 @@ enum PreviousVersions {
         return min(max(minutes, -24 * 60), 24 * 60)
     }
 
-    /// Strips Manager's mount prefix (e.g. `/jfs/`) to present a clean
-    /// volume-relative path in the UI.
-    static func displayVolumePath(_ restoredAt: String, destMountPrefixes: [String] = defaultDestMountPrefixes) -> String {
-        var cleaned = cleanText(restoredAt).trimmingCharacters(in: .whitespacesAndNewlines)
-        for prefix in destMountPrefixes {
-            let norm = prefix.hasSuffix("/") ? prefix : prefix + "/"
-            if cleaned.hasPrefix(norm) {
-                cleaned = String(cleaned.dropFirst(norm.count))
-                break
+    /// Strips ONE leading Manager `destMount` prefix (matching Manager's
+    /// `userPath(p) = strings.TrimSuffix(a.destMount, "/") + p`) from a raw
+    /// `restored_at` path, preserving raw Unicode bytes (including ZWJ/emoji).
+    /// Pass `destMount: ""` when the Manager uses no mount prefix; pass `nil`
+    /// only when `/api/sources` could not be fetched (falls back to `"/jfs"`).
+    static func volumeRelativePath(fromRestoredAt raw: String, destMount: String? = fallbackDestMount) -> String {
+        var s = raw
+        if let mount = destMount {
+            var trimmedMount = mount.trimmingCharacters(in: .whitespacesAndNewlines)
+            while trimmedMount.hasSuffix("/") { trimmedMount.removeLast() }
+            if !trimmedMount.isEmpty {
+                let prefix = trimmedMount + "/"
+                if s.hasPrefix(prefix) {
+                    s = String(s.dropFirst(prefix.count))
+                }
             }
         }
-        while cleaned.hasPrefix("/") { cleaned.removeFirst() }
-        return cleaned
+        while s.hasPrefix("/") { s.removeFirst() }
+        return s
     }
 
-    /// Maps a Manager volume path (`restored_at`) to a local Finder URL inside
-    /// `mountPoint`, rejecting empty paths or `..` traversal components.
-    static func localFileURL(
-        forRestoredPath restoredAt: String,
-        mountPoint: String,
-        destMountPrefixes: [String] = defaultDestMountPrefixes
-    ) -> URL? {
-        let rel = displayVolumePath(restoredAt, destMountPrefixes: destMountPrefixes)
+    /// Sanitized display string for a Manager `restored_at` path.
+    static func displayVolumePath(_ restoredAt: String, destMount: String? = fallbackDestMount) -> String {
+        cleanText(volumeRelativePath(fromRestoredAt: restoredAt, destMount: destMount))
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// Maps an unsanitized volume-relative path (such as `list.rawPath + "/" + beside.rawName`,
+    /// or `volumeRelativePath(fromRestoredAt: result.rawRestoredAt, destMount: ...)`)
+    /// to a local Finder URL inside `mountPoint`. Preserves ZWJ/emoji scalars
+    /// while rejecting NUL/control bytes, empty segments, `.` / `..` traversal,
+    /// and any path escaping `mountPoint`.
+    static func localFileURL(forVolumePath rawVolumePath: String, mountPoint: String) -> URL? {
+        var rel = rawVolumePath
+        while rel.hasPrefix("/") { rel.removeFirst() }
         guard !rel.isEmpty else { return nil }
+        // Reject NUL or ASCII control characters, but preserve Unicode format
+        // scalars (e.g. ZWJ U+200D) that legitimately appear in emoji filenames.
+        for scalar in rel.unicodeScalars {
+            if scalar.value == 0 || scalar.properties.generalCategory == .control {
+                return nil
+            }
+        }
         let segments = rel.split(separator: "/", omittingEmptySubsequences: false)
         guard !segments.isEmpty,
               !segments.contains(where: { $0.isEmpty || $0 == "." || $0 == ".." }) else {
@@ -652,6 +711,16 @@ enum PreviousVersions {
         let rootPrefix = root.path.hasSuffix("/") ? root.path : root.path + "/"
         guard standardized.path.hasPrefix(rootPrefix) else { return nil }
         return standardized
+    }
+
+    /// Convenience wrapper for `restored_at` values from Manager.
+    static func localFileURL(
+        forRestoredPath rawRestoredAt: String,
+        mountPoint: String,
+        destMount: String? = fallbackDestMount
+    ) -> URL? {
+        let rel = volumeRelativePath(fromRestoredAt: rawRestoredAt, destMount: destMount)
+        return localFileURL(forVolumePath: rel, mountPoint: mountPoint)
     }
 
     // MARK: - Request builders
@@ -684,6 +753,10 @@ enum PreviousVersions {
 
     static func statusRequest(baseURL: URL, adminKey: String? = nil) throws -> URLRequest {
         try makeRequest(baseURL: baseURL, path: "/api/history", adminKey: adminKey)
+    }
+
+    static func sourcesRequest(baseURL: URL, adminKey: String? = nil) throws -> URLRequest {
+        try makeRequest(baseURL: baseURL, path: "/api/sources", adminKey: adminKey, timeout: 10)
     }
 
     static func listRequest(baseURL: URL, folderIno: String? = nil, adminKey: String? = nil) throws -> URLRequest {
@@ -732,10 +805,6 @@ enum PreviousVersions {
         return req
     }
 
-    static func trashOpRequest(baseURL: URL, adminKey: String? = nil) throws -> URLRequest {
-        try makeRequest(baseURL: baseURL, path: "/api/trash/op", adminKey: adminKey, timeout: 15)
-    }
-
     // MARK: - Response parsing & async client
 
     static func parseErrorBody(_ data: Data) -> String {
@@ -762,6 +831,25 @@ enum PreviousVersions {
         }
     }
 
+    /// Strips `X-JuiceMount-Admin-Key` on cross-origin or scheme-downgrade redirects.
+    private final class RedirectAuthStripDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+        func urlSession(
+            _ session: URLSession,
+            task: URLSessionTask,
+            willPerformHTTPRedirection response: HTTPURLResponse,
+            newRequest request: URLRequest,
+            completionHandler: @escaping (URLRequest?) -> Void
+        ) {
+            if let orig = task.originalRequest {
+                completionHandler(PreviousVersions.sanitizedRedirectRequest(from: orig, to: request))
+            } else {
+                var stripped = request
+                stripped.setValue(nil, forHTTPHeaderField: PreviousVersions.adminKeyHeader)
+                completionHandler(stripped)
+            }
+        }
+    }
+
     /// Async HTTP client with injectable transport for deterministic probes.
     struct Client: Sendable {
         typealias Transport = @Sendable (URLRequest) async throws -> (Data, HTTPURLResponse)
@@ -769,9 +857,8 @@ enum PreviousVersions {
         let baseURL: URL
         let adminKey: String?
         let transport: Transport
-        let pollDelayNanoseconds: UInt64
-        let maxPollAttempts: Int
 
+        private static let redirectDelegate = RedirectAuthStripDelegate()
         private static let ephemeralSession: URLSession = {
             let cfg = URLSessionConfiguration.ephemeral
             cfg.timeoutIntervalForRequest = 30
@@ -780,7 +867,7 @@ enum PreviousVersions {
             cfg.requestCachePolicy = .reloadIgnoringLocalAndRemoteCacheData
             cfg.urlCache = nil
             cfg.httpCookieStorage = nil
-            return URLSession(configuration: cfg)
+            return URLSession(configuration: cfg, delegate: redirectDelegate, delegateQueue: nil)
         }()
 
         static func liveTransport(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {
@@ -794,15 +881,11 @@ enum PreviousVersions {
         init(
             baseURL: URL,
             adminKey: String? = nil,
-            transport: @escaping Transport = Client.liveTransport,
-            pollDelayNanoseconds: UInt64 = 500_000_000,
-            maxPollAttempts: Int = 60
+            transport: @escaping Transport = Client.liveTransport
         ) {
             self.baseURL = baseURL
             self.adminKey = adminKey
             self.transport = transport
-            self.pollDelayNanoseconds = pollDelayNanoseconds
-            self.maxPollAttempts = maxPollAttempts
         }
 
         private func send(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {
@@ -826,6 +909,18 @@ enum PreviousVersions {
             } catch {
                 throw ClientError.invalidResponse
             }
+        }
+
+        /// Best-effort fetch of Manager's configured `destination` mount prefix
+        /// (`GET /api/sources`, e.g. `"/jfs"` or `""`). Returns `nil` if unavailable.
+        func fetchDestMount() async -> String? {
+            guard let req = try? PreviousVersions.sourcesRequest(baseURL: baseURL, adminKey: adminKey),
+                  let (data, http) = try? await send(req),
+                  http.statusCode == 200,
+                  let body = try? JSONDecoder().decode(SourcesBody.self, from: data) else {
+                return nil
+            }
+            return body.destination
         }
 
         func fetchList(folderIno: String? = nil) async throws -> ListResponse {
@@ -854,10 +949,13 @@ enum PreviousVersions {
             }
         }
 
-        /// Restores a version as a copy beside the file. Handles both immediate
-        /// `200 OK` (`restoredJSON`) and `202 Accepted` (`trashOp`) by polling
-        /// `GET /api/trash/op` until the operation completes.
-        func restore(versionID: String, savedAtMS: Int64, timeZone: TimeZone = .current) async throws -> RestoreResult {
+        /// Restores a version as a copy beside the file.
+        ///
+        /// - HTTP `200 OK`: returns `.completed(RestoreResult)` (or throws if `error` is non-empty).
+        /// - HTTP `202 Accepted`: returns `.inProgress(opID:)` directly without
+        ///   polling `/api/trash/op` (Manager runs history restores with `long=false`
+        ///   and does not publish them on `/api/trash/op`).
+        func restore(versionID: String, savedAtMS: Int64, timeZone: TimeZone = .current) async throws -> RestoreOutcome {
             let zone = PreviousVersions.restoreZoneMinutes(savedAtMS: savedAtMS, timeZone: timeZone)
             let req = try PreviousVersions.restoreRequest(
                 baseURL: baseURL,
@@ -876,55 +974,13 @@ enum PreviousVersions {
                 if !res.error.isEmpty {
                     throw ClientError.serverError(status: 200, message: res.error)
                 }
-                return res
+                return .completed(res)
             }
             if http.statusCode == 202 {
-                let op: AsyncOpStatus
-                do {
-                    op = try JSONDecoder().decode(AsyncOpStatus.self, from: data)
-                } catch {
-                    throw ClientError.invalidResponse
-                }
-                return try await pollRestoreOp(expectedID: op.id)
+                let body = try? JSONDecoder().decode(AcceptedOpBody.self, from: data)
+                return .inProgress(opID: cleanText(body?.id ?? ""))
             }
             throw PreviousVersions.classifyFailure(statusCode: http.statusCode, data: data, endpoint: "/api/history/restore")
-        }
-
-        private func pollRestoreOp(expectedID: String) async throws -> RestoreResult {
-            for _ in 0..<maxPollAttempts {
-                try Task.checkCancellation()
-                if pollDelayNanoseconds > 0 {
-                    try await Task.sleep(nanoseconds: pollDelayNanoseconds)
-                }
-                let req = try PreviousVersions.trashOpRequest(baseURL: baseURL, adminKey: adminKey)
-                let (data, http) = try await send(req)
-                guard http.statusCode == 200 else {
-                    throw PreviousVersions.classifyFailure(statusCode: http.statusCode, data: data, endpoint: "/api/trash/op")
-                }
-                let op: AsyncOpStatus
-                do {
-                    op = try JSONDecoder().decode(AsyncOpStatus.self, from: data)
-                } catch {
-                    throw ClientError.invalidResponse
-                }
-                if !expectedID.isEmpty && !op.id.isEmpty && op.id != expectedID {
-                    throw ClientError.serverError(status: 409, message: "Another restore operation replaced this one on the Manager. Check the folder before retrying.")
-                }
-                if op.running {
-                    continue
-                }
-                if !op.error.isEmpty {
-                    throw ClientError.serverError(status: 200, message: op.error)
-                }
-                if let res = op.result {
-                    if !res.error.isEmpty {
-                        throw ClientError.serverError(status: 200, message: res.error)
-                    }
-                    return res
-                }
-                throw ClientError.invalidResponse
-            }
-            throw ClientError.serverError(status: 202, message: "The restore is still running on the Manager. Check the volume folder in a moment.")
         }
     }
 }

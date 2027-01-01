@@ -124,30 +124,67 @@ struct PreviewConfigProbe {
         precondition(restoreBody["id"] as? String == "v1", "restore id mismatch")
         precondition(restoreBody["zone"] as? Int == 1440, "zone was not clamped to +1440")
 
-        // 3. Path containment for Finder reveal.
+        // 3. Path containment, destMount handling (including top-level `jfs` folder), and ZWJ/emoji preservation.
         precondition(PreviousVersions.displayVolumePath("/jfs/Projects/cut.prproj") == "Projects/cut.prproj", "display path strip")
+        precondition(PreviousVersions.volumeRelativePath(fromRestoredAt: "/jfs/jfs/cut.prproj", destMount: "/jfs") == "jfs/cut.prproj",
+                     "top-level jfs folder under /jfs destMount was mangled")
+        precondition(PreviousVersions.volumeRelativePath(fromRestoredAt: "/jfs/cut.prproj", destMount: "") == "jfs/cut.prproj",
+                     "empty destMount stripped real jfs folder")
         let safeLocal = PreviousVersions.localFileURL(forRestoredPath: "/jfs/Projects/cut (1).prproj", mountPoint: "/Volumes/zpool")
         precondition(safeLocal?.path == "/Volumes/zpool/Projects/cut (1).prproj", "safe local path failed")
+        let besideInJfs = PreviousVersions.localFileURL(forVolumePath: "/jfs/cut.prproj~", mountPoint: "/Volumes/zpool")
+        precondition(besideInJfs?.path == "/Volumes/zpool/jfs/cut.prproj~", "volume path stripped real jfs folder")
+        let zwjName = "reel_\u{1F469}\u{200D}\u{1F4BB}.prproj"
+        let zwjLocal = PreviousVersions.localFileURL(forVolumePath: "/Projects/\(zwjName)", mountPoint: "/Volumes/zpool")
+        precondition(zwjLocal?.lastPathComponent == zwjName, "ZWJ emoji filename was mangled")
         precondition(PreviousVersions.localFileURL(forRestoredPath: "/jfs/../../etc/passwd", mountPoint: "/Volumes/zpool") == nil,
                      "path traversal was not blocked")
+        precondition(PreviousVersions.localFileURL(forVolumePath: "/Projects/bad\u{0007}name", mountPoint: "/Volumes/zpool") == nil,
+                     "control character in path was not blocked")
         precondition(PreviousVersions.localFileURL(forRestoredPath: "/jfs/", mountPoint: "/Volumes/zpool") == nil,
                      "empty relative path was not blocked")
 
-        // 4. Decoding + Unicode sanitization + async 202 polling + auth/error mapping.
+        // 3b. Cross-origin / downgrade HTTP redirects strip X-JuiceMount-Admin-Key.
+        let sameOriginRedir = PreviousVersions.sanitizedRedirectRequest(
+            from: listReq,
+            to: {
+                var r = listReq
+                r.url = URL(string: "https://nas.example:30190/api/history/list?folder=42")!
+                return r
+            }()
+        )
+        precondition(sameOriginRedir.value(forHTTPHeaderField: "X-JuiceMount-Admin-Key") == "test-key", "same-origin stripped key")
+        for badURL in [
+            "https://other.example:30190/api/history/list",
+            "https://nas.example:30191/api/history/list",
+            "http://nas.example:30190/api/history/list"
+        ] {
+            var redirected = listReq
+            redirected.url = URL(string: badURL)!
+            let sanitized = PreviousVersions.sanitizedRedirectRequest(from: listReq, to: redirected)
+            precondition(sanitized.value(forHTTPHeaderField: "X-JuiceMount-Admin-Key") == nil,
+                         "redirect to \(badURL) leaked admin key")
+        }
+
+        // 4. Decoding + Unicode sanitization + 200 completed vs 202 inProgress (zero /api/trash/op polls).
         func makeHTTP(_ url: URL, _ status: Int) -> HTTPURLResponse {
             HTTPURLResponse(url: url, statusCode: status, httpVersion: "HTTP/1.1", headerFields: nil)!
         }
 
-        final class PollCounter: @unchecked Sendable {
+        final class TrashOpWatch: @unchecked Sendable {
             private let lock = NSLock()
-            var count = 0
-            func next() -> Int {
+            var trashOpCalls = 0
+            func recordTrashOp() {
+                lock.lock()
+                trashOpCalls += 1
+                lock.unlock()
+            }
+            func count() -> Int {
                 lock.lock(); defer { lock.unlock() }
-                count += 1
-                return count
+                return trashOpCalls
             }
         }
-        let polls = PollCounter()
+        let trashWatch = TrashOpWatch()
 
         let client = PreviousVersions.Client(
             baseURL: base!,
@@ -158,31 +195,33 @@ struct PreviewConfigProbe {
                 case "/api/history":
                     let json = #"{"available":true,"folders":[{"ino":"3","name":"Proj\u202e1","on":true}],"settings":{"folders":["3"],"kinds":["prproj"],"max_size":1048576,"all_days":7,"hourly_days":30,"space_limit":0,"gone_days":30},"zone":"UTC, +00:00","status":"ok"}"#
                     return (Data(json.utf8), makeHTTP(url, 200))
+                case "/api/sources":
+                    return (Data(#"{"destination":"/jfs","sources":[]}"#.utf8), makeHTTP(url, 200))
                 case "/api/history/list":
                     let json = "{\"path\":\"/Projects\",\"folders\":[],\"files\":[{\"name\":\"edit.prproj\",\"key\":\"\(fileKey)\",\"live\":true,\"size\":4096,\"versions\":2,\"last_at\":1790000000000}]}"
                     return (Data(json.utf8), makeHTTP(url, 200))
                 case "/api/history/versions":
-                    let json = "{\"name\":\"edit.prproj\",\"key\":\"\(fileKey)\",\"live\":true,\"versions\":[{\"id\":\"ver-1\",\"saved_at\":1790000000000,\"replaced_at\":1790003600000,\"size\":4096,\"who\":\"Alice\\u200b\",\"waiting\":true}],\"beside\":[{\"name\":\"edit.prproj~\",\"size\":2048,\"saved_at\":1790000000000}]}"
+                    let json = "{\"name\":\"edit.prproj\",\"key\":\"\(fileKey)\",\"live\":true,\"versions\":[{\"id\":\"ver-1\",\"saved_at\":1790000000000,\"replaced_at\":1790003600000,\"size\":4096,\"who\":\"Alice\\u200b\",\"waiting\":true}],\"beside\":[{\"name\":\"\(zwjName)\",\"size\":2048,\"saved_at\":1790000000000}]}"
                     return (Data(json.utf8), makeHTTP(url, 200))
                 case "/api/history/restore":
-                    let json = #"{"id":"op-7","kind":"version","running":true,"done":0,"total":1}"#
-                    return (Data(json.utf8), makeHTTP(url, 202))
-                case "/api/trash/op":
-                    if polls.next() == 1 {
-                        return (Data(#"{"id":"op-7","kind":"version","running":true,"done":0,"total":1}"#.utf8), makeHTTP(url, 200))
+                    let bodyObj = (try? JSONSerialization.jsonObject(with: req.httpBody ?? Data())) as? [String: Any]
+                    if bodyObj?["id"] as? String == "ver-slow" {
+                        return (Data(#"{"id":"op-7","kind":"version","running":true}"#.utf8), makeHTTP(url, 202))
                     }
-                    let done = #"{"id":"op-7","kind":"version","running":false,"done":1,"total":1,"result":{"id":"ver-1","restored_at":"/jfs/Projects/edit (copy).prproj","items":1}}"#
+                    let done = "{\"id\":\"ver-1\",\"restored_at\":\"/jfs/Projects/\(zwjName)\",\"items\":1}"
                     return (Data(done.utf8), makeHTTP(url, 200))
+                case "/api/trash/op":
+                    trashWatch.recordTrashOp()
+                    return (Data("{}".utf8), makeHTTP(url, 200))
                 default:
                     return (Data("not found".utf8), makeHTTP(url, 404))
                 }
-            },
-            pollDelayNanoseconds: 0,
-            maxPollAttempts: 5
+            }
         )
 
         let summary = try await client.fetchStatus()
         precondition(summary.available && summary.folders.first?.name == "Proj1", "status decode/cleanText failed")
+        precondition(await client.fetchDestMount() == "/jfs", "fetchDestMount failed")
         let list = try await client.fetchList(folderIno: "3")
         precondition(list.files.count == 1 && list.files[0].canInspect, "list decode failed")
         precondition(!PreviousVersions.isHistorySwitchedOff(summary: summary, rootList: list), "enabled history flagged off")
@@ -194,10 +233,18 @@ struct PreviewConfigProbe {
         let versions = try await client.fetchVersions(folderIno: "3", key: fileKey)
         precondition(versions.versions.count == 1 && versions.versions[0].who == "Alice" && versions.versions[0].waiting,
                      "versions decode failed")
-        precondition(versions.beside.count == 1 && versions.beside[0].name == "edit.prproj~", "beside decode failed")
+        precondition(versions.beside.count == 1 && versions.beside[0].rawName == zwjName, "beside rawName lost ZWJ")
 
-        let restored = try await client.restore(versionID: "ver-1", savedAtMS: 1_790_000_000_000, timeZone: TimeZone(secondsFromGMT: 0)!)
-        precondition(restored.restoredAt == "/jfs/Projects/edit (copy).prproj", "202 async restore poll failed")
+        let fastOutcome = try await client.restore(versionID: "ver-1", savedAtMS: 1_790_000_000_000, timeZone: TimeZone(secondsFromGMT: 0)!)
+        if case .completed(let restored) = fastOutcome {
+            precondition(restored.rawRestoredAt == "/jfs/Projects/\(zwjName)", "completed rawRestoredAt lost ZWJ")
+        } else {
+            preconditionFailure("200 restore did not return .completed")
+        }
+
+        let slowOutcome = try await client.restore(versionID: "ver-slow", savedAtMS: 1_790_000_000_000, timeZone: TimeZone(secondsFromGMT: 0)!)
+        precondition(slowOutcome == .inProgress(opID: "op-7"), "202 restore did not return .inProgress")
+        precondition(trashWatch.count() == 0, "202 restore must NOT poll /api/trash/op")
 
         // 5. Auth required (401), unavailable (501), and unsupported (404) classification.
         precondition(PreviousVersions.classifyFailure(statusCode: 401, data: Data("missing or invalid X-JuiceMount-Admin-Key".utf8), endpoint: "/api/history") == .authRequired,
@@ -227,14 +274,14 @@ struct PreviewConfigProbe {
         precondition(TempDirectorySweep.isEligibleName("unrelated-user-dir", allowUnprefixedFoundationDirs: true) == nil,
                      "unrelated dir matched")
 
-        // 2. lsof outcome classifier fails safe on errors and treats exit 0 / stdout as in-use.
+        // 2. lsof outcome classifier fails closed on errors or any non-empty stderr.
         precondition(TempDirectorySweep.classifyLsofOutcome(exitCode: 1, stdout: "", stderr: "") == .unused, "clean exit 1 not unused")
         precondition(TempDirectorySweep.classifyLsofOutcome(exitCode: 0, stdout: "p123\n", stderr: "") == .inUse, "exit 0 not inUse")
         precondition(TempDirectorySweep.classifyLsofOutcome(exitCode: 1, stdout: "p123\n", stderr: "") == .inUse, "stdout not inUse")
         if case .unknown = TempDirectorySweep.classifyLsofOutcome(exitCode: 2, stdout: "", stderr: "err") {
         } else { preconditionFailure("exit 2 did not fail safe") }
-        if case .unknown = TempDirectorySweep.classifyLsofOutcome(exitCode: 1, stdout: "", stderr: "lsof: status error on /x: Permission denied") {
-        } else { preconditionFailure("permission error did not fail safe") }
+        if case .unknown = TempDirectorySweep.classifyLsofOutcome(exitCode: 1, stdout: "", stderr: "any unexpected stderr") {
+        } else { preconditionFailure("non-empty stderr did not fail closed") }
 
         // 3. Real filesystem sweep inside isolated tmp (never touches host TMPDIR).
         let fm = FileManager.default
@@ -330,7 +377,41 @@ struct PreviewConfigProbe {
         precondition(report.skippedYoung == 2 && report.skippedInUse == 1 && report.skippedProbeError == 1 && report.skippedUnsafe == 1,
                      "unexpected skip counts: \(report)")
 
-        // 4. Real /usr/sbin/lsof check on macOS: an open FD inside a stale dir blocks deletion,
+        // 4. Truncated walk fails safe (never treats a capped tree as old), and lsof timeout aborts the rest of the pass.
+        let edgeContainer = sandbox.appendingPathComponent("edge-checks", isDirectory: true)
+        let cappedDir = edgeContainer.appendingPathComponent("TemporaryDirectory.capped01", isDirectory: true)
+        try fm.createDirectory(at: cappedDir, withIntermediateDirectories: true)
+        for i in 0..<3 {
+            let f = cappedDir.appendingPathComponent("f\(i).tmp")
+            try Data("x".utf8).write(to: f)
+            try setOld(f)
+        }
+        try setOld(cappedDir)
+        let cappedReport = TempDirectorySweep.sweep(
+            roots: [TempDirectorySweep.TargetRoot(url: edgeContainer, allowUnprefixedFoundationDirs: true)],
+            now: now,
+            maxWalkEntries: 2,
+            openCheck: { _, _ in .unused }
+        )
+        precondition(fm.fileExists(atPath: cappedDir.path) && cappedReport.skippedUnsafe == 1 && cappedReport.removed.isEmpty,
+                     "truncated walk deleted candidate instead of failing safe: \(cappedReport)")
+
+        let secondDir = edgeContainer.appendingPathComponent("TemporaryDirectory.aftertimeout02", isDirectory: true)
+        try fm.createDirectory(at: secondDir, withIntermediateDirectories: true)
+        try setOld(secondDir)
+        var probedCount = 0
+        let timeoutReport = TempDirectorySweep.sweep(
+            roots: [TempDirectorySweep.TargetRoot(url: edgeContainer, allowUnprefixedFoundationDirs: true)],
+            now: now,
+            openCheck: { _, _ in
+                probedCount += 1
+                return .timedOut("simulated hang")
+            }
+        )
+        precondition(timeoutReport.abortedOnTimeout && probedCount == 1 && timeoutReport.skippedProbeError == 1,
+                     "lsof timeout did not abort remaining candidates: \(timeoutReport), probed=\(probedCount)")
+
+        // 5. Real /usr/sbin/lsof check on macOS: an open FD inside a stale dir blocks deletion,
         //    and closing the FD lets the real lsof-guarded sweep remove it.
         if fm.isExecutableFile(atPath: "/usr/sbin/lsof") {
             let lsofContainer = sandbox.appendingPathComponent("lsof-only", isDirectory: true)
