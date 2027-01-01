@@ -14,6 +14,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"time"
 
 	"golang.org/x/crypto/argon2"
 )
@@ -27,6 +28,8 @@ import (
 // The hash is a PHC string (RawStdEncoding base64), as produced by
 // HashPassword or `jm-respproxy hash`.
 type PrincipalEntry struct {
+	// Defer decoding so even a wrong JSON type disables only its own row.
+	ExpiresAt json.RawMessage `json:"expires_at,omitempty"`
 	// Agent logins use the Manager token ID, display name and owning person ID.
 	Agent            string   `json:"agent,omitempty"`
 	AgentName        string   `json:"agent_name,omitempty"`
@@ -144,9 +147,19 @@ func (h argon2Hash) verify(pass string) bool {
 	return subtle.ConstantTimeCompare(got, h.key) == 1
 }
 
+func (e PrincipalEntry) expiry() (time.Time, bool) {
+	if e.ExpiresAt == nil {
+		return time.Time{}, true
+	}
+	var expiry time.Time
+	err := json.Unmarshal(e.ExpiresAt, &expiry)
+	return expiry, err == nil && !expiry.IsZero()
+}
+
 type principalRec struct {
-	p    Principal
-	hash argon2Hash
+	expires time.Time
+	p       Principal
+	hash    argon2Hash
 }
 
 // Principals is a validated, immutable principal table.
@@ -195,7 +208,7 @@ func ParsePrincipals(data []byte) (*Principals, error) {
 		default:
 			return nil, fmt.Errorf("principals[%d] %s: unknown kind %q", i, e.Name, e.Kind)
 		}
-		if e.Agent != "" || e.AgentName != "" || e.Person != "" || e.Projects != nil || e.WriteBudgetBytes != 0 {
+		if e.Agent != "" || e.AgentName != "" || e.Person != "" || e.Projects != nil || e.WriteBudgetBytes != 0 || e.ExpiresAt != nil {
 			return nil, fmt.Errorf("principals[%d]: agent fields require agent kind", i)
 		}
 		if _, dup := ps.byName[e.Name]; dup {

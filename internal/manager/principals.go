@@ -84,11 +84,17 @@ const (
 
 // proxyPrincipalEntry mirrors respproxy.PrincipalEntry exactly.
 type proxyPrincipalEntry struct {
-	Name     string `json:"name"`
-	Kind     string `json:"kind"`
-	Host     string `json:"host,omitempty"`
-	Argon2id string `json:"argon2id"`
-	Disabled bool   `json:"disabled,omitempty"`
+	Agent            string          `json:"agent,omitempty"`
+	AgentName        string          `json:"agent_name,omitempty"`
+	Person           string          `json:"person,omitempty"`
+	Projects         []string        `json:"projects,omitempty"`
+	WriteBudgetBytes int64           `json:"write_budget_bytes,omitempty"`
+	ExpiresAt        json.RawMessage `json:"expires_at,omitempty"`
+	Name             string          `json:"name"`
+	Kind             string          `json:"kind"`
+	Host             string          `json:"host,omitempty"`
+	Argon2id         string          `json:"argon2id"`
+	Disabled         bool            `json:"disabled,omitempty"`
 }
 
 type proxyPrincipalsFile struct {
@@ -659,7 +665,9 @@ type PrincipalStore struct {
 	// first grant until an admin turns it off (people.go).
 	restrictUnassigned bool
 	// agentTokens (agenttokens.go): by ID.
-	agentTokens map[string]*AgentToken
+	agentTokens                          map[string]*AgentToken
+	agentProxyCapable, agentProxyWritten bool
+	nextAgentExpiry                      int64
 }
 
 // issuedRequest is one reload.request line this process wrote, when, and
@@ -1121,13 +1129,13 @@ func (s *PrincipalStore) Enroll(req EnrollRequest, sourceIP string) (EnrollRespo
 		var resp EnrollResponse
 		err = s.transition(name, func(p *MacPrincipal) (bool, error) {
 			p.PollTokenSHA256 = tokenSHA
-			markDeviceMismatch(p, req.DeviceDigest)
+			changed := markDeviceMismatch(p, req.DeviceDigest)
 			if s.objk != nil && req.ObjectKeyInUse != "" {
 				p.ObjKeyInUse = req.ObjectKeyInUse
 			}
 			s.markSharedKeyIssuedLocked(p)
 			resp = s.withObjectKey(EnrollResponse{Status: p.Status, Principal: name, Fingerprint: p.Fingerprint, PollToken: token}, p)
-			return false, nil
+			return changed, nil
 		})
 		return resp, err
 	}
@@ -1268,7 +1276,7 @@ func (s *PrincipalStore) noteDeviceLocked(rec *MacPrincipal, digest string) {
 		return
 	}
 	s.recs[rec.Name] = &next
-	if err := s.saveStoreLocked(); err != nil {
+	if err := s.commitLocked(true); err != nil {
 		s.recs[rec.Name] = rec
 		log.Printf("manager: principal %s device mismatch could not be saved: %v", rec.Name, err)
 	}
@@ -2156,7 +2164,7 @@ func (s *PrincipalStore) writeProxyFilesThenLocked(then func() error) error {
 	}
 	var next proxyPrincipalsFile
 	for _, e := range cur.Principals {
-		if e.Kind != "mac" {
+		if e.Kind != "mac" && e.Kind != "agent" {
 			next.Principals = append(next.Principals, e)
 		}
 	}
@@ -2172,6 +2180,11 @@ func (s *PrincipalStore) writeProxyFilesThenLocked(then func() error) error {
 	}
 	if people, v2 := s.proxyPeopleLocked(); v2 {
 		next.Version, next.People, next.RestrictUnassigned = 2, people, s.restrictUnassigned
+	}
+	agents := next.Version == 2 && s.agentProxyCapable
+	var expires int64
+	if agents {
+		expires = s.appendAgentsLocked(&next)
 	}
 	body, err := json.MarshalIndent(next, "", "  ")
 	if err != nil {
@@ -2223,6 +2236,7 @@ func (s *PrincipalStore) writeProxyFilesThenLocked(then func() error) error {
 	}
 	// Files and store now agree; only a failed signal below can leave the
 	// proxy behind.
+	s.agentProxyWritten, s.nextAgentExpiry = agents, expires
 	s.proxyDirty = false
 	if s.opts.Signal != nil {
 		sum := sha256.Sum256(body)

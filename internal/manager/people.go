@@ -115,27 +115,35 @@ func cleanGrantPath(p string) (string, error) {
 // heartbeatFormat reads the principals format a fresh heartbeat names.
 // ok=false: no fresh heartbeat.
 func heartbeatFormat(dir string) (format int, ok bool) {
+	format, _, ok = heartbeatCapabilities(dir)
+	return
+}
+
+func heartbeatCapabilities(dir string) (format int, agents, ok bool) {
 	path := filepath.Join(dir, reloadHeartbeatName)
 	st, err := os.Stat(path)
 	if err != nil {
-		return 0, false
+		return 0, false, false
 	}
 	if age := time.Since(st.ModTime()); age > proxyHeartbeatMaxAge || age < -proxyHeartbeatMaxAge {
-		return 0, false
+		return 0, false, false
 	}
 	b, err := os.ReadFile(path)
 	if err != nil {
-		return 0, false
+		return 0, false, false
 	}
 	format = 1
 	for _, f := range strings.Fields(string(b)) {
+		if f == "agent-expiry=1" {
+			agents = true
+		}
 		if v, found := strings.CutPrefix(f, heartbeatFormatToken); found {
 			if n, err := strconv.Atoi(v); err == nil && n > 0 {
 				format = n
 			}
 		}
 	}
-	return format, true
+	return format, agents, true
 }
 
 // fileFormat is the version of the principals file on disk (1 if absent).
@@ -159,8 +167,11 @@ func (s *PrincipalStore) proxyFormatLocked() int {
 	if s.opts.ProxyDir == "" {
 		return 1
 	}
-	if f, ok := heartbeatFormat(s.opts.ProxyDir); ok {
+	if f, agents, ok := heartbeatCapabilities(s.opts.ProxyDir); ok {
 		s.proxyFormat = f
+		// Older v2 readers reject unknown fields, including expires_at, for
+		// the entire table. Only send agent rows to an expiry-aware reader.
+		s.agentProxyCapable = agents
 	}
 	if s.proxyFormat == 0 {
 		s.proxyFormat = fileFormat(s.opts.ProxyDir)
@@ -629,7 +640,8 @@ func (s *PrincipalStore) PeopleSnapshot() PeopleSnapshot {
 // differ from what was last written (the proxy image changed).
 func (s *PrincipalStore) syncPeopleLocked() error {
 	want := s.wantV2Locked()
-	if want == s.peopleWritten {
+	expired := s.nextAgentExpiry != 0 && s.opts.Now().UnixMilli() >= s.nextAgentExpiry
+	if want == s.peopleWritten && (want && s.agentProxyCapable) == s.agentProxyWritten && !expired {
 		return nil
 	}
 	if !want && len(s.people) > 0 {
