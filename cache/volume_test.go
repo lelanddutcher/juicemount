@@ -204,10 +204,10 @@ func TestVolumeCacheRefusesChangedFormatWithIdenticalSlices(t *testing.T) {
 	if err := rdb.Set(ctx, "setting", `{"UUID":"`+foreignTestUUID+`","BlockSize":4096}`, 0).Err(); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := r.RevalidateMappings(ctx); !errors.Is(err, ErrVolumeBinding) {
+	if _, _, err := r.RevalidateMappings(ctx); !errors.Is(err, ErrVolumeBinding) || !errors.Is(err, ErrVolumeUUIDMismatch) {
 		t.Fatalf("empty mappings identity classification = %v", err)
 	}
-	if _, err := r.ReadBlock(ctx, 3, 0, make([]byte, 4096)); !errors.Is(err, ErrVolumeBinding) {
+	if _, err := r.ReadBlock(ctx, 3, 0, make([]byte, 4096)); !errors.Is(err, ErrVolumeBinding) || !errors.Is(err, ErrVolumeUUIDMismatch) {
 		t.Fatalf("different format classification = %v", err)
 	}
 	if len(r.sliceCache) != 0 {
@@ -366,7 +366,7 @@ func TestVolumeCacheClassifiesInvalidFormat(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			if _, err := ReadVolumeBinding(ctx, rdb, rawURL); !errors.Is(err, ErrVolumeBinding) {
+			if _, err := ReadVolumeBinding(ctx, rdb, rawURL); !errors.Is(err, ErrVolumeBinding) || errors.Is(err, ErrVolumeUUIDMismatch) {
 				t.Fatalf("%s classification = %v", kind, err)
 			}
 		})

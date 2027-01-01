@@ -21,6 +21,36 @@ import (
 
 var ErrVolumeBinding = errors.New("cache volume identity is not qualified")
 
+// ErrVolumeUUIDMismatch is a specialized ErrVolumeBinding returned when the
+// configured Redis endpoint serves a valid JuiceFS volume whose UUID differs
+// from this Mac's saved binding (for example after the NAS was re-created or
+// reformatted). Wrapping ErrVolumeBinding preserves every fail-closed read and
+// qualification refusal gate while letting recovery distinguish a re-created
+// NAS from a corrupt/unreachable binding or changed endpoint selector.
+var ErrVolumeUUIDMismatch = fmt.Errorf("%w: volume UUID changed (NAS may have been re-created or reformatted)", ErrVolumeBinding)
+
+// VolumeUUIDMismatchError carries the saved and observed JuiceFS volume UUIDs
+// when known (neither is a secret). It matches both ErrVolumeUUIDMismatch and
+// ErrVolumeBinding via Unwrap.
+type VolumeUUIDMismatchError struct {
+	ExpectedUUID string
+	ObservedUUID string
+}
+
+func (e *VolumeUUIDMismatchError) Error() string {
+	if e.ExpectedUUID != "" && e.ObservedUUID != "" {
+		return fmt.Sprintf("%v (saved %s, server %s)", ErrVolumeUUIDMismatch, e.ExpectedUUID, e.ObservedUUID)
+	}
+	if e.ExpectedUUID != "" {
+		return fmt.Sprintf("%v (saved %s)", ErrVolumeUUIDMismatch, e.ExpectedUUID)
+	}
+	return ErrVolumeUUIDMismatch.Error()
+}
+
+func (e *VolumeUUIDMismatchError) Unwrap() error {
+	return ErrVolumeUUIDMismatch
+}
+
 const volumeBindingKey = "cache_volume_binding_v1"
 
 // VolumeBinding binds inode mappings to a selected Redis database and a
@@ -180,7 +210,13 @@ func SaveVolumeBinding(store BindingStore, binding VolumeBinding) error {
 		return err
 	} else if exists {
 		var old VolumeBinding
-		if len(raw) > 4096 || json.Unmarshal([]byte(raw), &old) != nil || old != binding {
+		if len(raw) > 4096 || json.Unmarshal([]byte(raw), &old) != nil || !old.valid() {
+			return ErrVolumeBinding
+		}
+		if old != binding {
+			if old.Backend == binding.Backend && old.UUID != binding.UUID {
+				return &VolumeUUIDMismatchError{ExpectedUUID: old.UUID, ObservedUUID: binding.UUID}
+			}
 			return ErrVolumeBinding
 		}
 		return nil
@@ -275,19 +311,36 @@ func (r *Reader) validateVolumeWithDeadline(ctx context.Context) error {
 	if rdb == nil || !rdb.Options().ContextTimeoutEnabled {
 		return ErrVolumeBinding
 	}
-	return classifyVolumeError(rdb.Eval(ctx, boundMappingLua, []string{"setting"}, r.binding.UUID, r.binding.BlockSize/1024).Err())
+	return classifyVolumeErrorFor(rdb.Eval(ctx, boundMappingLua, []string{"setting"}, r.binding.UUID, r.binding.BlockSize/1024).Err(), r.binding.UUID)
 }
 
-// The format comparison and LRANGE share one Redis execution. A separate GET
-// followed by LRANGE could combine old-volume authorization with new slices.
-const boundMappingLua = `
+// boundFormatCheckLua validates KEYS[1] ("setting") and distinguishes corrupt
+// or malformed format metadata (JM_CACHE_FORMAT_INVALID) from a valid volume
+// with a different UUID (JM_CACHE_UUID_MISMATCH) or changed block size
+// (JM_CACHE_VOLUME_MISMATCH). It never echoes setting contents in error text.
+const boundFormatCheckLua = `
 if redis.call('TYPE', KEYS[1]).ok ~= 'string' then return redis.error_reply('JM_CACHE_FORMAT_INVALID') end
 local n = redis.call('STRLEN', KEYS[1])
 if n == 0 or n > 65536 then return redis.error_reply('JM_CACHE_FORMAT_INVALID') end
 local ok, f = pcall(cjson.decode, redis.call('GET', KEYS[1]))
-if not ok or type(f) ~= 'table' or f.UUID ~= ARGV[1] or tonumber(f.BlockSize) ~= tonumber(ARGV[2]) then
+if not ok or type(f) ~= 'table' or type(f.UUID) ~= 'string' or #f.UUID == 0 or #f.UUID > 128 or not string.match(f.UUID, '^[A-Za-z0-9%-]+$') then
+  return redis.error_reply('JM_CACHE_FORMAT_INVALID')
+end
+local bs = tonumber(f.BlockSize)
+if not bs or bs < 64 or bs > 16384 or math.floor(bs) ~= bs then
+  return redis.error_reply('JM_CACHE_FORMAT_INVALID')
+end
+if f.UUID ~= ARGV[1] then
+  return redis.error_reply('JM_CACHE_UUID_MISMATCH')
+end
+if bs ~= tonumber(ARGV[2]) then
   return redis.error_reply('JM_CACHE_VOLUME_MISMATCH')
 end
+`
+
+// The format comparison and LRANGE share one Redis execution. A separate GET
+// followed by LRANGE could combine old-volume authorization with new slices.
+const boundMappingLua = boundFormatCheckLua + `
 if #KEYS == 1 then return 1 end
 return redis.call('LRANGE', KEYS[2], 0, -1)
 `
@@ -296,14 +349,7 @@ return redis.call('LRANGE', KEYS[2], 0, -1)
 // fetched size can describe an older mapping and falsely authorize terminal
 // EOF after an overwrite. Empty/malformed attrs retain ordinary byte serving
 // but cannot create a resident terminal witness.
-const boundMappingAttrLua = `
-if redis.call('TYPE', KEYS[1]).ok ~= 'string' then return redis.error_reply('JM_CACHE_FORMAT_INVALID') end
-local n = redis.call('STRLEN', KEYS[1])
-if n == 0 or n > 65536 then return redis.error_reply('JM_CACHE_FORMAT_INVALID') end
-local ok, f = pcall(cjson.decode, redis.call('GET', KEYS[1]))
-if not ok or type(f) ~= 'table' or f.UUID ~= ARGV[1] or tonumber(f.BlockSize) ~= tonumber(ARGV[2]) then
-  return redis.error_reply('JM_CACHE_VOLUME_MISMATCH')
-end
+const boundMappingAttrLua = boundFormatCheckLua + `
 local a = ''
 if redis.call('TYPE', KEYS[3]).ok == 'string' then
   local an = redis.call('STRLEN', KEYS[3])
@@ -318,14 +364,7 @@ return s
 // This is separate from the unchanged foreground mapping request: a large
 // history declines speculative work without changing foreground read policy.
 const prepareMappingMaxRecords = 256
-const boundedPrepareMappingAttrLua = `
-if redis.call('TYPE', KEYS[1]).ok ~= 'string' then return redis.error_reply('JM_CACHE_FORMAT_INVALID') end
-local n = redis.call('STRLEN', KEYS[1])
-if n == 0 or n > 65536 then return redis.error_reply('JM_CACHE_FORMAT_INVALID') end
-local ok, f = pcall(cjson.decode, redis.call('GET', KEYS[1]))
-if not ok or type(f) ~= 'table' or f.UUID ~= ARGV[1] or tonumber(f.BlockSize) ~= tonumber(ARGV[2]) then
-  return redis.error_reply('JM_CACHE_VOLUME_MISMATCH')
-end
+const boundedPrepareMappingAttrLua = boundFormatCheckLua + `
 if redis.call('TYPE', KEYS[2]).ok ~= 'list' and redis.call('TYPE', KEYS[2]).ok ~= 'none' then
   return redis.error_reply('JM_CACHE_PREPARE_INVALID')
 end
@@ -353,7 +392,7 @@ func (r *Reader) fetchMappingWithAttrBounded(ctx context.Context, client *redis.
 		[]string{"setting", key, "i" + strconv.FormatUint(inode, 10)},
 		r.binding.UUID, r.binding.BlockSize/1024, prepareMappingMaxRecords).StringSlice()
 	if err != nil {
-		return nil, ResidentAttr{}, classifyMappingError(err)
+		return nil, ResidentAttr{}, classifyMappingErrorFor(err, r.binding.UUID)
 	}
 	if len(items) == 0 || len(items) > prepareMappingMaxRecords+1 {
 		return nil, ResidentAttr{}, ErrSliceMapping
@@ -371,7 +410,7 @@ func (r *Reader) fetchMappingWithAttr(ctx context.Context, client *redis.Client,
 		[]string{"setting", key, "i" + strconv.FormatUint(inode, 10)},
 		r.binding.UUID, r.binding.BlockSize/1024).StringSlice()
 	if err != nil {
-		return nil, ResidentAttr{}, classifyMappingError(err)
+		return nil, ResidentAttr{}, classifyMappingErrorFor(err, r.binding.UUID)
 	}
 	if len(items) == 0 {
 		return nil, ResidentAttr{}, ErrSliceMapping
@@ -385,12 +424,22 @@ func (r *Reader) fetchSliceRecords(ctx context.Context, client *redis.Client, ke
 		return client.LRange(ctx, key, 0, -1).Result()
 	}
 	items, err := client.Eval(ctx, boundMappingLua, []string{"setting", key}, r.binding.UUID, r.binding.BlockSize/1024).StringSlice()
-	return items, classifyMappingError(err)
+	return items, classifyMappingErrorFor(err, r.binding.UUID)
 }
 
 // Definite identity failures must never be handled as transport failures that
 // authorize offline fallback or clear-and-reopen recovery.
 func classifyVolumeError(err error) error {
+	return classifyVolumeErrorFor(err, "")
+}
+
+func classifyVolumeErrorFor(err error, expectedUUID string) error {
+	if redis.HasErrorPrefix(err, "JM_CACHE_UUID_MISMATCH") {
+		if expectedUUID != "" {
+			return &VolumeUUIDMismatchError{ExpectedUUID: expectedUUID}
+		}
+		return ErrVolumeUUIDMismatch
+	}
 	if redis.HasErrorPrefix(err, "JM_CACHE_VOLUME_MISMATCH") || redis.HasErrorPrefix(err, "JM_CACHE_FORMAT_INVALID") {
 		return ErrVolumeBinding
 	}
@@ -407,7 +456,11 @@ func (r *Reader) MappingSnapshotPath(stateDir string) string {
 }
 
 func classifyMappingError(err error) error {
-	if classified := classifyVolumeError(err); classified != err {
+	return classifyMappingErrorFor(err, "")
+}
+
+func classifyMappingErrorFor(err error, expectedUUID string) error {
+	if classified := classifyVolumeErrorFor(err, expectedUUID); classified != err {
 		return classified
 	}
 	if redis.HasErrorPrefix(err, "WRONGTYPE") {

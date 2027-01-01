@@ -158,8 +158,10 @@ func TestVolumeSessionRetriesWithoutReachabilityEdge(t *testing.T) {
 	}
 	defer s.Stop()
 	s.SetOnline(true)
-	if err := s.Qualify(ctx); !errors.Is(err, ErrVolumeBinding) {
-		t.Fatalf("foreign volume = %v", err)
+	if err := s.Qualify(ctx); !errors.Is(err, ErrVolumeBinding) || !errors.Is(err, ErrVolumeUUIDMismatch) {
+		t.Fatalf("foreign volume = %v; want ErrVolumeUUIDMismatch wrapping ErrVolumeBinding", err)
+	} else if varErr := (*VolumeUUIDMismatchError)(nil); !errors.As(err, &varErr) || varErr.ExpectedUUID != activeTestUUID || varErr.ObservedUUID != foreignTestUUID {
+		t.Fatalf("foreign volume details = %+v; want saved=%s server=%s", varErr, activeTestUUID, foreignTestUUID)
 	}
 	if s.Qualified() {
 		t.Fatal("foreign volume opened admission")
