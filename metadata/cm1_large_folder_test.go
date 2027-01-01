@@ -268,17 +268,15 @@ func TestCM1AttrPushOffAndFullAttrsPreserved(t *testing.T) {
 	rc.folderMoves.blocked = nil
 	rc.folderMoves.mu.Unlock()
 
-	origReadAttrs := rc.testReadAttrs
+	origReadAttrs, origReadDir := rc.testReadAttrs, rc.testReadDirRaw
 	rc.testReadAttrs = func([]string) ([]interface{}, error) { return nil, errors.New("transient") }
-	_ = rc.reconcileDir(dirInode) // attrFetchErr defers retry and must preserve fullAttrs
+	_ = rc.reconcileDir(dirInode)
 	rc.testReadAttrs = origReadAttrs
 
 	noop := requeueFunc(func(uint64) {})
 	rc.keyspaceRequeue.Store(&noop)
-	origReadDir := rc.testReadDirRaw
 	rc.testReadDirRaw = func(d uint64) (map[string]string, error) {
 		out, err := origReadDir(d)
-		// Bump on every try so try 4 (strict=false) hits requeueAfterPublicationRace returning nil.
 		rc.lifecycleMu.Lock()
 		rc.publicationGeneration++
 		rc.lifecycleMu.Unlock()
@@ -292,7 +290,6 @@ func TestCM1AttrPushOffAndFullAttrsPreserved(t *testing.T) {
 	if e := s.LookupByPath("Renders/frame_0007.exr"); e == nil || e.Size == 77777 {
 		t.Fatalf("pub-race should not have published yet: %+v", e)
 	}
-
 	*fetched = nil
 	if err := rc.reconcileDir(dirInode); err != nil || len(*fetched) != count {
 		t.Fatalf("preserved fullAttrs err=%v fetched=%d, want %d", err, len(*fetched), count)
@@ -306,9 +303,6 @@ func TestCM1AttrPushOffAndFullAttrsPreserved(t *testing.T) {
 	}
 }
 
-// TestCM1LargeDirCoalescerPacingAndSelfReads verifies smooth linear scaling,
-// external-event pacing without delaying small dirs, HurryFolder immediacy,
-// and that internal co.add self-reads bypass large-folder pacing.
 func TestCM1LargeDirCoalescerPacingAndSelfReads(t *testing.T) {
 	prev := largeDirPacingThreshold
 	largeDirPacingThreshold = 10
@@ -319,8 +313,7 @@ func TestCM1LargeDirCoalescerPacingAndSelfReads(t *testing.T) {
 	d100, m100 := largeDirTuningForClass(classLAN, 100)
 	td100, tm100 := largeDirTuningForClass(classTunnel, 100)
 	if !(d10 < d15 && d15 < d100 && m10 < m15 && m15 < m100 && d100 < td100 && m100 < tm100) {
-		t.Fatalf("unexpected tuning: 10=(%v,%v) 15=(%v,%v) 100=(%v,%v) tun=(%v,%v)",
-			d10, m10, d15, m15, d100, m100, td100, tm100)
+		t.Fatalf("unexpected tuning: 10=(%v,%v) 15=(%v,%v) 100=(%v,%v) tun=(%v,%v)", d10, m10, d15, m15, d100, m100, td100, tm100)
 	}
 
 	s, err := Open(filepath.Join(t.TempDir(), "mirror.db"))
@@ -344,7 +337,7 @@ func TestCM1LargeDirCoalescerPacingAndSelfReads(t *testing.T) {
 	}
 	rc := &RedisClient{store: s, stopCh: make(chan struct{})}
 	defer close(rc.stopCh)
-	smallCh, bigCh := make(chan struct{}, 2), make(chan struct{}, 2)
+	smallCh, bigCh := make(chan struct{}, 2), make(chan struct{}, 4)
 	rc.testReconcileDir = func(ino uint64) error {
 		if ino == 600 {
 			smallCh <- struct{}{}
@@ -375,11 +368,26 @@ func TestCM1LargeDirCoalescerPacingAndSelfReads(t *testing.T) {
 	}
 	<-bigCh
 
-	// Internal self-read (co.add) must NOT be delayed by large-folder pacing.
+	// Internal self-read (co.add) bypasses slow pacing and subsequent events must not starve it.
 	co.add(500)
 	select {
 	case <-bigCh:
 	case <-time.After(400 * time.Millisecond):
-		t.Fatal("internal co.add(500) self-read was slowed by large-folder pacing")
+		t.Fatal("internal co.add(500) slowed by large-folder pacing")
+	}
+	co.event(500)
+	co.add(500)
+	tick := time.NewTicker(25 * time.Millisecond)
+	defer tick.Stop()
+	deadline := time.After(500 * time.Millisecond)
+	for {
+		select {
+		case <-bigCh:
+			return
+		case <-tick.C:
+			co.event(500)
+		case <-deadline:
+			t.Fatal("large folder 500 starved under alternating co.add + co.event")
+		}
 	}
 }

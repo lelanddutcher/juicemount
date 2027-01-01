@@ -1299,6 +1299,7 @@ const unsentSaveLook = time.Second
 
 // unsentRows are the files that leaveUnsentSaves left alone.
 type unsentRows struct {
+	runMu       sync.Mutex // held across lookAtUnsentRows so stop() waits for any in-flight pass
 	mu          sync.Mutex
 	count       atomic.Int32
 	paths       map[string]struct{}
@@ -1334,12 +1335,14 @@ func (u *unsentRows) snapshotTracked() map[string]struct{} {
 // stop ends the looks. One that has begun is over when stop returns.
 func (u *unsentRows) stop() {
 	u.mu.Lock()
-	defer u.mu.Unlock()
 	u.over = true
 	if u.next != nil {
 		u.next.Stop()
 		u.next = nil
 	}
+	u.mu.Unlock()
+	u.runMu.Lock()
+	u.runMu.Unlock()
 }
 
 func (rc *RedisClient) readAfterSave(p string) {
@@ -1429,6 +1432,9 @@ func (rc *RedisClient) refreshEndedUnsentPath(p string) {
 }
 
 func (rc *RedisClient) lookAtUnsentRows() {
+	u := &rc.unsentRows
+	u.runMu.Lock()
+	defer u.runMu.Unlock()
 	uploads := rc.loadUploadProbe()
 	type endedUnsent struct {
 		path        string
@@ -1437,7 +1443,6 @@ func (rc *RedisClient) lookAtUnsentRows() {
 		alsoParents []string
 	}
 	var ended []endedUnsent
-	u := &rc.unsentRows
 	u.mu.Lock()
 	if u.over {
 		u.mu.Unlock()

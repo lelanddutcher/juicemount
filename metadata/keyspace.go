@@ -1210,6 +1210,8 @@ func (c *inodeCoalescer) addFor(inode uint64, event bool) {
 	if c.stopped {
 		return
 	}
+	_, alreadyDirty := c.dirty[inode]
+	_, alreadySlow := c.slowQuiet[inode]
 	c.dirty[inode] = struct{}{}
 	if event {
 		if c.told == nil {
@@ -1221,7 +1223,11 @@ func (c *inodeCoalescer) addFor(inode uint64, event bool) {
 
 	now := time.Now()
 	if c.apply == nil {
-		if event && count >= largeDirPacingThreshold {
+		// Once an inode is already on the normal (non-slow) batch path, a
+		// subsequent Redis event must keep it there rather than demoting it
+		// back into slowStart/slowQuiet (which would starve under alternating
+		// co.add and co.event).
+		if event && count >= largeDirPacingThreshold && (!alreadyDirty || alreadySlow) {
 			if c.slowStart == nil {
 				c.slowStart = make(map[uint64]time.Time)
 				c.slowQuiet = make(map[uint64]time.Time)
