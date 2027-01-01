@@ -52,10 +52,10 @@ public final class DiagnosticsExporter {
         let fm = FileManager.default
         var errors: [String] = []
 
-        // 1. Create staging dir
+        // 1. Create staging dir inside JuiceMount's own temp container so the
+        //    temp-directory leak sweep can safely reclaim orphaned runs.
         let stageName = "JuiceMount-diagnostics-\(Self.timestamp())"
-        let scratch = AppIsolation.active.map { URL(fileURLWithPath: $0.child("tmp"), isDirectory: true) }
-            ?? fm.temporaryDirectory
+        let scratch = TempDirectorySweep.appStagingRoot()
         let stageRoot = scratch.appendingPathComponent(stageName)
         do {
             try fm.createDirectory(at: stageRoot,

@@ -22,6 +22,7 @@ final class MenuBarController: NSObject {
     private var updaterStarted = false
 
     private var searchWindow: NSWindow?
+    private var previousVersionsWindow: NSWindow?
     private var preferencesWindow: NSWindow?
     private var onboardingWindow: NSWindow?
     private var stateTimer: Timer?
@@ -75,6 +76,7 @@ final class MenuBarController: NSObject {
         let view = MenuPopoverView(
             server: server,
             onSearch: { [weak self] in self?.openSearchWindow() },
+            onPreviousVersions: { [weak self] in self?.openPreviousVersionsWindow() },
             onPreferences: { [weak self] in self?.openPreferencesWindow() },
             onSetupAssistant: { [weak self] in self?.openOnboardingWindow() },
             onCheckForUpdates: { [weak self] in self?.checkForUpdates() },
@@ -419,6 +421,43 @@ final class MenuBarController: NSObject {
         NSApp.activate(ignoringOtherApps: true)
     }
 
+    /// M2 V-5: Previous Versions window (NSHostingView + NSWindow, matching
+    /// Preferences/Onboarding to avoid the NSHostingController constraint-cycle
+    /// crash on resizable SwiftUI views).
+    func openPreviousVersionsWindow() {
+        if popover.isShown {
+            popover.performClose(nil)
+        }
+        if let window = previousVersionsWindow {
+            window.makeKeyAndOrderFront(nil)
+            NSApp.activate(ignoringOtherApps: true)
+            return
+        }
+        let view = PreviousVersionsWindowView(
+            server: server,
+            onOpenPreferences: { [weak self] in self?.openPreferencesWindow() }
+        )
+        let hosting = NSHostingView(rootView: view)
+        let contentRect = NSRect(x: 0, y: 0, width: 720, height: 520)
+        hosting.frame = contentRect
+        let window = NSWindow(
+            contentRect: contentRect,
+            styleMask: [.titled, .closable, .miniaturizable, .resizable],
+            backing: .buffered,
+            defer: false
+        )
+        window.contentView = hosting
+        window.title = "Previous Versions"
+        window.minSize = NSSize(width: 620, height: 420)
+        window.center()
+        window.isReleasedWhenClosed = false
+        window.delegate = self
+        window.identifier = NSUserInterfaceItemIdentifier("PreviousVersionsWindow")
+        previousVersionsWindow = window
+        window.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+    }
+
     /// LB-1 welcome / setup-assistant window. Opened automatically at
     /// launch by AppDelegate when onboarding was never completed or a
     /// critical preflight check fails; reopenable any time from the
@@ -556,6 +595,7 @@ extension MenuBarController: NSWindowDelegate {
     func windowWillClose(_ notification: Notification) {
         guard let window = notification.object as? NSWindow else { return }
         if window === searchWindow { searchWindow = nil }
+        if window === previousVersionsWindow { previousVersionsWindow = nil }
         if window === preferencesWindow { preferencesWindow = nil }
         if window === onboardingWindow { onboardingWindow = nil }
     }

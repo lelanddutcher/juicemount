@@ -6,6 +6,7 @@ struct MenuPopoverView: View {
 
     @Bindable var server: ServerController
     let onSearch: () -> Void
+    let onPreviousVersions: () -> Void
     let onPreferences: () -> Void
     let onSetupAssistant: () -> Void
     let onCheckForUpdates: () -> Void
@@ -2277,6 +2278,14 @@ struct MenuPopoverView: View {
                 shortcut: "⌘⇧F",
                 disabled: !isRunningLike,
                 action: onSearch
+            )
+
+            // M2 V-5: browse and restore previous versions from the Manager
+            // directly in the Mac app without opening a browser.
+            ActionButton(
+                title: "Previous Versions…",
+                systemImage: "clock.arrow.circlepath",
+                action: onPreviousVersions
             )
 
             // Open the mount in Finder. Most-common need is "drag a file in"

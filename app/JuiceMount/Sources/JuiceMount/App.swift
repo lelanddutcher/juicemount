@@ -45,6 +45,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// Why the busy-Quit panel was abandoned while the runner withdraws the
     /// eject a POST started (.cancelled or .holdersReleased).
     private var ejectAbandonedPhase: QuitEjectCountdown.Phase?
+    /// Startup + periodic sweep for orphaned JuiceMount temp directories (>24h, lsof-guarded).
+    private let tempSweepScheduler = TempDirectorySweep.Scheduler()
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         do { try AppIsolation.requireValid() } catch {
@@ -80,6 +82,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if AppIsolation.active == nil {
             NSApp.servicesProvider = finderService
             NSUpdateDynamicServices()
+        }
+
+        // Sweep orphaned JuiceMount-owned temporary directories (>24h, lsof-guarded)
+        // shortly after launch and periodically thereafter, strictly off MainActor.
+        tempSweepScheduler.start { report in
+            if !report.removed.isEmpty || report.removeFailures > 0 || report.skippedProbeError > 0 {
+                NFSBridge.appLog(
+                    "temp-sweep: removed=\(report.removed.count) reclaimed_bytes=\(report.reclaimedBytes) "
+                    + "skipped_young=\(report.skippedYoung) skipped_in_use=\(report.skippedInUse) "
+                    + "skipped_probe_err=\(report.skippedProbeError) failures=\(report.removeFailures)"
+                )
+            }
         }
 
         // Auto-start the server on launch — saves the user a click.
@@ -681,6 +695,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // The full FUSE + NFS teardown is completed asynchronously in
         // applicationShouldTerminate before AppKit accepts the quit. Never run
         // that blocking cgo bridge on the main thread during termination.
+        tempSweepScheduler.stop()
         HotkeyManager.shared.unregister()
     }
 
