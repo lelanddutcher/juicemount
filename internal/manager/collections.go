@@ -212,15 +212,22 @@ func (c collectionActor) opKey() string {
 }
 
 // writesAnywhere: the person has some write access (access "all", or at
-// least one grant).
+// least one grant), and a scoped agent some project.
 func (c collectionActor) writesAnywhere() bool {
+	if c.scoped() && len(c.agent.Projects) == 0 {
+		return false
+	}
 	return c.person == nil || c.person.Access == personAccessAll || len(c.person.Grants) > 0
 }
 
 // covers: the actor may write at volumePath (volume-relative, as the
 // binder resolves it). A grant covers its folder and everything below it
-// (/Clients/A covers /Clients/A/x, not /Clients/AB/x).
+// (/Clients/A covers /Clients/A/x, not /Clients/AB/x). A scoped agent's
+// projects must cover it too (agentscope.go).
 func (c collectionActor) covers(volumePath string) bool {
+	if c.agent != nil && !c.agent.inScope(volumePath) {
+		return false
+	}
 	if c.person == nil || c.person.Access == personAccessAll {
 		return true
 	}
@@ -309,7 +316,7 @@ func newCollectionsAPI(a *API, prefix string, people *PrincipalStore) *collectio
 			buckets: map[string]*ipBucket{}, now: time.Now},
 		refusals: &refusalLog{every: collectionRefusalLogEvery, last: map[string]time.Time{}, held: map[string]int{}},
 		roots:    a.ownedSmartRoots,
-		audit:    &agentAudit{dir: catalogAuditDir(people)},
+		audit:    a.catalogAudit(people),
 	}
 }
 
@@ -625,6 +632,8 @@ type collectionCall struct {
 	r       *http.Request
 	audit   *agentAudit     // records an agent's edits
 	people  *PrincipalStore // re-checks an agent's token before an edit
+	// seen: what seesCollection found in this request.
+	seen map[catalog.CollectionID]bool
 }
 
 func (c *collectionCall) ctx() context.Context { return c.r.Context() }
@@ -693,8 +702,15 @@ func (c *collectionCall) list() error {
 		Collections []CollectionView `json:"collections"`
 		Next        string           `json:"next,omitempty"`
 	}{Collections: []CollectionView{}}
+	budget := agentFindScanBudget
 	for _, col := range page {
-		out.Collections = append(out.Collections, collectionView(col))
+		ok, err := c.seesCollection(col.ID, &budget)
+		if err != nil {
+			return err
+		}
+		if ok {
+			out.Collections = append(out.Collections, collectionView(col))
+		}
 	}
 	if len(page) == limit {
 		out.Next = string(page[len(page)-1].ID)
@@ -717,6 +733,9 @@ func (c *collectionCall) active(id catalog.CollectionID) (catalog.Collection, er
 
 func (c *collectionCall) get(id catalog.CollectionID) error {
 	col, err := c.active(id)
+	if err == nil {
+		err = c.requireSeen(id)
+	}
 	if err != nil {
 		return err
 	}
@@ -726,6 +745,9 @@ func (c *collectionCall) get(id catalog.CollectionID) error {
 
 func (c *collectionCall) members(id catalog.CollectionID) error {
 	col, err := c.active(id)
+	if err == nil {
+		err = c.requireSeen(id)
+	}
 	if err != nil {
 		return err
 	}
@@ -867,6 +889,9 @@ func (c *collectionCall) resolve(refs []memberRef) ([]continuity.AssetID, error)
 		case (ref.AssetID == "") == (ref.Path == ""):
 			return nil, fmt.Errorf("%w: a member names exactly one of asset_id or path", errCollectionInput)
 		case ref.Path != "":
+			if c.actor.scoped() && !c.actor.covers(path.Clean("/"+ref.Path)) {
+				return nil, failf(http.StatusForbidden, "%q is outside this agent's projects", ref.Path)
+			}
 			id, err = c.svc.binder.AssetAt(c.ctx(), ref.Path)
 			if errors.Is(err, catalog.ErrNotFound) {
 				return nil, failf(http.StatusNotFound, "no catalogued file at %q", ref.Path)
@@ -911,6 +936,9 @@ func (c *collectionCall) authorize(members []continuity.AssetID) error {
 			return failf(http.StatusServiceUnavailable, "cannot check the names of %s against grants (%v); try again", id, err)
 		case err != nil:
 			return err
+		case c.actor.scoped() && a.Missing:
+			// A file with no visible name is in none of its projects.
+			return failf(http.StatusForbidden, "this agent may not change %s: it is not in any of its projects", id)
 		case a.Missing || a.Allowed:
 		case c.actor.agent != nil:
 			// An agent is not told names outside its person's grants.
@@ -933,6 +961,9 @@ func (c *collectionCall) authorizeAll(id catalog.CollectionID) error {
 	var after continuity.AssetID
 	for {
 		page, err := c.svc.store.ListCollectionMembers(c.ctx(), c.library, id, after, 200)
+		if err == nil && len(page) == 0 && after == "" && c.actor.scoped() {
+			return failf(http.StatusForbidden, "this agent may change only collections of files in its projects")
+		}
 		if err != nil || len(page) == 0 {
 			return err
 		}
@@ -1073,7 +1104,7 @@ func (c *collectionCall) apply(opID string, id catalog.CollectionID, changes []c
 	var unit uint64
 	if c.actor.agent != nil {
 		// The token may have been revoked since the request began.
-		if err := c.people.agentTokenWorks(c.actor.agent.ID); err != nil {
+		if err := c.people.agentTokenWorks(c.actor.agent); err != nil {
 			return failf(http.StatusUnauthorized, "%v", err)
 		}
 		rec := c.actor.auditWho()
@@ -1083,7 +1114,7 @@ func (c *collectionCall) apply(opID string, id catalog.CollectionID, changes []c
 			return err
 		}
 		// And again once the intent is on disk (the write can take a while).
-		if err := c.people.agentTokenWorks(c.actor.agent.ID); err != nil {
+		if err := c.people.agentTokenWorks(c.actor.agent); err != nil {
 			refused := failf(http.StatusUnauthorized, "%v", err)
 			c.audit.outcome(unit, c.actor.auditWho(), refused)
 			return refused
@@ -1125,6 +1156,9 @@ func (c *collectionCall) create() error {
 	w, err := c.writeMembers(opID, b.Members)
 	if err != nil {
 		return err
+	}
+	if w.op == nil && c.actor.scoped() && len(w.members) == 0 {
+		return failf(http.StatusForbidden, "this agent creates a collection only with files of its projects in it")
 	}
 	// The identity follows from the operation, so a retry names the same one.
 	sum := sha256.Sum256([]byte("juicemount.collections.id\x00" + opID))
@@ -1207,7 +1241,18 @@ func (c *collectionCall) editMembers(id catalog.CollectionID, add bool) error {
 	}
 	// Only the named members' grants matter: concurrent adders do not
 	// conflict. The catalog refuses a removed collection (404).
-	return c.change(opID, w.op, id, false, func() error { return c.authorize(members) }, changes)
+	return c.change(opID, w.op, id, false, func() error {
+		// A scoped agent changes only a collection that is all its projects'.
+		if c.actor.scoped() {
+			if _, err := c.active(id); err != nil {
+				return err
+			}
+			if err := c.authorizeAll(id); err != nil {
+				return err
+			}
+		}
+		return c.authorize(members)
+	}, changes)
 }
 
 // memberWrite is a member write's recorded operation (nil: a new request)

@@ -59,6 +59,7 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -230,7 +231,9 @@ func (c *queryCall) list() error {
 		Next    string      `json:"next,omitempty"`
 	}{Queries: []QueryView{}}
 	for _, q := range page {
-		out.Queries = append(out.Queries, queryView(q))
+		if c.seesQuery(q.Definition) {
+			out.Queries = append(out.Queries, queryView(q))
+		}
 	}
 	if len(page) == limit {
 		out.Next = string(page[len(page)-1].ID)
@@ -239,10 +242,19 @@ func (c *queryCall) list() error {
 	return nil
 }
 
+// seesQuery: a scoped agent knows of a query only when every folder it
+// searches is inside its projects (its definition names them).
+func (c *queryCall) seesQuery(def catalog.QueryDefinition) bool {
+	if !c.actor.scoped() {
+		return true
+	}
+	return len(def.Prefixes) > 0 && !slices.ContainsFunc(def.Prefixes, func(f string) bool { return !c.actor.covers(f) })
+}
+
 // active reads a query that has not been removed.
 func (c *queryCall) active(id catalog.QueryID) (catalog.Query, error) {
 	q, err := c.svc.store.GetQuery(c.ctx(), c.library, id)
-	if err == nil && q.Removed {
+	if err == nil && (q.Removed || !c.seesQuery(q.Definition)) {
 		err = catalog.ErrNotFound
 	}
 	if errors.Is(err, catalog.ErrNotFound) {

@@ -101,6 +101,8 @@ type API struct {
 	volTrash *volumeTrash
 	// history is the version history (history.go); nil with a mount.
 	history *historyKeeper
+	// agentAudit is the catalog audit log (agenttokens.go).
+	agentAudit *agentAudit
 
 	// continuity is the experimental volume binder (continuity.go), nil
 	// unless JM_CONTINUITY=on. Set in Register before serving.
