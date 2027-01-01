@@ -66,6 +66,14 @@ public enum RemediationCategory {
 /// Never silently overwrites an existing /Applications/JuiceMount.app copy.
 @MainActor
 enum AppBundleMover {
+    /// Set immediately before terminating this process to hand off to the
+    /// freshly launched `/Applications/JuiceMount.app` copy. Checked at the
+    /// top of `AppDelegate.applicationShouldTerminate` so AppKit exits at once
+    /// without probing `/spool`, showing quit dialogs, or calling
+    /// `NFSBridge.shutdown()` against the newly launched app's service.
+    static private(set) var terminatingForRelaunch = false
+    private static var moveInFlight = false
+
     static var currentIssue: AppLocationGuard.Issue? {
         AppLocationGuard.issue(
             forBundlePath: Bundle.main.bundlePath,
@@ -74,7 +82,7 @@ enum AppBundleMover {
     }
 
     static func guideOrMoveToApplications() {
-        guard let issue = currentIssue else { return }
+        guard !moveInFlight, let issue = currentIssue else { return }
         // Never move a running app bundle out from under an active serving
         // process or mounted volume.
         if NFSBridge.isRunning {
@@ -114,6 +122,7 @@ enum AppBundleMover {
             return
         }
 
+        moveInFlight = true
         var stagingURL: URL?
         do {
             if issue.copiesInsteadOfMoves {
@@ -138,16 +147,20 @@ enum AppBundleMover {
             NSWorkspace.shared.openApplication(at: destURL, configuration: config) { _, error in
                 Task { @MainActor in
                     if let error {
+                        moveInFlight = false
                         showGuidanceAlert(
                             title: "Moved to Applications",
                             message: "JuiceMount was placed in /Applications, but could not be opened automatically (\(error.localizedDescription)). Open JuiceMount from Applications."
                         )
                     } else {
+                        terminatingForRelaunch = true
+                        (NSApp.delegate as? AppDelegate)?.menuBarController?.closeWindowsForRelaunch()
                         NSApp.terminate(nil)
                     }
                 }
             }
         } catch {
+            moveInFlight = false
             if let stagingURL {
                 try? FileManager.default.removeItem(at: stagingURL)
             }

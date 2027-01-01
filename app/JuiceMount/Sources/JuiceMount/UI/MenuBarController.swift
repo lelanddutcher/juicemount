@@ -403,6 +403,16 @@ final class MenuBarController: NSObject {
         }
     }
 
+    /// Closes all windows and popovers before handing off to a freshly
+    /// launched copy in `/Applications` (E-25).
+    func closeWindowsForRelaunch() {
+        if popover.isShown { popover.performClose(nil) }
+        onboardingWindow?.close()
+        preferencesWindow?.close()
+        searchWindow?.close()
+        previousVersionsWindow?.close()
+    }
+
     func openSearchWindow() {
         if let window = searchWindow {
             window.makeKeyAndOrderFront(nil)

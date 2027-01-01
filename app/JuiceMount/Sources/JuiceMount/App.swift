@@ -196,6 +196,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var quitCheckInFlight = false
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        // E-25: AppBundleMover verified the service is stopped, moved/copied
+        // the bundle into /Applications, and launched the installed copy. Exit
+        // immediately without checking /spool, showing quit dialogs, or calling
+        // NFSBridge.shutdown() against the freshly launched app's service.
+        if AppBundleMover.terminatingForRelaunch {
+            return .terminateNow
+        }
         if quitShutdownInFlight {
             shutdownQuitPanel?.makeKeyAndOrderFront(nil)
             return .terminateCancel
