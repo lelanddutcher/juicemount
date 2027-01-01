@@ -347,7 +347,9 @@ func TestCM1LargeDirCoalescerPacingAndSelfReads(t *testing.T) {
 		return nil
 	}
 	co := newInodeCoalescer(rc)
-	co.tuningFn = func() coalescerTuning { return coalescerTuning{debounce: 40 * time.Millisecond, maxWait: 100 * time.Millisecond, burstCeiling: 200} }
+	co.tuningFn = func() coalescerTuning {
+		return coalescerTuning{debounce: 40 * time.Millisecond, maxWait: 100 * time.Millisecond, burstCeiling: 200}
+	}
 	rc.dirFeed.Store(co)
 	defer func() { rc.dirFeed.Store(nil); co.stop() }()
 
