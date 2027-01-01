@@ -7824,14 +7824,32 @@ func (f *cachedFile) ensureFuseFD() error {
 	if err := f.handler.cacheBackendError(); err != nil {
 		return err
 	}
-	if err := f.leaseOnce(); err != nil || f.reads == nil || !f.fromStart.Load() {
-		return err
+	for again := false; ; again = true {
+		if err := f.leaseOnce(); err != nil || f.reads == nil || !f.fromStart.Load() {
+			return err
+		}
+		// A reader starts on the file: a handle that was pooled before this
+		// READ came serves it only after a look at its name made for it.
+		f.fdMu.Lock()
+		l := f.lease
+		f.fdMu.Unlock()
+		ctx, cancel := context.WithTimeout(context.Background(), readOpenTimeout())
+		err := f.reads.confirmName(ctx, l, f.readRef(), f.arrived)
+		cancel()
+		if err == nil {
+			return nil
+		}
+		f.fdMu.Lock()
+		if f.lease == l { // not confirmed: nothing reads through it
+			f.lease.Release()
+			f.lease = nil
+		}
+		f.fdMu.Unlock()
+		// The pool let go of it: a new open answers what has the name now.
+		if again || !errors.Is(err, errHandleDropped) {
+			return err
+		}
 	}
-	// A reader starts on the file: a handle that was pooled before this READ
-	// came serves it only after a look at its name made for it.
-	ctx, cancel := context.WithTimeout(context.Background(), readOpenTimeout())
-	defer cancel()
-	return f.reads.confirmName(ctx, f.readRef(), f.arrived)
 }
 
 func (f *cachedFile) leaseOnce() error {

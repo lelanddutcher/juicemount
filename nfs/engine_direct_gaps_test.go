@@ -222,15 +222,28 @@ func TestDirectPooledHandleLooksAtItsName(t *testing.T) {
 	if err := acquire(); !errors.Is(err, syscall.EACCES) || errors.Is(err, errBackendBlip) {
 		t.Fatalf("a folder that refuses = %v, want EACCES", err)
 	}
-	e := pool.entries[200]
+	cl.mu.Lock()
+	cl.lookupErr = nil
+	cl.mu.Unlock()
+	// The file is replaced and its handle dropped after a READ took its lease.
+	f := &cachedFile{reads: pool, inode: 200, name: "a.mov", arrived: pool.nowFn().Add(time.Second)}
+	if err := f.leaseOnce(); err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	cl.put("a.mov", 300, "next")
 	pool.invalidateInode(200)
-	if err := pool.confirm(context.Background(), eng, ref, "a.mov", e, pool.nowFn()); !errors.Is(err, errHandleDropped) {
+	if err := pool.confirmName(context.Background(), f.lease, ref, f.arrived); !errors.Is(err, errHandleDropped) {
 		t.Fatalf("a dropped handle = %v, want no question about it", err)
+	}
+	f.fromStart.Store(true)
+	if err := f.ensureFuseFD(); !errors.Is(err, syscall.ESTALE) || f.lease != nil {
+		t.Fatalf("a read on a dropped handle = %v (lease %v), want ESTALE and no lease", err, f.lease)
 	}
 	hung := make(chan struct{})
 	defer close(hung)
 	cl.mu.Lock()
-	cl.lookupErr, cl.openErr = nil, syscall.EIO
+	cl.openErr = syscall.EIO
 	cl.lookupHook = func(uint64, string) (wire.Attr, error) { <-hung; return wire.Attr{}, syscall.EIO }
 	cl.mu.Unlock()
 	opened := make(chan error, 1)

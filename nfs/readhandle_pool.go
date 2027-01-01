@@ -225,21 +225,15 @@ func (p *readHandlePool) confirm(ctx context.Context, d *DirectEngine, ref NodeR
 	}
 }
 
-// confirmName is for a reader that starts on a file, at since: a pooled handle
-// serves it only after a look at its name made for it. With no pooled handle the
-// open looks.
-func (p *readHandlePool) confirmName(ctx context.Context, ref NodeRef, since time.Time) error {
+// confirmName is for a reader that starts on a file, at since: the pooled handle
+// its lease holds serves it only after a look at its name made for it, even when
+// the pool let go of that handle meanwhile. A lease of no entry just opened.
+func (p *readHandlePool) confirmName(ctx context.Context, l *readHandleLease, ref NodeRef, since time.Time) error {
 	d, rel := p.nameChecker(), normRel(ref.RelPath)
-	if d == nil || ref.Ino == 0 || rel == "" || pin.IsOffline() {
+	if d == nil || ref.Ino == 0 || rel == "" || pin.IsOffline() || l == nil || l.entry == nil {
 		return nil
 	}
-	p.mu.Lock()
-	e := p.entries[ref.Ino]
-	p.mu.Unlock()
-	if e == nil {
-		return nil
-	}
-	return p.confirm(ctx, d, ref, rel, e, since)
+	return p.confirm(ctx, d, ref, rel, l.entry, since)
 }
 
 // readHandlePool caches Engine ReadHandles by inode with a strict 1:1 secondary
