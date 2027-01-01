@@ -889,8 +889,8 @@ func (c *collectionCall) resolve(refs []memberRef) ([]continuity.AssetID, error)
 		case (ref.AssetID == "") == (ref.Path == ""):
 			return nil, fmt.Errorf("%w: a member names exactly one of asset_id or path", errCollectionInput)
 		case ref.Path != "":
-			if c.actor.scoped() && !c.actor.covers(path.Clean("/"+ref.Path)) {
-				return nil, failf(http.StatusForbidden, "%q is outside this agent's projects", ref.Path)
+			if err := c.pathInProjects(ref.Path); err != nil {
+				return nil, err
 			}
 			id, err = c.svc.binder.AssetAt(c.ctx(), ref.Path)
 			if errors.Is(err, catalog.ErrNotFound) {
@@ -899,6 +899,9 @@ func (c *collectionCall) resolve(refs []memberRef) ([]continuity.AssetID, error)
 		default:
 			id = ref.AssetID
 			_, err = c.svc.store.GetAsset(c.ctx(), c.library, id)
+			if errors.Is(err, catalog.ErrNotFound) && c.actor.scoped() {
+				return nil, errOutsideProjects // as for a file that is there
+			}
 			if errors.Is(err, catalog.ErrNotFound) {
 				return nil, failf(http.StatusNotFound, "asset %s is not in the catalog", ref.AssetID)
 			}
@@ -919,6 +922,15 @@ func (c *collectionCall) resolve(refs []memberRef) ([]continuity.AssetID, error)
 	return out, nil
 }
 
+// pathInProjects refuses a scoped agent a path outside its projects before
+// it is looked up, so the answer does not say whether a file is there.
+func (c *collectionCall) pathInProjects(p string) error {
+	if c.actor.scoped() && !c.actor.covers(path.Clean("/"+p)) {
+		return errOutsideProjects
+	}
+	return nil
+}
+
 // authorize checks a person's grants against the files of the given
 // members, one at a time, stopping at the first refusal. The admin is
 // always allowed.
@@ -932,13 +944,15 @@ func (c *collectionCall) authorize(members []continuity.AssetID) error {
 	for _, id := range members {
 		a, err := c.svc.binder.CheckAccess(c.ctx(), id, c.actor.covers)
 		switch {
+		case errors.Is(err, binder.ErrUnresolved) && c.actor.scoped():
+			return failf(http.StatusServiceUnavailable, "cannot check a file against this agent's projects; try again")
 		case errors.Is(err, binder.ErrUnresolved):
 			return failf(http.StatusServiceUnavailable, "cannot check the names of %s against grants (%v); try again", id, err)
 		case err != nil:
 			return err
-		case c.actor.scoped() && a.Missing:
+		case c.actor.scoped() && (a.Missing || !a.Allowed):
 			// A file with no visible name is in none of its projects.
-			return failf(http.StatusForbidden, "this agent may not change %s: it is not in any of its projects", id)
+			return errOutsideProjects
 		case a.Missing || a.Allowed:
 		case c.actor.agent != nil:
 			// An agent is not told names outside its person's grants.
@@ -950,7 +964,9 @@ func (c *collectionCall) authorize(members []continuity.AssetID) error {
 	return nil
 }
 
-// authorizeAll checks every active member of a collection (rename, delete).
+// authorizeAll checks every active member of a collection (rename, delete,
+// and a scoped agent's member edits). To a scoped agent a collection with a
+// file outside its projects, or none inside, is not there.
 func (c *collectionCall) authorizeAll(id catalog.CollectionID) error {
 	if c.actor.person == nil {
 		return nil
@@ -962,7 +978,7 @@ func (c *collectionCall) authorizeAll(id catalog.CollectionID) error {
 	for {
 		page, err := c.svc.store.ListCollectionMembers(c.ctx(), c.library, id, after, 200)
 		if err == nil && len(page) == 0 && after == "" && c.actor.scoped() {
-			return failf(http.StatusForbidden, "this agent may change only collections of files in its projects")
+			return errNoCollection
 		}
 		if err != nil || len(page) == 0 {
 			return err
@@ -971,7 +987,9 @@ func (c *collectionCall) authorizeAll(id catalog.CollectionID) error {
 		for i, m := range page {
 			ids[i] = m.AssetID
 		}
-		if err := c.authorize(ids); err != nil {
+		if err := c.authorize(ids); errors.Is(err, errOutsideProjects) {
+			return errNoCollection
+		} else if err != nil {
 			return err
 		}
 		after = page[len(page)-1].AssetID
@@ -1023,6 +1041,9 @@ func (c *collectionCall) replayMembers(refs []memberRef, recorded []continuity.A
 		case (ref.AssetID == "") == (ref.Path == ""):
 			return nil, fmt.Errorf("%w: a member names exactly one of asset_id or path", errCollectionInput)
 		case ref.Path != "":
+			if err := c.pathInProjects(ref.Path); err != nil {
+				return nil, err
+			}
 			var err error
 			id, err = c.svc.binder.AssetAt(c.ctx(), ref.Path)
 			switch {
@@ -1163,6 +1184,13 @@ func (c *collectionCall) create() error {
 	// The identity follows from the operation, so a retry names the same one.
 	sum := sha256.Sum256([]byte("juicemount.collections.id\x00" + opID))
 	id := catalog.CollectionID("col_" + hex.EncodeToString(sum[:16]))
+	// A retry answers with the collection as it is now, which a narrowed
+	// token may no longer see.
+	if w.op != nil {
+		if err := c.requireSeen(id); err != nil {
+			return err
+		}
+	}
 	changes := []catalog.Change{{CreateCollection: &catalog.CreateCollection{CollectionID: id, Name: name}}}
 	for _, m := range w.members {
 		changes = append(changes, catalog.Change{AddCollectionMember: &catalog.AddCollectionMember{CollectionID: id, AssetID: m}})
@@ -1171,6 +1199,11 @@ func (c *collectionCall) create() error {
 }
 
 func (c *collectionCall) rename(id catalog.CollectionID) error {
+	// First, also for a retry: to a scoped agent a hidden collection is not
+	// there (requireSeen).
+	if err := c.requireSeen(id); err != nil {
+		return err
+	}
 	b, err := c.body()
 	if err != nil {
 		return err
@@ -1215,6 +1248,9 @@ func (c *collectionCall) remove(id catalog.CollectionID) error {
 }
 
 func (c *collectionCall) editMembers(id catalog.CollectionID, add bool) error {
+	if err := c.requireSeen(id); err != nil {
+		return err
+	}
 	b, err := c.body()
 	if err != nil {
 		return err
@@ -1240,13 +1276,11 @@ func (c *collectionCall) editMembers(id catalog.CollectionID, add bool) error {
 		}
 	}
 	// Only the named members' grants matter: concurrent adders do not
-	// conflict. The catalog refuses a removed collection (404).
-	return c.change(opID, w.op, id, false, func() error {
-		// A scoped agent changes only a collection that is all its projects'.
+	// conflict. The catalog refuses a removed collection (404). A scoped
+	// agent changes only a collection that is all its projects', so its edit
+	// is guarded: a member added after the check makes it 409.
+	return c.change(opID, w.op, id, c.actor.scoped(), func() error {
 		if c.actor.scoped() {
-			if _, err := c.active(id); err != nil {
-				return err
-			}
 			if err := c.authorizeAll(id); err != nil {
 				return err
 			}

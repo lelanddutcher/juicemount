@@ -1003,5 +1003,5 @@ func (a *API) registerPeople(mux routeMux, prefix string, store *PrincipalStore)
 	// Continuity collections (collections.go): persons authenticate with
 	// their Macs, so the routes need this store; 404 while JM_CONTINUITY is off.
 	a.registerCollections(mux, prefix, store)
-	a.registerAgentActivity(mux, prefix, store, pa.auditDir)
+	a.registerAgentActivity(mux, prefix, store, pa.auditDir, pa.watch)
 }

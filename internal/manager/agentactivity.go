@@ -4,7 +4,8 @@ package manager
 // version history.
 //
 //	GET  /api/agent-activity/{token id}       the record and what an undo would do
-//	POST /api/agent-activity/{token id}/undo  do it (?again=1: once more)
+//	POST /api/agent-activity/{token id}/undo  do what is not done yet
+//	                                          (?again=1: all of it once more)
 //
 // Both need the admin key and are refused to agents. A token that is gone
 // from the store still answers: the logs name it.
@@ -29,6 +30,13 @@ package manager
 // (they stay), renames (the file is intact where it is), writes into a file
 // in place (no version exists), files outside the history, and collection
 // edits.
+//
+// Complete or nothing. With a record missing (cut by retention, lost, not
+// read) an agent's later change would pass for its first, and an undo would
+// restore the agent's own work. Such a record is listed, never undone.
+//
+// Each restored version is noted in the catalog audit log by the number of
+// its file, so an undo that ended halfway is finished by the next one.
 
 import (
 	"context"
@@ -48,7 +56,10 @@ import (
 )
 
 const (
-	agentUndoAction      = "agent-undo"
+	agentUndoAction = "agent-undo"
+	// agentUndoFileAction: one restore of an undo; Inode is the file number
+	// of the version.
+	agentUndoFileAction  = "agent-undo-file"
 	agentActivityRecords = 200
 	// agentClockSlack: a record this much older than the token can be its.
 	agentClockSlack = 5 * time.Minute
@@ -78,6 +89,9 @@ type agentChange struct {
 	ReplacedAt int64  `json:"replaced_at,omitempty"`
 	Size       int64  `json:"size,omitempty"`
 	Why        string `json:"why,omitempty"`
+	// Undone: an undo has restored this version already.
+	Undone bool `json:"undone,omitempty"`
+	ino    uint64
 	// Of an undo: where the copy is, or why there is none.
 	RestoredAt string `json:"restored_at,omitempty"`
 	Error      string `json:"error,omitempty"`
@@ -101,27 +115,36 @@ type agentActivityJSON struct {
 	// FileRecords: records of the proxy's log that name this agent.
 	FileRecords int    `json:"file_records"`
 	FileNote    string `json:"file_note,omitempty"`
-	// Warnings: why the list may be short. Partial: the log was not read to
-	// its end, so an undo is refused.
+	// Warnings: why the list may be short. Partial: records are or may be
+	// missing, so an undo is refused. Undoable: versions not restored yet.
+	// UndoneAt: when the last of them was (0: not all are).
 	Warnings []string      `json:"warnings"`
 	Partial  bool          `json:"partial,omitempty"`
 	Undoable int           `json:"undoable"`
 	UndoneAt int64         `json:"undone_at,omitempty"`
 	Run      *agentUndoRun `json:"undo_run,omitempty"`
-	lastFile int64         // the time of the newest file record
+}
+
+// incomplete: records of the agent are, or may be, missing.
+func (a *agentActivityJSON) incomplete(why string) {
+	a.Partial = true
+	if !slices.Contains(a.Warnings, why) {
+		a.Warnings = append(a.Warnings, why)
+	}
 }
 
 type agentActivity struct {
 	api      *API
 	people   *PrincipalStore
 	prefix   string
-	auditDir string // the proxy's log ("" = not configured)
+	auditDir string      // the proxy's log ("" = not configured)
+	watch    *auditWatch // its health and anchors (nil without a log)
 	mu       sync.Mutex
 	runs     map[string]*agentUndoRun
 }
 
-func (a *API) registerAgentActivity(mux routeMux, prefix string, people *PrincipalStore, auditDir string) {
-	h := &agentActivity{api: a, people: people, prefix: prefix, auditDir: auditDir, runs: map[string]*agentUndoRun{}}
+func (a *API) registerAgentActivity(mux routeMux, prefix string, people *PrincipalStore, auditDir string, watch *auditWatch) {
+	h := &agentActivity{api: a, people: people, prefix: prefix, auditDir: auditDir, watch: watch, runs: map[string]*agentUndoRun{}}
 	mux.HandleFunc(prefix+"/api/agent-activity/", a.auth(h.serve))
 }
 
@@ -138,9 +161,10 @@ func (h *agentActivity) serve(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	ctx, cancel := context.WithTimeout(r.Context(), 60*time.Second)
 	defer cancel()
+	was := h.runPointer(parts[0]) // before the plan is read (begin)
 	out, err := h.activity(ctx, parts[0])
 	if err == nil && len(parts) == 2 {
-		err = h.undo(w, r, out)
+		err = h.undo(w, r, out, was)
 		if err == nil {
 			return
 		}
@@ -161,29 +185,26 @@ func (h *agentActivity) catalogAudit() *agentAudit { return h.api.agentAudit }
 
 func (h *agentActivity) activity(ctx context.Context, id string) (*agentActivityJSON, error) {
 	out := &agentActivityJSON{Agent: id, Catalog: []auditlog.Record{}, Files: []agentChange{}, Warnings: []string{}}
-	var since int64
+	var since, created int64
 	if h.people != nil {
 		h.people.mu.Lock()
 		if t := h.people.agentTokens[id]; t != nil {
 			v := h.people.viewLocked(t)
-			out.Token, since = &v, t.CreatedAt-agentClockSlack.Milliseconds()
+			out.Token, created, since = &v, t.CreatedAt, t.CreatedAt-agentClockSlack.Milliseconds()
 		}
 		h.people.mu.Unlock()
 	}
-	if err := h.catalogRecords(id, out); err != nil {
+	restored, err := h.catalogRecords(id, since, out)
+	if err != nil {
 		return out, err
 	}
 	var recs []auditlog.Record
 	if h.auditDir != "" {
-		var err error
-		if recs, err = h.fileRecords(ctx, id, since, out); err != nil {
+		if recs, err = h.fileRecords(ctx, id, since, created, out); err != nil {
 			return out, err
 		}
 	}
 	out.FileRecords = len(recs)
-	if len(recs) > 0 {
-		out.lastFile = recs[len(recs)-1].TS
-	}
 	if out.Token == nil && len(recs) == 0 && len(out.Catalog) == 0 {
 		return out, failf(http.StatusNotFound, "no such agent token, and no log names it")
 	}
@@ -195,23 +216,34 @@ func (h *agentActivity) activity(ctx context.Context, id string) (*agentActivity
 	}
 	out.Files = h.fileChanges(ctx, recs)
 	if ctx.Err() != nil {
-		out.Partial = true
-		out.Warnings = append(out.Warnings, "The version history was not read in time. Try again.")
+		out.incomplete("The version history was not read in time. Try again.")
 	}
-	for _, c := range out.Files {
-		if c.Version != "" {
+	var last int64
+	for i := range out.Files {
+		c := &out.Files[i]
+		if at := restored[c.ino]; c.Version != "" && at != 0 {
+			c.Undone, last = true, max(last, at)
+		} else if c.Version != "" {
 			out.Undoable++
 		}
+	}
+	if out.Undoable == 0 {
+		out.UndoneAt = last
+	}
+	if out.Partial {
+		out.Undoable = 0
 	}
 	out.Run = h.runOf(id)
 	return out, nil
 }
 
-// catalogRecords reads what the Manager's own log holds about the agent.
-func (h *agentActivity) catalogRecords(id string, out *agentActivityJSON) error {
+// catalogRecords reads what the Manager's own log holds about the agent, and
+// returns the file numbers whose versions an undo has restored (with when).
+func (h *agentActivity) catalogRecords(id string, since int64, out *agentActivityJSON) (map[uint64]int64, error) {
+	restored := map[uint64]int64{}
 	a := h.catalogAudit()
 	if a == nil || a.dir == "" {
-		return nil
+		return restored, nil
 	}
 	a.mu.Lock()
 	w := a.w
@@ -220,48 +252,50 @@ func (h *agentActivity) catalogRecords(id string, out *agentActivityJSON) error 
 		_ = w.Sync()
 	}
 	// Newest first, so an outcome comes before its intent.
-	done := map[uint64]string{}
+	done := map[uint64]auditlog.Record{}
 	end := time.Now().Add(agentReadTime)
-	for before := uint64(0); len(out.Catalog) < agentActivityRecords; {
+	for before := uint64(0); ; {
 		page, err := auditlog.Query(a.dir, auditlog.Filter{}, before, 1000)
 		if err != nil {
-			return err
+			return nil, err
 		}
+		older := false
 		for _, r := range page.Records {
+			older = older || r.TS < since
 			switch {
 			case r.Type == auditlog.TypeOutcome:
-				done[r.Unit] = r.Outcome
-			case r.Agent == id && len(out.Catalog) < agentActivityRecords:
-				if r.Type == auditlog.TypeIntent {
-					r.Outcome = done[r.Seq]
-					if r.Action == agentUndoAction && r.Outcome == auditlog.OutcomeCommitted {
-						out.UndoneAt = max(out.UndoneAt, r.TS)
-					}
+				done[r.Unit] = r
+				continue
+			case r.Agent != id:
+				continue
+			}
+			if r.Type == auditlog.TypeIntent {
+				r.Outcome, r.Reason = done[r.Seq].Outcome, done[r.Seq].Reason
+			}
+			switch {
+			case r.Action == agentUndoFileAction:
+				if r.Outcome == auditlog.OutcomeCommitted {
+					restored[r.Inode] = max(restored[r.Inode], r.TS)
 				}
+			case len(out.Catalog) < agentActivityRecords:
 				out.Catalog = append(out.Catalog, r)
 			}
 		}
-		if before = page.Next; before == 0 {
-			return nil
+		if before = page.Next; before == 0 || older {
+			return restored, nil
 		}
 		if time.Now().After(end) {
-			break
+			out.incomplete("The Manager's log was not read to its end in time. Try again.")
+			return restored, nil
 		}
 	}
-	out.Warnings = append(out.Warnings, "Only the newest collection edits are listed.")
-	return nil
 }
 
 // fileRecords reads the agent's records of the proxy's log, oldest first:
 // its intents that may have been applied, and its modified records.
-func (h *agentActivity) fileRecords(ctx context.Context, id string, since int64, out *agentActivityJSON) ([]auditlog.Record, error) {
+func (h *agentActivity) fileRecords(ctx context.Context, id string, since, created int64, out *agentActivityJSON) ([]auditlog.Record, error) {
 	var recs []auditlog.Record
 	refused := map[uint64]bool{}
-	warn := func(s string) {
-		if !slices.Contains(out.Warnings, s) {
-			out.Warnings = append(out.Warnings, s)
-		}
-	}
 	f := auditlog.Filter{Types: []string{auditlog.TypeIntent, auditlog.TypeOutcome, auditlog.TypeModified, auditlog.TypeGap}}
 	end := time.Now().Add(agentReadTime)
 	for before := uint64(0); ; {
@@ -279,10 +313,10 @@ func (h *agentActivity) fileRecords(ctx context.Context, id string, since int64,
 					refused[r.Unit] = true
 				}
 			case r.Type == auditlog.TypeGap:
-				warn("The proxy lost records of its log in this time: some changes may be missing.")
+				out.incomplete("The proxy lost records of its log in this time: some changes may be missing.")
 			case r.Agent == id && !refused[r.Seq]:
 				if r.Omitted > 0 {
-					warn("A record was too large to be logged in full: some changes are missing.")
+					out.incomplete("A record was too large to be logged in full: some changes are missing.")
 				}
 				recs = append(recs, r)
 			}
@@ -291,8 +325,7 @@ func (h *agentActivity) fileRecords(ctx context.Context, id string, since int64,
 			break
 		}
 		if ctx.Err() != nil || time.Now().After(end) {
-			out.Partial = true
-			warn("The log was not read to its end in time. Try again.")
+			out.incomplete("The log was not read to its end in time. Try again.")
 			break
 		}
 	}
@@ -300,8 +333,15 @@ func (h *agentActivity) fileRecords(ctx context.Context, id string, since int64,
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return nil, err
 	}
-	if ok && !auditlog.ZeroPrev(first.Prev) && first.TS > since {
-		warn("Older records have left the log: the agent's first changes may be missing.")
+	// A log that was cut after the token was made, or (never cut) that began
+	// after it, may not hold the agent's first changes.
+	if ok && first.TS > since && (!auditlog.ZeroPrev(first.Prev) || created != 0 && first.TS > created) {
+		out.incomplete("The log does not reach back to the agent's first changes.")
+	}
+	if h.watch != nil {
+		if st := h.watch.status(false); !st.ChainOK || st.Enabled && !st.Healthy {
+			out.incomplete("The proxy's audit log has a problem (see the People page): records may be missing.")
+		}
 	}
 	slices.Reverse(recs)
 	return recs, nil
@@ -320,6 +360,8 @@ type nameState struct {
 	before, now uint64
 	unknown     bool
 	movedTo     string
+	// kept: a link or a restore from the trash gave a file this name.
+	kept bool
 }
 
 // trashedName reads a JuiceFS trash entry's name, "<folder>-<file>-<name>".
@@ -331,8 +373,8 @@ func trashedName(s string) (folder, ino uint64, name string, ok bool) {
 	return folder, ino, name, found && err == nil && ierr == nil
 }
 
-// replay follows the agent's units in order. own are the files that got
-// their first name from the agent.
+// replay follows the agent's units in order. own are the files the agent
+// created.
 func replay(recs []auditlog.Record) (names []agentName, states map[agentName]*nameState, own map[uint64]bool, inPlace []uint64) {
 	states, own = map[agentName]*nameState{}, map[uint64]bool{}
 	touch := func(k agentName, before uint64) *nameState {
@@ -403,8 +445,13 @@ func replay(recs []auditlog.Record) (names []agentName, states map[agentName]*na
 			if o.Path != "" {
 				s.path = o.Path
 			}
-			if !rename {
+			// Only a "create" makes a file: a link or a restore names one
+			// that was there.
+			switch r.Action {
+			case "create":
 				own[o.Ino] = true
+			case "link", "restore":
+				s.kept = true
 			}
 		}
 	}
@@ -436,10 +483,12 @@ func (h *agentActivity) fileChanges(ctx context.Context, recs []auditlog.Record)
 	}
 	for _, k := range names {
 		s := states[k]
-		c := agentChange{Path: s.path, Change: agentReplaced}
+		c := agentChange{Path: s.path, Change: agentReplaced, ino: s.before}
 		switch {
 		case s.unknown:
 			c.Change, c.Why = agentRemoved, "it was removed without a trash entry, so no version of it is kept"
+		case s.kept && s.before == 0 && s.now != 0:
+			c.Change, c.Why = agentCreated, "a name the agent gave a file that was there (a link, or one out of the Trash); an undo deletes nothing"
 		case s.before == 0 && !own[s.now], s.before == s.now:
 			// A passing name, back as it was, or where a file was moved to
 			// (its former name says so).
@@ -477,21 +526,26 @@ func (h *agentActivity) fileChanges(ctx context.Context, recs []auditlog.Record)
 
 // undo restores the versions of a plan, one after the other, and answers when
 // that has ended or, as the trash does, after some seconds.
-func (h *agentActivity) undo(w http.ResponseWriter, r *http.Request, plan *agentActivityJSON) error {
+func (h *agentActivity) undo(w http.ResponseWriter, r *http.Request, plan *agentActivityJSON, was *agentUndoRun) error {
+	again := r.URL.Query().Get("again") == "1"
 	var todo []agentChange
+	versions := 0
 	for _, c := range plan.Files {
 		if c.Version != "" {
-			todo = append(todo, c)
+			versions++
+			if again || !c.Undone {
+				todo = append(todo, c)
+			}
 		}
 	}
 	switch {
 	case !h.api.haveHistory(w):
 		return nil
 	case plan.Partial:
-		return failf(http.StatusServiceUnavailable, "the log was not read to its end, so the state before the agent is not known; try again")
-	case len(todo) == 0:
+		return failf(http.StatusConflict, "no automatic undo, the state before the agent is not known. %s Restore single files from Version history.", strings.Join(plan.Warnings, " "))
+	case versions == 0:
 		return failf(http.StatusConflict, "there is nothing an undo can bring back")
-	case plan.UndoneAt != 0 && plan.UndoneAt >= plan.lastFile && r.URL.Query().Get("again") != "1":
+	case len(todo) == 0:
 		return failf(http.StatusConflict, "this agent's changes were undone already; ?again=1 makes the copies once more")
 	}
 	audit := h.catalogAudit()
@@ -499,7 +553,7 @@ func (h *agentActivity) undo(w http.ResponseWriter, r *http.Request, plan *agent
 		return failf(http.StatusServiceUnavailable, "the catalog audit log is not configured; nothing was changed")
 	}
 	who := auditlog.Record{Principal: collectionAdminActor, Kind: "admin", Agent: plan.Agent}
-	run, unit, err := h.begin(audit, who, len(todo))
+	run, unit, err := h.begin(audit, who, len(todo), was)
 	if err != nil {
 		return err
 	}
@@ -512,8 +566,14 @@ func (h *agentActivity) undo(w http.ResponseWriter, r *http.Request, plan *agent
 		defer cancel()
 		ok := 0
 		for _, c := range todo {
-			at, err := h.restore(ctx, c.Version)
-			c.RestoredAt = at
+			// Like every change, each restore is on record before it is made.
+			rec := who
+			rec.Action, rec.Inode, rec.Detail = agentUndoFileAction, c.ino, c.Path
+			file, err := audit.intent(rec)
+			if err == nil {
+				c.RestoredAt, err = h.restore(ctx, c.Version)
+				audit.outcome(file, who, err)
+			}
 			if err != nil {
 				c.Error = err.Error()
 				log.Printf("manager: agent %s undo: %s: %v", plan.Agent, c.Path, err)
@@ -528,8 +588,8 @@ func (h *agentActivity) undo(w http.ResponseWriter, r *http.Request, plan *agent
 			h.mu.Unlock()
 		}
 		var failed error
-		if ok == 0 {
-			failed = errors.New("no version could be restored")
+		if ok < len(todo) {
+			failed = fmt.Errorf("incomplete: %d of %d versions restored, %d failed", ok, len(todo), len(todo)-ok)
 		}
 		audit.outcome(unit, who, failed)
 		h.mu.Lock()
@@ -548,11 +608,13 @@ func (h *agentActivity) undo(w http.ResponseWriter, r *http.Request, plan *agent
 }
 
 // begin records the intent of an undo and makes it the agent's running one.
-func (h *agentActivity) begin(audit *agentAudit, who auditlog.Record, total int) (*agentUndoRun, uint64, error) {
+// was is the agent's run when the plan was read: after another one, the plan
+// would restore what that one did.
+func (h *agentActivity) begin(audit *agentAudit, who auditlog.Record, total int, was *agentUndoRun) (*agentUndoRun, uint64, error) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	if run := h.runs[who.Agent]; run != nil && run.Running {
-		return nil, 0, failf(http.StatusConflict, "an undo of this agent is running")
+	if run := h.runs[who.Agent]; run != nil && (run.Running || run != was) {
+		return nil, 0, failf(http.StatusConflict, "an undo of this agent is running or has just ended; look again")
 	}
 	rec := who
 	rec.Action, rec.Detail = agentUndoAction, fmt.Sprintf("restore %d versions as copies", total)
@@ -563,6 +625,12 @@ func (h *agentActivity) begin(audit *agentAudit, who auditlog.Record, total int)
 	run := &agentUndoRun{Running: true, Total: total, Restored: []agentChange{}}
 	h.runs[who.Agent] = run
 	return run, unit, nil
+}
+
+func (h *agentActivity) runPointer(id string) *agentUndoRun {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.runs[id]
 }
 
 // runOf is a copy of the agent's last undo of this Manager's run (nil: none).

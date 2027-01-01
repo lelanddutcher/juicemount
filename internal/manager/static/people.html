@@ -197,14 +197,15 @@ summarized per file and 10-second window.</p>
     document.getElementById('activityFiles').innerHTML = (a.files || []).map(function (c) {
       var d = done[c.path];
       var undo = d ? (d.error ? '<span class="note-bad">' + esc(d.error) + '</span>' : 'copied to <code>' + esc(d.restored_at) + '</code>')
+        : c.undone ? 'restored as a copy already' : a.partial && c.version ? '<span class="note">a record is missing: restore by hand from Version history</span>'
         : c.version ? 'brings back the version replaced on ' + when(c.replaced_at) + ', as a copy' : '<span class="note">' + esc(c.why) + '</span>';
       return '<tr><td><code>' + esc(c.path) + '</code></td><td>' + esc(c.change) + '</td><td>' + undo + '</td></tr>';
     }).join('') || '<tr><td colspan="3" class="note">No file change is recorded.</td></tr>';
     document.getElementById('activityCatalog').innerHTML = (a.catalog || []).map(function (r) {
       return '<tr><td>' + when(r.ts_ms) + '</td><td>' + esc(r.action) + '<br>' + esc(r.detail) + '</td><td>' +
-        esc(r.type === 'refused' ? 'refused' : r.outcome || 'no outcome recorded') + '</td></tr>';
+        esc(r.type === 'refused' ? 'refused' : r.reason || r.outcome || 'no outcome recorded') + '</td></tr>';
     }).join('');
-    document.getElementById('undo').disabled = !a.undoable || a.partial || !!(run && run.running);
+    document.getElementById('undo').disabled = !(a.undoable || a.undone_at) || !!a.partial || !!(run && run.running);
     document.getElementById('undoOut').textContent = run ? (run.running ? 'Restoring: ' : 'Last undo: ') + run.done + ' of ' + run.total +
       (run.failed ? ', ' + run.failed + ' failed' : '') : '';
     if (run && run.running) window.setTimeout(function () { if (shown === a.agent) activity(a.agent); }, 2000);

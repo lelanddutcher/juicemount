@@ -25,10 +25,12 @@ package manager
 // the new projects lie inside the present ones and a budget only goes down.
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"slices"
 	"strings"
@@ -113,14 +115,24 @@ func (s *PrincipalStore) projectForms(r *http.Request, projects []string) ([]str
 	if form == nil {
 		return projects, nil
 	}
-	out := make([]string, len(projects))
-	for i, p := range projects {
-		f, found, err := form(r.Context(), strings.TrimPrefix(p, "/"))
-		if err != nil {
-			return nil, failf(http.StatusServiceUnavailable, "cannot find folder %s on the volume: %v", p, err)
+	ctx, cancel := context.WithTimeout(r.Context(), grantLookupTimeout)
+	defer cancel()
+	out := []string{}
+	for _, p := range projects {
+		f, found, err := form(ctx, strings.TrimPrefix(p, "/"))
+		switch {
+		case errors.Is(err, errFolderFormAmbiguous):
+			return nil, fmt.Errorf("%w: %w", errCollectionInput, err)
+		case err != nil:
+			// The caller is a Mac: the server's addresses stay in the log.
+			log.Printf("manager: agent token: finding project %s on the volume: %v", p, err)
+			return nil, failf(http.StatusServiceUnavailable, "cannot find folder %s on the volume; try again", p)
+		case found:
+			p = "/" + f
 		}
-		if out[i] = p; found {
-			out[i] = "/" + f
+		// Two spellings of one folder are one project.
+		if !slices.Contains(out, p) {
+			out = append(out, p)
 		}
 	}
 	return out, nil
@@ -240,6 +252,13 @@ func (c collectionActor) limited() bool {
 	return c.scoped() || c.person != nil && c.person.Access != personAccessAll
 }
 
+// A scoped agent's refusals name nothing outside its projects: not a file,
+// and not whether a collection it may not know of exists.
+var (
+	errOutsideProjects = &httpError{http.StatusForbidden, "this agent may not change a file outside its projects"}
+	errNoCollection    = &httpError{http.StatusNotFound, "no such collection"}
+)
+
 // seesCollection: whether a scoped agent may know of this collection: it has
 // members and the recorded path of each is inside the projects. It reads the
 // catalog only, at most *budget members of this request; past that the answer
@@ -266,6 +285,9 @@ func (c *collectionCall) readSeen(id catalog.CollectionID, budget *int) (bool, e
 	seen := false
 	for {
 		page, err := c.svc.store.ListCollectionMembers(c.ctx(), c.library, id, after, catalog.MaxPageSize)
+		if errors.Is(err, catalog.ErrNotFound) {
+			return false, nil
+		}
 		if err != nil || len(page) == 0 {
 			return seen && err == nil, err
 		}
@@ -292,7 +314,7 @@ func (c *collectionCall) requireSeen(id catalog.CollectionID) error {
 	budget := agentFindScanBudget
 	ok, err := c.seesCollection(id, &budget)
 	if err == nil && !ok {
-		err = failf(http.StatusNotFound, "no such collection")
+		err = errNoCollection
 	}
 	return err
 }
