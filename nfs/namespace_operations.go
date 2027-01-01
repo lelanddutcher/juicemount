@@ -215,16 +215,11 @@ type namespaceOperation struct {
 	// drain marks background upload/drainer namespace leases (install, publish,
 	// completion) so overlapping foreground mutations can wait briefly for them
 	// to finish (SAVE-41) instead of returning immediate JUKEBOX.
-	drain atomic.Bool
+	// Set atomically at admission under owner.mu; never changes.
+	drain bool
 	// waited records that this foreground operation waited for an overlapping
 	// drainer lease (SAVE-41) before acquiring ownership.
 	waited bool
-}
-
-func (op *namespaceOperation) markDrain() {
-	if op != nil {
-		op.drain.Store(true)
-	}
 }
 
 func (op *namespaceOperation) beginDoubtWait() {
@@ -403,7 +398,7 @@ func (c *namespaceCoordinator) onlyInPlaceWritesHold(names []string) (bool, <-ch
 		if !conflicts {
 			continue
 		}
-		if op.failed || (!op.inPlaceWrite && !op.drain.Load()) {
+		if op.failed || (!op.inPlaceWrite && !op.drain) {
 			return false, nil
 		}
 		if op.inPlaceWrite {
@@ -473,10 +468,7 @@ func (c *namespaceCoordinator) beginScopedLocked(names []string, shallow, inPlac
 	if c.quit == nil {
 		c.quit = make(chan struct{})
 	}
-	op := &namespaceOperation{owner: c, shallow: shallow, inPlaceWrite: inPlaceWrite, extended: make(chan struct{}, 1)}
-	if drain {
-		op.drain.Store(true)
-	}
+	op := &namespaceOperation{owner: c, shallow: shallow, inPlaceWrite: inPlaceWrite, drain: drain, extended: make(chan struct{}, 1)}
 	c.active[op] = clean
 	if c.work != nil {
 		c.work.begin()
@@ -525,7 +517,7 @@ func (c *namespaceCoordinator) beginOrWaitDrain(names []string) (op *namespaceOp
 		if !conflict {
 			continue
 		}
-		if heldOp.failed || !heldOp.drain.Load() {
+		if heldOp.failed || !heldOp.drain {
 			metrics.Default().IncAdmissionRefusal(metrics.AdmissionNamespaceOverlap)
 			return nil, false, nil, nil
 		}

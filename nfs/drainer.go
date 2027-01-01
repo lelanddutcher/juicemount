@@ -687,6 +687,9 @@ func (d *Drainer) SetOnDrainCommit(fn func(metadata.DrainCommitItem) (metadata.D
 	d.onDrainCommit = fn
 }
 
+// SetOnDrainAdmission installs the drain namespace admission callback; call
+// before Start. Callers must pass a coordinator admission that tags drain
+// atomically under namespaceCoordinator.mu (beginDrain).
 func (d *Drainer) SetOnDrainAdmission(fn func(string) *namespaceOperation) {
 	d.onDrainAdmission = fn
 }
@@ -743,17 +746,11 @@ func (d *Drainer) DrainPausedReason() string {
 }
 
 // SetOnDirAdmission installs the shallow admission used to create a spooled
-// folder on the volume; call before Start.
+// folder on the volume; call before Start. Callers must pass a coordinator
+// admission that tags drain atomically under namespaceCoordinator.mu
+// (beginDrainShallow).
 func (d *Drainer) SetOnDirAdmission(fn func(string) *namespaceOperation) {
-	if fn == nil {
-		d.onDirAdmission = nil
-		return
-	}
-	d.onDirAdmission = func(name string) *namespaceOperation {
-		op := fn(name)
-		op.markDrain()
-		return op
-	}
+	d.onDirAdmission = fn
 }
 
 func (d *Drainer) SetOnDrainEffects(fn func(metadata.DrainCommitItem, metadata.DrainCommitResult, *os.File, []byte) error) {

@@ -93,7 +93,7 @@ func (a *offlineApp) lateRename(from, to string, free func(), meanwhile func()) 
 		return len(a.srv.Handler().firstTries.all)
 	}
 	go func() { done <- c.renameStatus("/"+from, "/"+to) }()
-	untilTrue(a.t, "the first try", func() bool { return asked() > 0 })
+	untilTrue(a.t, "the first try", func() bool { return asked() > 0 && c.jukeboxes.Load() > 0 })
 	time.Sleep(60 * time.Millisecond) // a try or two
 	meanwhile()
 	time.Sleep(120 * time.Millisecond) // tries that see it

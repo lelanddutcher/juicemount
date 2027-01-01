@@ -1578,7 +1578,7 @@ func (h *JuiceMountHandler) SetSpool(spool *SpoolStore, drainer *Drainer) {
 		// FUSE yet. Without this, Stat reports the Create-time size 0 until
 		// the next Redis reconcile.
 		drainer.SetOnDrainAdmission(func(name string) *namespaceOperation {
-			return h.namespace.begin([]string{name})
+			return h.namespace.beginDrain([]string{name})
 		})
 		drainer.SetOnDirAdmission(func(name string) *namespaceOperation {
 			return h.namespace.beginDrainShallow([]string{name})
