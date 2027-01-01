@@ -122,17 +122,24 @@ type rhEntry struct {
 	refs     int
 	lastUsed time.Time
 	unmapped bool
-	// For an engine that asks about names (DirectEngine): the path last
-	// checked to lead to ino, and when.
-	named   string
-	namedAt time.Time
+	// For an engine that asks about names (DirectEngine): the path last found
+	// to lead to ino, when that was asked, and the question now under way.
+	named    string
+	namedAt  time.Time
+	checking *nameCheck
 }
 
-// A pooled handle answers for its name without another question this long, as
-// the mount's kernel does for its entry timeout.
-var nameRecheck = time.Second
+type nameCheck struct {
+	rel  string
+	done chan struct{}
+	err  error // set before done closes
+}
 
-const nameRecheckTimeout = 2 * time.Second
+// nameRecheck bounds how old the last look at a pooled handle's name can be
+// for a read inside the file, as the mount's kernel trusts a name for its entry
+// timeout. A read from the start asks anew (confirmName). From half that age the
+// next look is made ahead, so that a stream of reads never waits for one.
+const nameRecheck = time.Second
 
 // nameChecker is the engine whose pooled handles must be asked about their name.
 func (p *readHandlePool) nameChecker() *DirectEngine {
@@ -144,18 +151,69 @@ func (p *readHandlePool) nameChecker() *DirectEngine {
 	return d
 }
 
-// recheck drops lease when another file has taken ref's name since the handle
-// was opened: ESTALE, as a new open says. No answer keeps the handle. One
-// caller asks; the others read on meanwhile.
-func (p *readHandlePool) recheck(ctx context.Context, d *DirectEngine, ref NodeRef, lease *readHandleLease) (*readHandleLease, error) {
-	cctx, cancel := context.WithTimeout(ctx, nameRecheckTimeout)
-	defer cancel()
-	if err := d.checkName(cctx, ref); errors.Is(err, syscall.ESTALE) {
-		p.invalidateInode(ref.Ino)
-		lease.Release()
-		return nil, err
+// checkLocked is the question about e's name that is under way, or a new one.
+func (p *readHandlePool) checkLocked(d *DirectEngine, ref NodeRef, rel string, e *rhEntry) *nameCheck {
+	if e.checking != nil {
+		return e.checking
 	}
-	return lease, nil
+	c, asked := &nameCheck{rel: rel, done: make(chan struct{})}, p.nowFn()
+	e.checking = c
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), readOpenTimeout())
+		defer cancel()
+		c.err = d.checkName(ctx, ref)
+		p.mu.Lock()
+		e.checking = nil
+		if c.err == nil {
+			e.named, e.namedAt = rel, asked
+		}
+		p.mu.Unlock()
+		if errors.Is(c.err, syscall.ESTALE) {
+			p.invalidateInode(ref.Ino)
+		}
+		close(c.done)
+	}()
+	return c
+}
+
+// confirm returns nil once e's handle was found to be at rel by a question asked
+// at since or later. ESTALE: another file has the name, or none. Every other
+// error is retryable: the handle is not served unverified.
+func (p *readHandlePool) confirm(ctx context.Context, d *DirectEngine, ref NodeRef, rel string, e *rhEntry, since time.Time) error {
+	for {
+		p.mu.Lock()
+		if e.named == rel && !e.namedAt.Before(since) {
+			p.mu.Unlock()
+			return nil
+		}
+		c := p.checkLocked(d, ref, rel, e)
+		p.mu.Unlock()
+		select {
+		case <-c.done:
+		case <-ctx.Done():
+			return errNameUnchecked
+		}
+		if c.rel == rel && c.err != nil {
+			return c.err
+		}
+	}
+}
+
+// confirmName is for a reader that starts on a file, at since: a pooled handle
+// serves it only after a look at its name made for it. With no pooled handle the
+// open looks.
+func (p *readHandlePool) confirmName(ctx context.Context, ref NodeRef, since time.Time) error {
+	d, rel := p.nameChecker(), normRel(ref.RelPath)
+	if d == nil || ref.Ino == 0 || rel == "" || pin.IsOffline() {
+		return nil
+	}
+	p.mu.Lock()
+	e := p.entries[ref.Ino]
+	p.mu.Unlock()
+	if e == nil {
+		return nil
+	}
+	return p.confirm(ctx, d, ref, rel, e, since)
 }
 
 // readHandlePool caches Engine ReadHandles by inode with a strict 1:1 secondary
@@ -240,14 +298,21 @@ func (p *readHandlePool) acquireCtx(ctx context.Context, ref NodeRef) (*readHand
 			now := p.nowFn()
 			lease := p.useEntryLocked(e, now)
 			d := p.nameChecker()
-			ask := d != nil && ref.Ino != 0 && rel != "" && !pin.IsOffline() &&
-				(e.named != rel || now.Sub(e.namedAt) >= nameRecheck)
-			if ask {
-				e.named, e.namedAt = rel, now
+			if d == nil || ref.Ino == 0 || rel == "" || pin.IsOffline() {
+				p.mu.Unlock()
+				return lease, nil
+			}
+			if age := now.Sub(e.namedAt); e.named == rel && age < nameRecheck {
+				if age >= nameRecheck/2 {
+					p.checkLocked(d, ref, rel, e)
+				}
+				p.mu.Unlock()
+				return lease, nil
 			}
 			p.mu.Unlock()
-			if ask {
-				return p.recheck(ctx, d, ref, lease)
+			if err := p.confirm(ctx, d, ref, rel, e, now.Add(-nameRecheck)); err != nil {
+				lease.Release()
+				return nil, err
 			}
 			return lease, nil
 		}
@@ -331,7 +396,7 @@ func (p *readHandlePool) openLocked(ctx context.Context, ref NodeRef, rel string
 	} else {
 		p.unmapLocked(existing, &toClose)
 		p.lruSeq++
-		e := &rhEntry{ino: ino, seq: p.lruSeq, h: h, refs: 1, lastUsed: now, named: rel, namedAt: now}
+		e := &rhEntry{ino: ino, seq: p.lruSeq, h: h, refs: 1, lastUsed: now, named: rel, namedAt: fl.started}
 		p.entries[ino], p.touched[ino] = e, now
 		lease = &readHandleLease{pool: p, entry: e, h: h}
 	}

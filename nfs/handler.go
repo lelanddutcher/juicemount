@@ -1671,6 +1671,10 @@ func (h *JuiceMountHandler) SetSpool(spool *SpoolStore, drainer *Drainer) {
 	// finish startup, so readers must see either nil or a complete spool setup.
 	h.drainer.Store(drainer)
 	h.spool.Store(spool)
+	if d, ok := h.engine.(*DirectEngine); ok && spool != nil {
+		moved := spool.onlyMoved
+		d.movedHere.Store(&moved)
+	}
 	h.store.SetMovedHere(spool.onlyMoved)
 	if drainer != nil {
 		h.store.SetStandInKnown(drainer.writtenFrom)
@@ -5114,6 +5118,7 @@ func (jfs *juiceFS) openFileExpected(op *namespaceOperation, filename string, fl
 			}
 			shownMtime, shownCtime, _ := jfs.handler.shownDates(e)
 			return &cachedFile{
+				arrived:               time.Now(),
 				cacheIdentityConflict: conflict,
 				cacheIdentity:         identity,
 				name:                  filename,
@@ -7697,6 +7702,7 @@ func readAtCallBoundedLate(read func([]byte, int64) (int, error), buf []byte, of
 }
 
 type cachedFile struct {
+	arrived               time.Time              // when the request that made this began
 	snapshotProof         *sidecarSnapshotHandle // immutable read-only body, attrs and terminal size
 	sidecarProof          *sidecarReadProof      // immutable body pinned through the entire READ RPC
 	pathRefused           bool                   // the server was asked for this READ and refused or said nothing: no cached bytes (ServerQuestion)
@@ -8588,7 +8594,15 @@ func (f *cachedFile) readAtUnprotectedTraced(p []byte, off int64, trace *cachedR
 	if s := f.successor.Load(); s != nil {
 		return s.readAtUnprotectedTraced(p, off, trace)
 	}
-	n, err := f.readAtOwn(p, off, trace)
+	n, err := 0, error(nil)
+	if off == 0 && f.reads != nil { // a reader starts on the file
+		ctx, cancel := context.WithTimeout(context.Background(), readOpenTimeout())
+		err = f.reads.confirmName(ctx, f.readRef(), f.arrived)
+		cancel()
+	}
+	if err == nil {
+		n, err = f.readAtOwn(p, off, trace)
+	}
 	// ENOENT from a file that is open: another client deleted it.
 	if errors.Is(err, syscall.ESTALE) || errors.Is(err, syscall.ENOENT) {
 		s, err := f.successorFile(err)

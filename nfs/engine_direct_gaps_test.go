@@ -5,11 +5,13 @@ import (
 	"errors"
 	"io/fs"
 	"os"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
 
 	"github.com/juicedata/juicefs/pkg/jmengine/wire"
+	"github.com/lelanddutcher/juicemount/internal/cache/pin"
 	"github.com/lelanddutcher/juicemount/internal/enginehost"
 	"github.com/lelanddutcher/juicemount/metadata"
 )
@@ -40,7 +42,7 @@ func (c *trashedClient) put(name string, ino uint64, body string) {
 // from its name, and gets "no such file" for one they deleted.
 func TestDirectReadOfAFileATeammateReplacedOrDeleted(t *testing.T) {
 	for _, name := range []string{"replaced", "renamed away and replaced", "replaced under a pooled handle",
-		"moved away only", "deleted", "deleted hard link"} {
+		"one of two names deleted", "moved here and not yet there", "deleted", "deleted hard link"} {
 		t.Run(name, func(t *testing.T) {
 			cl := &trashedClient{pubDoorClient: newPubDoorClient()}
 			eng := newDirectEngine(newDSource(cl, enginehost.Status{State: enginehost.StateReady}))
@@ -87,15 +89,33 @@ func TestDirectReadOfAFileATeammateReplacedOrDeleted(t *testing.T) {
 				read("new!")
 			case "replaced under a pooled handle":
 				read("old!")
-				was := nameRecheck
-				nameRecheck = 0
-				t.Cleanup(func() { nameRecheck = was })
 				cl.put("a.bak", 100, "old!")
 				replace()
-				read("new!")
-			case "moved away only": // nothing has the name: perhaps our own rename waits
+				read("new!") // at once: a read from the start asks anew
+			case "one of two names deleted": // the other one keeps the number alive
+				cl.put("a.bak", 100, "old!")
 				delete(cl.children[1], "a.mov")
-				read("old!")
+				redis.set(1, map[string]uint64{"a.bak": 100})
+				_, _, err := eng.OpenRead(context.Background(), NodeRef{Ino: 100, RelPath: "a.mov"})
+				if !errors.Is(err, syscall.ESTALE) {
+					t.Fatalf("open by the deleted name = %v, want ESTALE", err)
+				}
+			case "moved here and not yet there": // offline rename, then the link is back
+				spool := directSpool(t, h, eng)
+				pin.SetOffline(true)
+				t.Cleanup(func() { pin.SetOffline(false) })
+				if err := (&juiceFS{handler: h}).Rename("a.mov", "b.mov"); err != nil {
+					t.Fatal(err)
+				}
+				pin.SetOffline(false)
+				if !spool.onlyMoved("b.mov", 100) {
+					t.Fatal("no waiting rename to test")
+				}
+				r, _, err := eng.OpenRead(context.Background(), NodeRef{Ino: 100, RelPath: "b.mov"})
+				if err != nil {
+					t.Fatalf("open by the new name = %v", err)
+				}
+				_ = r.Close()
 			default:
 				cl.stale = true
 				delete(cl.children[1], "a.mov")
@@ -107,6 +127,87 @@ func TestDirectReadOfAFileATeammateReplacedOrDeleted(t *testing.T) {
 				read("")
 			}
 		})
+	}
+}
+
+// directSpool gives h a spool whose uploads never start.
+func directSpool(t *testing.T, h *JuiceMountHandler, eng Engine) *SpoolStore {
+	t.Helper()
+	if err := metadata.InitSpoolSchema(h.store.DB()); err != nil {
+		t.Fatal(err)
+	}
+	spool, err := NewSpoolStore(t.TempDir(), 0, metadata.NewSpoolStore(h.store.DB()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := NewDrainer(spool, DrainerConfig{Engine: eng}); err != nil {
+		t.Fatal(err)
+	}
+	h.SetSpool(spool, nil)
+	return spool
+}
+
+// Inside a file a pooled handle serves at most nameRecheck after the last look
+// at its name; whoever then reads waits for the look that is under way, and gets
+// no bytes when nobody can answer it.
+func TestDirectPooledHandleLooksAtItsName(t *testing.T) {
+	cl := &trashedClient{pubDoorClient: newPubDoorClient()}
+	cl.put("a.mov", 100, "old!")
+	eng := newDirectEngine(newDSource(cl, enginehost.Status{State: enginehost.StateReady}))
+	t.Cleanup(func() { _ = eng.Close() })
+	pool := newReadHandlePool(noEpochEngine{eng}, 0, 0)
+	t.Cleanup(func() { pool.Stop() })
+	var later atomic.Int64
+	pool.nowFn = func() time.Time { return time.Now().Add(time.Duration(later.Load())) }
+	ref := NodeRef{Ino: 100, RelPath: "a.mov"}
+	acquire := func() error {
+		l, err := pool.acquire(ref)
+		l.Release()
+		return err
+	}
+	if err := acquire(); err != nil {
+		t.Fatal(err)
+	}
+	cl.put("a.mov", 200, "new!")
+	if err := acquire(); err != nil { // the bound: no look is due yet
+		t.Fatalf("inside the bound = %v", err)
+	}
+	later.Store(int64(nameRecheck))
+	held := make(chan struct{})
+	cl.mu.Lock()
+	cl.lookupHook = func(uint64, string) (wire.Attr, error) {
+		<-held
+		return wire.Attr{Inode: 200, Type: 1}, nil
+	}
+	cl.mu.Unlock()
+	got := make(chan error, 2)
+	for range 2 {
+		go func() { got <- acquire() }()
+	}
+	select {
+	case err := <-got:
+		t.Fatalf("served before the look was answered: %v", err)
+	case <-time.After(100 * time.Millisecond):
+	}
+	close(held)
+	for range 2 {
+		if err := <-got; !errors.Is(err, syscall.ESTALE) {
+			t.Fatalf("after the replace = %v, want ESTALE", err)
+		}
+	}
+	cl.mu.Lock()
+	cl.lookupHook = nil
+	cl.mu.Unlock()
+	ref.Ino = 200
+	if err := acquire(); err != nil {
+		t.Fatal(err)
+	}
+	later.Store(int64(3 * nameRecheck))
+	cl.mu.Lock()
+	cl.lookupErr = syscall.EIO
+	cl.mu.Unlock()
+	if err := acquire(); !errors.Is(err, errBackendBlip) {
+		t.Fatalf("no answer = %v, want the retryable error", err)
 	}
 }
 

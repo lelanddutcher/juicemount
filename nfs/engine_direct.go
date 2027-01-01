@@ -30,7 +30,13 @@ type DirectEngine struct {
 	awayAt       atomic.Int64 // the first call without a helper, 0 when there is one (restarts)
 	notifyMu, mu sync.Mutex   // notifyMu orders bumps; mu guards fns
 	fns          []func(uint64)
+	// movedHere reports that this Mac shows the server's file ino at rel and the
+	// server does not yet: a rename that waits for its upload (SetSpool).
+	movedHere atomic.Pointer[func(rel string, ino uint64) bool]
 }
+
+// errNameUnchecked is retryable: nobody could say which file has the name.
+var errNameUnchecked = fmt.Errorf("%w: the file's name was not checked", errBackendBlip)
 
 var (
 	_ Engine      = (*DirectEngine)(nil)
@@ -301,12 +307,12 @@ func (e *DirectEngine) OpenRead(ctx context.Context, ref NodeRef) (ReadHandle, E
 	return r.a, r.b, err
 }
 
-// checkName is ESTALE when another file than ref.Ino has the name ref.RelPath,
-// as an open by path says on the mount. A name with nothing on it proves
-// nothing: a rename of this Mac can still wait for its upload.
+// checkName is ESTALE when the name ref.RelPath does not lead to ref.Ino, as an
+// open by path says on the mount. Only a waiting rename of this Mac excuses a
+// name with nothing on it. No answer is errNameUnchecked.
 func (e *DirectEngine) checkName(ctx context.Context, ref NodeRef) error {
 	rel := normRel(ref.RelPath)
-	if ref.Ino == 0 || rel == "" {
+	if ref.Ino == 0 || rel == "" || pin.IsOffline() {
 		return nil
 	}
 	a, err := e.ResolvePath(ctx, rel)
@@ -317,10 +323,15 @@ func (e *DirectEngine) checkName(ctx context.Context, ref NodeRef) error {
 		})
 	}
 	switch {
-	case errors.Is(err, syscall.ENOENT), errors.Is(err, syscall.ENOTDIR), errors.Is(err, syscall.ENOSYS):
+	case errors.Is(err, syscall.ENOENT), errors.Is(err, syscall.ENOTDIR):
+		if moved := e.movedHere.Load(); moved != nil && (*moved)(rel, ref.Ino) {
+			return nil
+		}
+		return syscall.ESTALE
+	case errors.Is(err, syscall.ENOSYS): // an engine that cannot be asked
 		return nil
 	case err != nil:
-		return err
+		return fmt.Errorf("%w: %w", errNameUnchecked, err)
 	case now != ref.Ino:
 		return syscall.ESTALE
 	}
