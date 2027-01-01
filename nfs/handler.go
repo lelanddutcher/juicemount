@@ -6439,7 +6439,12 @@ func (jfs *juiceFS) rename(oldpath, newpath string, op *namespaceOperation) erro
 		}
 		var file uint64 // set when the server is asked what became of the rename
 		done := jfs.handler.ownChange(oldpath, newpath)
-		gone, err := askAgainOn(op, func() error { return move(oldpath, newpath) }, func() (became, error) {
+		gone, err := askAgainOn(op, func() error {
+			if uploaded != nil && migrated > 0 && uploaded.changed() {
+				return errTheirs // the save goes beside the teammate's version, which keeps the name
+			}
+			return move(oldpath, newpath)
+		}, func() (became, error) {
 			if file = jfs.handler.numberOf(oldpath, oldEntry, save); uploaded != nil {
 				file = uploaded.ino
 			}

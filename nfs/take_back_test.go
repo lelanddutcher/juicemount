@@ -64,7 +64,14 @@ func (a *offlineApp) atStep(name, step string, do func()) (came *atomic.Bool, do
 		}
 		once.Do(func() {
 			came.Store(true)
-			go func() { defer close(done); do() }()
+			go func() {
+				defer close(done)
+				if now != "checksum" { // that step comes inside a send
+					a.sendMu.Lock()   // a send under way ends before do begins, and none comes after
+					a.sendMu.Unlock() //nolint:staticcheck // a barrier
+				}
+				do()
+			}()
 			wait := stepWait
 			if step == "naming" || step == "opening" || step == "ending" {
 				wait = 150 * time.Millisecond
@@ -76,6 +83,7 @@ func (a *offlineApp) atStep(name, step string, do func()) (came *atomic.Bool, do
 		})
 	}
 	stepNow.Store(&at)
+	a.came = came
 	a.t.Cleanup(func() { none := func(string, *metadata.SpoolRow) {}; stepNow.Store(&none) })
 	now := func(step string, row *metadata.SpoolRow) { (*stepNow.Load())(step, row) }
 	if testUploadStep == nil { // else an upload may read them now
@@ -544,17 +552,21 @@ func TestASaveAfterAConflictCopyWasTakenBack(t *testing.T) {
 	a.beside(name, theirs, again)
 }
 
-// untilStep sends until the work that waits for a step of an upload is done. It sends
-// nothing after that: a send then could start the next upload before what the test
-// does next.
+// untilStep sends until the step of atStep comes, and waits until the work that waits
+// for it is done. A send after the step could start the next upload before what the
+// test does next; atStep's work begins only after a send under way (sendMu).
 func (a *offlineApp) untilStep(done chan struct{}) {
 	a.t.Helper()
 	untilTrue(a.t, "the upload comes to the step", func() bool {
+		a.sendMu.Lock()
+		defer a.sendMu.Unlock()
 		select {
 		case <-done:
 			return true
 		default:
-			a.send()
+			if a.came == nil || !a.came.Load() {
+				a.send()
+			}
 			return false
 		}
 	})

@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"golang.org/x/sys/unix"
@@ -113,6 +114,8 @@ func (h *JuiceMountHandler) uploadedAt(name string, before func()) (*uploadedAtN
 		return nil, errFUSETimeout
 	case uint64(u.st.Ino) != base.Ino || u.st.Mode&unix.S_IFMT != unix.S_IFREG:
 		return nil, nil // another client's
+	case ownReplaced && !expectOf(base).matches(&u.st):
+		return nil, nil // a teammate changed the file since the upload took it
 	}
 	return u, nil
 }
@@ -134,8 +137,20 @@ func (u *uploadedAtName) look(name string) (unix.Stat_t, error) {
 // beforeMove looks again directly before the rename on the volume. The rows have
 // moved since the first look, and a teammate can have changed the file meanwhile.
 func (u *uploadedAtName) beforeMove(name string) {
+	if hook := uploadedBeforeMoveHook.Load(); hook != nil {
+		(*hook)()
+	}
 	st, err := u.look(name)
 	u.same = err == nil && sameFile(&st, &u.st)
+}
+
+var uploadedBeforeMoveHook atomic.Pointer[func()] // tests only
+
+// changed reports that the file which the save replaces is not as the first look found
+// it, directly before the rename (beforeMove): a teammate's version does not go with the
+// save. The file of a claimed upload goes as before; its record stays behind (moved).
+func (u *uploadedAtName) changed() bool {
+	return u.base.Kind == metadata.SpoolBaseReplace && !u.same
 }
 
 // moved follows this Mac's own rename to name, which gave the file another

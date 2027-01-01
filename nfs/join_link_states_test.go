@@ -218,84 +218,104 @@ func TestWhatComesAfterAStoppedUpload(t *testing.T) {
 // The upload that a WRITE stopped begins again. It finds the file that it sent before
 // and makes it the one it replaces. A rename after that moment takes the file to the
 // new name, and a delete that waited for that upload removes it: the server keeps no
-// copy under the old name.
+// copy under the old name. A teammate's version, before the rename or between its looks,
+// keeps the old name, and the save goes to the new one.
 func TestARenameOrDeleteWhileAStoppedUploadBeginsAgain(t *testing.T) {
 	first, rest, old := patternedPayload(3<<20, 1), patternedPayload(400<<10, 2), patternedPayload(200<<10, 3)
 	whole := append(slices.Clone(first), rest...)
-	for _, event := range []string{"rename", "delete"} {
-		for _, over := range []bool{false, true} {
-			t.Run(fmt.Sprintf("%s/over %v", event, over), func(t *testing.T) {
-				soonLooksForStages(t)
-				noUploadSteps(t)
-				askingApps(t, func(t *testing.T, a *offlineApp) {
-					var fh []byte
-					if over {
-						fh = a.firstPart(old, first)
-					} else {
-						fh = a.firstPart(nil, first)
+	type next struct {
+		event string
+		over  bool
+	}
+	edited, replaced := "rename after a teammate's change", "rename as a teammate replaces it"
+	for _, n := range []next{{"rename", false}, {"rename", true}, {"delete", false}, {"delete", true}, {edited, true}, {replaced, true}} {
+		event, over := n.event, n.over
+		t.Run(fmt.Sprintf("%s/over %v", event, over), func(t *testing.T) {
+			soonLooksForStages(t)
+			noUploadSteps(t)
+			askingApps(t, func(t *testing.T, a *offlineApp) {
+				var fh []byte
+				if over {
+					fh = a.firstPart(old, first)
+				} else {
+					fh = a.firstPart(nil, first)
+				}
+				// The rename comes after the upload has taken its file as the one it
+				// replaces; the delete comes before and waits for the upload's turn.
+				at, want := "send", metadata.SpoolBaseReplace
+				if event == "delete" {
+					at, want = "opening", metadata.SpoolBaseClaimed
+				}
+				c, ok := a.dial(), false
+				held, goOn := make(chan metadata.SpoolBase, 1), make(chan struct{})
+				var once sync.Once
+				hold := func(step string, row *metadata.SpoolRow) {
+					if step == at && row.NFSPath == stateName {
+						once.Do(func() {
+							base, _, _ := a.spool.Meta().DrainBase(row.ID)
+							held <- base
+							select {
+							case <-goOn:
+							case <-time.After(stepWait):
+							}
+						})
 					}
-					// The rename comes after the upload has taken its file as the one it
-					// replaces; the delete comes before and waits for the upload's turn.
-					at := map[string]string{"rename": "send", "delete": "opening"}[event]
-					c, ok := a.dial(), false
-					held, goOn := make(chan metadata.SpoolBase, 1), make(chan struct{})
-					var once sync.Once
-					hold := func(step string, row *metadata.SpoolRow) {
-						if step == at && row.NFSPath == stateName {
-							once.Do(func() {
-								base, _, _ := a.spool.Meta().DrainBase(row.ID)
-								held <- base
-								select {
-								case <-goOn:
-								case <-time.After(stepWait):
-								}
-							})
-						}
-					}
-					_, done := a.atStep(stateName, "named", func() {
-						_, _, ok = c.writeAt(fh, len(first), rest)
-						ok = ok && c.commit(fh) == stOK
-						stepNow.Store(&hold)
-					})
-					a.untilStep(done)
-					if !ok {
-						t.Fatal("the WRITE failed\n" + strings.Join(c.log, "\n"))
-					}
-					var base metadata.SpoolBase
-					untilTrue(t, "the upload begins again", func() bool {
-						a.send()
-						select {
-						case base = <-held:
-							return true
-						default:
-							return false
-						}
-					})
-					want := map[string]metadata.SpoolBaseKind{"rename": metadata.SpoolBaseReplace, "delete": metadata.SpoolBaseClaimed}[event]
-					if base.Kind != want {
-						close(goOn)
-						t.Fatalf("at %q the base is %s, want %s; %s", at, base.Kind, want, a.rows())
-					}
-					if event == "rename" {
-						renamed := a.c.rename("/"+stateName, "/"+otherName)
-						close(goOn)
-						if !renamed {
-							t.Fatal("the rename failed\n" + strings.Join(a.c.log, "\n"))
-						}
-						a.ends(map[string][]byte{otherName: whole})
-						return
-					}
-					removed := make(chan uint32, 1)
-					go func() { removed <- c.remove("/" + stateName) }()
-					untilTrue(t, "the REMOVE waits for the upload", func() bool { return drainWaiters.Load() > 0 })
-					close(goOn)
-					if st := <-removed; st != stOK {
-						t.Fatalf("the delete: %d", st)
-					}
-					a.ends(nil)
+				}
+				_, done := a.atStep(stateName, "named", func() {
+					_, _, ok = c.writeAt(fh, len(first), rest)
+					ok = ok && c.commit(fh) == stOK
+					stepNow.Store(&hold)
 				})
+				a.untilStep(done)
+				if !ok {
+					t.Fatal("the WRITE failed\n" + strings.Join(c.log, "\n"))
+				}
+				var base metadata.SpoolBase
+				untilTrue(t, "the upload begins again", func() bool {
+					a.send()
+					select {
+					case base = <-held:
+						return true
+					default:
+						return false
+					}
+				})
+				if base.Kind != want {
+					close(goOn)
+					t.Fatalf("at %q the base is %s, want %s; %s", at, base.Kind, want, a.rows())
+				}
+				if event != "delete" {
+					ends, theirs := map[string][]byte{otherName: whole}, patternedPayload(150<<10, 7)
+					if event != "rename" {
+						ends[stateName] = theirs
+					}
+					if event == edited {
+						a.teammateChanges(stateName, theirs, true)
+					}
+					if event == replaced {
+						var once sync.Once
+						swap := func() { once.Do(func() { a.teammateChanges(stateName, theirs, false) }) }
+						uploadedBeforeMoveHook.Store(&swap)
+						t.Cleanup(func() { uploadedBeforeMoveHook.Store(nil) })
+					}
+					renamed := a.c.rename("/"+stateName, "/"+otherName)
+					close(goOn)
+					if !renamed {
+						t.Fatal("the rename failed\n" + strings.Join(a.c.log, "\n"))
+					}
+					a.ends(ends)
+					return
+				}
+				removed := make(chan uint32, 1)
+				go func() { removed <- c.remove("/" + stateName) }()
+				untilTrue(t, "the REMOVE waits for the upload", func() bool { return drainWaiters.Load() > 0 })
+				close(goOn)
+				if st := <-removed; st != stOK {
+					t.Fatalf("the delete: %d", st)
+				}
+				a.ends(nil)
 			})
-		}
+		})
 	}
 }
 
