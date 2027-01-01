@@ -1099,10 +1099,11 @@ func NewHandler(store *metadata.Store, fusePath string, opts ...HandlerOption) *
 	refresh := h.refreshContentNow
 	if h.mountless() {
 		// No kernel to reload and no mount to stat: skip the stat of the path
-		// (which, with no FUSE root, would be a path under the working directory),
-		// and never start the FUSE source-read preparation.
+		// (which, with no FUSE root, would be a path under the working directory).
 		refresh = func(inode uint64, _ string) error { return h.refreshContentNow(inode, "") }
-		h.metadataPrepareStopped = true
+		if memBufServeEnabled {
+			jmlog.Warn("JM_ENABLE_MEMBUF_SERVE is not supported at engine level direct; small files are read through the engine")
+		}
 	}
 	h.contentRefresh = newContentRefresher(refresh)
 	h.contentRefresh.held = h.recentlyOpened

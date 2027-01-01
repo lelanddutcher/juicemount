@@ -1109,10 +1109,10 @@
   },
   "local_files": {
     "cmd/jm_engine.go": "df02e79d96a7215fd7f9011ddb3ea64dd84939fb17f649239292d024acf26a00",
-    "cmd/jm_engine_door.go": "b0143dece6fb48dac2ca6d6e0d309c5f362bee0163dc2ad471a11e846b2efb82",
+    "cmd/jm_engine_door.go": "ac191a4e031c4a7306ea22486e9ac495966cc483824c4859d68c200349f376d1",
     "cmd/jm_engine_door_path_test.go": "fe50cda954fd3dfcc8600bfad53d3db8dc6105360ac71d64b30752ded0a65d56",
     "cmd/jm_engine_door_sofar_test.go": "622d5e7287d17e9f6a3c18540aa54bb90f14627e0c23493778907b133b14c8c6",
-    "cmd/jm_engine_door_test.go": "203aac2d75d7dcd6a338369da0e92c5351c2482027eb1676d5acfef91bf7ed8d",
+    "cmd/jm_engine_door_test.go": "d3db6bc42143a541d668efdb218c339a76729cffcef92d0dbb0f7a65f0ab2254",
     "cmd/jm_fence.go": "11959cce13a1e10985fed61e172cff969bd04c1d8200ab79e723d611b9210b33",
     "cmd/jm_sync_login.go": "eb3a8f291390a1192dd41e8509a4a5625b2d83351e09af74cc8f8688e8d5304d",
     "cmd/jm_sync_login_test.go": "221574230c3395e9e295e7a23c7ad7939b4f285dff70ca3cc8a68f1ec9f7b5ce",

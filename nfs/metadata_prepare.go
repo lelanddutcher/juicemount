@@ -275,6 +275,24 @@ func metadataSourceMatches(info os.FileInfo, id metadata.CachedFileIdentity) boo
 	return ok && st.Ino == id.Inode
 }
 
+// warmThroughEngine is the source read of a volume without a mount: the engine
+// fetches the blocks of inode into the cache and sends no bytes. It shares the
+// mount's limit of warming at once. Opportunistic, like the read it stands for.
+func (h *JuiceMountHandler) warmThroughEngine(ctx context.Context, inode uint64, off, length int64) bool {
+	if syntheticInode(inode) {
+		return false
+	}
+	select {
+	case warmGate <- struct{}{}:
+		defer func() { <-warmGate }()
+	default:
+		return false
+	}
+	ctx, cancel := context.WithTimeout(ctx, metadataPrepareDeadline)
+	defer cancel()
+	return h.engine.Prefetch(ctx, NodeRef{Ino: inode}, off, length) == nil
+}
+
 // readSource performs at most one original, synchronous size+1 FUSE read. No
 // timeout wrapper drops custody of a still-running syscall; Stop retains all
 // dependencies until this worker and its descriptor actually settle.
@@ -282,6 +300,9 @@ func (j *metadataPrepareJob) readSource() bool {
 	id := j.hint.Identity
 	if j.h.testRefuseFUSEContentReads {
 		return false
+	}
+	if j.h.mountless() {
+		return j.h.warmThroughEngine(j.b.workCtx, id.Inode, 0, id.Size)
 	}
 	select {
 	case warmGate <- struct{}{}:

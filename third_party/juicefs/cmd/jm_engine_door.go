@@ -236,6 +236,11 @@ func (e *jmDoorVFS) openFile(ctx context.Context, ino uint64, oflags uint32, tru
 	lctx := vfs.NewLogContext(mctx)
 	entry, fh, st := e.v.Open(lctx, meta.Ino(ino), oflags)
 	if st != 0 {
+		// A read opens by the number the app's list has. A number that is gone
+		// (replaced or deleted, trash off) is stale, not a missing name.
+		if st == syscall.ENOENT && oflags == syscall.O_RDONLY {
+			st = syscall.ESTALE
+		}
 		return 0, wire.Attr{}, jmDoorErrno(ctx, st)
 	}
 	if ctx != nil && ctx.Err() != nil {
@@ -248,6 +253,11 @@ func (e *jmDoorVFS) openFile(ctx context.Context, ino uint64, oflags uint32, tru
 			return 0, wire.Attr{}, syscall.EINVAL
 		}
 		return 0, wire.Attr{}, jmDoorNotFile(entry.Attr)
+	}
+	// The old bytes of a replaced file are never served to a new read open.
+	if oflags == syscall.O_RDONLY && e.jmRemoved(mctx, meta.Ino(ino), entry.Attr) {
+		e.Release(ino, fh)
+		return 0, wire.Attr{}, jmDoorErrno(ctx, syscall.ESTALE)
 	}
 	if oflags != syscall.O_RDONLY {
 		if entry.Attr.Flags&(meta.FlagImmutable|meta.FlagAppend) != 0 || entry.Attr.Parent > meta.TrashInode {
@@ -270,6 +280,25 @@ func (e *jmDoorVFS) openFile(ctx context.Context, ino uint64, oflags uint32, tru
 		entry.Attr = &tattr
 	}
 	return fh, jmWireAttr(entry.Inode, entry.Attr), 0
+}
+
+// jmRemoved reports that no folder outside the trash names the file: it is in
+// the trash, or it has no name left (trash off, held open by some session).
+func (e *jmDoorVFS) jmRemoved(ctx meta.Context, ino meta.Ino, a *meta.Attr) bool {
+	if a.Nlink == 0 || a.Parent > meta.TrashInode {
+		return true
+	}
+	if a.Parent != 0 {
+		return false
+	}
+	// A file with hard links keeps its folders apart.
+	parents := e.v.Meta.GetParents(ctx, ino)
+	for p := range parents {
+		if p < meta.TrashInode {
+			return false
+		}
+	}
+	return len(parents) > 0
 }
 
 // Read fills buf from off until it is full or the file ends.

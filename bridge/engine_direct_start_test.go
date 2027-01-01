@@ -62,7 +62,7 @@ func TestEngineDirectStartHasNoFUSE(t *testing.T) {
 	raw, err := json.Marshal(ServerConfig{
 		RedisURL: "redis://127.0.0.1:1/0", DBPath: filepath.Join(root, "metadata.db"),
 		FUSEPath: mustNotTouch, ListenAddr: listenAddr, MetricsAddr: "127.0.0.1:0",
-		LogLevel: "error",
+		LogLevel: "error", SpoolEnable: true,
 	})
 	if err != nil {
 		t.Fatal(err)

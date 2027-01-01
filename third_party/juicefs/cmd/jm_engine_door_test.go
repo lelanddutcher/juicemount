@@ -43,13 +43,19 @@ const (
 
 // jmDoorTestVFS builds an engine over memkv metadata and in-memory objects
 // with a memory block cache, and writes one file of 10.5 blocks.
-func jmDoorTestVFS(t *testing.T) (*vfs.VFS, meta.Ino, []byte) {
+func jmDoorTestVFS(t *testing.T, trashDays ...int) (*vfs.VFS, meta.Ino, []byte) {
 	t.Helper()
 	metaConf := meta.DefaultConf()
 	metaConf.MountPoint = "/jfs"
 	m := meta.NewClient("memkv://", metaConf)
 	format := &meta.Format{Name: "test", UUID: uuid.New().String(), Storage: "mem", BlockSize: jmDoorBlock >> 10}
+	if len(trashDays) > 0 {
+		format.TrashDays = trashDays[0]
+	}
 	if err := m.Init(format, true); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.Load(false); err != nil { // the trash setting
 		t.Fatal(err)
 	}
 	conf := &vfs.Config{
@@ -2005,6 +2011,59 @@ func TestJMDoorWritesInsideATeammatesFile(t *testing.T) {
 			if st := jmDoorCall(t, c, wire.OpCreate, b).Status; st == 0 {
 				t.Error("the locked folder took a new name")
 			}
+		})
+	}
+}
+
+// A new read open never gets the bytes of a file that was replaced or deleted:
+// it is in the trash, has no name left, or its number is gone (all: ESTALE).
+func TestJMDoorOpenRefusesRemovedFile(t *testing.T) {
+	for name, days := range map[string]int{"trash": 1, "no trash": 0} {
+		t.Run(name, func(t *testing.T) {
+			v, old, _ := jmDoorTestVFS(t, days)
+			e := &jmDoorVFS{jmEngineVFS: jmEngineVFS{v: v, format: &v.Conf.Format}}
+			ctx, vctx := context.Background(), vfs.NewLogContext(meta.NewContext(1, 0, []uint32{0}))
+			create := func(name string) meta.Ino {
+				entry, fh, st := v.Create(vctx, 1, name, 0644, 0, syscall.O_RDWR)
+				if st != 0 {
+					t.Fatalf("create %s: %s", name, st)
+				}
+				v.Release(vctx, entry.Inode, fh)
+				return entry.Inode
+			}
+			open := func(ino meta.Ino, want syscall.Errno, what string) {
+				t.Helper()
+				fh, _, st := e.Open(ctx, uint64(ino))
+				if st != want {
+					t.Fatalf("open %s: %s, want %s", what, st, want)
+				}
+				if st == 0 {
+					e.Release(uint64(ino), fh)
+				}
+			}
+			// A second name of a file keeps it live when one name goes.
+			linked := create("linked")
+			var attr meta.Attr
+			if st := v.Meta.Link(meta.Background(), linked, 1, "second", &attr); st != 0 {
+				t.Fatalf("link: %s", st)
+			}
+			if st := v.Unlink(vctx, 1, "linked"); st != 0 {
+				t.Fatalf("unlink: %s", st)
+			}
+			open(linked, 0, "a file with one of two names removed")
+			if st := v.Unlink(vctx, 1, "second"); st != 0 {
+				t.Fatalf("unlink: %s", st)
+			}
+			open(linked, syscall.ESTALE, "a hard-linked file with no name left")
+
+			next := create("clip.tmp")
+			open(old, 0, "the file before the replace")
+			if st := v.Rename(vctx, 1, "clip.tmp", 1, "clip.mov", 0); st != 0 {
+				t.Fatalf("replace: %s", st)
+			}
+			open(old, syscall.ESTALE, "the replaced file")
+			open(next, 0, "the new file")
+			open(1<<40, syscall.ESTALE, "a number the volume does not have")
 		})
 	}
 }

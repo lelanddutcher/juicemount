@@ -112,7 +112,7 @@ func TestEngineDirectRestartRefusedUnlessSameConfig(t *testing.T) {
 	_ = os.Unsetenv("JM_APP_ISOLATION")
 	_ = os.Unsetenv("JM_APP_ISOLATION_ROOT")
 	t.Setenv("JM_ENGINE", "")
-	base := ServerConfig{FUSEPath: "/retained", DBPath: filepath.Join(t.TempDir(), "metadata.db"), RedisURL: "redis://fixture.invalid:6379/1", CacheSize: "100"}
+	base := ServerConfig{FUSEPath: "/retained", DBPath: filepath.Join(t.TempDir(), "metadata.db"), RedisURL: "redis://fixture.invalid:6379/1", CacheSize: "100", SpoolEnable: true}
 	direct := base
 	direct.EngineLevel = "direct"
 	idleDirectHelper(t, direct)
@@ -244,5 +244,18 @@ func TestEngineDirectNegativeCacheSizeStartsWithDefault(t *testing.T) {
 	}
 	if !strings.Contains(args, "--jm-direct") || strings.Contains(args, "-100") {
 		t.Fatalf("helper argv:\n%s", args)
+	}
+}
+
+// Without a mount only the spool can make a new file: a start without it says so.
+func TestDirectNeedsTheWriteSpool(t *testing.T) {
+	t.Setenv("JM_SPOOL_ENABLE", "")
+	cfg := ServerConfig{EngineLevel: "direct"}
+	if _, err := admitEngineLevel(cfg, false); err == nil || !strings.Contains(err.Error(), "write spool") {
+		t.Fatalf("direct without the spool = %v, want a refusal that names it", err)
+	}
+	cfg.SpoolEnable = true
+	if _, err := admitEngineLevel(cfg, false); err != nil {
+		t.Fatalf("direct with the spool = %v", err)
 	}
 }
