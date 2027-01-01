@@ -4,6 +4,11 @@
 
 ### App
 
+- A library with more entries than the memory limit (500,000) starts with less memory: only
+  the entries that stay in memory are read. With 1,000,000 files in a test, the start took
+  half as long and its memory peak was about a third.
+- Large pin sets no longer slow themselves down. The app read the whole pin list once for
+  each file it fetched; it now keeps running totals.
 - Deleting a folder that contains macOS metadata sidecars (`._*`) no longer fails partway
   through with "No such file or directory" during recursive deletes (`rm -rf`, Python
   `shutil.rmtree`) across user accounts. Directory listings now place each `._` companion

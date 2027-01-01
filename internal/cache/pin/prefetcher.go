@@ -407,13 +407,13 @@ func (p *Prefetcher) drainPending(batchSize int) {
 	if err != nil || len(pending) == 0 {
 		return
 	}
-	stats, statsErr := p.store.AggregateStats()
+	pinnedBytes, statsErr := p.store.PinnedBytes()
 	for _, e := range pending {
 		admissionErr := error(nil)
 		if statsErr != nil {
 			admissionErr = ErrCacheCapacityUnknown
 		} else {
-			admissionErr = DownloadAdmissionFor(e.Size, stats.TotalBytes)
+			admissionErr = DownloadAdmissionFor(e.Size, pinnedBytes)
 		}
 		if admissionErr != nil {
 			if e.LastError != admissionErr.Error() {
@@ -565,11 +565,11 @@ func (p *Prefetcher) VerifyAndRepair(ctx context.Context) (*VerifyReport, error)
 			}
 		}
 		if currentDemand < 0 {
-			stats, err := p.store.AggregateStats()
+			bytes, err := p.store.PinnedBytes()
 			if err != nil {
 				return report, fmt.Errorf("%w: %v", ErrCacheCapacityUnknown, err)
 			}
-			currentDemand = stats.TotalBytes
+			currentDemand = bytes
 		}
 		if err := DownloadAdmissionFor(e.Size, currentDemand); err != nil {
 			report.Note = err.Error()
@@ -676,18 +676,18 @@ func (p *Prefetcher) prefetch(e Entry) (retErr error) {
 			}
 		}
 	}
-	stats, statsErr := p.store.AggregateStats()
+	pinnedBytes, statsErr := p.store.PinnedBytes()
 	admissionErr := error(nil)
 	if statsErr != nil {
 		admissionErr = fmt.Errorf("%w: pinned demand unavailable: %v", ErrCacheCapacityUnknown, statsErr)
 	} else {
-		admissionErr = DownloadAdmissionFor(e.Size, stats.TotalBytes)
+		admissionErr = DownloadAdmissionFor(e.Size, pinnedBytes)
 		// The pinned set outgrew the cache budget: grow the cache now and
 		// check once more, rather than wait for the next guard pass (up to a
 		// minute at "pending, 0 B/s").
 		if errors.Is(admissionErr, ErrInsufficientCacheCapacity) {
 			if b := p.blockPinner(); b != nil && p.growCacheFor(b) {
-				admissionErr = DownloadAdmissionFor(e.Size, stats.TotalBytes)
+				admissionErr = DownloadAdmissionFor(e.Size, pinnedBytes)
 			}
 		}
 	}
@@ -797,7 +797,7 @@ func (p *Prefetcher) prefetch(e Entry) (retErr error) {
 	nextCapacityCheck := int64(32 << 20)
 	for totalRead < want.Size {
 		if !filled && totalRead >= nextCapacityCheck {
-			if err := DownloadAdmissionFor(e.Size, stats.TotalBytes); err != nil {
+			if err := DownloadAdmissionFor(e.Size, pinnedBytes); err != nil {
 				_ = f.Close()
 				return err
 			}

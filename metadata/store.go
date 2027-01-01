@@ -4260,24 +4260,20 @@ func (s *Store) evictOldest() {
 	s.childrenIdx = newChildrenIdx
 }
 
-// rebuildCaches loads all entries from SQLite into the in-memory caches.
+// rebuildCaches loads the entries that fit the RAM bound from SQLite into the
+// in-memory caches (boot_load.go).
 func (s *Store) rebuildCaches() error {
-	rows, err := s.db.Query(
-		`SELECT ` + serveColumns + ` FROM entries`)
-	if err != nil {
-		return err
-	}
-	defer rows.Close()
+	// QA-30 Layer B HIGH-2: pre-fetch pinned set outside the lock.
+	s.stagePinnedForEviction()
+	s.mu.RLock()
+	pinned := s.pinnedSetForEviction
+	pinErr := s.pinnedSetErr
+	s.mu.RUnlock()
 
 	iCache := make(map[uint64]*Entry)
 	pCache := make(map[string]*Entry)
 	cIdx := make(map[string]map[string]*Entry)
-
-	for rows.Next() {
-		e, err := scanEntry(rows)
-		if err != nil {
-			return err
-		}
+	add := func(e *Entry) {
 		iCache[e.Inode] = e
 		pCache[e.Path] = e
 		children, ok := cIdx[e.ParentPath]
@@ -4287,14 +4283,22 @@ func (s *Store) rebuildCaches() error {
 		}
 		children[e.Path] = e
 	}
-
-	// QA-30 Layer B HIGH-2: pre-fetch pinned set outside the lock.
-	s.stagePinnedForEviction()
+	// Which files are pinned can be unknown; then all are read, and
+	// evictOldest keeps all.
+	partial, err := s.residentEntries(pinned, pinErr != nil, add)
+	if err != nil {
+		return err
+	}
 
 	s.mu.Lock()
+	defer s.mu.Unlock()
 	s.inodeCache = iCache
 	s.pathCache = pCache
 	s.childrenIdx = cIdx
+	if partial {
+		s.cacheEvicted.Store(true) // before anyone sees the partial index
+		log.Printf("metadata: RAM shadow holds %d entries; the others are served from the local SQLite mirror", len(pCache))
+	}
 	s.evictOldest()
 	// Recalled metadata is a fresh RAM publication. This identity is process-local;
 	// cached bytes still require a new complete read and descriptor validation.
@@ -4307,9 +4311,7 @@ func (s *Store) rebuildCaches() error {
 	// exactly the serving state. (evictOldest's own per-drop subtractions
 	// above ran against the superseded maps; this recompute replaces them.)
 	s.recomputeSubtreeAggregatesLocked()
-	s.mu.Unlock()
-
-	return rows.Err()
+	return nil
 }
 
 // MakeEntry is a convenience constructor.

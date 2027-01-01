@@ -263,11 +263,11 @@ func (p *Prefetcher) entryCurrent(e Entry) bool {
 // (juicefs still refuses what the disk cannot hold). It reports whether the
 // capacity grew.
 func (p *Prefetcher) growCacheFor(b BlockPinner) bool {
-	stats, err := p.store.AggregateStats()
+	pinnedBytes, err := p.store.PinnedBytes()
 	if err != nil {
 		return false
 	}
-	want := CacheBytesForPins(stats.TotalBytes)
+	want := CacheBytesForPins(pinnedBytes)
 	before := CacheBudgetBytes()
 	if want <= before {
 		return false
