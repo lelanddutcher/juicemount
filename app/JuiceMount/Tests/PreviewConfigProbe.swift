@@ -474,9 +474,20 @@ struct PreviewConfigProbe {
                      && !portAdvice.informativeText.lowercased().contains("bucket url"),
                      "stale generic Redis/bucket advice leaked into port error")
 
-        let authAdvice = RemediationAdvice.build(kind: .startFailed, rawError: "redis://alice:topsecret@10.0.0.5:30179/1: WRONGPASS")
-        precondition(!authAdvice.informativeText.contains("topsecret") && authAdvice.informativeText.contains("***"),
-                     "credential was not redacted in remediation alert")
+        let authAdvice = RemediationAdvice.build(kind: .startFailed, rawError: "redis://alice:p@ss@word@10.0.0.5:30179/1: WRONGPASS")
+        precondition(!authAdvice.informativeText.contains("p@ss") && !authAdvice.informativeText.contains("word@")
+                     && authAdvice.informativeText.contains("redis://alice:***@10.0.0.5:30179/1"),
+                     "credential with @ was not fully redacted: \(authAdvice.informativeText)")
+        let trailingEmail = RemediationAdvice.sanitizeErrorDetail("redis://alice:p@ss@10.0.0.5:30179, contact=admin@example.com")
+        precondition(trailingEmail.contains("redis://alice:***@10.0.0.5:30179") && trailingEmail.contains("admin@example.com"),
+                     "credential redaction over-consumed past host: \(trailingEmail)")
+
+        let incompleteStop = RemediationAdvice.build(kind: .startFailed, rawError: "previous shutdown is incomplete")
+        precondition(incompleteStop.tryThis.contains("Stop everything") && incompleteStop.tryThis.contains("Start"),
+                     "incomplete stop advice missing Stop everything -> Start")
+        let alreadyRunning = RemediationAdvice.build(kind: .startFailed, rawError: "server already running")
+        precondition(alreadyRunning.tryThis.contains("Stop everything") && alreadyRunning.tryThis.contains("Start"),
+                     "already running advice missing Stop everything -> Start")
 
         let cacheAdvice = RemediationAdvice.build(kind: .clearCacheFailed, rawError: "file busy")
         precondition(!cacheAdvice.informativeText.contains("rm -rf"), "stale rm -rf advice remained")
@@ -512,6 +523,16 @@ struct PreviewConfigProbe {
                      "password must not auto-attach to new host")
         precondition(prefs.reusableSavedPasswordAccount == "redis://mac-edit@10.0.0.5:30179",
                      "reusable password account not surfaced")
+        // Never allow reuse across TLS downgrade, username change, or port change.
+        precondition(!ServerAddressInput.canReuseSavedPassword(fromAccount: "rediss://mac-edit@10.0.0.5:30179",
+                                                               toAccount: "redis://mac-edit@10.0.0.9:30179"),
+                     "password reuse allowed across rediss -> redis downgrade")
+        precondition(!ServerAddressInput.canReuseSavedPassword(fromAccount: "redis://mac-edit@10.0.0.5:30179",
+                                                               toAccount: "redis://other-user@10.0.0.9:30179"),
+                     "password reuse allowed across username change")
+        precondition(!ServerAddressInput.canReuseSavedPassword(fromAccount: "redis://mac-edit@10.0.0.5:30179",
+                                                               toAccount: "redis://mac-edit@10.0.0.9:6379"),
+                     "password reuse allowed across port change")
         precondition(prefs.reuseSavedPasswordForCurrentEndpoint(), "reuseSavedPasswordForCurrentEndpoint returned false")
         Preferences.credentialWrites.sync {}
         precondition(prefs.redisPasswordStatus == .saved(account: "redis://mac-edit@10.0.0.9:30179"),
@@ -565,13 +586,19 @@ struct PreviewConfigProbe {
         precondition(UpdateCheckPolicy.parseGitHubReleaseJSON(Data(draftJSON.utf8), currentVersion: "0.5.2") == nil,
                      "draft release was not ignored")
 
-        // E-25: App location guard (Downloads, DMG, Translocation vs /Applications).
+        // E-25: App location guard (Downloads, DMG, Translocation, temp vs /Applications, ~/Applications, dev build).
         precondition(AppLocationGuard.issue(forBundlePath: "/Applications/JuiceMount.app", home: "/Users/example") == nil,
                      "/Applications/JuiceMount.app was blocked")
+        precondition(AppLocationGuard.issue(forBundlePath: "/Users/example/Applications/JuiceMount.app", home: "/Users/example") == nil,
+                     "~/Applications/JuiceMount.app was blocked")
+        precondition(AppLocationGuard.issue(forBundlePath: "/Users/example/src/juicemount/build/JuiceMount.app", home: "/Users/example") == nil,
+                     "local build/JuiceMount.app was blocked")
         precondition(AppLocationGuard.issue(forBundlePath: "/Users/example/Downloads/JuiceMount.app", home: "/Users/example") == .downloads,
                      "Downloads launch not detected")
         precondition(AppLocationGuard.issue(forBundlePath: "/Volumes/JuiceMount/JuiceMount.app", home: "/Users/example") == .diskImage,
                      "DMG launch not detected")
+        precondition(AppLocationGuard.issue(forBundlePath: "/tmp/JuiceMount.app", home: "/Users/example") == .temporaryLocation,
+                     "temp dir launch not detected")
         let trans = AppLocationGuard.issue(forBundlePath: "/private/var/folders/aa/T/AppTranslocation/123/d/JuiceMount.app", home: "/Users/example")
         precondition(trans == .translocated && !(trans?.canOfferAutomaticMove ?? true), "App Translocation not detected")
         precondition(AppLocationGuard.issue(forBundlePath: "/Users/example/Downloads/JuiceMount.app", home: "/Users/example", isolated: true) == nil,

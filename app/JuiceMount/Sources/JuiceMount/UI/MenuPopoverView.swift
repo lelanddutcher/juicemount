@@ -171,6 +171,13 @@ struct MenuPopoverView: View {
         // back to MainActor to publish. The view rerenders via the
         // @Bindable server reference.
         server.refreshCacheStatus()
+        if isStopped {
+            healthFetchedAt = .distantPast
+            warmup = nil
+            if !projectLeases.isEmpty { projectLeases = [] }
+            refreshHelperStatus()
+            return
+        }
         updatePinRate()
         refreshSelfTest()
         refreshWarmup()
@@ -2538,8 +2545,8 @@ struct MenuPopoverView: View {
             )
         case .error(let reason):
             // E-10: a failed Start must never trap the user behind a greyed-out
-            // Start button. Retry Start is immediately clickable; Stop
-            // everything remains available below as a clean optional reset.
+            // Start button. Retry Start is immediately clickable; when a prior
+            // Stop did not finish cleanly, guide Stop everything first.
             ActionButton(
                 title: server.linkTestInFlight ? "Testing Link…" :
                     (server.lifecycleOperationInFlight ? "Finishing stop…" : "Retry Start"),
@@ -2548,7 +2555,9 @@ struct MenuPopoverView: View {
                 disabled: server.linkTestInFlight || server.lifecycleOperationInFlight,
                 action: { server.start() }
             )
-            let detail = RemediationAdvice.sanitizeErrorDetail(reason)
+            let detail = server.lastShutdownOutcome != nil
+                ? "Previous stop is incomplete — close apps using the volume, then click Stop everything, then Start."
+                : RemediationAdvice.sanitizeErrorDetail(reason)
             if !detail.isEmpty {
                 Text(detail)
                     .font(.caption2)

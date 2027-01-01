@@ -29,6 +29,7 @@ struct PreferencesWindowView: View {
     @State private var nasAddressDraft = ""
     @State private var nasAddressError: String?
     @State private var nasAddressSavedNote: String?
+    @State private var showApplyRestartConfirm = false
     // Connection tab: Redis password entry. The draft never leaves this view
     // except through Preferences.setRedisPassword (Keychain).
     @State private var redisPasswordDraft = ""
@@ -91,6 +92,23 @@ struct PreferencesWindowView: View {
         //
         // A size here would restore the second authority and with it the loop.
         .frame(minWidth: 560, minHeight: 420)
+        .confirmationDialog(
+            "Apply settings and restart volume?",
+            isPresented: $showApplyRestartConfirm,
+            titleVisibility: .visible
+        ) {
+            Button("Apply & Restart", role: .destructive) {
+                server.restartFull()
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("Stops the volume and starts it again with your saved settings. Finder and apps using the volume will briefly disconnect." + applyRestartSpoolWarning)
+        }
+    }
+
+    private var applyRestartSpoolWarning: String {
+        guard let s = server.spoolStatus, s.enabled, s.hasActivity else { return "" }
+        return "\n\n\(s.pendingFiles) file\(s.pendingFiles == 1 ? "" : "s") (\(formatBytesPrefs(s.pendingBytes))) and \(s.pendingSymlinks) link\(s.pendingSymlinks == 1 ? "" : "s") are still pending — they stay queued on this Mac and resume on the next Start (keep the write spool enabled)."
     }
 
     // MARK: - General
@@ -276,7 +294,7 @@ struct PreferencesWindowView: View {
                             .font(.caption)
                             .foregroundStyle(MenuPopoverView.glanceAmber)
                         Spacer()
-                        Button("Apply & Restart") { server.restartFull() }
+                        Button("Apply & Restart…") { showApplyRestartConfirm = true }
                             .controlSize(.small)
                             .disabled(server.lifecycleOperationInFlight || server.linkTestInFlight || isStartingState)
                     }
@@ -972,8 +990,8 @@ struct PreferencesWindowView: View {
             Section {
                 if let status = server.restartConfigurationStatus {
                     LabeledContent("Apply saved settings to the running volume") {
-                        Button("Apply & Restart") {
-                            server.restartFull()
+                        Button("Apply & Restart…") {
+                            showApplyRestartConfirm = true
                         }
                         .buttonStyle(.borderedProminent)
                         .disabled(!isRunningLike || server.lifecycleOperationInFlight || server.linkTestInFlight)
@@ -981,10 +999,17 @@ struct PreferencesWindowView: View {
                     Label(status, systemImage: "clock.arrow.circlepath")
                         .font(.caption)
                         .foregroundStyle(MenuPopoverView.glanceAmber)
-                } else {
+                } else if server.canSoftRestart {
                     LabeledContent("Restart the mounted volume") {
                         Button("Restart Server") {
                             server.restart()
+                        }
+                        .disabled(!isRunningLike || server.lifecycleOperationInFlight || server.linkTestInFlight)
+                    }
+                } else {
+                    LabeledContent("Restart the mounted volume") {
+                        Button("Restart Server…") {
+                            showApplyRestartConfirm = true
                         }
                         .disabled(!isRunningLike || server.lifecycleOperationInFlight || server.linkTestInFlight)
                     }

@@ -75,12 +75,21 @@ enum AppBundleMover {
 
     static func guideOrMoveToApplications() {
         guard let issue = currentIssue else { return }
+        // Never move a running app bundle out from under an active serving
+        // process or mounted volume.
+        if NFSBridge.isRunning {
+            showGuidanceAlert(
+                title: "Stop JuiceMount before moving it",
+                message: "JuiceMount's background service or mounted volume is currently running. Click Stop everything in the menu first, then move JuiceMount to Applications."
+            )
+            return
+        }
         let currentURL = Bundle.main.bundleURL
         let applicationsURL = URL(fileURLWithPath: "/Applications", isDirectory: true)
         let destURL = applicationsURL.appendingPathComponent("JuiceMount.app", isDirectory: true)
 
         // Translocated bundles live on a read-only randomized mount whose copy
-        // keeps quarantine; Finder drag from Downloads into /Applications clears it.
+        // keeps quarantine; Finder drag from Downloads into Applications clears it.
         guard issue.canOfferAutomaticMove else {
             revealApplicationsAndSource(currentURL: currentURL, applicationsURL: applicationsURL, isTranslocated: true)
             showGuidanceAlert(
@@ -105,14 +114,27 @@ enum AppBundleMover {
             return
         }
 
+        var stagingURL: URL?
         do {
             if issue.copiesInsteadOfMoves {
-                try FileManager.default.copyItem(at: currentURL, to: destURL)
+                // Stage copy to a hidden sibling in /Applications first so a
+                // failed or interrupted copy never leaves a broken bundle.
+                let staged = applicationsURL.appendingPathComponent(
+                    ".JuiceMount.app.staging-\(UUID().uuidString)",
+                    isDirectory: true
+                )
+                stagingURL = staged
+                try FileManager.default.copyItem(at: currentURL, to: staged)
+                try FileManager.default.moveItem(at: staged, to: destURL)
+                stagingURL = nil
             } else {
                 try FileManager.default.moveItem(at: currentURL, to: destURL)
             }
             let config = NSWorkspace.OpenConfiguration()
             config.activates = true
+            // Launch a distinct instance at /Applications/JuiceMount.app so
+            // macOS does not simply activate the current PID before terminate.
+            config.createsNewApplicationInstance = true
             NSWorkspace.shared.openApplication(at: destURL, configuration: config) { _, error in
                 Task { @MainActor in
                     if let error {
@@ -126,10 +148,13 @@ enum AppBundleMover {
                 }
             }
         } catch {
+            if let stagingURL {
+                try? FileManager.default.removeItem(at: stagingURL)
+            }
             revealApplicationsAndSource(currentURL: currentURL, applicationsURL: applicationsURL, isTranslocated: false)
             showGuidanceAlert(
                 title: issue.headline,
-                message: "macOS didn't allow moving JuiceMount automatically (\(error.localizedDescription)). Drag JuiceMount.app into Applications, then open it from Applications."
+                message: "macOS didn't allow moving JuiceMount automatically (\(error.localizedDescription)). Drag JuiceMount.app into Applications (or ~/Applications), then open it from there."
             )
         }
     }

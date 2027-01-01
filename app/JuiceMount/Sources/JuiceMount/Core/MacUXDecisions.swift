@@ -220,6 +220,28 @@ enum ServerAddressInput {
         ))
     }
 
+    /// E-20: allow explicit saved-password reuse ONLY when scheme, port, and
+    /// username all match and only the host changed — never across a
+    /// `rediss -> redis` TLS downgrade, a username change, or a port change.
+    static func canReuseSavedPassword(fromAccount previous: String, toAccount current: String) -> Bool {
+        guard previous != current,
+              let prev = URLComponents(string: previous),
+              let curr = URLComponents(string: current),
+              let prevScheme = prev.scheme?.lowercased(),
+              let currScheme = curr.scheme?.lowercased(),
+              prevScheme == currScheme,
+              let prevHost = prev.host?.lowercased(), !prevHost.isEmpty,
+              let currHost = curr.host?.lowercased(), !currHost.isEmpty,
+              prevHost != currHost else {
+            return false
+        }
+        let prevUser = prev.user ?? ""
+        let currUser = curr.user ?? ""
+        let prevPort = prev.port ?? 6379
+        let currPort = curr.port ?? 6379
+        return prevUser == currUser && prevPort == currPort
+    }
+
     private static func stripBrackets(_ host: String) -> String {
         if host.hasPrefix("["), host.hasSuffix("]") {
             return String(host.dropFirst().dropLast())
@@ -297,9 +319,11 @@ enum ServerAddressInput {
 
 // MARK: - E-25: App Location Guard (Downloads / Disk Image / Translocation)
 
-/// Detects when JuiceMount.app is running from ~/Downloads, a disk image,
-/// Gatekeeper App Translocation, or another location outside /Applications
-/// before attempting SMAppService LaunchAgent/LaunchDaemon/LoginItem setup.
+/// Detects when JuiceMount.app is running from an unsafe location
+/// (~/Downloads, a disk image, Gatekeeper App Translocation, or a temp/Trash
+/// folder) before attempting SMAppService LaunchAgent/LaunchDaemon/LoginItem
+/// setup. Allows /Applications, ~/Applications (standard users), and local
+/// developer build paths.
 enum AppLocationGuard {
     static let refusalPrefix = "Move JuiceMount to the Applications folder"
 
@@ -308,7 +332,6 @@ enum AppLocationGuard {
         case diskImage
         case downloads
         case temporaryLocation
-        case outsideApplications
 
         var headline: String { "Move JuiceMount to Applications" }
 
@@ -321,20 +344,18 @@ enum AppLocationGuard {
             case .downloads:
                 return "JuiceMount is running from your Downloads folder."
             case .temporaryLocation:
-                return "JuiceMount is running from a temporary folder."
-            case .outsideApplications:
-                return "JuiceMount is running outside the Applications folder."
+                return "JuiceMount is running from a temporary or Trash folder."
             }
         }
 
         var guidance: String {
             switch self {
             case .translocated:
-                return "Drag JuiceMount.app into /Applications in Finder, then open it from Applications. Background helpers cannot be registered from a quarantined temporary path."
+                return "Drag JuiceMount.app into Applications in Finder, then open it from Applications. Background helpers cannot be registered from a quarantined temporary path."
             case .diskImage:
-                return "Copy JuiceMount.app into /Applications, eject the disk image, and open JuiceMount from Applications before setting up background helpers."
-            case .downloads, .temporaryLocation, .outsideApplications:
-                return "Move JuiceMount.app into /Applications and open it from there before enabling background helpers or Start at Login."
+                return "Copy JuiceMount.app into Applications, eject the disk image, and open JuiceMount from Applications before setting up background helpers."
+            case .downloads, .temporaryLocation:
+                return "Move JuiceMount.app into Applications and open it from there before enabling background helpers or Start at Login."
             }
         }
 
@@ -366,7 +387,12 @@ enum AppLocationGuard {
         let standardized = (trimmed as NSString).standardizingPath
         guard standardized.hasSuffix(".app") else { return nil }
 
-        if standardized.hasPrefix("/Applications/") || standardized.hasPrefix("/System/Applications/") {
+        let stdHome = (home as NSString).standardizingPath
+        let cleanHome = stdHome.hasSuffix("/") ? String(stdHome.dropLast()) : stdHome
+
+        if standardized.hasPrefix("/Applications/")
+            || standardized.hasPrefix("/System/Applications/")
+            || standardized.hasPrefix("\(cleanHome)/Applications/") {
             return nil
         }
         if trimmed.contains("/AppTranslocation/") || standardized.contains("/AppTranslocation/") {
@@ -375,9 +401,6 @@ enum AppLocationGuard {
         if standardized.hasPrefix("/Volumes/") {
             return .diskImage
         }
-        let cleanHome = (home as NSString).standardizingPath.hasSuffix("/")
-            ? String((home as NSString).standardizingPath.dropLast())
-            : (home as NSString).standardizingPath
         if standardized.hasPrefix("\(cleanHome)/Downloads/") {
             return .downloads
         }
@@ -390,7 +413,7 @@ enum AppLocationGuard {
             || standardized.hasPrefix("/private/var/folders/") {
             return .temporaryLocation
         }
-        return .outsideApplications
+        return nil
     }
 
     static func isLocationRefusal(_ rawError: String) -> Bool {
@@ -712,10 +735,12 @@ enum RemediationAdvice {
             .replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression)
             .trimmingCharacters(in: .whitespacesAndNewlines)
         guard !collapsed.isEmpty else { return "" }
-        // Redact `scheme://user:secret@host` -> `scheme://user:***@host`
+        // Redact `scheme://user:secret@host` -> `scheme://user:***@host`.
+        // Greedy match up to the last `@` inside the authority so passwords
+        // containing `@` never leak their suffix.
         let redacted: String
         if let regex = try? NSRegularExpression(
-            pattern: "(rediss?|https?)://([^/\\s:@]*):([^/\\s@]+)@",
+            pattern: "(rediss?|https?)://([^/\\s:@]*):([^/\\s,\"')\\]]+)@",
             options: [.caseInsensitive]
         ) {
             let range = NSRange(collapsed.startIndex..<collapsed.endIndex, in: collapsed)
@@ -743,6 +768,12 @@ enum RemediationAdvice {
     private static func resolveCause(kind: RemediationKind, lower: String) -> String {
         if AppLocationGuard.isLocationRefusal(lower) || lower.contains("move juicemount to the applications folder") {
             return "JuiceMount must be in the Applications folder before macOS can register its background service and eject helper."
+        }
+        if lower.contains("previous shutdown is incomplete") || lower.contains("shutdown is incomplete") {
+            return "JuiceMount's previous stop did not finish cleanly, so a new start is blocked until teardown completes."
+        }
+        if lower.contains("server already running") {
+            return "The background JuiceMount service is still running from an earlier session or unhealthy mount."
         }
         if lower.contains("cache volume identity is not qualified") || lower.contains("bind selected cache volume") {
             return "The NAS volume looks newly created or reformatted and no longer matches this Mac's saved cache."
@@ -809,7 +840,13 @@ enum RemediationAdvice {
 
     private static func resolveTryThis(kind: RemediationKind, lower: String) -> String {
         if lower.contains("move juicemount to the applications folder") {
-            return "Move JuiceMount.app into /Applications, open it from Applications, and click Start again."
+            return "Move JuiceMount.app into Applications, open it from Applications, and click Start again."
+        }
+        if lower.contains("previous shutdown is incomplete") || lower.contains("shutdown is incomplete") {
+            return "Close any apps still using files on the volume, then click Stop everything, then Start."
+        }
+        if lower.contains("server already running") {
+            return "Click Stop everything, wait a moment for teardown to finish, then click Start."
         }
         if lower.contains("cache volume identity is not qualified") || lower.contains("bind selected cache volume") {
             return "Confirm no unsent uploads remain on this Mac, then reset or archive this Mac's local metadata cache before starting against the new NAS volume. Click Copy diagnostic if you need support."

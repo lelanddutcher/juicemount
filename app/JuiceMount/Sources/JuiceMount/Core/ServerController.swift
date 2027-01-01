@@ -109,6 +109,11 @@ public final class ServerController {
     /// effective config cannot be reconstructed from saved preferences.
     private var appliedServerConfig: NFSBridge.ServerConfig?
 
+    /// Snapshot of preferences when attaching to an already-running service at
+    /// launch. Used so Preferences does not falsely show an "Apply & Restart"
+    /// banner before the user actually edits a setting in this session.
+    private var attachedLaunchConfig: NFSBridge.ServerConfig?
+
     /// Latest opt-in release update notice (E-21). Nil when automatic checks
     /// are off, offline, or already on the latest release. Never triggers
     /// automatic download or installation.
@@ -116,14 +121,24 @@ public final class ServerController {
     private var updateCheckTask: Task<Void, Never>?
     private var updateCheckTimer: Timer?
 
+    /// True when the warm `restart()` path (stopMount → start) can safely
+    /// reuse the retained FUSE lifecycle with the current saved config.
+    public var canSoftRestart: Bool {
+        guard isRunningLike, let appliedServerConfig else { return false }
+        return preferences.toServerConfig() == appliedServerConfig
+    }
+
     /// Saved settings can differ from the live FUSE lifecycle. Keep that
-    /// distinction visible while a mounted server is still serving files.
+    /// distinction visible while a mounted server is still serving files,
+    /// without falsely triggering on an attached service when nothing changed.
     public var restartConfigurationStatus: String? {
         guard isRunningLike else { return nil }
-        guard let appliedServerConfig else {
-            return "The current volume settings cannot be verified. Click Apply & Restart to reconnect with your saved settings."
+        let current = preferences.toServerConfig()
+        if let appliedServerConfig {
+            guard current != appliedServerConfig else { return nil }
+            return "Settings saved. The mounted volume still uses its previous connection — click Apply & Restart to use the new settings."
         }
-        guard preferences.toServerConfig() == appliedServerConfig else {
+        if let attachedLaunchConfig, current != attachedLaunchConfig {
             return "Settings saved. The mounted volume still uses its previous connection — click Apply & Restart to use the new settings."
         }
         return nil
@@ -231,6 +246,7 @@ public final class ServerController {
         // Reflect the actual Go-side state on launch
         if NFSBridge.isRunning {
             self.state = .running
+            self.attachedLaunchConfig = preferences.toServerConfig()
             // QA-24 fix (2026-05-19): when the app launches while the Go
             // daemon is ALREADY running (re-launch with daemon still alive),
             // App.swift skips server.start() — which used to be the only
@@ -349,24 +365,21 @@ public final class ServerController {
     }
 
     private func start(config cfg: NFSBridge.ServerConfig, automatic: Bool = false) {
-        let canStart: Bool
-        switch state {
-        case .idle:
-            canStart = true
-        case .error, .disconnected:
-            canStart = !automatic
-        default:
-            canStart = false
-        }
+        let isErrorState: Bool
+        if case .error = state { isErrorState = true } else { isErrorState = false }
+        let canStart: Bool = automatic
+            ? (state == .idle)
+            : StoppedStateDecision.canStartManually(
+                isIdle: state == .idle,
+                isError: isErrorState,
+                isDisconnected: state == .disconnected
+            )
         guard canStart else { return }
         guard !lifecycleOperationInFlight, !linkTestInFlight else { return }
-        if case .error = state { appliedServerConfig = nil }
-        if case .disconnected = state { appliedServerConfig = nil }
+        let priorState = state
         lifecycleGeneration &+= 1
         let generation = lifecycleGeneration
         state = .starting
-        lastError = nil
-        lastShutdownOutcome = nil
         effectiveSpoolEnabled = nil
         effectiveRecoveryEnabled = nil
         userStopRequested = false
@@ -380,6 +393,18 @@ public final class ServerController {
         log.info("Starting server with mount \(cfg.mountPoint, privacy: .public) (spool=\(cfg.spoolEnable, privacy: .public))")
         workQueue.async { [weak self] in
             guard let self else { return }
+            // Must-fix #1: if the serving process is still alive (e.g. engine
+            // unhealthy while `.disconnected`), refuse cleanly without wiping
+            // `appliedServerConfig` or `lastShutdownOutcome`.
+            if !automatic && NFSBridge.isRunning {
+                Task { @MainActor in
+                    guard generation == self.lifecycleGeneration, !self.userStopRequested else { return }
+                    self.state = priorState
+                    self.lastError = "server already running"
+                    presentRemediation(.startFailed, rawError: "server already running")
+                }
+                return
+            }
             do {
                 NetworkCostMonitor.shared.waitForInitialPathAndApply()
                 let addr = try (automatic ? NFSBridge.autoStart(config: cfg) : NFSBridge.start(config: cfg))
@@ -421,7 +446,9 @@ public final class ServerController {
                     self.state = .starting
                     self.awaitingFirstHealth = true
                     self.lastError = nil
+                    self.lastShutdownOutcome = nil
                     self.appliedServerConfig = cfg
+                    self.attachedLaunchConfig = nil
                     // Record the daemon's minted cache size only when this
                     // start could have spawned it (nil = no live daemon).
                     // After a soft-stop/restart the daemon SURVIVED with its
@@ -490,6 +517,7 @@ public final class ServerController {
                 // with it, so the next start() records fresh ones.
                 self?.appliedSsdCacheGB = nil
                 self?.appliedServerConfig = nil
+                self?.attachedLaunchConfig = nil
                 self?.effectiveSpoolEnabled = nil
                 self?.effectiveRecoveryEnabled = nil
                 completion?()

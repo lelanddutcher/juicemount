@@ -122,21 +122,32 @@ enum UnmountHelperDecision {
         guard !trimmed.isEmpty else { return nil }
         let standardized = (trimmed as NSString).standardizingPath
         guard standardized.hasSuffix(".app") else { return nil }
-        if standardized.hasPrefix("/Applications/") || standardized.hasPrefix("/System/Applications/") {
+        let stdHome = (home as NSString).standardizingPath
+        let cleanHome = stdHome.hasSuffix("/") ? String(stdHome.dropLast()) : stdHome
+        if standardized.hasPrefix("/Applications/")
+            || standardized.hasPrefix("/System/Applications/")
+            || standardized.hasPrefix("\(cleanHome)/Applications/") {
             return nil
         }
         if trimmed.contains("/AppTranslocation/") || standardized.contains("/AppTranslocation/") {
-            return "\(moveToApplicationsPrefix) before setting up the eject helper. JuiceMount is running from a temporary macOS quarantine folder. Drag JuiceMount.app into /Applications in Finder, then open it from Applications."
+            return "\(moveToApplicationsPrefix) before setting up the eject helper. JuiceMount is running from a temporary macOS quarantine folder. Drag JuiceMount.app into Applications in Finder, then open it from Applications."
         }
         if standardized.hasPrefix("/Volumes/") {
-            return "\(moveToApplicationsPrefix) before setting up the eject helper. JuiceMount is running from a disk image. Copy JuiceMount.app into /Applications, eject the disk image, and open it from Applications."
+            return "\(moveToApplicationsPrefix) before setting up the eject helper. JuiceMount is running from a disk image. Copy JuiceMount.app into Applications, eject the disk image, and open it from Applications."
         }
-        let stdHome = (home as NSString).standardizingPath
-        let cleanHome = stdHome.hasSuffix("/") ? String(stdHome.dropLast()) : stdHome
         if standardized.hasPrefix("\(cleanHome)/Downloads/") {
-            return "\(moveToApplicationsPrefix) before setting up the eject helper. JuiceMount is running from your Downloads folder. Move JuiceMount.app into /Applications and open it from there."
+            return "\(moveToApplicationsPrefix) before setting up the eject helper. JuiceMount is running from your Downloads folder. Move JuiceMount.app into Applications and open it from there."
         }
-        return "\(moveToApplicationsPrefix) before setting up the eject helper. Move JuiceMount.app into /Applications and open it from there."
+        if standardized.hasPrefix("\(cleanHome)/Desktop/")
+            || standardized.hasPrefix("\(cleanHome)/.Trash/")
+            || standardized.contains("/.Trashes/")
+            || standardized.hasPrefix("/tmp/")
+            || standardized.hasPrefix("/private/tmp/")
+            || standardized.hasPrefix("/var/folders/")
+            || standardized.hasPrefix("/private/var/folders/") {
+            return "\(moveToApplicationsPrefix) before setting up the eject helper. JuiceMount is running from a temporary or Trash folder. Move JuiceMount.app into Applications and open it from there."
+        }
+        return nil
     }
 
     static let approvalMessage = gatePrefix + " to safely eject its volume if JuiceMount stops responding. Turn on JuiceMount in System Settings → General → Login Items & Extensions, then Start again."

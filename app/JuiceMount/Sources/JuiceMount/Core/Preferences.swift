@@ -479,14 +479,15 @@ public final class Preferences {
 
     /// E-20: non-nil when a password is already held in memory for a previous
     /// endpoint (for example, the NAS's old IP address) and the current URL
-    /// points to a different endpoint without a saved password yet. Never
-    /// attaches automatically; Settings offers an explicit one-click reuse
-    /// button.
+    /// points to a different host with the SAME scheme, port, and username
+    /// (never across a `rediss -> redis` downgrade, port change, or username
+    /// change). Never attaches automatically; Settings offers an explicit
+    /// one-click reuse button.
     public var reusableSavedPasswordAccount: String? {
         guard !redisPassword.isEmpty,
               let previous = redisPasswordAccount,
               let current = RedisURLCredential.account(for: redisURL),
-              previous != current else {
+              ServerAddressInput.canReuseSavedPassword(fromAccount: previous, toAccount: current) else {
             return nil
         }
         return previous
