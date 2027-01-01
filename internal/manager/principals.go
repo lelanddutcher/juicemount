@@ -417,8 +417,8 @@ type MacPrincipal struct {
 	// ObjKeyNeedsSecret: keyd created the key but its secret never arrived;
 	// desired.json asks keyd to re-create it.
 	ObjKeyNeedsSecret bool `json:"obj_key_needs_secret,omitempty"`
-	// ObjKeyMintSeq: the desired.json seq that asked for the key (or for
-	// its re-creation); 0 = not yet written.
+	// ObjKeyMintSeq: the desired.json seq requesting the key, requesting
+	// re-creation, or clearing that request; 0 = not yet written.
 	ObjKeyMintSeq int64 `json:"obj_key_mint_seq,omitempty"`
 	// ObjKeyRemoving: keys of this Mac that the Manager stopped asking for
 	// and keyd has not yet reported gone. Forget waits for this to empty.
