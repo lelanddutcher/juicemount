@@ -25,6 +25,10 @@ struct PreferencesWindowView: View {
     @State private var selectedTab: Tab = .general
     @State private var advancedAddressesExpanded = false
     @State private var customMountExpanded = false
+    // Connection tab: plain-English NAS address updater (E-20).
+    @State private var nasAddressDraft = ""
+    @State private var nasAddressError: String?
+    @State private var nasAddressSavedNote: String?
     // Connection tab: Redis password entry. The draft never leaves this view
     // except through Preferences.setRedisPassword (Keychain).
     @State private var redisPasswordDraft = ""
@@ -96,7 +100,12 @@ struct PreferencesWindowView: View {
             Section {
                 Toggle("Start at login", isOn: $preferences.startAtLogin)
                     .onChange(of: preferences.startAtLogin) { _, newValue in
-                        LoginItemManager.setEnabled(newValue)
+                        if newValue, AppBundleMover.currentIssue != nil {
+                            preferences.startAtLogin = false
+                            AppBundleMover.guideOrMoveToApplications()
+                            return
+                        }
+                        _ = LoginItemManager.setEnabled(newValue)
                     }
                 Toggle("Global search hotkey (⌘⇧F)", isOn: $preferences.showSearchHotkey)
                     .onChange(of: preferences.showSearchHotkey) { _, newValue in
@@ -129,6 +138,13 @@ struct PreferencesWindowView: View {
                             }
                         }
                     }
+                // E-21: opt-in daily update check (read-only notice, never
+                // auto-downloads or auto-installs).
+                Toggle("Check for updates automatically", isOn: Binding(
+                    get: { preferences.automaticUpdateChecksEnabled },
+                    set: { server.setAutomaticUpdateChecksEnabled($0) }
+                ))
+                footnote("Checks GitHub once a day and shows a notice in the menu when a newer release is available. Never downloads or installs automatically.")
             } header: {
                 Text("Behavior")
             } footer: {
@@ -200,6 +216,29 @@ struct PreferencesWindowView: View {
             }
 
             Section {
+                // E-20: plain-English NAS address update (updates Redis host,
+                // Manager URL, and any matching S3 override in one step).
+                LabeledContent("NAS address") {
+                    HStack(spacing: 6) {
+                        TextField("nas.local, 10.0.0.5, or http://nas:30190", text: $nasAddressDraft)
+                            .textFieldStyle(.roundedBorder)
+                            .font(.body.monospaced())
+                            .frame(width: 230, alignment: .leading)
+                            .onSubmit { applyUpdatedNASAddress() }
+                        Button("Update Address") { applyUpdatedNASAddress() }
+                            .disabled(nasAddressDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    }
+                }
+                if let nasAddressError {
+                    Text(nasAddressError)
+                        .font(.caption)
+                        .foregroundStyle(.red)
+                } else if let nasAddressSavedNote {
+                    footnote(nasAddressSavedNote)
+                } else {
+                    footnote("Enter a new NAS hostname, IP address, or Manager web address to update your connection without hand-editing URLs.")
+                }
+
                 LabeledContent("Redis URL") {
                     TextField("redis://127.0.0.1:6379/1", text: $preferences.redisURL)
                         .textFieldStyle(.roundedBorder)
@@ -231,10 +270,21 @@ struct PreferencesWindowView: View {
                             if clean != newValue { preferences.s3EndpointOverride = clean }
                         }
                 }
+                if let status = server.restartConfigurationStatus {
+                    HStack(alignment: .center, spacing: 8) {
+                        Label(status, systemImage: "clock.arrow.circlepath")
+                            .font(.caption)
+                            .foregroundStyle(MenuPopoverView.glanceAmber)
+                        Spacer()
+                        Button("Apply & Restart") { server.restartFull() }
+                            .controlSize(.small)
+                            .disabled(server.lifecycleOperationInFlight || server.linkTestInFlight || isStartingState)
+                    }
+                }
             } header: {
                 Text("Server")
             } footer: {
-                footnote("Redis stores the JuiceFS metadata this Mac syncs from. Leave the S3 override empty for direct-LAN setups; set it when the server formatted JuiceFS with a hostname this Mac can't resolve (typical for docker-internal names) — e.g. http://<server-ip>:9000/<bucket>. Applies on the next start; the background JuiceFS daemon re-reads these only after Stop everything → Start.")
+                footnote("Redis stores the JuiceFS metadata this Mac syncs from. Leave the S3 override empty for direct-LAN setups; set it when the server formatted JuiceFS with a hostname this Mac can't resolve (typical for docker-internal names) — e.g. http://<server-ip>:9000/<bucket>. Click Apply & Restart after changing connection settings on a running volume.")
             }
 
             serverAccessSection
@@ -337,7 +387,15 @@ struct PreferencesWindowView: View {
             }
         }
         .formStyle(.grouped)
-        .onAppear { seedDerivationAnchor() }
+        .onAppear {
+            seedDerivationAnchor()
+            if nasAddressDraft.isEmpty {
+                nasAddressDraft = ServerAddressInput.displayAddress(
+                    redisURL: preferences.redisURL,
+                    managerURL: preferences.managerURL
+                )
+            }
+        }
     }
 
     // MARK: - Server access (H-8B enrollment)
@@ -671,10 +729,23 @@ struct PreferencesWindowView: View {
         case .saved(let account):
             footnote("Saved in the Keychain for \(account).")
         case .missing(let account):
-            Label("No password saved for \(account). Enter it above if this server requires one.",
-                  systemImage: "key")
-                .font(.caption)
-                .foregroundStyle(MenuPopoverView.glanceAmber)
+            VStack(alignment: .leading, spacing: 4) {
+                Label("No password saved for \(account). Enter it above if this server requires one.",
+                      systemImage: "key")
+                    .font(.caption)
+                    .foregroundStyle(MenuPopoverView.glanceAmber)
+                if let previous = preferences.reusableSavedPasswordAccount {
+                    HStack(spacing: 8) {
+                        Text("A password is saved for \(previous).")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Button("Use saved password for this address") {
+                            reuseSavedRedisPassword()
+                        }
+                        .controlSize(.small)
+                    }
+                }
+            }
         case .invalidURL:
             footnote("Enter a valid Redis URL to save a password for it.")
         }
@@ -692,6 +763,30 @@ struct PreferencesWindowView: View {
         redisPasswordDraft = ""
         preferences.setRedisPassword(draft) { ok in
             DispatchQueue.main.async { redisPasswordSaveFailed = !ok }
+        }
+    }
+
+    private func reuseSavedRedisPassword() {
+        _ = preferences.reuseSavedPasswordForCurrentEndpoint { ok in
+            DispatchQueue.main.async { redisPasswordSaveFailed = !ok }
+        }
+    }
+
+    private func applyUpdatedNASAddress() {
+        nasAddressError = nil
+        nasAddressSavedNote = nil
+        switch preferences.applyServerAddress(nasAddressDraft) {
+        case .success(let resolved):
+            var note = "Updated server address to \(resolved.host)."
+            if resolved.updatedS3Override != nil {
+                note += " Updated the matching S3 override host too."
+            }
+            if preferences.reusableSavedPasswordAccount != nil {
+                note += " Click \"Use saved password for this address\" below if the NAS password didn't change."
+            }
+            nasAddressSavedNote = note
+        case .failure(let err):
+            nasAddressError = err.localizedDescription
         }
     }
 
@@ -875,28 +970,44 @@ struct PreferencesWindowView: View {
             }
 
             Section {
-                LabeledContent("Apply settings that need a restart") {
-                    Button("Restart Server") {
-                        server.restart()
-                    }
-                    .disabled(!isRunningLike || server.restartConfigurationStatus != nil)
-                }
                 if let status = server.restartConfigurationStatus {
+                    LabeledContent("Apply saved settings to the running volume") {
+                        Button("Apply & Restart") {
+                            server.restartFull()
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .disabled(!isRunningLike || server.lifecycleOperationInFlight || server.linkTestInFlight)
+                    }
                     Label(status, systemImage: "clock.arrow.circlepath")
                         .font(.caption)
                         .foregroundStyle(MenuPopoverView.glanceAmber)
+                } else {
+                    LabeledContent("Restart the mounted volume") {
+                        Button("Restart Server") {
+                            server.restart()
+                        }
+                        .disabled(!isRunningLike || server.lifecycleOperationInFlight || server.linkTestInFlight)
+                    }
                 }
                 LabeledContent("Backend health") {
-                    HStack(spacing: 14) {
-                        healthDot("Redis", healthy: server.stats.healthRedis)
-                        healthDot("MinIO", healthy: server.stats.healthMinIO)
-                        healthDot("FUSE",  healthy: server.stats.healthFUSE)
+                    if server.state == .idle {
+                        HStack(spacing: 14) {
+                            stoppedHealthDot("Redis")
+                            stoppedHealthDot("MinIO")
+                            stoppedHealthDot("FUSE")
+                        }
+                    } else {
+                        HStack(spacing: 14) {
+                            healthDot("Redis", healthy: server.stats.healthRedis)
+                            healthDot("MinIO", healthy: server.stats.healthMinIO)
+                            healthDot("FUSE",  healthy: server.stats.healthFUSE)
+                        }
                     }
                 }
             } header: {
                 Text("Server")
             } footer: {
-                footnote("Changed settings are saved and remain pending until the volume can be safely restarted.")
+                footnote("Apply & Restart stops and restarts the volume with your saved settings. The Finder mount briefly disconnects while reconnecting.")
             }
 
             Section {
@@ -1028,6 +1139,18 @@ struct PreferencesWindowView: View {
                 .frame(width: 8, height: 8)
             Text(label).font(.caption)
         }
+    }
+
+    private func stoppedHealthDot(_ label: String) -> some View {
+        HStack(spacing: 4) {
+            Circle()
+                .fill(Color.gray.opacity(0.6))
+                .frame(width: 8, height: 8)
+            Text(label)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        }
+        .help("\(label): stopped")
     }
 
     // MARK: - LB-4: volume name → mount point derivation

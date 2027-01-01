@@ -34,4 +34,38 @@ enum SearchNavigation {
              (try? item.resourceValues(forKeys: [.isDirectoryKey]))?.isDirectory ?? false)
         })
     }
+
+    /// Resolves a search result path under the mounted volume root, normalizing
+    /// leading slashes and rejecting traversal components (`..`) or control
+    /// characters so drag-and-drop and Finder reveal always target inside the
+    /// volume.
+    static func fileURL(mountPoint: String, relativePath: String, isDirectory: Bool = false) -> URL? {
+        let trimmedMount = mountPoint.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedMount.isEmpty else { return nil }
+        let stripped = String(relativePath.drop(while: { $0 == "/" }))
+        guard !stripped.isEmpty else { return nil }
+        let components = stripped.split(separator: "/", omittingEmptySubsequences: true)
+        guard !components.isEmpty else { return nil }
+        for part in components {
+            if part == "." || part == ".." { return nil }
+            if part.unicodeScalars.contains(where: { $0.value < 0x20 || $0.value == 0x7F }) {
+                return nil
+            }
+        }
+        var url = URL(fileURLWithPath: trimmedMount, isDirectory: true)
+        for (idx, part) in components.enumerated() {
+            let isLast = idx == components.count - 1
+            url.appendPathComponent(String(part), isDirectory: isLast ? isDirectory : true)
+        }
+        return url
+    }
+
+    /// Builds an NSItemProvider carrying the file URL reference (`public.file-url`)
+    /// without reading file contents into memory, suitable for dragging single
+    /// or multi-selected results into Finder, Premiere Pro, or DaVinci Resolve.
+    static func dragItemProvider(for url: URL, suggestedName: String? = nil) -> NSItemProvider {
+        let provider = NSItemProvider(object: url as NSURL)
+        provider.suggestedName = suggestedName ?? url.lastPathComponent
+        return provider
+    }
 }

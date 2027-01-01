@@ -85,6 +85,7 @@ struct PreviewConfigProbe {
 
         try await verifyPreviousVersions()
         try verifyTempDirectorySweep(scope: AppIsolation.active!)
+        verifyMacUXDecisions()
         print("PreviewConfigProbe PASS")
     }
 
@@ -437,5 +438,170 @@ struct PreviewConfigProbe {
                          "real lsof failed to remove stale directory after FD closed: \(afterClose)")
             precondition(afterClose.removed.count == 1, "expected 1 removed after close: \(afterClose)")
         }
+    }
+
+    // MARK: - M4 Mac App UX Decisions (E-10, E-20, E-21, E-25, SEARCH-1, LIFE-8)
+
+    private static func verifyMacUXDecisions() {
+        // E-10: Plain-English server address resolution (no typed redis:// required).
+        precondition(ServerAddressInput.isUnconfiguredDefaultRedisURL("redis://127.0.0.1:6379/1"),
+                     "default loopback Redis URL not recognized as unconfigured")
+        precondition(ServerAddressInput.displayAddress(redisURL: "redis://127.0.0.1:6379/1", managerURL: "").isEmpty,
+                     "unconfigured loopback URL should not prefill 127.0.0.1")
+
+        if case .success(let bare) = ServerAddressInput.resolve("nas.local") {
+            precondition(bare.redisURL == "redis://nas.local:30179/1" && bare.managerURL.isEmpty,
+                         "bare hostname resolved unexpectedly: \(bare)")
+        } else { preconditionFailure("bare hostname failed to resolve") }
+
+        if case .success(let mgr) = ServerAddressInput.resolve("https://nas.example:30190/principals.html") {
+            precondition(mgr.redisURL == "redis://nas.example:30179/1" && mgr.managerURL == "https://nas.example:30190",
+                         "Manager URL resolved unexpectedly: \(mgr)")
+        } else { preconditionFailure("Manager URL failed to resolve") }
+
+        if case .success(let mgrPort) = ServerAddressInput.resolve("10.0.0.5:30190") {
+            precondition(mgrPort.redisURL == "redis://10.0.0.5:30179/1" && mgrPort.managerURL == "http://10.0.0.5:30190",
+                         "host:30190 resolved unexpectedly: \(mgrPort)")
+        } else { preconditionFailure("host:30190 failed to resolve") }
+
+        if case .failure(.unsupportedScheme("ftp")) = ServerAddressInput.resolve("ftp://nas.local") {
+        } else { preconditionFailure("unsupported ftp scheme was accepted") }
+
+        // E-10: RemediationAdvice surfaces sanitized real errors with no bogus terminal advice.
+        let portAdvice = RemediationAdvice.build(kind: .startFailed, rawError: "listen tcp 127.0.0.1:11049: address already in use")
+        precondition(portAdvice.informativeText.contains("address already in use"), "real error detail hidden")
+        precondition(!portAdvice.informativeText.lowercased().contains("redis-cli")
+                     && !portAdvice.informativeText.lowercased().contains("bucket url"),
+                     "stale generic Redis/bucket advice leaked into port error")
+
+        let authAdvice = RemediationAdvice.build(kind: .startFailed, rawError: "redis://alice:topsecret@10.0.0.5:30179/1: WRONGPASS")
+        precondition(!authAdvice.informativeText.contains("topsecret") && authAdvice.informativeText.contains("***"),
+                     "credential was not redacted in remediation alert")
+
+        let cacheAdvice = RemediationAdvice.build(kind: .clearCacheFailed, rawError: "file busy")
+        precondition(!cacheAdvice.informativeText.contains("rm -rf"), "stale rm -rf advice remained")
+
+        let stopAdvice = RemediationAdvice.build(kind: .stopFailed, rawError: "resource busy")
+        precondition(!stopAdvice.informativeText.lowercased().contains("activity monitor"), "stale Activity Monitor advice remained")
+
+        let volMismatch = RemediationAdvice.build(kind: .startFailed, rawError: "bind selected cache volume: cache volume identity is not qualified")
+        precondition(volMismatch.cause.lowercased().contains("reformatted") || volMismatch.cause.lowercased().contains("newly created"),
+                     "reformatted NAS volume error not recognized")
+
+        let legacyState = RemediationAdvice.build(kind: .startFailed, rawError: "legacy desired state cannot be read")
+        precondition(legacyState.cause.lowercased().contains("another juicemount version"), "legacy desired state not recognized")
+
+        // E-20: Changed NAS IP preserves user/port/db, updates Manager + S3 override, offers explicit password reuse.
+        let prefs = Preferences.load()
+        prefs.redisURL = "redis://mac-edit@10.0.0.5:30179/1"
+        prefs.managerURL = "http://10.0.0.5:30190"
+        prefs.s3EndpointOverride = "http://10.0.0.5:30151/zpool"
+        prefs.setRedisPassword("nas-pw")
+        Preferences.credentialWrites.sync {}
+        precondition(prefs.redisPasswordStatus == .saved(account: "redis://mac-edit@10.0.0.5:30179"),
+                     "initial password save failed")
+
+        let moved = prefs.applyServerAddress("10.0.0.9")
+        if case .success(let res) = moved {
+            precondition(res.redisURL == "redis://mac-edit@10.0.0.9:30179/1", "user/port/db lost on IP change: \(res.redisURL)")
+            precondition(prefs.managerURL == "http://10.0.0.9:30190", "Manager URL did not follow IP change")
+            precondition(prefs.s3EndpointOverride == "http://10.0.0.9:30151/zpool", "S3 override did not follow IP change")
+        } else { preconditionFailure("IP update failed") }
+
+        precondition(prefs.redisPasswordStatus == .missing(account: "redis://mac-edit@10.0.0.9:30179"),
+                     "password must not auto-attach to new host")
+        precondition(prefs.reusableSavedPasswordAccount == "redis://mac-edit@10.0.0.5:30179",
+                     "reusable password account not surfaced")
+        precondition(prefs.reuseSavedPasswordForCurrentEndpoint(), "reuseSavedPasswordForCurrentEndpoint returned false")
+        Preferences.credentialWrites.sync {}
+        precondition(prefs.redisPasswordStatus == .saved(account: "redis://mac-edit@10.0.0.9:30179"),
+                     "reused password not saved for new host")
+        precondition(prefs.toServerConfig().redisURL == "redis://mac-edit:nas-pw@10.0.0.9:30179/1",
+                     "reused password not attached to engine URL")
+
+        // E-21: Opt-in automatic update checks + appcast/GitHub release parsing.
+        precondition(!prefs.automaticUpdateChecksEnabled, "automatic update checks must default off")
+        prefs.automaticUpdateChecksEnabled = true
+        precondition(Preferences.load().automaticUpdateChecksEnabled, "automatic update opt-in did not persist")
+        prefs.automaticUpdateChecksEnabled = false
+        precondition(!Preferences.load().automaticUpdateChecksEnabled, "automatic update opt-out did not persist")
+
+        precondition(!UpdateCheckPolicy.shouldCheckAutomatically(enabled: false, isolated: false, lastCheckedAt: nil),
+                     "disabled update check must not run")
+        precondition(!UpdateCheckPolicy.shouldCheckAutomatically(enabled: true, isolated: true, lastCheckedAt: nil),
+                     "isolated root must not run update check")
+        precondition(UpdateCheckPolicy.shouldCheckAutomatically(enabled: true, isolated: false, lastCheckedAt: nil),
+                     "enabled first check should run")
+        precondition(!UpdateCheckPolicy.shouldCheckAutomatically(enabled: true, isolated: false, lastCheckedAt: Date()),
+                     "recent check must respect daily interval")
+
+        let appcastXML = """
+            <?xml version="1.0" encoding="utf-8"?>
+            <rss version="2.0" xmlns:sparkle="http://www.andymatuschak.org/xml-namespaces/sparkle">
+              <channel>
+                <item>
+                  <title>0.5.3</title>
+                  <sparkle:shortVersionString>0.5.3</sparkle:shortVersionString>
+                  <sparkle:version>43</sparkle:version>
+                  <link>https://github.com/lelanddutcher/juicemount/releases/tag/v0.5.3</link>
+                </item>
+                <item>
+                  <title>0.5.4-rc1</title>
+                  <sparkle:shortVersionString>0.5.4-rc1</sparkle:shortVersionString>
+                  <sparkle:version>44</sparkle:version>
+                </item>
+              </channel>
+            </rss>
+            """
+        let notice = UpdateCheckPolicy.parseAppcast(Data(appcastXML.utf8), currentVersion: "0.5.2", currentBuild: "42")
+        precondition(notice?.version == "0.5.3" && notice?.build == "43", "appcast newer release not parsed: \(String(describing: notice))")
+        precondition(UpdateCheckPolicy.parseAppcast(Data(appcastXML.utf8), currentVersion: "0.5.3", currentBuild: "43") == nil,
+                     "same version reported as newer")
+        let ghJSON = #"{"tag_name":"v0.5.10","html_url":"https://evil.example/x","draft":false,"prerelease":false}"#
+        let ghNotice = UpdateCheckPolicy.parseGitHubReleaseJSON(Data(ghJSON.utf8), currentVersion: "0.5.2")
+        precondition(ghNotice?.version == "0.5.10" && ghNotice?.releaseURL == UpdateCheckPolicy.defaultReleasesPageURL,
+                     "GitHub release parse/URL sanitization failed: \(String(describing: ghNotice))")
+        let draftJSON = #"{"tag_name":"v0.9.0","draft":true,"prerelease":false}"#
+        precondition(UpdateCheckPolicy.parseGitHubReleaseJSON(Data(draftJSON.utf8), currentVersion: "0.5.2") == nil,
+                     "draft release was not ignored")
+
+        // E-25: App location guard (Downloads, DMG, Translocation vs /Applications).
+        precondition(AppLocationGuard.issue(forBundlePath: "/Applications/JuiceMount.app", home: "/Users/example") == nil,
+                     "/Applications/JuiceMount.app was blocked")
+        precondition(AppLocationGuard.issue(forBundlePath: "/Users/example/Downloads/JuiceMount.app", home: "/Users/example") == .downloads,
+                     "Downloads launch not detected")
+        precondition(AppLocationGuard.issue(forBundlePath: "/Volumes/JuiceMount/JuiceMount.app", home: "/Users/example") == .diskImage,
+                     "DMG launch not detected")
+        let trans = AppLocationGuard.issue(forBundlePath: "/private/var/folders/aa/T/AppTranslocation/123/d/JuiceMount.app", home: "/Users/example")
+        precondition(trans == .translocated && !(trans?.canOfferAutomaticMove ?? true), "App Translocation not detected")
+        precondition(AppLocationGuard.issue(forBundlePath: "/Users/example/Downloads/JuiceMount.app", home: "/Users/example", isolated: true) == nil,
+                     "isolated run must bypass location guard")
+        precondition(AppLocationGuard.isLocationRefusal(AppLocationGuard.Issue.downloads.registrationRefusalMessage),
+                     "location refusal prefix mismatch")
+
+        // SEARCH-1: File URL resolution & NSItemProvider drag payload.
+        let dragURL = SearchNavigation.fileURL(mountPoint: "/Volumes/zpool", relativePath: "/Projects/Scene 1/clip.mov")
+        precondition(dragURL?.path == "/Volumes/zpool/Projects/Scene 1/clip.mov", "fileURL normalization failed: \(String(describing: dragURL))")
+        precondition(SearchNavigation.fileURL(mountPoint: "/Volumes/zpool", relativePath: "../etc/passwd") == nil,
+                     "traversal path was not rejected")
+        let provider = SearchNavigation.dragItemProvider(for: dragURL!, suggestedName: "clip.mov")
+        precondition(provider.hasItemConformingToTypeIdentifier("public.file-url") && provider.suggestedName == "clip.mov",
+                     "drag NSItemProvider missing public.file-url")
+
+        // LIFE-8: Popover scroll bounds & stopped-state truthfulness.
+        let cap13 = PopoverLayoutPolicy.maxScrollHeight(visibleScreenHeight: 740)
+        precondition(cap13 <= 440 && cap13 >= 220, "13-inch scroll cap out of bounds: \(cap13)")
+        precondition(PopoverLayoutPolicy.clampedScrollHeight(measuredContentHeight: 2400, visibleScreenHeight: 740) == cap13,
+                     "tall upload list was not bounded")
+        precondition(PopoverLayoutPolicy.clampedScrollHeight(measuredContentHeight: 180, visibleScreenHeight: 740) == 180,
+                     "short popover did not hug content")
+        precondition(!StoppedStateDecision.shouldAutoExpandHealth(isStopped: true, allComponentsHealthy: false),
+                     "stopped volume must not auto-expand health details")
+        precondition(StoppedStateDecision.shouldAutoExpandHealth(isStopped: false, allComponentsHealthy: false),
+                     "running unhealthy volume must auto-expand health details")
+        precondition(!StoppedStateDecision.shouldMarkDisconnected(wasRunning: true, awaitingFirstHealth: false, userStopRequested: true),
+                     "user-stopped volume must not flip to Disconnected")
+        precondition(StoppedStateDecision.canStartManually(isIdle: false, isError: true, isDisconnected: false),
+                     "Start must be reachable from error state")
     }
 }

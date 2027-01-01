@@ -108,6 +108,37 @@ enum UnmountHelperDecision {
     /// the gate from the error text alone and offer the approval button.
     static let gatePrefix = "JuiceMount needs its background helper"
 
+    /// E-25: prefix for refusals when running outside /Applications. Kept
+    /// self-contained here so UnmountHelperService.swift compiles alone.
+    static let moveToApplicationsPrefix = "Move JuiceMount to the Applications folder"
+
+    static func bundleLocationProblem(
+        bundlePath: String,
+        home: String = NSHomeDirectory(),
+        isolated: Bool = false
+    ) -> String? {
+        if isolated { return nil }
+        let trimmed = bundlePath.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let standardized = (trimmed as NSString).standardizingPath
+        guard standardized.hasSuffix(".app") else { return nil }
+        if standardized.hasPrefix("/Applications/") || standardized.hasPrefix("/System/Applications/") {
+            return nil
+        }
+        if trimmed.contains("/AppTranslocation/") || standardized.contains("/AppTranslocation/") {
+            return "\(moveToApplicationsPrefix) before setting up the eject helper. JuiceMount is running from a temporary macOS quarantine folder. Drag JuiceMount.app into /Applications in Finder, then open it from Applications."
+        }
+        if standardized.hasPrefix("/Volumes/") {
+            return "\(moveToApplicationsPrefix) before setting up the eject helper. JuiceMount is running from a disk image. Copy JuiceMount.app into /Applications, eject the disk image, and open it from Applications."
+        }
+        let stdHome = (home as NSString).standardizingPath
+        let cleanHome = stdHome.hasSuffix("/") ? String(stdHome.dropLast()) : stdHome
+        if standardized.hasPrefix("\(cleanHome)/Downloads/") {
+            return "\(moveToApplicationsPrefix) before setting up the eject helper. JuiceMount is running from your Downloads folder. Move JuiceMount.app into /Applications and open it from there."
+        }
+        return "\(moveToApplicationsPrefix) before setting up the eject helper. Move JuiceMount.app into /Applications and open it from there."
+    }
+
     static let approvalMessage = gatePrefix + " to safely eject its volume if JuiceMount stops responding. Turn on JuiceMount in System Settings → General → Login Items & Extensions, then Start again."
     static let notRegisteredMessage = gatePrefix + ", but it is not set up yet. Click Open Login Items…, turn on JuiceMount, then Start again."
     static let notFoundMessage = gatePrefix + ", but macOS could not find it in this copy of JuiceMount. Reinstall the complete app from a signed download."
@@ -739,6 +770,7 @@ final class UnmountHelperService {
         daemon: SMAppServiceUnmountHelperDaemon(),
         currentBuild: Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "",
         defaults: .standard,
+        bundlePath: Bundle.main.bundlePath,
         appTrust: { UnmountHelperService.ownAppTrust },
         ping: { UnmountHelperService.xpcPing(timeout: 2) })
 
@@ -747,6 +779,7 @@ final class UnmountHelperService {
     private let daemon: UnmountHelperDaemon
     private let currentBuild: String
     private let defaults: UserDefaults
+    private let bundlePath: String
     private let appTrust: () -> UnmountHelperDecision.AppTrust
     /// nil = ready; otherwise why the ping failed.
     private let ping: () -> String?
@@ -755,11 +788,13 @@ final class UnmountHelperService {
     private var lastGoodPingAt: TimeInterval?
 
     init(daemon: UnmountHelperDaemon, currentBuild: String, defaults: UserDefaults,
+         bundlePath: String = "/Applications/JuiceMount.app",
          appTrust: @escaping () -> UnmountHelperDecision.AppTrust = { .notarized },
          ping: @escaping () -> String?) {
         self.daemon = daemon
         self.currentBuild = currentBuild
         self.defaults = defaults
+        self.bundlePath = bundlePath
         self.appTrust = appTrust
         self.ping = ping
     }
@@ -770,6 +805,11 @@ final class UnmountHelperService {
     /// - attempts: ping attempts before "not responding".
     func readiness(isolated: Bool, cacheMaxAge: TimeInterval = 0, attempts: Int = 3) -> UnmountHelperReadiness {
         if isolated { return .notApplicable }
+        if let locationProblem = UnmountHelperDecision.bundleLocationProblem(
+            bundlePath: bundlePath, isolated: isolated
+        ) {
+            return .unavailable(locationProblem)
+        }
         let r: UnmountHelperReadiness
         switch daemon.approval {
         case .enabled: r = pingReadiness(cacheMaxAge: cacheMaxAge, attempts: attempts)
@@ -784,6 +824,11 @@ final class UnmountHelperService {
     /// pings. Used before a new Start and by the Setup button. Blocking.
     func prepare(isolated: Bool, mountActive: Bool) -> UnmountHelperReadiness {
         if isolated { return .notApplicable }
+        if let locationProblem = UnmountHelperDecision.bundleLocationProblem(
+            bundlePath: bundlePath, isolated: isolated
+        ) {
+            return .unavailable(locationProblem)
+        }
         return UnmountHelperDecision.refine(registerThenPing(mountActive: mountActive), appTrust: appTrust())
     }
 

@@ -80,32 +80,71 @@ struct MenuPopoverView: View {
     @State private var helperFetchedAt: Date = .distantPast
     @State private var helperFetchInFlight = false
     @State private var helperSetUpInFlight = false
+    // LIFE-8: measured natural height of the scrollable middle content so the
+    // popover hugs short content while capping tall content (e.g. 200 pending
+    // uploads) to fit cleanly on a 13" screen with Start/Stop always pinned.
+    @State private var middleContentHeight: CGFloat = 0
+
+    private var isStopped: Bool {
+        server.glanceState == .idle
+    }
+
+    private var scrollAreaHeight: CGFloat {
+        let visibleHeight = Double(NSScreen.main?.visibleFrame.height ?? 760)
+        return CGFloat(PopoverLayoutPolicy.clampedScrollHeight(
+            measuredContentHeight: Double(middleContentHeight),
+            visibleScreenHeight: visibleHeight
+        ))
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             warmupCard
+            if let locationIssue = AppBundleMover.currentIssue {
+                appLocationBanner(locationIssue)
+                Divider()
+            }
+            if let update = server.availableUpdate {
+                updateNoticeBanner(update)
+                Divider()
+            }
             header
             Divider()
-            volumeSection
-            activitySection
-            Divider()
-            healthSection
-            if let row = helperReadiness.map(UnmountHelperDecision.row(for:)), row.visible, row.tone != .ok {
-                Divider()
-                helperStatusSection(row)
+            ScrollView(.vertical, showsIndicators: true) {
+                VStack(alignment: .leading, spacing: 0) {
+                    volumeSection
+                    activitySection
+                    Divider()
+                    healthSection
+                    if let row = helperReadiness.map(UnmountHelperDecision.row(for:)), row.visible, row.tone != .ok {
+                        Divider()
+                        helperStatusSection(row)
+                    }
+                    Divider()
+                    cacheSection
+                    if !projectLeases.isEmpty {
+                        Divider()
+                        projectLeaseSection
+                    }
+                    if let sp = server.spoolStatus, sp.enabled {
+                        Divider()
+                        pendingUploadsSection
+                    }
+                    Divider()
+                    secondaryActionsSection
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .onGeometryChange(for: CGFloat.self) { proxy in
+                    ceil(proxy.size.height)
+                } action: { newHeight in
+                    if abs(newHeight - middleContentHeight) >= 1 {
+                        middleContentHeight = newHeight
+                    }
+                }
             }
+            .frame(height: scrollAreaHeight)
             Divider()
-            cacheSection
-            if !projectLeases.isEmpty {
-                Divider()
-                projectLeaseSection
-            }
-            if let sp = server.spoolStatus, sp.enabled {
-                Divider()
-                pendingUploadsSection
-            }
-            Divider()
-            actionsSection
+            primaryActionsFooter
         }
         .frame(width: 340)
         .padding(.vertical, 8)
@@ -137,6 +176,66 @@ struct MenuPopoverView: View {
         refreshWarmup()
         refreshProjectLeases()
         refreshHelperStatus()
+    }
+
+    // MARK: - E-25 location banner & E-21 update banner
+
+    private func appLocationBanner(_ issue: AppLocationGuard.Issue) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 8) {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .foregroundStyle(Self.glanceAmber)
+                .frame(width: 16)
+            VStack(alignment: .leading, spacing: 3) {
+                Text(issue.headline)
+                    .font(.caption.weight(.semibold))
+                Text(issue.shortExplanation)
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                Button(issue.canOfferAutomaticMove
+                       ? (issue.copiesInsteadOfMoves ? "Copy to Applications…" : "Move to Applications…")
+                       : "Open Applications Folder") {
+                    AppBundleMover.guideOrMoveToApplications()
+                }
+                .controlSize(.small)
+            }
+            Spacer()
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 6)
+        .background(Self.glanceAmber.opacity(0.10))
+    }
+
+    private func updateNoticeBanner(_ update: UpdateNotice) -> some View {
+        HStack(alignment: .center, spacing: 8) {
+            Image(systemName: "arrow.down.circle.fill")
+                .foregroundStyle(Self.glanceBlue)
+                .frame(width: 16)
+            VStack(alignment: .leading, spacing: 2) {
+                Text("JuiceMount \(update.version) is available")
+                    .font(.caption.weight(.semibold))
+                HStack(spacing: 8) {
+                    Button("Update…") { onCheckForUpdates() }
+                        .controlSize(.small)
+                    Button("Release notes") { NSWorkspace.shared.open(update.releaseURL) }
+                        .buttonStyle(.link)
+                        .font(.caption2)
+                }
+            }
+            Spacer()
+            Button {
+                server.dismissUpdateNotice()
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
+            .buttonStyle(.plain)
+            .help("Dismiss update notice")
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 6)
+        .background(Self.glanceBlue.opacity(0.10))
     }
 
     // MARK: - Eject helper (H-3 L3)
@@ -789,12 +888,8 @@ struct MenuPopoverView: View {
 
     // MARK: - Diagnostics export
 
-    /// Honest guidance for a stuck volume. H-3 (2026-10-06): the former
-    /// "Force Eject" action asked for an administrator password and
-    /// detached the volume by its path. A path cannot prove which kernel
-    /// mount it reaches, so a replaced or foreign volume at the same path
-    /// could be ejected. That action is gone. Until the JuiceMount unmount
-    /// helper ships, the only safe remedy is Quit + restart the Mac.
+    /// Honest guidance for a stuck volume (E-10: updated to reflect the
+    /// bundled background eject helper rather than stale pre-helper wording).
     private func showStuckVolumeHelp() {
         let mountPoint = server.preferences.mountPoint
         let alert = NSAlert()
@@ -803,13 +898,18 @@ struct MenuPopoverView: View {
             If Finder hangs on \(mountPoint), or the menu reports a stale \
             mount, first try Stop mount and finish sync, then Start.
 
-            If the volume is still stuck, quit JuiceMount and restart the \
-            Mac. JuiceMount cannot safely eject a stuck volume until its \
-            unmount helper is installed. Pending uploads are kept and resume \
-            at the next launch.
+            If apps still hold files open on the volume, close those apps or \
+            choose Quit JuiceMount so the background eject helper can safely \
+            detach the volume. Confirm JuiceMount is enabled in System \
+            Settings → General → Login Items & Extensions.
+
+            If Finder still won't release the mount, quit JuiceMount and \
+            restart your Mac. Pending uploads stay safely queued on this Mac \
+            and resume on the next Start.
             """
         alert.alertStyle = .informational
         alert.addButton(withTitle: "OK")
+        NSApp.activate(ignoringOtherApps: true)
         alert.runModal()
     }
 
@@ -1465,7 +1565,7 @@ struct MenuPopoverView: View {
     /// for bug reports.
     @ViewBuilder
     private var healthDotsRow: some View {
-        if healthFetchedAt != .distantPast {
+        if !isStopped && healthFetchedAt != .distantPast {
             HStack(spacing: 8) {
                 healthDot(label: "R", reason: healthRedis, full: "Redis")
                 healthDot(label: "M", reason: healthMinIO, full: "MinIO")
@@ -2115,7 +2215,7 @@ struct MenuPopoverView: View {
         case .fault:
             return server.state.displayLabel
         case .idle:
-            return "Not started"
+            return "Stopped"
         }
     }
 
@@ -2212,9 +2312,15 @@ struct MenuPopoverView: View {
     private var healthSection: some View {
         DisclosureGroup(isExpanded: $healthDetailsExpanded) {
             VStack(alignment: .leading, spacing: 4) {
-                healthRow(label: "Redis", healthy: server.stats.healthRedis)
-                healthRow(label: "MinIO", healthy: server.stats.healthMinIO)
-                healthRow(label: "FUSE",  healthy: server.stats.healthFUSE)
+                if isStopped {
+                    stoppedHealthRow(label: "Redis")
+                    stoppedHealthRow(label: "MinIO")
+                    stoppedHealthRow(label: "Engine")
+                } else {
+                    healthRow(label: "Redis", healthy: server.stats.healthRedis)
+                    healthRow(label: "MinIO", healthy: server.stats.healthMinIO)
+                    healthRow(label: "Engine", healthy: server.stats.healthFUSE)
+                }
                 if let row = helperReadiness.map(UnmountHelperDecision.row(for:)), row.visible {
                     healthRow(label: row.title, healthy: row.tone == .ok)
                 }
@@ -2225,7 +2331,7 @@ struct MenuPopoverView: View {
                 Text("Health details")
                     .font(.caption)
                     .foregroundStyle(.secondary)
-                if !allComponentsHealthy {
+                if StoppedStateDecision.shouldAutoExpandHealth(isStopped: isStopped, allComponentsHealthy: allComponentsHealthy) {
                     Image(systemName: "exclamationmark.triangle.fill")
                         .font(.caption2)
                         .foregroundStyle(Self.glanceAmber)
@@ -2234,20 +2340,47 @@ struct MenuPopoverView: View {
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 6)
-        // Review follow-up (Phase 3b): .onChange only fires on EDGES — a
-        // component already down when the popover renders never triggers
-        // it, leaving the details collapsed exactly when they matter.
-        // Evaluate the initial state too.
+        // LIFE-8: auto-expand only when the volume is active and unhealthy;
+        // collapse quietly when the user stops the volume so stopped state
+        // never shows red "down" rows.
         .onAppear {
-            if !allComponentsHealthy { healthDetailsExpanded = true }
+            if StoppedStateDecision.shouldAutoExpandHealth(isStopped: isStopped, allComponentsHealthy: allComponentsHealthy) {
+                healthDetailsExpanded = true
+            } else if isStopped {
+                healthDetailsExpanded = false
+            }
         }
         .onChange(of: allComponentsHealthy) { _, healthy in
-            if !healthy { healthDetailsExpanded = true }
+            if StoppedStateDecision.shouldAutoExpandHealth(isStopped: isStopped, allComponentsHealthy: healthy) {
+                healthDetailsExpanded = true
+            }
+        }
+        .onChange(of: isStopped) { _, stopped in
+            if stopped {
+                healthDetailsExpanded = false
+            } else if StoppedStateDecision.shouldAutoExpandHealth(isStopped: false, allComponentsHealthy: allComponentsHealthy) {
+                healthDetailsExpanded = true
+            }
         }
     }
 
     private var allComponentsHealthy: Bool {
         server.stats.healthRedis && server.stats.healthMinIO && server.stats.healthFUSE
+    }
+
+    private func stoppedHealthRow(label: String) -> some View {
+        HStack {
+            Image(systemName: "minus.circle")
+                .foregroundStyle(.secondary)
+                .frame(width: 16)
+            Text(label)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            Spacer()
+            Text("stopped")
+                .font(.caption.monospaced())
+                .foregroundStyle(.secondary)
+        }
     }
 
     private func healthRow(label: String, healthy: Bool) -> some View {
@@ -2266,11 +2399,18 @@ struct MenuPopoverView: View {
 
     // MARK: - Actions
 
-    private var actionsSection: some View {
+    /// Pinned below the bounded ScrollView (LIFE-8) so Start / Retry Start /
+    /// Stop controls never clip off a 13" screen even with 200 pending uploads.
+    private var primaryActionsFooter: some View {
         VStack(spacing: 4) {
-            // Primary: start/stop
             primaryActionButton
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 6)
+    }
 
+    private var secondaryActionsSection: some View {
+        VStack(spacing: 4) {
             // Search (always available, even before start so users can configure first)
             ActionButton(
                 title: "Search Files…",
@@ -2357,21 +2497,19 @@ struct MenuPopoverView: View {
                 action: { exportDiagnostics() }
             )
 
-            // Stuck-volume guidance. There is no in-app eject until the
-            // JuiceMount unmount helper ships (see showStuckVolumeHelp).
+            // Stuck-volume guidance (uses the bundled background eject helper).
             ActionButton(
                 title: "Volume Stuck?",
                 systemImage: "questionmark.circle",
                 action: { showStuckVolumeHelp() }
             )
 
-            // Sparkle updater. Manual-only by privacy policy: the controller is
-            // not started until this action, and Info.plist disables automatic
-            // checks. The handler brings the accessory app forward so the
-            // update sheet is visible.
+            // Sparkle updater (interactive, user-initiated). Opt-in daily
+            // notice surfaces a badge when a newer release exists (E-21).
             ActionButton(
-                title: "Check for Updates…",
+                title: server.availableUpdate.map { "Update Available (\($0.version))…" } ?? "Check for Updates…",
                 systemImage: "arrow.down.circle",
+                tint: server.availableUpdate != nil ? .accentColor : nil,
                 action: onCheckForUpdates
             )
 
@@ -2398,29 +2536,33 @@ struct MenuPopoverView: View {
                 disabled: server.linkTestInFlight || server.lifecycleOperationInFlight,
                 action: { server.start() }
             )
-        case .error, .disconnected:
-            // QA-11 fix (Loop C.3, 2026-05-17): in .error/.disconnected,
-            // ServerController.start() silently returns (guard case .idle).
-            // Previously the popover offered a Start button anyway → user
-            // clicked, nothing happened, no visible recovery path. Now we
-            // disable Start, surface the reason, and offer Stop everything
-            // as the explicit recovery action below.
+        case .error(let reason):
+            // E-10: a failed Start must never trap the user behind a greyed-out
+            // Start button. Retry Start is immediately clickable; Stop
+            // everything remains available below as a clean optional reset.
             ActionButton(
-                title: "Start JuiceMount",
+                title: server.linkTestInFlight ? "Testing Link…" :
+                    (server.lifecycleOperationInFlight ? "Finishing stop…" : "Retry Start"),
                 systemImage: "play.fill",
                 tint: .accentColor,
-                disabled: true,
-                action: {}
+                disabled: server.linkTestInFlight || server.lifecycleOperationInFlight,
+                action: { server.start() }
             )
-            Text("Server is \(server.state == .disconnected ? "disconnected" : "in error") — use \"Stop everything\" to fully reset, then Start.")
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .padding(.horizontal, 8)
-                .padding(.bottom, 4)
+            let detail = RemediationAdvice.sanitizeErrorDetail(reason)
+            if !detail.isEmpty {
+                Text(detail)
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(2)
+                    .truncationMode(.tail)
+                    .padding(.horizontal, 8)
+                    .padding(.bottom, 2)
+            }
             ActionButton(
                 title: "Stop everything",
                 systemImage: "stop.fill",
                 tint: .red,
+                disabled: server.lifecycleOperationInFlight,
                 action: { showStopEverythingConfirm = true }
             )
             .confirmationDialog(
@@ -2433,7 +2575,35 @@ struct MenuPopoverView: View {
                 }
                 Button("Cancel", role: .cancel) {}
             } message: {
-                Text("Tears down FUSE and any partial state so the next Start can begin from a clean slate." + stopEverythingSpoolWarning)
+                Text("Tears down any partial mount state so the next Start begins from a clean slate." + stopEverythingSpoolWarning)
+            }
+        case .disconnected:
+            ActionButton(
+                title: server.linkTestInFlight ? "Testing Link…" :
+                    (server.lifecycleOperationInFlight ? "Finishing stop…" : "Start JuiceMount"),
+                systemImage: "play.fill",
+                tint: .accentColor,
+                disabled: server.linkTestInFlight || server.lifecycleOperationInFlight,
+                action: { server.start() }
+            )
+            ActionButton(
+                title: "Stop everything",
+                systemImage: "stop.fill",
+                tint: .red,
+                disabled: server.lifecycleOperationInFlight,
+                action: { showStopEverythingConfirm = true }
+            )
+            .confirmationDialog(
+                "Stop everything?",
+                isPresented: $showStopEverythingConfirm,
+                titleVisibility: .visible
+            ) {
+                Button("Stop everything", role: .destructive) {
+                    server.stop()
+                }
+                Button("Cancel", role: .cancel) {}
+            } message: {
+                Text("Tears down any remaining mount state so the next Start begins from a clean slate." + stopEverythingSpoolWarning)
             }
         case .starting:
             ActionButton(

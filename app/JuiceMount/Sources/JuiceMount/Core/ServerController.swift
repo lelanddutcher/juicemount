@@ -109,15 +109,22 @@ public final class ServerController {
     /// effective config cannot be reconstructed from saved preferences.
     private var appliedServerConfig: NFSBridge.ServerConfig?
 
+    /// Latest opt-in release update notice (E-21). Nil when automatic checks
+    /// are off, offline, or already on the latest release. Never triggers
+    /// automatic download or installation.
+    private(set) var availableUpdate: UpdateNotice?
+    private var updateCheckTask: Task<Void, Never>?
+    private var updateCheckTimer: Timer?
+
     /// Saved settings can differ from the live FUSE lifecycle. Keep that
     /// distinction visible while a mounted server is still serving files.
     public var restartConfigurationStatus: String? {
         guard isRunningLike else { return nil }
         guard let appliedServerConfig else {
-            return "The current volume settings cannot be verified. Saved changes remain pending until the volume can be safely restarted."
+            return "The current volume settings cannot be verified. Click Apply & Restart to reconnect with your saved settings."
         }
         guard preferences.toServerConfig() == appliedServerConfig else {
-            return "Settings saved. The current mounted volume keeps its existing connection; changes remain pending until it can be safely restarted."
+            return "Settings saved. The mounted volume still uses its previous connection — click Apply & Restart to use the new settings."
         }
         return nil
     }
@@ -243,14 +250,98 @@ public final class ServerController {
         // can never become permanent. It no-ops unless a fresh /health probe
         // proves the backend is actually up.
         startRecoveryWatchdog()
+
+        // E-21: start the fail-silent daily update check only when the user
+        // has explicitly opted in (and never in isolated acceptance roots).
+        if preferences.automaticUpdateChecksEnabled && AppIsolation.active == nil {
+            startAutomaticUpdateChecks(initialDelaySeconds: 15)
+        }
+    }
+
+    // MARK: - Opt-in update notice (E-21)
+
+    func setAutomaticUpdateChecksEnabled(_ enabled: Bool) {
+        preferences.automaticUpdateChecksEnabled = enabled
+        if enabled {
+            startAutomaticUpdateChecks(initialDelaySeconds: 0, forceImmediate: true)
+        } else {
+            updateCheckTask?.cancel()
+            updateCheckTask = nil
+            updateCheckTimer?.invalidate()
+            updateCheckTimer = nil
+            availableUpdate = nil
+        }
+    }
+
+    func dismissUpdateNotice() {
+        availableUpdate = nil
+    }
+
+    private func startAutomaticUpdateChecks(initialDelaySeconds: TimeInterval, forceImmediate: Bool = false) {
+        guard AppIsolation.active == nil, preferences.automaticUpdateChecksEnabled else { return }
+        updateCheckTimer?.invalidate()
+        updateCheckTimer = Timer.scheduledTimer(withTimeInterval: 6 * 60 * 60, repeats: true) { [weak self] _ in
+            Task { @MainActor in
+                self?.refreshUpdateNoticeIfEnabled(force: false)
+            }
+        }
+        updateCheckTask?.cancel()
+        updateCheckTask = Task { @MainActor [weak self] in
+            if initialDelaySeconds > 0 {
+                try? await Task.sleep(for: .seconds(initialDelaySeconds))
+            }
+            guard !Task.isCancelled else { return }
+            self?.refreshUpdateNoticeIfEnabled(force: forceImmediate)
+        }
+    }
+
+    func refreshUpdateNoticeIfEnabled(force: Bool = false) {
+        guard AppIsolation.active == nil, preferences.automaticUpdateChecksEnabled else {
+            availableUpdate = nil
+            return
+        }
+        guard UpdateCheckPolicy.shouldCheckAutomatically(
+            enabled: preferences.automaticUpdateChecksEnabled,
+            isolated: false,
+            lastCheckedAt: force ? nil : preferences.lastUpdateCheckAt
+        ) else {
+            return
+        }
+        let info = Bundle.main.infoDictionary
+        let currentVersion = info?["CFBundleShortVersionString"] as? String ?? "0.0.0"
+        let currentBuild = info?["CFBundleVersion"] as? String
+        let feedURL = (info?["SUFeedURL"] as? String).flatMap(URL.init(string:)) ?? UpdateCheckPolicy.defaultFeedURL
+
+        updateCheckTask?.cancel()
+        updateCheckTask = Task { [weak self] in
+            let notice = await UpdateCheckPolicy.fetchUpdateNotice(
+                feedURL: feedURL,
+                currentVersion: currentVersion,
+                currentBuild: currentBuild
+            )
+            guard !Task.isCancelled else { return }
+            await MainActor.run {
+                guard let self, self.preferences.automaticUpdateChecksEnabled else { return }
+                self.preferences.lastUpdateCheckAt = Date()
+                self.availableUpdate = notice
+            }
+        }
     }
 
     // MARK: - Lifecycle
 
     public func start() {
-        // Stop Mount retains FUSE. Its next Start must reuse the config that
-        // owns that lifecycle even if the user edited saved preferences.
-        start(config: appliedServerConfig ?? preferences.toServerConfig())
+        // Stop Mount retains FUSE while in .idle; reuse its config there.
+        // Recovering from .error or .disconnected uses current preferences so
+        // fixes made in Preferences take effect immediately without requiring
+        // "Stop everything" first (E-10).
+        let cfg: NFSBridge.ServerConfig
+        if case .idle = state, let retained = appliedServerConfig {
+            cfg = retained
+        } else {
+            cfg = preferences.toServerConfig()
+        }
+        start(config: cfg)
     }
 
     public func autoStart() {
@@ -258,11 +349,24 @@ public final class ServerController {
     }
 
     private func start(config cfg: NFSBridge.ServerConfig, automatic: Bool = false) {
-        guard case .idle = state else { return }
+        let canStart: Bool
+        switch state {
+        case .idle:
+            canStart = true
+        case .error, .disconnected:
+            canStart = !automatic
+        default:
+            canStart = false
+        }
+        guard canStart else { return }
         guard !lifecycleOperationInFlight, !linkTestInFlight else { return }
+        if case .error = state { appliedServerConfig = nil }
+        if case .disconnected = state { appliedServerConfig = nil }
         lifecycleGeneration &+= 1
         let generation = lifecycleGeneration
         state = .starting
+        lastError = nil
+        lastShutdownOutcome = nil
         effectiveSpoolEnabled = nil
         effectiveRecoveryEnabled = nil
         userStopRequested = false
@@ -375,6 +479,9 @@ public final class ServerController {
                     return
                 }
                 self?.lastShutdownOutcome = nil
+                self?.lastError = nil
+                self?.offlineStartupReason = nil
+                self?.volumeMounted = true
                 self?.state = .idle
                 self?.stats = .zero
                 self?.awaitingFirstHealth = false
@@ -421,6 +528,9 @@ public final class ServerController {
                     return
                 }
                 self?.lastShutdownOutcome = nil
+                self?.lastError = nil
+                self?.offlineStartupReason = nil
+                self?.volumeMounted = true
                 self?.state = .idle
                 self?.stats = .zero
                 self?.awaitingFirstHealth = false
@@ -1086,6 +1196,7 @@ public final class ServerController {
         guard !statsRefreshInFlight else { return }
         statsRefreshInFlight = true
         let metricsAddr = preferences.metricsAddr
+        let generation = lifecycleGeneration
         pollQueue.async { [weak self] in
             guard let self else { return }
             do {
@@ -1113,6 +1224,9 @@ public final class ServerController {
                     : nil
                 Task { @MainActor in
                     self.statsRefreshInFlight = false
+                    guard generation == self.lifecycleGeneration, !self.userStopRequested else {
+                        return
+                    }
                     self.stats = s
                     self.updateStateFromStats(s, confirmingProbe: confirmingProbe)
                 }
@@ -1161,20 +1275,19 @@ public final class ServerController {
         let effectiveMinIO = s.healthMinIO || probeConfirmsCore
 
         guard effectivelyRunning else {
-            // Server stopped from underneath us. From .running this is a
-            // disconnect. F2: while a start is still awaiting its first
-            // health sample, an immediate death is reported honestly too —
-            // no parking in .starting (the recovery watchdog can revive if
-            // this was a fluke). Sticky .error/.idle stay untouched.
-            if case .running = state {
-                state = .disconnected
+            // LIFE-8: never paint a user-stopped volume as red Disconnected.
+            guard StoppedStateDecision.shouldMarkDisconnected(
+                wasRunning: state == .running,
+                awaitingFirstHealth: awaitingFirstHealth && state == .starting,
+                userStopRequested: userStopRequested
+            ) else {
                 return
             }
             if awaitingFirstHealth, case .starting = state {
                 awaitingFirstHealth = false
                 log.warning("bridge exited immediately after start — reporting disconnected")
-                state = .disconnected
             }
+            state = .disconnected
             return
         }
 
@@ -1327,7 +1440,7 @@ public extension ServerController {
             return "Degraded"
         case .offlineFiles: return "Offline files mode"
         case .fault:        return state == .disconnected ? "Disconnected" : "Fault"
-        case .idle:         return "Not started"
+        case .idle:         return "Stopped"
         }
     }
 }
@@ -1337,7 +1450,7 @@ public extension ServerController {
 public extension ServerController.ServerState {
     var displayLabel: String {
         switch self {
-        case .idle:                return "Idle"
+        case .idle:                return "Stopped"
         case .starting:            return "Starting…"
         case .running:             return "Connected"
         case .syncing:             return "Syncing…"

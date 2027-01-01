@@ -134,6 +134,28 @@ struct UnmountHelperDecisionProbe {
         d = FakeDaemon(.notFound)
         check(service(d).prepare(isolated: true, mountActive: false) == .notApplicable && d.registerCalls == 0, "isolated install never registers")
 
+        // E-25: never register the root helper from Downloads, a disk image, or App Translocation.
+        check(D.bundleLocationProblem(bundlePath: "/Applications/JuiceMount.app", home: "/Users/example") == nil, "/Applications allowed")
+        check(D.bundleLocationProblem(bundlePath: "/tmp/probe", home: "/Users/example") == nil, "non-.app binary allowed")
+        for badPath in [
+            "/Users/example/Downloads/JuiceMount.app",
+            "/Volumes/JuiceMount/JuiceMount.app",
+            "/private/var/folders/x/T/AppTranslocation/ABC/d/JuiceMount.app"
+        ] {
+            let problem = D.bundleLocationProblem(bundlePath: badPath, home: "/Users/example")
+            check(problem?.hasPrefix(D.moveToApplicationsPrefix) == true, "bad bundle path not refused: \(badPath)")
+        }
+        d = FakeDaemon(.notFound)
+        let dlService = UnmountHelperService(
+            daemon: d, currentBuild: "8", defaults: defaults,
+            bundlePath: "/Users/example/Downloads/JuiceMount.app", ping: { nil })
+        if case .unavailable(let msg) = dlService.prepare(isolated: false, mountActive: false) {
+            check(msg.hasPrefix(D.moveToApplicationsPrefix) && d.registerCalls == 0,
+                  "Downloads bundle must refuse before register(), calls=\(d.registerCalls)")
+        } else {
+            check(false, "Downloads bundle did not return .unavailable")
+        }
+
         reset("7")
         d = FakeDaemon(.enabled, afterRegister: .enabled, registerError: AlreadyRegistered())
         check(service(d, build: "8").prepare(isolated: false, mountActive: false) == .ready, "update re-register tolerates already-registered")

@@ -100,6 +100,14 @@ public final class Preferences {
         didSet { save() }
     }
 
+    /// Opt-in daily background check for newer JuiceMount releases on GitHub
+    /// (E-21). Default off to honour the privacy promise (no silent network
+    /// checks without explicit consent). Never downloads or installs
+    /// automatically — only surfaces a menu notice when a newer version exists.
+    public var automaticUpdateChecksEnabled: Bool {
+        didSet { save() }
+    }
+
     /// Opt into bounded native video preview preparation on a qualified,
     /// healthy connection. Saved changes apply after Stop everything → Start.
     public var nativePreviewWarm: Bool {
@@ -201,6 +209,7 @@ public final class Preferences {
         startAtLogin: Bool = false,
         showSearchHotkey: Bool = true,
         offlineNotificationsEnabled: Bool = false,
+        automaticUpdateChecksEnabled: Bool = false,
         nativePreviewWarm: Bool = false,
         s3EndpointOverride: String = "",
         spoolEnabled: Bool = true,
@@ -223,6 +232,7 @@ public final class Preferences {
         self.startAtLogin = startAtLogin
         self.showSearchHotkey = showSearchHotkey
         self.offlineNotificationsEnabled = offlineNotificationsEnabled
+        self.automaticUpdateChecksEnabled = automaticUpdateChecksEnabled
         self.nativePreviewWarm = nativePreviewWarm
         self.s3EndpointOverride = s3EndpointOverride
         self.spoolEnabled = spoolEnabled
@@ -467,6 +477,85 @@ public final class Preferences {
             ? .saved(account: account) : .missing(account: account)
     }
 
+    /// E-20: non-nil when a password is already held in memory for a previous
+    /// endpoint (for example, the NAS's old IP address) and the current URL
+    /// points to a different endpoint without a saved password yet. Never
+    /// attaches automatically; Settings offers an explicit one-click reuse
+    /// button.
+    public var reusableSavedPasswordAccount: String? {
+        guard !redisPassword.isEmpty,
+              let previous = redisPasswordAccount,
+              let current = RedisURLCredential.account(for: redisURL),
+              previous != current else {
+            return nil
+        }
+        return previous
+    }
+
+    /// E-20: explicitly copy the already-loaded password (and matching
+    /// object-store key, if one was bound to the same previous endpoint) to
+    /// the current Redis endpoint after a NAS IP/hostname change.
+    @discardableResult
+    public func reuseSavedPasswordForCurrentEndpoint(completion: ((Bool) -> Void)? = nil) -> Bool {
+        guard let previous = reusableSavedPasswordAccount,
+              let current = RedisURLCredential.account(for: RedisURLCredential.split(redisURL).url) else {
+            completion?(false)
+            return false
+        }
+        let passwordToReuse = redisPassword
+        let carryObjectKey = (objectKeyAccount == previous) ? objectKey : nil
+        setRedisPassword(passwordToReuse, completion: completion)
+        if let key = carryObjectKey,
+           let stored = ObjectKeyCredential.encode(accessKey: key.accessKey, secretKey: key.secretKey) {
+            objectKey = key
+            objectKeyAccount = current
+            let store = Self.objectKeyStore
+            Self.credentialWrites.async {
+                if !store.setPassword(stored, for: current) {
+                    NSLog("JuiceMount: could not save the carried-over object-store key to the Keychain")
+                }
+            }
+        }
+        return true
+    }
+
+    /// E-10 / E-20: apply a plain-English server address (hostname, IP,
+    /// Manager URL, or Redis URL) to Redis URL, Manager URL, and any matching
+    /// S3 override in one step.
+    @discardableResult
+    func applyServerAddress(_ rawInput: String) -> Result<ServerAddressInput.ResolvedEndpoints, ServerAddressInput.ParseError> {
+        let result = ServerAddressInput.resolve(
+            rawInput,
+            existingRedisURL: redisURL,
+            existingManagerURL: managerURL,
+            existingS3Override: s3EndpointOverride
+        )
+        if case .success(let resolved) = result {
+            redisURL = resolved.redisURL
+            managerURL = resolved.managerURL
+            if let updatedS3 = resolved.updatedS3Override {
+                s3EndpointOverride = updatedS3
+            }
+        }
+        return result
+    }
+
+    /// Timestamp of the last automatic release check (persisted in UserDefaults
+    /// so relaunches honor the once-per-day cadence).
+    public var lastUpdateCheckAt: Date? {
+        get {
+            let ts = Self.defaults.double(forKey: Key.lastUpdateCheckAt.rawValue)
+            return ts > 0 ? Date(timeIntervalSince1970: ts) : nil
+        }
+        set {
+            if let newValue {
+                Self.defaults.set(newValue.timeIntervalSince1970, forKey: Key.lastUpdateCheckAt.rawValue)
+            } else {
+                Self.defaults.set(nil, forKey: Key.lastUpdateCheckAt.rawValue)
+            }
+        }
+    }
+
     /// Saves `password` for the current Redis endpoint. Memory is updated at
     /// once; the Keychain write runs on `credentialWrites` and `completion`
     /// reports it there (callers hop to the main thread themselves).
@@ -492,6 +581,8 @@ public final class Preferences {
         case ssdCacheGB, memoryBufferMB, memBufFileLimitMB, reconcileSeconds
         case startAtLogin, showSearchHotkey
         case offlineNotificationsEnabled
+        case automaticUpdateChecksEnabled
+        case lastUpdateCheckAt
         case nativePreviewWarm
         case s3EndpointOverride
         case spoolEnabled, spoolCapacityGB
@@ -551,6 +642,7 @@ public final class Preferences {
             startAtLogin:      d.bool(forKey: Key.startAtLogin.rawValue),
             showSearchHotkey:  d.object(forKey: Key.showSearchHotkey.rawValue) as? Bool ?? true,
             offlineNotificationsEnabled: d.bool(forKey: Key.offlineNotificationsEnabled.rawValue),
+            automaticUpdateChecksEnabled: d.bool(forKey: Key.automaticUpdateChecksEnabled.rawValue),
             nativePreviewWarm: d.bool(forKey: Key.nativePreviewWarm.rawValue),
             s3EndpointOverride: d.string(forKey: Key.s3EndpointOverride.rawValue) ?? "",
             spoolEnabled:       d.object(forKey: Key.spoolEnabled.rawValue) as? Bool ?? true,
@@ -632,6 +724,7 @@ public final class Preferences {
         d.set(startAtLogin, forKey: Key.startAtLogin.rawValue)
         d.set(showSearchHotkey, forKey: Key.showSearchHotkey.rawValue)
         d.set(offlineNotificationsEnabled, forKey: Key.offlineNotificationsEnabled.rawValue)
+        d.set(automaticUpdateChecksEnabled, forKey: Key.automaticUpdateChecksEnabled.rawValue)
         d.set(nativePreviewWarm, forKey: Key.nativePreviewWarm.rawValue)
         d.set(s3EndpointOverride, forKey: Key.s3EndpointOverride.rawValue)
         d.set(spoolEnabled, forKey: Key.spoolEnabled.rawValue)
