@@ -1858,7 +1858,7 @@ func (c *conn) decide(u *Unit) (*Denial, Verdict, []guardEffect) {
 			return d, Verdict{}, nil
 		}
 	}
-	if len(u.Project) > 0 && (u.Mode != ModePassthrough || leaseEngine) {
+	if (len(u.Project) > 0 && (u.Mode != ModePassthrough || leaseEngine)) || (leaseEngine && changesDetached(u)) {
 		if !c.revoked.Load() {
 			c.uw.Flush() // Decide may wait on an earlier unit's Done
 		}

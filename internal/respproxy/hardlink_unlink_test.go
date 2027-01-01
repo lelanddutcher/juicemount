@@ -270,17 +270,15 @@ func TestEnforceHardLinkTrashedInodeAndDeltaGuards(t *testing.T) {
 		[]string{"ZADD", "delfiles", "1700000000", inoStr(n) + ":4096"},
 	), ReasonBGOnly, "mac1 DEL i<n> + ZADD delfiles while trash parent active")
 	wantDeny(t, txn(rc1, []string{"UNLINK", "i" + inoStr(n)}), ReasonBGOnly, "mac1 UNLINK i<n> while trash parent active")
-	wantDeny(t, rc1.do("SET", "i"+inoStr(n), validHardlinkAttr, "PX", "10"), ReasonBGOnly, "mac1 SET i<n> PX 10 while trash parent active")
-	wantDeny(t, rc1.do("SET", "i"+inoStr(n), validHardlinkAttr, "EX", "1"), ReasonBGOnly, "mac1 SET i<n> EX 1 while trash parent active")
-	wantDeny(t, rc1.do("SET", "i"+inoStr(n), validHardlinkAttr, "PXAT", "1"), ReasonBGOnly, "mac1 SET i<n> PXAT 1 while trash parent active")
-	wantDeny(t, rc1.do("SET", "i"+inoStr(n), validHardlinkAttr, "EXAT", "1"), ReasonBGOnly, "mac1 SET i<n> EXAT 1 while trash parent active")
+	wantDeny(t, rc1.do("SET", "i"+inoStr(n), validHardlinkAttr, "PX", "10"), ReasonServerOnly, "mac1 SET i<n> PX 10 while trash parent active")
+	wantDeny(t, rc1.do("SET", "i"+inoStr(n), validHardlinkAttr, "EX", "1"), ReasonServerOnly, "mac1 SET i<n> EX 1 while trash parent active")
+	wantDeny(t, rc1.do("SET", "i"+inoStr(n), validHardlinkAttr, "PXAT", "1"), ReasonServerOnly, "mac1 SET i<n> PXAT 1 while trash parent active")
+	wantDeny(t, rc1.do("SET", "i"+inoStr(n), validHardlinkAttr, "EXAT", "1"), ReasonServerOnly, "mac1 SET i<n> EXAT 1 while trash parent active")
 	wantDeny(t, rc1.do("EXPIRE", "i"+inoStr(n), "1"), ReasonFilesOnly, "mac1 EXPIRE i<n> while trash parent active")
 	wantDeny(t, rc1.do("PEXPIRE", "i"+inoStr(n), "100"), ReasonFilesOnly, "mac1 PEXPIRE i<n> while trash parent active")
 	wantDeny(t, rc1.do("RENAME", "i"+inoStr(n), "i999999"), ReasonFilesOnly, "mac1 RENAME i<n> while trash parent active")
 
-	// For non-Mac principals (farm1, which bypasses Mac-only keepsKind), our
-	// placeUnit nonSetInode guard catches ALL non-SET/SETNX writes (DEL, UNLINK,
-	// EXPIRE, PEXPIRE, RENAME) on i<n> with BG_ONLY while hasTrashParent is true.
+	// Farm deletes reach the trash guard. Unsupported writes are denied earlier.
 	farm := scopeClient(t, r, "farm1", nil)
 	var jmDir, derivDir, assetDir, dIno meta.Ino
 	if st := farm.Mkdir(mctx, 1, ".juicemount", 0o755, 0, 0, &jmDir, &attr); st != 0 {
@@ -306,9 +304,9 @@ func TestEnforceHardLinkTrashedInodeAndDeltaGuards(t *testing.T) {
 	farmRC := r.conn(t, "farm1")
 	wantDeny(t, txn(farmRC, []string{"DEL", "i" + inoStr(dn)}), ReasonBGOnly, "farm DEL i<n> while trash parent active")
 	wantDeny(t, txn(farmRC, []string{"UNLINK", "i" + inoStr(dn)}), ReasonBGOnly, "farm UNLINK i<n> while trash parent active")
-	wantDeny(t, farmRC.do("EXPIRE", "i"+inoStr(dn), "1"), ReasonBGOnly, "farm EXPIRE i<n> while trash parent active")
-	wantDeny(t, farmRC.do("PEXPIRE", "i"+inoStr(dn), "100"), ReasonBGOnly, "farm PEXPIRE i<n> while trash parent active")
-	wantDeny(t, farmRC.do("RENAME", "i"+inoStr(dn), "i999999"), ReasonBGOnly, "farm RENAME i<n> while trash parent active")
+	wantDeny(t, farmRC.do("EXPIRE", "i"+inoStr(dn), "1"), ReasonServerOnly, "farm EXPIRE i<n> while trash parent active")
+	wantDeny(t, farmRC.do("PEXPIRE", "i"+inoStr(dn), "100"), ReasonServerOnly, "farm PEXPIRE i<n> while trash parent active")
+	wantDeny(t, farmRC.do("RENAME", "i"+inoStr(dn), "i999999"), ReasonServerOnly, "farm RENAME i<n> while trash parent active")
 	if db.Exists(ctx, "i"+inoStr(n)).Val() != 1 || db.Exists(ctx, "i"+inoStr(dn)).Val() != 1 {
 		t.Fatalf("trashed inode was deleted despite BG_ONLY guard")
 	}

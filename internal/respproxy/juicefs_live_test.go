@@ -164,7 +164,7 @@ func liveFormatDB(t *testing.T, addr string) *redis.Client {
 
 // Finder should hide test mounts. Linux FUSE rejects this macOS option.
 func liveMountArgs(args []string) []string {
-	if runtime.GOOS == "darwin" && args[0] == "mount" {
+	if runtime.GOOS == "darwin" && len(args) > 0 && args[0] == "mount" {
 		return append([]string{"mount", "-o", "nobrowse"}, args[1:]...)
 	}
 	return args

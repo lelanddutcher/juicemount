@@ -66,9 +66,10 @@ type LeaseEngine struct {
 
 	topo sync.RWMutex
 
-	grants  grantCache // person grant paths -> directories (grants.go)
-	tree    treeCache  // where the derivative tree is (server_rules.go)
-	history atomic.Pointer[historyDirs]
+	grants   grantCache // person grant paths -> directories (grants.go)
+	tree     treeCache  // where the derivative tree is (server_rules.go)
+	history  atomic.Pointer[historyDirs]
+	detached atomic.Pointer[detachedRoots]
 
 	mu       sync.Mutex
 	leases   map[uint64]*lease
@@ -302,7 +303,8 @@ func (e *LeaseEngine) Decide(p Principal, u *Unit) Verdict {
 	// removes names from ordinary directories and may add trash entries.
 	serverPlacement := (p.Kind == KindBG || p.Kind == KindAdmin) &&
 		slices.ContainsFunc(f.edges, func(edge unitEdge) bool { return !isTrashIno(edge.parent) })
-	topoW := f.topology
+	markerWrite := changesDetached(u)
+	topoW := f.topology || markerWrite
 	if topoW {
 		e.topo.Lock()
 	} else {
@@ -335,6 +337,9 @@ func (e *LeaseEngine) Decide(p Principal, u *Unit) Verdict {
 			fences[i].RUnlock()
 		}
 		fences = nil
+		if markerWrite {
+			e.detached.Store(nil)
+		}
 		if pathWrite {
 			e.history.Store(nil) // includes lost replies and fence timeouts
 		}

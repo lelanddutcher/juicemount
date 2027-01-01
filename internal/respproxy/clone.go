@@ -1,7 +1,5 @@
 package respproxy
 
-import "slices"
-
 // JuiceFS creates the top directory without a name and publishes it only
 // after copying its children. Both transactions identify the same inode
 // with a single detachedNodes member. GC writes of trusted principals
@@ -103,43 +101,175 @@ func clientCloneMarker(p Principal, u *Unit) *Denial {
 	return nil
 }
 
-// A client cannot omit the marker to hide a clone in an otherwise
-// unplaceable transaction. Check before observe can relax lease denials.
+// Read Redis on cold start and after a marker change. Holding topology
+// exclusively across those changes makes the snapshot valid through EXEC.
+type detachedRoots map[uint64]bool
+
+func changesDetached(u *Unit) bool {
+	for _, w := range u.Writes {
+		if w.Key.Shape == "detachedNodes" {
+			return true
+		}
+	}
+	return false
+}
+
+func (e *LeaseEngine) shieldDetached(f *unitFacts) *Denial {
+	roots := e.detached.Load()
+	if roots == nil {
+		e.anc.sideReads.Add(1)
+		v, err := e.anc.side.Do(e.anc.db, []byte("ZRANGE"), []byte("detachedNodes"), []byte("0"), []byte("-1"))
+		if err != nil || v.Err() != nil || v.Type != '*' {
+			return deny(ReasonServerOnly, "cannot read detached directories")
+		}
+		set := detachedRoots{}
+		for _, item := range v.Elems {
+			n, ok := digits(string(item.Str))
+			if !ok {
+				return deny(ReasonServerOnly, "invalid detached directory")
+			}
+			set[n] = true
+		}
+		roots = &set
+		e.detached.Store(roots)
+	}
+	if len(*roots) == 0 {
+		return nil
+	}
+	check := func(n uint64) bool {
+		if n <= rootIno || isTrashIno(n) {
+			return true
+		}
+		if (*roots)[n] {
+			return false
+		}
+		pl, err := e.placement(f, n)
+		if err != nil {
+			return false
+		}
+		for _, dir := range pl.parents {
+			for i := 0; dir > rootIno && !isTrashIno(dir); i++ {
+				if i >= 4096 || (*roots)[dir] {
+					return false
+				}
+				dir, err = e.anc.parentOfDir(dir)
+				if err != nil {
+					return false
+				}
+			}
+		}
+		return true
+	}
+	for _, n := range f.touched {
+		if !check(n) {
+			return deny(ReasonServerOnly, "cannot write inside a detached directory")
+		}
+	}
+	for _, r := range f.statRows {
+		if !check(r.dir) {
+			return deny(ReasonServerOnly, "cannot update a detached directory")
+		}
+	}
+	return nil
+}
+
+// Directory names must survive the complete transaction. Refuse ambiguous
+// edits even in observe mode, before an unrelated placement error can mask them.
 func (e *LeaseEngine) clientDirectories(u *Unit, f *unitFacts) *Denial {
+	if d := e.shieldDetached(f); d != nil {
+		return d
+	}
+	type field struct {
+		dir  uint64
+		name string
+	}
+	edits := map[field]int{}
+	final := map[field]dentryOp{}
+	for _, op := range f.dentries {
+		key := field{op.dir, op.name}
+		edits[key]++
+		final[key] = op
+	}
+	names := map[uint64][]dentryOp{}
+	for _, op := range final {
+		if !op.del {
+			names[op.ino] = append(names[op.ino], op)
+		}
+	}
 	for _, w := range u.Project {
+		c := u.Cmds[w.Cmd]
+		if w.Key.Shape == ShapeDentry {
+			switch c.Info.Name {
+			case "HSET", "HMSET", "HDEL":
+			default:
+				return deny(ReasonServerOnly, "unsupported directory edit")
+			}
+		}
 		if w.Key.Shape != ShapeInode || w.Key.Trash {
 			continue
 		}
-		c := u.Cmds[w.Cmd]
-		if (c.Info.Name != "SET" && c.Info.Name != "SETNX") || len(c.Args) < 3 {
+		switch c.Info.Name {
+		case "DEL", "UNLINK":
 			continue
+		case "SET", "SETNX":
+		default:
+			return deny(ReasonServerOnly, "unsupported inode write")
+		}
+		if len(c.Args) != 3 {
+			return deny(ReasonServerOnly, "invalid inode write")
 		}
 		at, ok := parseAttr(c.Args[2])
-		if !ok || at.typ != typeDir {
+		if !ok {
+			return deny(ReasonServerOnly, "invalid inode attributes")
+		}
+		if at.typ != typeDir {
 			continue
 		}
 		n := w.Key.Ino
 		pl, err := e.placement(f, n)
-		if err != nil || !pl.exists && !slices.ContainsFunc(f.dentries, func(op dentryOp) bool {
-			// In enforce mode newInodeGate checks the type and returns
-			// the standard UNKNOWN_KEY for a mismatched entry.
-			return (op.isDir || u.Mode == ModeEnforce) && !op.del && !op.trash && op.ino == n && op.dir == at.parent
-		}) {
-			return deny(ReasonServerOnly, "new directory requires its entry in the same transaction")
+		if err != nil {
+			return deny(ReasonServerOnly, "cannot resolve directory")
+		}
+		if pl.exists {
+			continue
+		}
+		if len(names[n]) != 1 {
+			return deny(ReasonServerOnly, "new directory requires exactly one entry")
+		}
+		op := names[n][0]
+		// In enforce mode newInodeGate reports type mismatches as UNKNOWN_KEY.
+		if (!op.isDir && u.Mode != ModeEnforce) || op.trash || op.dir != at.parent || len(f.unresolvable) > 0 {
+			return deny(ReasonServerOnly, "new directory requires a persistent entry in its parent")
 		}
 	}
 	for _, op := range f.dentries {
-		if op.del || isTrashIno(op.ino) {
+		if op.del || op.trash || isTrashIno(op.ino) {
 			continue
 		}
 		pl, err := e.placement(f, op.ino)
 		if err != nil {
 			return deny(ReasonServerOnly, "cannot resolve directory entry")
 		}
-		if pl.isDir {
-			if detached, err := e.anc.detachedDirectory(op.ino); err != nil || detached {
-				return deny(ReasonServerOnly, "cannot place a detached directory")
+		if !pl.isDir {
+			continue
+		}
+		// A rename removes the old name. An exchange overwrites it.
+		removed := false
+		for _, old := range f.dentries {
+			if old.dir != pl.parent || old.ino == op.ino || edits[field{old.dir, old.name}] != 1 {
+				continue
 			}
+			ino, _, found, err := e.anc.entryAt(old.dir, old.name)
+			if err != nil {
+				return deny(ReasonServerOnly, "cannot read previous directory entry")
+			}
+			if found && ino == op.ino {
+				removed = true
+				break
+			}
+		}
+		if !removed || len(names[op.ino]) != 1 || edits[field{op.dir, op.name}] != 1 || len(f.unresolvable) > 0 {
+			return deny(ReasonServerOnly, "cannot attach an existing directory without moving it")
 		}
 	}
 	return nil

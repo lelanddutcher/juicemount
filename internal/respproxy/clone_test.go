@@ -92,3 +92,52 @@ func TestCloneChildSharesFence(t *testing.T) {
 		}
 	}
 }
+
+// Exercise the wire decision as well as Redis state. Observe and passthrough
+// may log a lease refusal and still commit the unit.
+func TestCloneClientIsolation(t *testing.T) {
+	for _, mode := range []Mode{ModePassthrough, ModeObserve, ModeEnforce} {
+		t.Run(string(mode), func(t *testing.T) {
+			r := startLeaseRig(t, mode)
+			db := directLeaseView(t, r)
+			ctx := ctx5(t)
+			mac, mgr, bg := r.conn(t, "mac1"), r.conn(t, "mgr1"), r.conn(t, "bg1")
+			n, _ := allocInodes(t, mac)
+			n += 100 // skip the fixture inodes in the first allocation batch
+			key := "i" + inoStr(n)
+			attr := mkAttr(typeDir, 3)
+			createDir := []string{"SET", key, attr}
+			name := []string{"HSET", "d3", "tmp", mkEntry(typeDir, n)}
+			refuse := func(rc *rawConn, cmds ...[]string) {
+				t.Helper()
+				mustDeny(t, txn(rc, cmds...), ReasonServerOnly, cmds[0][0]+" "+cmds[0][1])
+			}
+			refuse(mac, []string{"HSET", "d3", "alias", mkEntry(typeDir, 5)}, []string{"HSET", "d3", "junk", "x"})
+			for _, cmd := range [][]string{
+				{"MSET", key, attr}, {"MSETNX", key, attr}, {"SETEX", key, "60", attr}, {"PSETEX", key, "60000", attr}, {"GETSET", key, attr}, {"COPY", "i5", key},
+			} {
+				refuse(mgr, cmd)
+			}
+			refuse(mac, []string{"SET", key, attr + "123456789"})
+			for _, last := range [][]string{{"HDEL", "d3", "tmp"}, {"HSET", "d3", "tmp", mkEntry(typeFile, 10)}, {"HSET", "d3", "extra", mkEntry(typeDir, n)}} {
+				refuse(mac, createDir, name, last)
+			}
+			if db.Exists(ctx, key).Val() != 0 || db.HExists(ctx, "d3", "alias").Val() {
+				t.Fatal("refused directory reached Redis")
+			}
+			// Stage a real root and child after the empty marker cache was used.
+			mustOK(t, txn(bg, []string{"SET", "i90", attr}, []string{"ZADD", "detachedNodes", "1", "90"}), "stage")
+			mustOK(t, txn(bg, []string{"SET", "i91", mkAttr(typeDir, 90)}, []string{"HSET", "d90", "child", mkEntry(typeDir, 91)}), "populate")
+			for _, ino := range []string{"90", "91"} {
+				refuse(mac, []string{"DEL", "i" + ino})
+				refuse(mgr, []string{"SET", "i" + ino, attr})
+				refuse(mac, []string{"HSET", "d" + ino, "extra", mkEntry(typeFile, 10)})
+				if db.HExists(ctx, "d"+ino, "extra").Val() {
+					t.Fatal("detached tree changed")
+				}
+			}
+			mustOK(t, txn(bg, []string{"HSET", "d3", "branch", mkEntry(typeDir, 90)}, []string{"SET", "i3", mkAttr(typeDir, 2)}, []string{"ZREM", "detachedNodes", "90"}), "publish")
+			mustOK(t, txn(mac, []string{"SET", "i91", mkAttr(typeDir, 90)}), "published child writable")
+		})
+	}
+}
