@@ -43,6 +43,7 @@ import (
 	"io"
 	"regexp"
 	"strings"
+	"unicode"
 	"unicode/utf8"
 )
 
@@ -386,7 +387,8 @@ func (r Request) Validate() error {
 			return framing("prepare_mountpoint takes mountpoint arguments only")
 		}
 		if !ValidMountpointName(r.Mountpoint.Name) || !validHex32(r.Mountpoint.Nonce) || !validHex32(r.Mountpoint.Operation) ||
-			r.Mountpoint.Boot == "" || len(r.Mountpoint.Boot) > 128 || r.Mountpoint.ExpectedParentDev == 0 || r.Mountpoint.ExpectedParentIno == 0 {
+			r.Mountpoint.Boot == "" || len(r.Mountpoint.Boot) > 128 || r.Mountpoint.GID == ^uint32(0) ||
+			r.Mountpoint.ExpectedParentDev == 0 || r.Mountpoint.ExpectedParentIno == 0 {
 			return framing("prepare_mountpoint arguments")
 		}
 	default:
@@ -414,28 +416,48 @@ func validHex32(s string) bool {
 }
 
 // reservedMountpointNames are /Volumes names macOS itself uses or may use
-// for the system volumes. Compared case-insensitively (APFS default).
-var reservedMountpointNames = map[string]bool{
-	"macintosh hd": true, "macintosh hd - data": true, "data": true, "preboot": true, "recovery": true,
-	"vm": true, "update": true, "xarts": true, "iscpreboot": true, "hardware": true, "system": true,
-	"volumes": true,
+// for the system volumes. Compared with Unicode case folding.
+var reservedMountpointNames = []string{
+	"Macintosh HD", "Macintosh HD - Data", "Data", "Preboot", "Recovery", "VM", "Update",
+	"xarts", "iSCPreboot", "Hardware", "System", "Volumes",
+}
+
+// hasFoldPrefix reports whether s starts with prefix under Unicode case
+// folding, comparing whole runes.
+func hasFoldPrefix(s, prefix string) bool {
+	n := utf8.RuneCountInString(prefix)
+	for i := range s {
+		if n == 0 {
+			return strings.EqualFold(s[:i], prefix)
+		}
+		n--
+	}
+	return n == 0 && strings.EqualFold(s, prefix)
 }
 
 // ValidMountpointName is the strict name rule for OpPrepareMountpoint: one
-// path component of 1..255 bytes of valid UTF-8, no "/", ":", NUL, control
-// or DEL characters, not hidden (leading "."), not a name macOS reserves,
-// and not in Apple's "com.apple." namespace. The daemon re-checks it.
+// path component of 1..255 bytes of valid UTF-8, no "/", "\\", ":", NUL,
+// control, DEL, format or default-ignorable characters and no space other
+// than U+0020, not hidden (leading "."), not a name macOS reserves, and not
+// in Apple's "com.apple." namespace (both under case folding). The daemon
+// re-checks it.
 func ValidMountpointName(name string) bool {
 	if name == "" || len(name) > 255 || !utf8.ValidString(name) || name[0] == '.' || strings.TrimSpace(name) != name {
 		return false
 	}
 	for _, r := range name {
-		if r == '/' || r == ':' || r < 0x20 || r == 0x7f || r == utf8.RuneError || (r >= 0x80 && r < 0xa0) {
+		if r == '/' || r == '\\' || r == ':' || r < 0x20 || r == 0x7f || r == utf8.RuneError || (r >= 0x80 && r < 0xa0) ||
+			unicode.Is(unicode.Cf, r) || unicode.In(r, unicode.Other_Default_Ignorable_Code_Point, unicode.Variation_Selector) ||
+			(unicode.IsSpace(r) || unicode.Is(unicode.Zs, r)) && r != ' ' {
 			return false
 		}
 	}
-	lower := strings.ToLower(name)
-	return !reservedMountpointNames[lower] && !strings.HasPrefix(lower, "com.apple.")
+	for _, reserved := range reservedMountpointNames {
+		if strings.EqualFold(name, reserved) {
+			return false
+		}
+	}
+	return !hasFoldPrefix(name, "com.apple.")
 }
 
 // validate is a shape check only. The daemon's core re-validates every

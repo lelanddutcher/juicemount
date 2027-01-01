@@ -22,6 +22,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/lelanddutcher/juicemount/internal/unmountd/client"
 	"golang.org/x/sys/unix"
@@ -41,6 +42,12 @@ type MountpointConfig struct {
 	// filesystem (apfs/hfs on macOS), else an error.
 	LocalFS func(fd int) ([2]int32, error)
 }
+
+// MaxMountpointsPerUID bounds how many directories one uid may own directly
+// in the volumes directory before the helper refuses to make another, so a
+// standard user cannot fill /Volumes with persistent folders. Matches
+// DefaultReceiptLimit.
+const MaxMountpointsPerUID = 16
 
 // localTypes are the filesystem types a mountpoint and its ancestry may be on.
 var localTypes = map[string]bool{"apfs": true, "hfs": true}
@@ -79,7 +86,7 @@ func (s *Service) prepareMountpoint(c Caller, args client.MountpointArgs, res *c
 	if err := (client.Request{Op: client.OpPrepareMountpoint, Mountpoint: &args}).Validate(); err != nil {
 		return false, mpRefusal("request invalid")
 	}
-	if c.UID == 0 || c.UID == ^uint32(0) {
+	if c.UID == 0 || c.UID == ^uint32(0) || args.GID == ^uint32(0) {
 		return false, mpRefusal("caller uid may not own a mountpoint")
 	}
 	if gid, err := cfg.PrimaryGID(c.UID); err != nil || gid != args.GID {
@@ -129,22 +136,28 @@ func (s *Service) prepareMountpoint(c Caller, args client.MountpointArgs, res *c
 	if err := unix.Fstatat(parent, name, &before, unix.AT_SYMLINK_NOFOLLOW); !errors.Is(err, unix.ENOENT) {
 		return false, mpRefusal("name already exists or cannot be checked")
 	}
+	if n, err := ownedChildren(parent, c.UID); err != nil || n >= MaxMountpointsPerUID {
+		return false, mpRefusal("caller already owns the maximum number of volumes directories")
+	}
 
 	if err := unix.Mkdirat(parent, name, 0o700); err != nil {
 		return false, mpRefusal("mkdir refused")
 	}
-	// From here the directory exists. Until the chown it is ours (root's),
-	// empty and unreachable by the caller, so a refusal removes it again and
-	// reports no effect; if that removal fails the outcome is uncertain.
+	// From here the directory exists. Until the chown it is root's, empty and
+	// unreachable by the caller, so a refusal removes it again and reports no
+	// effect, but only while the name provably still names it (rollbackMkdir).
+	// If it cannot even be opened and identified, the outcome is uncertain:
+	// nothing is removed that might be somebody else's.
 	leaf, err := unix.Openat(parent, name, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
 	if err != nil {
-		return rollbackMkdir(parent, name, mpRefusal("new directory could not be opened"))
+		return true, mpRefusal("new directory could not be opened")
 	}
 	defer unix.Close(leaf)
 	var st unix.Stat_t
 	if err := unix.Fstat(leaf, &st); err != nil {
-		return rollbackMkdir(parent, name, err)
+		return true, err
 	}
+	ours := st
 	res.LeafDev, res.LeafIno = uint64(st.Dev), uint64(st.Ino)
 	res.BeforeUID, res.BeforeGID, res.BeforeMode = st.Uid, st.Gid, uint32(st.Mode&0o7777)
 	check := func(wantUID uint32) error {
@@ -155,7 +168,7 @@ func (s *Service) prepareMountpoint(c Caller, args client.MountpointArgs, res *c
 		if err := unix.Fstatat(parent, name, &named, unix.AT_SYMLINK_NOFOLLOW); err != nil {
 			return err
 		}
-		if named.Dev != st.Dev || named.Ino != st.Ino || uint64(st.Ino) != res.LeafIno || st.Uid != wantUID || st.Mode&unix.S_IFMT != unix.S_IFDIR {
+		if named.Dev != st.Dev || named.Ino != st.Ino || uint64(st.Dev) != res.LeafDev || uint64(st.Ino) != res.LeafIno || st.Uid != wantUID || st.Mode&unix.S_IFMT != unix.S_IFDIR {
 			return mpRefusal("new directory identity or owner changed")
 		}
 		if fsid, err := cfg.LocalFS(leaf); err != nil || fsid != parentFS {
@@ -173,7 +186,7 @@ func (s *Service) prepareMountpoint(c Caller, args client.MountpointArgs, res *c
 		return s.mountpointSnapshotOK(cfg, args.Boot, path)
 	}
 	if err := check(uint32(os.Geteuid())); err != nil {
-		return rollbackMkdir(parent, name, err)
+		return rollbackMkdir(parent, name, cfg.Parent, ps, ours, err)
 	}
 	// Every refusal check has passed. A failed fchown may still have had an
 	// effect, so from here every error is uncertain.
@@ -200,13 +213,44 @@ func (s *Service) prepareMountpoint(c Caller, args client.MountpointArgs, res *c
 }
 
 // rollbackMkdir removes the directory this call made before it was handed
-// over. Parent is root-owned and not writable by others, so the name still
-// names our directory.
-func rollbackMkdir(parent int, name string, cause error) (bool, error) {
+// over, but only while the volumes directory is still the one we locked and
+// the name still names our directory (same dev/ino, owned by this process,
+// a directory). Anything else reports uncertain and removes nothing: the
+// lock is advisory and other root processes (diskarbitrationd) may change
+// /Volumes. Between this re-check and the removal only root can swap the
+// name; an rmdir of a swapped, non-empty directory fails.
+func rollbackMkdir(parent int, name, parentPath string, ps, ours unix.Stat_t, cause error) (bool, error) {
+	var cur unix.Stat_t
+	if unix.Fstatat(parent, name, &cur, unix.AT_SYMLINK_NOFOLLOW) != nil || sameNamedDir(parentPath, ps) != nil ||
+		cur.Dev != ours.Dev || cur.Ino != ours.Ino || cur.Uid != uint32(os.Geteuid()) || cur.Mode&unix.S_IFMT != unix.S_IFDIR {
+		return true, cause
+	}
 	if err := unix.Unlinkat(parent, name, unix.AT_REMOVEDIR); err != nil {
 		return true, cause
 	}
 	return false, cause
+}
+
+// ownedChildren counts the directories directly in parent owned by uid.
+func ownedChildren(parent int, uid uint32) (int, error) {
+	dup, err := unix.Openat(parent, ".", unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return 0, err
+	}
+	f := os.NewFile(uintptr(dup), "volumes directory")
+	defer f.Close()
+	names, err := f.Readdirnames(-1)
+	if err != nil {
+		return 0, err
+	}
+	n := 0
+	for _, name := range names {
+		var st unix.Stat_t
+		if unix.Fstatat(parent, name, &st, unix.AT_SYMLINK_NOFOLLOW) == nil && st.Uid == uid && st.Mode&unix.S_IFMT == unix.S_IFDIR {
+			n++
+		}
+	}
+	return n, nil
 }
 
 func sameNamedDir(path string, want unix.Stat_t) error {
@@ -237,24 +281,42 @@ func dirEmpty(fd int) error {
 	return nil
 }
 
-// mountpointSnapshotOK proves on a fresh mount table that the boot is the
-// caller's, nothing is mounted on or under path, and every mount containing
-// path is local.
+// mountpointSnapshotOK proves on a mount table STARTED by this call (never a
+// shared in-flight one, which could predate the mkdir or chown) that the
+// boot is the caller's, the table has a local root, nothing is mounted on or
+// under path, and every mount containing path is local. Paths compare
+// case-insensitively (APFS default), which only ever refuses more.
 func (s *Service) mountpointSnapshotOK(cfg *MountpointConfig, boot, path string) error {
-	snap, err := s.snapshotJoin()
+	var snap Snapshot
+	var err error
+	for try := 0; try < 3; try++ {
+		if snap, err = s.snapshot(); err == nil {
+			break
+		}
+		<-s.clock.After(50 * time.Millisecond) // an unmount job's snapshot may be in flight
+	}
 	if err != nil {
 		return mpRefusal("mount table unavailable")
 	}
 	if snap.Boot != boot {
 		return mpRefusal("boot changed")
 	}
+	lower := strings.ToLower(path)
+	root := false
 	for _, e := range snap.Entries {
-		if e.MntOnName == path || strings.HasPrefix(e.MntOnName, path+"/") {
+		on := strings.ToLower(e.MntOnName)
+		if on == lower || strings.HasPrefix(on, lower+"/") {
 			return mpRefusal("something is mounted on or under the mountpoint")
 		}
-		if (e.MntOnName == "/" || strings.HasPrefix(path, e.MntOnName+"/")) && !localTypes[e.Type] {
-			return mpRefusal("mountpoint ancestry is not local")
+		if on == "/" || strings.HasPrefix(lower, on+"/") {
+			if !localTypes[e.Type] {
+				return mpRefusal("mountpoint ancestry is not local")
+			}
+			root = root || on == "/"
 		}
+	}
+	if !root {
+		return mpRefusal("mount table has no local root")
 	}
 	return nil
 }

@@ -24,7 +24,7 @@ type mpRig struct {
 	svc     *Service
 	client  func(listener int) *client.Client
 	log     func() string
-	leafACL atomic.Bool // when set, the leaf "carries an ACL"
+	leafACL func() error // the leaf ACL check (nil: no ACL)
 	args    client.MountpointArgs
 }
 
@@ -40,8 +40,8 @@ func newMPRig(t *testing.T) *mpRig {
 	r.log = func() string { mu.Lock(); defer mu.Unlock(); return log.String() }
 	cfg := &MountpointConfig{Parent: r.parent, ParentOwner: uint32(os.Getuid()),
 		ACL: func(fd int, leaf bool) error {
-			if leaf && r.leafACL.Load() {
-				return errors.New("acl")
+			if leaf && r.leafACL != nil {
+				return r.leafACL()
 			}
 			return nil
 		},
@@ -146,7 +146,16 @@ func TestPrepareMountpointRefusals(t *testing.T) {
 			_ = os.Symlink("/", filepath.Join(r.parent, a.Name))
 		}, client.ErrMountpointRefused},
 		// Made, then found unsafe before the handover: removed again.
-		{"leaf acl rolled back", func(r *mpRig, a *client.MountpointArgs) { r.leafACL.Store(true) }, client.ErrMountpointRefused},
+		{"leaf acl rolled back", func(r *mpRig, a *client.MountpointArgs) { r.leafACL = func() error { return errors.New("acl") } }, client.ErrMountpointRefused},
+		{"empty mount table", func(r *mpRig, a *client.MountpointArgs) { r.kernel.setEntries() }, client.ErrMountpointRefused},
+		{"mounted there, other case", func(r *mpRig, a *client.MountpointArgs) {
+			r.kernel.setEntries(Entry{FSID: FSID{1, 1}, Type: "apfs", MntOnName: "/"}, Entry{FSID: FSID{2, 2}, Type: "smbfs", MntOnName: filepath.Join(r.parent, "TEAM MEDIA")})
+		}, client.ErrMountpointRefused},
+		{"quota", func(r *mpRig, a *client.MountpointArgs) {
+			for i := 0; i < MaxMountpointsPerUID; i++ {
+				_ = os.Mkdir(filepath.Join(r.parent, fmt.Sprint("v", i)), 0o700)
+			}
+		}, client.ErrMountpointRefused},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -154,8 +163,8 @@ func TestPrepareMountpointRefusals(t *testing.T) {
 			args := r.args
 			tc.set(r, &args)
 			before := r.entries(t)
-			if tc.name == "symlink name" && len(before) != 1 {
-				t.Fatal("symlink not planted")
+			if tc.name == "symlink name" && len(before) != 1 || tc.name == "quota" && len(before) != MaxMountpointsPerUID {
+				t.Fatal("fixture not planted")
 			}
 			l := lService
 			if tc.name == "gui listener" {
@@ -178,11 +187,36 @@ func TestPrepareMountpointRefusals(t *testing.T) {
 	}
 }
 
+// Finding 1 of the E-11 review: another root process swaps the new folder
+// before the handover. The helper must not remove the stranger's folder and
+// must not claim "no effect".
+func TestPrepareMountpointNeverRemovesAForeignDirectory(t *testing.T) {
+	r := newMPRig(t)
+	path := filepath.Join(r.parent, r.args.Name)
+	r.leafACL = func() error {
+		if err := os.Rename(path, path+" ours"); err != nil {
+			return err
+		}
+		if err := os.Mkdir(path, 0o755); err != nil {
+			return err
+		}
+		return errors.New("acl")
+	}
+	res, err := r.client(lService).PrepareMountpoint(context.Background(), r.args)
+	if !errors.Is(err, client.ErrMountpointUncertain) || res.NoEffects {
+		t.Fatalf("got %+v %v, want uncertain", res, err)
+	}
+	if fi, err := os.Lstat(path); err != nil || !fi.IsDir() {
+		t.Fatalf("foreign directory removed: %v", err)
+	}
+}
+
 // Names that are not one plain, non-system component never cross the wire,
 // and the daemon refuses them again if they do.
 func TestPrepareMountpointNameRule(t *testing.T) {
 	for _, n := range []string{"", ".", "..", ".hidden", "a/b", "../x", "a\x00b", "a\nb", "a:b", " lead", "trail ",
-		"Macintosh HD", "macintosh hd - data", "Recovery", "com.apple.TimeMachine.localsnapshots", strings.Repeat("x", 256), "bad\xff"} {
+		"Macintosh HD", "macintosh hd - data", "Recovery", "com.apple.TimeMachine.localsnapshots", strings.Repeat("x", 256), "bad\xff",
+		"a\\b", "Macintosh\u200b HD", "Macintosh\u00a0HD", "COM.APPLE.x", "\u017fystem", "Preboot\ufe0f"} {
 		if client.ValidMountpointName(n) {
 			t.Errorf("name %q accepted", n)
 		}
@@ -193,6 +227,11 @@ func TestPrepareMountpointNameRule(t *testing.T) {
 		}
 	}
 	r := newMPRig(t)
+	bad := r.args
+	bad.GID = ^uint32(0)
+	if _, err := r.client(lService).PrepareMountpoint(context.Background(), bad); !errors.Is(err, client.ErrFraming) {
+		t.Fatalf("gid -1 crossed the wire: %v", err)
+	}
 	for _, n := range []string{"../escape", "Macintosh HD", ".x"} {
 		args := r.args
 		args.Name = n

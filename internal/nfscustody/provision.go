@@ -178,57 +178,87 @@ type MountpointPreparer interface {
 
 var helperPrepareTimeout = 10 * time.Second
 
-// prepareWithHelper asks the root eject helper to create a missing direct
-// /Volumes child. committed is false when nothing was accepted (no helper,
-// an older helper without the op, a refusal, an unreachable or uncertain
-// helper): the caller then re-validates the directory itself and may fall
-// back to the administrator route. committed is true once a successful
-// receipt was accepted as the original provision; its settlement error is
-// final, exactly as for the administrator route.
-func (c *Controller) prepareWithHelper(rec mountbroker.Record) (committed bool, err error) {
+// helperOutcome is what one eject-helper preparation proved.
+type helperOutcome int
+
+const (
+	// helperNoEffect: nothing was asked, or the helper provably changed
+	// nothing (a no-effect refusal, an older helper's bad_request, a
+	// connection that never delivered the request). The administrator route
+	// may run.
+	helperNoEffect helperOutcome = iota
+	// helperCommitted: a correlated successful receipt was accepted as this
+	// operation's original provision; its settlement error is final.
+	helperCommitted
+	// helperUncertain: the request may have changed /Volumes and nothing
+	// proves how. Custody is retained (provisionAttempted with no receipt,
+	// so Stop refuses to drop it) and no second privileged route runs.
+	helperUncertain
+)
+
+// classifyForHelper is classifyProvision; tests substitute a fixed parent.
+var classifyForHelper = classifyProvision
+
+// helperNoEffectErrors are the helper answers that prove the request had no
+// effect. Every other error is uncertain.
+var helperNoEffectErrors = []error{client.ErrMountpointRefused, client.ErrBadRequest, client.ErrNotAuthorized,
+	client.ErrBusy, client.ErrUnavailable, client.ErrUnsupported, client.ErrPeerRejected, client.ErrClosed}
+
+// prepareWithHelper asks the root eject helper (E-11) to create a missing
+// direct /Volumes child without an administrator prompt.
+func (c *Controller) prepareWithHelper(rec mountbroker.Record) (helperOutcome, error) {
 	c.mu.Lock()
 	h, _ := c.unmountd.(MountpointPreparer)
 	c.mu.Unlock()
 	if h == nil {
-		return false, errors.New("no mountpoint-capable unmount helper")
+		return helperNoEffect, errors.New("no mountpoint-capable unmount helper")
 	}
-	mode, pd, pi, _, _, err := classifyProvision(c.spec.MountPath)
+	mode, pd, pi, _, _, err := classifyForHelper(c.spec.MountPath)
 	if err != nil {
-		return false, fmt.Errorf("unmount helper only creates a missing /Volumes child: %w", err)
+		return helperNoEffect, fmt.Errorf("unmount helper only creates a missing /Volumes child: %w", err)
 	}
 	if mode != "create" {
-		return false, errors.New("unmount helper never takes an existing /Volumes child")
+		return helperNoEffect, errors.New("unmount helper never takes an existing /Volumes child")
 	}
 	nonce := make([]byte, 16)
 	if _, err := rand.Read(nonce); err != nil {
-		return false, err
+		return helperNoEffect, err
 	}
 	req := provisionRequest{Version: 1, Mode: mode, Nonce: hex.EncodeToString(nonce), Boot: rec.BootID, Operation: rec.OperationID, Path: c.spec.MountPath, UID: c.targetUID, GID: c.targetGID, ExpectedParentDev: pd, ExpectedParentIno: pi}
 	if !req.valid() {
-		return false, errors.New("invalid NFS provision request")
+		return helperNoEffect, errors.New("invalid NFS provision request")
 	}
 	args := client.MountpointArgs{Name: filepath.Base(req.Path), Nonce: req.Nonce, Operation: req.Operation, Boot: req.Boot, GID: req.GID, ExpectedParentDev: pd, ExpectedParentIno: pi}
 	ctx, cancel := context.WithTimeout(context.Background(), helperPrepareTimeout)
 	res, err := h.PrepareMountpoint(ctx, args)
 	cancel()
-	if err != nil {
-		return false, err
+	if err == nil && (res.Request != args || res.Path != req.Path || res.UID != req.UID) {
+		err = errors.New("unmount helper mountpoint receipt not correlated")
 	}
 	receipt := provisionReceipt{Request: req, State: res.State, NoEffects: res.NoEffects, ParentDev: res.ParentDev, ParentIno: res.ParentIno, LeafDev: res.LeafDev, LeafIno: res.LeafIno, BeforeUID: res.BeforeUID, BeforeGID: res.BeforeGID, AfterUID: res.AfterUID, AfterGID: res.AfterGID, BeforeMode: res.BeforeMode, AfterMode: res.AfterMode}
-	if res.Request != args || res.Path != req.Path || res.UID != req.UID {
-		return false, errors.New("unmount helper mountpoint receipt not correlated")
+	if err == nil {
+		err = checkProvisionSuccess(receipt, req)
 	}
-	if err := checkProvisionSuccess(receipt, req); err != nil {
-		return false, err
+	if err != nil {
+		for _, none := range helperNoEffectErrors {
+			if errors.Is(err, none) {
+				return helperNoEffect, err
+			}
+		}
 	}
 	done := make(chan struct{})
 	close(done)
 	c.mu.Lock()
 	c.provisionAttempted = true
 	c.provisionDone = done
-	c.provisionReceipt = &receipt
+	if err == nil {
+		c.provisionReceipt = &receipt
+	}
 	c.mu.Unlock()
-	return true, c.settleProvision()
+	if err != nil {
+		return helperUncertain, fmt.Errorf("NFS unmount helper mountpoint outcome uncertain; original operation retained: %w", err)
+	}
+	return helperCommitted, c.settleProvision()
 }
 
 func (c *Controller) provision(rec mountbroker.Record) error {

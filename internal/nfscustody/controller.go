@@ -489,9 +489,11 @@ func (c *Controller) startCommand(rec mountbroker.Record) error {
 	g, err := openOwnedTarget(c.spec.MountPath)
 	if err != nil {
 		// E-11: the root eject helper first, no prompt; the target is then
-		// validated by this process exactly as any other.
-		committed, herr := c.prepareWithHelper(rec)
-		if committed {
+		// validated by this process exactly as any other. Only a proven
+		// no-effect answer lets the administrator route run.
+		outcome, herr := c.prepareWithHelper(rec)
+		switch outcome {
+		case helperCommitted:
 			if herr != nil {
 				return herr
 			}
@@ -499,10 +501,12 @@ func (c *Controller) startCommand(rec mountbroker.Record) error {
 			if err != nil {
 				return err
 			}
-		} else {
-			log.Printf("[nfs] unmount helper did not prepare %s; administrator route: %v", c.spec.MountPath, herr)
-			// An uncertain helper call may still have made a valid target.
-			g, err = openOwnedTarget(c.spec.MountPath)
+		case helperUncertain:
+			return herr
+		default:
+			if c.interactive {
+				log.Printf("[nfs] unmount helper did not prepare %s; administrator route: %v", c.spec.MountPath, herr)
+			}
 		}
 	}
 	if err != nil {

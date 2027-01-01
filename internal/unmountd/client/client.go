@@ -511,7 +511,15 @@ func (c *Client) PrepareMountpoint(ctx context.Context, args MountpointArgs) (Mo
 	if err != nil {
 		return MountpointResult{}, err
 	}
-	resp, err := c.call(ctx, conn, Request{Op: OpPrepareMountpoint, Mountpoint: &args}, 0)
+	// Honor a caller deadline longer than CallTimeout: the daemon takes up to
+	// three fresh mount-table snapshots for one preparation.
+	var extra time.Duration
+	if dl, ok := ctx.Deadline(); ok {
+		if d := time.Until(dl) - c.opts.CallTimeout; d > 0 {
+			extra = d
+		}
+	}
+	resp, err := c.call(ctx, conn, Request{Op: OpPrepareMountpoint, Mountpoint: &args}, extra)
 	if errors.Is(err, ErrUnavailable) || errors.Is(err, ErrPeerRejected) {
 		c.dropShared(conn)
 	}

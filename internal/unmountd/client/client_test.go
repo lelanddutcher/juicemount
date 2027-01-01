@@ -313,3 +313,19 @@ func TestPeerRejectedEventLosesLease(t *testing.T) {
 		t.Fatal("lease survived a daemon that failed its requirement")
 	}
 }
+
+// E-11 review finding 3: a preparation honors the caller's longer deadline
+// instead of the 100 ms CallTimeout.
+func TestPrepareMountpointHonorsCallerDeadline(t *testing.T) {
+	conn := newFakeConn(func(r Request) (Response, error) {
+		time.Sleep(300 * time.Millisecond)
+		return Response{Code: CodeOK, Mountpoint: &MountpointResult{Request: *r.Mountpoint, State: MountpointCreated}}, nil
+	})
+	c, _ := clientWith(conn)
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	args := MountpointArgs{Name: "JM", Nonce: strings.Repeat("a", 32), Operation: strings.Repeat("b", 32), Boot: "b", ExpectedParentDev: 1, ExpectedParentIno: 1}
+	if _, err := c.PrepareMountpoint(ctx, args); err != nil {
+		t.Fatalf("slow preparation cut short: %v", err)
+	}
+}
