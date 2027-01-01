@@ -101,8 +101,8 @@ func foregroundErr(err error) error {
 	case !blipParkEnabled:
 	case errors.Is(err, errNoHelper):
 		return fmt.Errorf("%w: %w", errNotSent, err)
-	case helperCut(err):
-		return fmt.Errorf("%w: the engine helper went away in the call: %w", errFUSETimeout, err)
+	case errors.Is(err, errHelperCut):
+		return fmt.Errorf("%w: %w", errFUSETimeout, err)
 	}
 	return err
 }
@@ -122,7 +122,7 @@ func notSent(err error) error {
 	case errors.Is(err, errHelperGone):
 		return err
 	case errors.Is(err, context.DeadlineExceeded), errors.Is(err, errFUSETimeout), errors.Is(err, syscall.EIO),
-		blipParkEnabled && helperCut(err):
+		blipParkEnabled && errors.Is(err, errHelperCut):
 		return errNotSent
 	}
 	return err

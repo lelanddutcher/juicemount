@@ -218,9 +218,13 @@ func (e *DirectEngine) client() (hybridClient, error) {
 	return nil, errNoHelper
 }
 
-// heard keeps when the helper went away, if err says that it did (helperCut): a helper
-// that dies in each call is away as one that is not there. Any other end of a call is
-// an answer. Past blipParkWindow the cut is errHelperGone.
+// errHelperCut marks an error of a call whose helper went away before its answer. Only
+// DirectEngine says it: on the mount an EIO is the volume's.
+var errHelperCut = errors.New("the engine helper went away in the call")
+
+// heard keeps when the helper went away, if err says that it did (helperCut), and marks
+// it errHelperCut: a helper that dies in each call is away as one that is not there. Any
+// other end of a call is an answer. Past blipParkWindow the cut is errHelperGone.
 func (e *DirectEngine) heard(err error) error {
 	if !helperCut(err) {
 		if e.awayAt.Load() != 0 {
@@ -232,7 +236,7 @@ func (e *DirectEngine) heard(err error) error {
 	if blipParkEnabled && !e.awayShort() {
 		return fmt.Errorf("%w: %v", errHelperGone, err)
 	}
-	return err
+	return fmt.Errorf("%w: %w", errHelperCut, err)
 }
 
 type directPair[A, B any] struct {
@@ -259,8 +263,8 @@ func directCall[T any](ctx context.Context, e *DirectEngine, check func(hybridCl
 		}
 	}
 	v, err := fn(cl, inos)
-	if err = e.heard(err); err != nil {
-		return zero, writeErr(ctx, err)
+	if err = e.heard(writeErr(ctx, err)); err != nil {
+		return zero, err
 	}
 	return v, nil
 }
