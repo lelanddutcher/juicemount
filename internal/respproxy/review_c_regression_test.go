@@ -239,7 +239,7 @@ func TestLiveJuiceFSDecrementLoopNoDataLoss(t *testing.T) {
 		t.Skip("JM_RESPPROXY_JUICEFS not set")
 	}
 	addr := redisAddr(t, true)
-	rdb := direct(t, addr)
+	rdb := liveFormatDB(t, addr)
 	ctx := ctx5(t)
 	tp := startProxy(t, addr, ModeEnforce)
 	dir := t.TempDir()
@@ -247,7 +247,7 @@ func TestLiveJuiceFSDecrementLoopNoDataLoss(t *testing.T) {
 	os.MkdirAll(mnt, 0o755)
 	url := func(p string) string { return "redis://" + p + "@" + tp.addr + "/15" }
 	run := func(principal string, args ...string) (string, error) {
-		cmd := exec.Command(jfs, args...)
+		cmd := exec.Command(jfs, liveMountArgs(args)...)
 		cmd.Env = append(os.Environ(), "META_PASSWORD="+passOf(principal))
 		out, err := cmd.CombinedOutput()
 		return string(out), err
@@ -258,14 +258,14 @@ func TestLiveJuiceFSDecrementLoopNoDataLoss(t *testing.T) {
 	}
 	if out, err := run("mac1", "mount", "-d", "--no-usage-report", "--no-bgjob", "--max-deletes", "0",
 		"--cache-dir", filepath.Join(dir, "cache"), "--log", filepath.Join(dir, "jfs.log"),
-		"--metrics", "127.0.0.1:58665", "-o", "nobrowse", url("mac1"), mnt); err != nil {
+		"--metrics", "127.0.0.1:58665", url("mac1"), mnt); err != nil {
 		t.Fatalf("mount: %v\n%s", err, out)
 	}
 	for i := 0; i < 100 && !isMount(mnt); i++ {
 		time.Sleep(100 * time.Millisecond)
 	}
 	defer func() {
-		exec.Command("/sbin/umount", mnt).Run()
+		exec.Command("umount", mnt).Run()
 		for i := 0; i < 50 && isMount(mnt); i++ {
 			time.Sleep(100 * time.Millisecond)
 		}

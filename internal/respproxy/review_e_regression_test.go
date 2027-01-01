@@ -81,7 +81,7 @@ func TestLiveJuiceFSManagerSyncDeleteDst(t *testing.T) {
 		t.Skip("JM_RESPPROXY_JUICEFS not set")
 	}
 	addr := redisAddr(t, true)
-	rdb := direct(t, addr)
+	rdb := liveFormatDB(t, addr)
 	ctx := ctx5(t)
 	tp := startProxy(t, addr, ModeEnforce)
 	dir := t.TempDir()

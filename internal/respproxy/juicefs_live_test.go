@@ -4,9 +4,12 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/redis/go-redis/v9"
 )
 
 // TestLiveJuiceFSUnlinkWhileOpenNoDeny mounts a real juicefs through the
@@ -33,7 +36,7 @@ func unlinkWhileOpen(t *testing.T, who string, flags ...string) {
 		t.Skip("JM_RESPPROXY_JUICEFS not set")
 	}
 	addr := redisAddr(t, true)
-	rdb := direct(t, addr)
+	rdb := liveFormatDB(t, addr)
 	ctx := ctx5(t)
 	tp := startProxy(t, addr, ModeEnforce)
 	dir := t.TempDir()
@@ -42,7 +45,7 @@ func unlinkWhileOpen(t *testing.T, who string, flags ...string) {
 	url := func(p string) string { return "redis://" + p + "@" + tp.addr + "/15" }
 	run := func(principal string, args ...string) {
 		t.Helper()
-		cmd := exec.Command(jfs, args...)
+		cmd := exec.Command(jfs, liveMountArgs(args)...)
 		cmd.Env = append(os.Environ(), "META_PASSWORD="+passOf(principal))
 		out, err := cmd.CombinedOutput()
 		if err != nil {
@@ -53,7 +56,7 @@ func unlinkWhileOpen(t *testing.T, who string, flags ...string) {
 		"--trash-days", "0", url("admin1"), "h8bunlink")
 	run(who, append(append([]string{"mount", "-d", "--no-usage-report"}, flags...),
 		"--cache-dir", filepath.Join(dir, "cache"), "--log", filepath.Join(dir, "jfs.log"),
-		"--metrics", "127.0.0.1:58664", "-o", "nobrowse", url(who), mnt)...)
+		"--metrics", "127.0.0.1:58664", url(who), mnt)...)
 	mounted := false
 	for i := 0; i < 100 && !mounted; i++ {
 		time.Sleep(100 * time.Millisecond)
@@ -63,7 +66,7 @@ func unlinkWhileOpen(t *testing.T, who string, flags ...string) {
 		t.Fatal("mount did not appear")
 	}
 	defer func() {
-		exec.Command("/sbin/umount", mnt).Run()
+		exec.Command("umount", mnt).Run()
 		for i := 0; i < 50 && isMount(mnt); i++ {
 			time.Sleep(100 * time.Millisecond)
 		}
@@ -149,8 +152,26 @@ func unlinkWhileOpen(t *testing.T, who string, flags ...string) {
 	}
 }
 
+// format --no-update skips formatting if direct's placeholder remains.
+func liveFormatDB(t *testing.T, addr string) *redis.Client {
+	t.Helper()
+	rdb := direct(t, addr)
+	if err := rdb.Del(ctx5(t), volumeFormatKey).Err(); err != nil {
+		t.Fatal(err)
+	}
+	return rdb
+}
+
+// Finder should hide test mounts. Linux FUSE rejects this macOS option.
+func liveMountArgs(args []string) []string {
+	if runtime.GOOS == "darwin" && args[0] == "mount" {
+		return append([]string{"mount", "-o", "nobrowse"}, args[1:]...)
+	}
+	return args
+}
+
 func isMount(p string) bool {
-	out, _ := exec.Command("/sbin/mount").Output()
+	out, _ := exec.Command("mount").Output()
 	real, _ := filepath.EvalSymlinks(p)
 	return strings.Contains(string(out), " on "+p+" ") || (real != "" && strings.Contains(string(out), " on "+real+" "))
 }
