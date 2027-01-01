@@ -75,25 +75,29 @@ func setupCrashIntent(t *testing.T, walVal string) (dir, dbPath, backupDir strin
 	backupDir = filepath.Join(dir, "metadata-backup-20270102-030405")
 	mustOK(t, os.Mkdir(backupDir, 0o700))
 	writeIntent(t, dir, backupDir, "metadata.db", "metadata.db-wal", "metadata.db-shm")
-	return dir, dbPath, backupDir
+	return
 }
 
 func assertMetaValue(t *testing.T, dbPath, key, want string) {
 	t.Helper()
 	s, err := metadata.Open(dbPath)
 	mustOK(t, err)
-	v, ok, err := s.GetMeta(key)
-	_ = s.Close()
-	if err != nil || !ok || v != want {
-		t.Fatalf("%s %s=%q(%v,%v)", dbPath, key, v, ok, err)
+	if key != "" {
+		v, ok, err := s.GetMeta(key)
+		if err != nil || !ok || v != want {
+			_ = s.Close()
+			t.Fatalf("%s %s=%q(%v,%v)", dbPath, key, v, ok, err)
+		}
 	}
+	mustOK(t, s.Close())
 }
 
-func assertActiveClear(t *testing.T, dir string) {
+func assertLeaves(t *testing.T, dir string, wantExist bool) {
 	t.Helper()
 	for _, leaf := range []string{"metadata.db", "metadata.db-wal", "metadata.db-shm"} {
-		if _, err := os.Stat(filepath.Join(dir, leaf)); !errors.Is(err, os.ErrNotExist) {
-			t.Fatalf("active %s remained in %s", leaf, dir)
+		_, err := os.Stat(filepath.Join(dir, leaf))
+		if wantExist != (err == nil) || (!wantExist && !errors.Is(err, os.ErrNotExist)) {
+			t.Fatalf("%s in %s wantExist=%v err=%v", leaf, dir, wantExist, err)
 		}
 	}
 }
@@ -122,11 +126,8 @@ func TestArchiveMetadataArchivesDBAndSidecarsAndClearsVolumeBinding(t *testing.T
 	if resp.Error != "" || json.Unmarshal([]byte(resp.Text), &got) != nil || !got.OK || got.BackupDir != filepath.Join(dir, "metadata-backup-20270102-030405") {
 		t.Fatalf("dispatch=%+v parsed=%+v", resp, got)
 	}
-	assertActiveClear(t, dir)
-	for _, leaf := range []string{"metadata.db", "metadata.db-wal", "metadata.db-shm"} {
-		_, err := os.Stat(filepath.Join(got.BackupDir, leaf))
-		mustOK(t, err)
-	}
+	assertLeaves(t, dir, false)
+	assertLeaves(t, got.BackupDir, true)
 	if data, err := os.ReadFile(pinPath); err != nil || string(data) != "keep-pins" {
 		t.Fatalf("pin.db changed: %q %v", data, err)
 	}
@@ -144,7 +145,7 @@ func TestArchiveMetadataArchivesDBAndSidecarsAndClearsVolumeBinding(t *testing.T
 	if r := archiveMetadataDB(snapshotUncheckpointedWAL(t, walDir, false, `INSERT INTO store_meta(key,value) VALUES ('wal_only','clean')`)); !r.OK {
 		t.Fatalf("clean WAL-without-SHM archive failed: %+v", r)
 	}
-	assertActiveClear(t, walDir)
+	assertLeaves(t, walDir, false)
 }
 
 func TestArchiveMetadataRefusesPendingFailedOfflineAndRecoveryRows(t *testing.T) {
@@ -231,9 +232,7 @@ func TestArchiveMetadataCrashAndRollbackRecovery(t *testing.T) {
 			t.Fatal("metadata.db restored despite failed WAL rollback")
 		}
 		archiveRenameat = orig
-		fresh, err := metadata.Open(dbPath)
-		mustOK(t, err)
-		mustOK(t, fresh.Close())
+		assertMetaValue(t, dbPath, "", "")
 		backups, _ := filepath.Glob(filepath.Join(dir, "metadata-backup-*"))
 		if len(backups) != 1 {
 			t.Fatalf("backups = %v", backups)
@@ -246,9 +245,7 @@ func TestArchiveMetadataCrashAndRollbackRecovery(t *testing.T) {
 			for i := 0; i < n; i++ {
 				mustOK(t, os.Rename(filepath.Join(dir, all[i]), filepath.Join(backupDir, all[i])))
 			}
-			fresh, err := metadata.Open(dbPath)
-			mustOK(t, err)
-			mustOK(t, fresh.Close())
+			assertMetaValue(t, dbPath, "", "")
 			assertMetaValue(t, filepath.Join(backupDir, "metadata.db"), "wal_only", "archived")
 		})
 	}
@@ -310,16 +307,13 @@ func TestArchiveMetadataRefusesActiveStoreDesiredStateAndUnsafePaths(t *testing.
 		}
 	}
 	o := &bridgeCacheOwner{}
-	o.status.Store(&bridgeCacheStatus{err: &cache.VolumeUUIDMismatchError{ExpectedUUID: "old-u", ObservedUUID: "new-u"}})
-	if o.volumeIdentityHealth() != "uuid_mismatch: saved=old-u server=new-u" {
-		t.Fatal("uuid health")
+	checkHealth := func(err error, want string) {
+		o.status.Store(&bridgeCacheStatus{err: err})
+		if got := o.volumeIdentityHealth(); got != want {
+			t.Fatalf("health(%v) = %q, want %q", err, got, want)
+		}
 	}
-	o.status.Store(&bridgeCacheStatus{err: cache.ErrVolumeBinding})
-	if o.volumeIdentityHealth() != "binding_refused" {
-		t.Fatal("binding health")
-	}
-	o.status.Store(&bridgeCacheStatus{err: context.DeadlineExceeded})
-	if o.volumeIdentityHealth() != "" {
-		t.Fatal("transport health")
-	}
+	checkHealth(&cache.VolumeUUIDMismatchError{ExpectedUUID: "old-u", ObservedUUID: "new-u"}, "uuid_mismatch: saved=old-u server=new-u")
+	checkHealth(cache.ErrVolumeBinding, "binding_refused")
+	checkHealth(context.DeadlineExceeded, "")
 }
