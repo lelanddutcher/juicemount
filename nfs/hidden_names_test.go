@@ -340,6 +340,66 @@ func TestTheOldFileIsClosedDuringTheUpload(t *testing.T) {
 	})
 }
 
+// The program closes the old file between the upload's last look at it and the rename
+// that takes its name. juicefs compares inside the rename and refuses, and the look is
+// made again. The later change time is this Mac's own close: no conflict copy. A
+// teammate's change in the same moment keeps the number, the length and the date, and
+// it stays. (The folder that stands for the mount in these tests does not compare
+// inside a rename.)
+func TestTheOldFileIsClosedBetweenTheLookAndTheRename(t *testing.T) {
+	theirs := patternedPayload(len(stayOld), 31)
+	closes := func(a *offlineApp) {
+		if st := a.c.remove("/" + macHidden); st != stOK {
+			a.t.Errorf("the close of the old file: %d", st)
+		}
+	}
+	teammate := func(a *offlineApp) {
+		a.cl.mu.Lock()
+		defer a.cl.mu.Unlock()
+		ino, _ := a.cl.resolveInoLocked("x")
+		attr := a.cl.attrs[ino]
+		attr.Ctime = time.Now().UnixNano()
+		a.cl.attrs[ino], a.cl.data[ino] = attr, bytes.Clone(theirs)
+	}
+	for name, tc := range map[string]struct {
+		moment []func(*offlineApp)
+		theirs bool
+	}{
+		"the close alone":                        {[]func(*offlineApp){closes}, false},
+		"a teammate's change and then the close": {[]func(*offlineApp){teammate, closes}, true},
+		"the close and then a teammate's change": {[]func(*offlineApp){closes, teammate}, true},
+	} {
+		for _, killed := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s, the app died before: %v", name, killed), func(t *testing.T) {
+				a := startOfflineDirectApp(t)
+				a.savedOverOpen()
+				if killed {
+					a.dies()
+					a.uploads(false)
+				}
+				t.Cleanup(func() { betweenLookAndRename = nil })
+				var looks atomic.Int32
+				betweenLookAndRename = func(metadata.FileNow) {
+					if looks.Add(1) == 1 {
+						for _, step := range tc.moment {
+							step(a)
+						}
+					}
+				}
+				a.uploads(true)
+				if tc.theirs {
+					a.beside("x", theirs, stayNew)
+				} else {
+					a.ends(map[string][]byte{"x": stayNew})
+				}
+				if looks.Load() == 0 {
+					t.Error("no rename compared the file that it replaces")
+				}
+			})
+		}
+	}
+}
+
 // A file is deleted while it is open, the link goes, and something new gets its name on
 // this Mac. When the link is back that is what the server has there.
 func TestSomethingNewWithoutALinkAtAHeldName(t *testing.T) {
