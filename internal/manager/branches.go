@@ -119,6 +119,44 @@ func (k *branchKeeper) update(id string, change func(*branchRecord)) {
 	}
 }
 
+// end records how a branch ended, and frees the slot.
+func (k *branchKeeper) end(id string, entries uint64, failed string) {
+	k.update(id, func(r *branchRecord) {
+		r.Status, r.Ended = branchDone, time.Now().UnixMilli()
+		if failed != "" {
+			r.Status, r.Error = branchFailed, failed
+		} else {
+			r.Entries = entries
+		}
+	})
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	k.saveLocked()
+}
+
+// branchMessage and branchFail are trashMessage and trashFail in the words of
+// a branch.
+func branchMessage(e *voltrash.Error) string {
+	if e.Code == voltrash.CodeDenied && os.Getenv("JM_META_BG_PASSWORD") == "" {
+		return e.Msg + " The Manager needs JM_META_BG_PASSWORD (the bg login of the Redis proxy) to make a branch."
+	}
+	return e.Msg
+}
+
+func branchFail(w http.ResponseWriter, err error) {
+	var e *voltrash.Error
+	switch {
+	case !errors.As(err, &e):
+		trashFail(w, err)
+	case e.Code == voltrash.CodeDenied:
+		http.Error(w, branchMessage(e), http.StatusForbidden)
+	case e.Code == voltrash.CodeExists || e.Code == voltrash.CodeNotDir:
+		http.Error(w, e.Msg, http.StatusConflict)
+	default:
+		trashFail(w, e)
+	}
+}
+
 // begin records a new branch; false while another one runs.
 func (k *branchKeeper) begin(r branchRecord) bool {
 	k.mu.Lock()
@@ -185,19 +223,26 @@ func (a *API) handleBranches(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "A branch cannot be inside the folder it is made from.", http.StatusBadRequest)
 		return
 	}
+	rec := branchRecord{ID: rand.Text(), From: from, To: to, Status: branchRunning, Started: time.Now().UnixMilli(), Client: r.RemoteAddr}
+	// The slot is taken before the checkout. Every checkout of the Manager has
+	// the same lease: one that is refused afterwards would give back the
+	// lease of the branch that runs.
+	if !k.begin(rec) {
+		http.Error(w, "Another branch is being made. Try again when it has ended.", http.StatusConflict)
+		return
+	}
 	// The branch is a write: it must not appear in a project that a Mac has.
 	req := voltrash.Request{Op: voltrash.OpBranch, From: from, To: to}
 	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
 	defer cancel()
 	release, stop, err := a.volTrash.checkout(ctx, &req, []string{to})
 	if err != nil {
-		trashFail(w, err)
-		return
-	}
-	rec := branchRecord{ID: rand.Text(), From: from, To: to, Status: branchRunning, Started: time.Now().UnixMilli(), Client: r.RemoteAddr}
-	if !k.begin(rec) {
-		release()
-		http.Error(w, "Another branch is being made. Try again when it has ended.", http.StatusConflict)
+		var ve *voltrash.Error
+		if errors.As(err, &ve) {
+			err = &voltrash.Error{Code: ve.Code, Msg: "The branch was not started: the project lease could not be checked."}
+		}
+		k.end(rec.ID, 0, err.Error())
+		branchFail(w, err)
 		return
 	}
 	log.Printf("manager: branch %q from %q asked by %s", to, from, r.RemoteAddr)
@@ -206,11 +251,7 @@ func (a *API) handleBranches(w http.ResponseWriter, r *http.Request) {
 	select {
 	case e := <-ended:
 		if e != nil {
-			if e.Code == voltrash.CodeExists || e.Code == voltrash.CodeNotDir {
-				http.Error(w, e.Msg, http.StatusConflict)
-				return
-			}
-			trashFail(w, e)
+			branchFail(w, e)
 			return
 		}
 		writeJSON(w, http.StatusCreated, k.get(rec.ID))
@@ -248,17 +289,11 @@ func (a *API) makeBranch(req voltrash.Request, rec branchRecord, release func(),
 	if reply.Err == nil && reply.Branch == nil {
 		reply.Err = &voltrash.Error{Code: voltrash.CodeIO, Msg: "The helper gave no answer."}
 	}
-	k.update(rec.ID, func(r *branchRecord) {
-		r.Status, r.Ended = branchDone, time.Now().UnixMilli()
-		if reply.Err != nil {
-			r.Status, r.Error = branchFailed, trashMessage(reply.Err)
-		} else {
-			r.Entries = reply.Branch.Entries
-		}
-	})
-	k.mu.Lock()
-	k.saveLocked()
-	k.mu.Unlock()
+	if reply.Err != nil {
+		k.end(rec.ID, 0, branchMessage(reply.Err))
+	} else {
+		k.end(rec.ID, reply.Branch.Entries, "")
+	}
 	r := k.get(rec.ID)
 	log.Printf("manager: branch %q from %q: %s, %d files and folders, %.1f s %s", r.To, r.From, r.Status, r.Entries, float64(r.Ended-r.Started)/1000, r.Error)
 	ended <- reply.Err

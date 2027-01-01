@@ -128,6 +128,8 @@
     if (name === 'branches') {
       initBranchesOnce();
       refreshBranches();
+    } else {
+      clearTimeout(branchPoll);
     }
     // SLICE 6: lazy-init Maintenance. Wires the per-card Run buttons
     // and resumes any SSE stream that was open when the user
@@ -3172,6 +3174,7 @@
 
   let branchesInited = false;
   let branchPoll = null;
+  let diffRunning = false;
 
   function initBranchesOnce() {
     if (branchesInited) return;
@@ -3205,7 +3208,8 @@
     clearTimeout(branchPoll);
     try {
       const d = await api('GET', '/api/branches');
-      $('#branch-create').disabled = $('#diff-run').disabled = !d.available;
+      $('#branch-create').disabled = !d.available;
+      $('#diff-run').disabled = diffRunning || !d.available;
       if (!d.available) branchSay('Branches need the standard install, where the Manager reads the volume\'s metadata.');
       $('#branch-list').replaceChildren(...d.branches.map((b) => {
         const what = b.status === 'running' ? `being made, ${(b.entries || 0).toLocaleString()} files and folders so far`
@@ -3220,6 +3224,7 @@
         });
       }));
       if (d.branches.some((b) => b.status === 'running') && location.hash === '#/branches') {
+        clearTimeout(branchPoll);
         branchPoll = setTimeout(refreshBranches, 2000);
       }
     } catch (e) {
@@ -3240,6 +3245,8 @@
   }
 
   async function compareFolders() {
+    if (diffRunning) return;
+    diffRunning = true;
     branchSay('');
     const summary = $('#diff-summary');
     const list = $('#diff-list');
@@ -3268,6 +3275,7 @@
       summary.hidden = true;
       branchSay(e.message || String(e));
     }
+    diffRunning = false;
     $('#diff-run').disabled = false;
   }
 

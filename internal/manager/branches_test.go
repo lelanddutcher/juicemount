@@ -2,17 +2,124 @@ package manager
 
 import (
 	"context"
+	"encoding/binary"
+	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/juicedata/juicefs/pkg/meta"
+	"github.com/lelanddutcher/juicemount/internal/redisurl"
 	"github.com/lelanddutcher/juicemount/internal/voltrash"
+	"github.com/redis/go-redis/v9"
 )
+
+type countingLeaser struct {
+	checkouts, releases atomic.Int32
+	entered, gate       chan struct{}
+	fail, held          atomic.Bool
+}
+
+func (l *countingLeaser) Checkout(context.Context, []string) (func(), <-chan struct{}, error) {
+	l.checkouts.Add(1)
+	if l.fail.Load() {
+		return nil, nil, errors.New("no proxy")
+	}
+	if l.held.CompareAndSwap(false, true) { // only the first one waits
+		l.entered <- struct{}{}
+		<-l.gate
+	}
+	return func() { l.releases.Add(1) }, nil, nil
+}
+
+// TestSecondBranchLeavesTheLease: every checkout of the Manager has one lease,
+// so a branch that is refused because another runs must not touch it.
+func TestSecondBranchLeavesTheLease(t *testing.T) {
+	f := newTrashFixture(t)
+	var data, film meta.Ino
+	f.dir(meta.RootInode, "data", &data)
+	f.dir(data, "film", &film)
+	l := &countingLeaser{entered: make(chan struct{}, 1), gate: make(chan struct{})}
+	f.mgr.SetProjectLeaser(l)
+	body := map[string]string{"from": "/data/film", "to": "/data/film-cut"}
+	l.fail.Store(true)
+	if out := f.do("POST", "/api/branches", body, 503); !strings.Contains(out["text"].(string), "The branch was not started") {
+		t.Fatalf("a checkout that failed: %v", out)
+	}
+	l.fail.Store(false)
+	first := make(chan struct{})
+	go func() {
+		defer close(first)
+		f.do("POST", "/api/branches", body, 201)
+	}()
+	<-l.entered // the first one has the slot, and is in its checkout
+	f.do("POST", "/api/branches", body, 409)
+	if c, r := l.checkouts.Load(), l.releases.Load(); c != 2 || r != 0 {
+		t.Errorf("the refused branch touched the lease: %d checkouts, %d releases", c, r)
+	}
+	close(l.gate)
+	<-first
+	if r := l.releases.Load(); r != 1 {
+		t.Errorf("%d releases after the branch", r)
+	}
+}
+
+// TestWhatChangedEnds: a damaged loop, a tree without end and very many
+// waiting folders end the comparison, and it says so.
+func TestWhatChangedEnds(t *testing.T) {
+	f := newTrashFixture(t)
+	var empty, loop, sub, deep, wide, ino meta.Ino
+	f.dir(meta.RootInode, "empty", &empty)
+	f.dir(meta.RootInode, "loop", &loop)
+	f.dir(loop, "sub", &sub)
+	f.dir(meta.RootInode, "deep", &deep)
+	for at, i := deep, 0; i < 260; i, at = i+1, ino {
+		f.dir(at, "d", &ino)
+	}
+	f.dir(meta.RootInode, "wide", &wide)
+	for _, name := range []string{"one", "two", "three"} {
+		f.dir(wide, name, &ino)
+	}
+	opts, err := redisurl.Parse(f.url)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rdb := redis.NewClient(opts)
+	defer rdb.Close()
+	entry := binary.BigEndian.AppendUint64([]byte{meta.TypeDirectory}, uint64(loop))
+	if err := rdb.HSet(context.Background(), fmt.Sprintf("d%d", sub), "back", entry).Err(); err != nil {
+		t.Fatal(err)
+	}
+	v, err := voltrash.OpenView(f.url)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer v.Close()
+	for _, c := range []struct {
+		from           string
+		pending, added int
+		say            string
+	}{
+		{"/loop", 0, 2, "inside itself"},
+		{"/deep", 0, 256, "were not read"},
+		{"/wide", 8, 3, "wait to be read"},
+		{"/wide", 0, 3, ""},
+	} {
+		d, err := v.Diff(context.Background(), "/empty", c.from, voltrash.DiffLimits{Entries: 10000, Changes: 1, Pending: c.pending})
+		if err != nil || d.Added != c.added || (d.Partial == "") != (c.say == "") || !strings.Contains(d.Partial, c.say) {
+			t.Errorf("%s, %d bytes: %+v %v", c.from, c.pending, d, err)
+		}
+	}
+	if d, err := v.Diff(context.Background(), "/loop", "/loop", voltrash.DiffLimits{}); err != nil || d.Scanned != 0 || d.Partial != "" {
+		t.Errorf("a folder and itself: %+v %v", d, err)
+	}
+}
 
 // TestBranchAndWhatChanged: a branch is made through the real helper, shares
 // the blocks of the original, keeps its owners and dates, and the comparison

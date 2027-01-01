@@ -18,8 +18,14 @@ type Branched struct {
 }
 
 // DiffLimits bounds one comparison: Entries the names that are read on both
-// sides together, Changes the rows that are kept.
-type DiffLimits struct{ Entries, Changes int }
+// sides together, Changes the rows that are
+// kept.
+type DiffLimits struct {
+	Entries, Changes int
+	// Pending bounds the bytes of the paths of the folders that wait to be
+	// read; 0 takes the default.
+	Pending int
+}
 
 // Change is one row of a comparison. Sizes are those of files; times are the
 // content's last change, unix ms.

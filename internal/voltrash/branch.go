@@ -24,11 +24,11 @@ import (
 	"github.com/redis/go-redis/v9"
 )
 
-// folderAt finds the folder at names, without following links.
-func (v *View) folderAt(ctx context.Context, names []string) (uint64, error) {
-	ino := rootIno
-	for i, name := range names {
-		typ, next, ok, err := v.look(ctx, ino, name)
+// folderAt finds the folder at names, without following links. ino is the
+// folder of names[:done].
+func (v *View) folderAt(ctx context.Context, ino uint64, names []string, done int) (uint64, error) {
+	for i := done; i < len(names); i++ {
+		typ, next, ok, err := v.look(ctx, ino, names[i])
 		at := "/" + strings.Join(names[:i+1], "/")
 		switch {
 		case err != nil:
@@ -61,15 +61,15 @@ func (v *Mover) Branch(ctx context.Context, from, to string) (*Branched, error) 
 	if v.Allowed != nil && !v.Allowed("/"+strings.Join(dst, "/")) {
 		return nil, &Error{Code: CodeProject, Msg: "The new branch would be in a project that is not checked out."}
 	}
-	srcParent, err := v.folderAt(ctx, src[:len(src)-1])
+	srcParent, err := v.folderAt(ctx, rootIno, src[:len(src)-1], 0)
 	if err != nil {
 		return nil, err
 	}
-	srcIno, err := v.folderAt(ctx, src)
+	srcIno, err := v.folderAt(ctx, srcParent, src, len(src)-1)
 	if err != nil {
 		return nil, err
 	}
-	parent, err := v.folderAt(ctx, dst[:len(dst)-1])
+	parent, err := v.folderAt(ctx, rootIno, dst[:len(dst)-1], 0)
 	if err != nil {
 		return nil, err
 	}
@@ -96,7 +96,9 @@ func (v *Mover) Branch(ctx context.Context, from, to string) (*Branched, error) 
 			}
 		}
 	}()
-	st := v.m.Clone(meta.WrapContext(ctx), meta.Ino(srcParent), meta.Ino(srcIno), meta.Ino(parent), name, meta.CLONE_MODE_PRESERVE_ATTR, 0, &count, &total)
+	mctx := meta.WrapContext(ctx)
+	defer mctx.Cancel()
+	st := v.m.Clone(mctx, meta.Ino(srcParent), meta.Ino(srcIno), meta.Ino(parent), name, meta.CLONE_MODE_PRESERVE_ATTR, 0, &count, &total)
 	close(stop)
 	<-done
 	switch {
@@ -122,12 +124,22 @@ type diffNode struct {
 type diffDir struct {
 	path     string
 	from, to uint64
+	depth    int
 }
 
-var errDiffBound = errors.New("bound")
+var (
+	errDiffBound   = errors.New("bound")
+	errDiffPending = errors.New("pending")
+	errDiffLoop    = errors.New("loop")
+)
 
-// diffPathBytes bounds the text of the rows that are kept.
-const diffPathBytes = 2 << 20
+const (
+	// diffPathBytes bounds the text of the rows that are kept.
+	diffPathBytes = 2 << 20
+	// diffPendingBytes bounds the paths of the folders that wait to be read:
+	// many folders deep down a tree would else hold gigabytes.
+	diffPendingBytes = 32 << 20
+)
 
 // children reads the names of a folder, at most room of them.
 func (v *View) children(ctx context.Context, dir uint64, room int) (map[string]diffNode, error) {
@@ -185,7 +197,8 @@ func (v *View) linkTarget(ctx context.Context, ino uint64) (string, error) {
 // added and removed names, and files whose size or date of change differ. It
 // does not read file data, so a change that keeps both is not seen. It reads
 // one folder after the other while people work: it is no snapshot. It ends at
-// the limits, or at the end of ctx, and says so in Partial.
+// the limits, at a folder that is inside itself, or at the end of ctx, and
+// says so in Partial. Folders deeper than maxDepth are left out, with the same.
 func (v *View) Diff(ctx context.Context, from, to string, lim DiffLimits) (*Diff, error) {
 	var roots [2]uint64
 	for i, p := range []string{from, to} {
@@ -193,11 +206,17 @@ func (v *View) Diff(ctx context.Context, from, to string, lim DiffLimits) (*Diff
 		if err != nil {
 			return nil, err
 		}
-		if roots[i], err = v.folderAt(ctx, names); err != nil {
+		if roots[i], err = v.folderAt(ctx, rootIno, names, 0); err != nil {
 			return nil, err
 		}
 	}
 	d := &Diff{Changes: []Change{}}
+	if roots[0] == roots[1] {
+		return d, nil
+	}
+	if lim.Pending <= 0 {
+		lim.Pending = diffPendingBytes
+	}
 	pathBytes := 0
 	row := func(kind, p string, a, b diffNode) {
 		switch kind {
@@ -228,7 +247,13 @@ func (v *View) Diff(ctx context.Context, from, to string, lim DiffLimits) (*Diff
 		}
 		d.Changes = append(d.Changes, c)
 	}
+	// The folders that wait, the next one last: depth first, so that only the
+	// neighbours of the folders above wait.
 	queue := []diffDir{{from: roots[0], to: roots[1]}}
+	pending, tooDeep := 0, false
+	// seen are the folders of each side that were put in the queue. A volume
+	// has no two names for a folder: one that comes again is damage.
+	seen := [2]map[uint64]bool{{roots[0]: true}, {roots[1]: true}}
 	// compare reads one pair of folders.
 	compare := func(dir diffDir) error {
 		a, err := v.children(ctx, dir.from, lim.Entries-d.Scanned)
@@ -276,24 +301,43 @@ func (v *View) Diff(ctx context.Context, from, to string, lim DiffLimits) (*Diff
 			case x.attr.Length != y.attr.Length || x.attr.Mtime != y.attr.Mtime || x.attr.Mtimensec != y.attr.Mtimensec:
 				row("changed", p, x, y)
 			}
-			if below.from != 0 || below.to != 0 {
-				below.path = p
+			if below.from == 0 && below.to == 0 {
+				continue
+			}
+			for side, ino := range [2]uint64{below.from, below.to} {
+				if ino != 0 {
+					if seen[side][ino] {
+						return errDiffLoop
+					}
+					seen[side][ino] = true
+				}
+			}
+			switch {
+			case dir.depth+1 >= maxDepth:
+				tooDeep = true
+			case pending+len(p) > lim.Pending:
+				return errDiffPending
+			default:
+				below.path, below.depth = p, dir.depth+1
+				pending += len(p)
 				queue = append(queue, below)
 			}
 		}
 		return nil
 	}
-	for i := 0; i < len(queue); i++ {
-		// Each folder that was read counts at least once, so a loop of
-		// damaged entries ends too.
-		err := errDiffBound
-		if i <= lim.Entries {
-			err = compare(queue[i])
-		}
-		queue[i] = diffDir{}
+	for len(queue) > 0 {
+		dir := queue[len(queue)-1]
+		queue[len(queue)-1] = diffDir{}
+		queue = queue[:len(queue)-1]
+		pending -= len(dir.path)
+		err := compare(dir)
 		switch {
 		case errors.Is(err, errDiffBound):
 			d.Partial = "The folders hold more than " + strconv.Itoa(lim.Entries) + " files and folders together. Compare a folder inside them."
+		case errors.Is(err, errDiffPending):
+			d.Partial = "Too many folders deep down wait to be read. Compare a folder inside them."
+		case errors.Is(err, errDiffLoop):
+			d.Partial = "A folder is inside itself or has two names: the volume's metadata is damaged. Run the file system check (Maintenance)."
 		case err != nil && errors.Is(ctx.Err(), context.DeadlineExceeded):
 			d.Partial = "The comparison took too long. Compare a folder inside them."
 		case err != nil:
@@ -302,6 +346,9 @@ func (v *View) Diff(ctx context.Context, from, to string, lim DiffLimits) (*Diff
 			continue
 		}
 		break
+	}
+	if tooDeep && d.Partial == "" {
+		d.Partial = "Folders more than " + strconv.Itoa(maxDepth) + " deep were not read."
 	}
 	return d, nil
 }
