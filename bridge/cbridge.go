@@ -1777,9 +1777,11 @@ func nfsServerStartSerialized(configJSON *C.char, recovery *servingDesiredRecord
 	// overlaps them. (Link node startup moved above the probe — T2.2.)
 	var unfinishedSpoolRows int
 	openStore := func() (*metadata.Store, error) {
-		// Open metadata store. If this fails, leave FUSE mounted — the next
-		// Start can pick it up. Tearing FUSE down here would force an admin
-		// password prompt on the next attempt, which is hostile.
+		// Open metadata store. metadata.Open reconciles any interrupted archive
+		// journal under the shared store flock before SQLite opens the file.
+		// If this fails, leave FUSE mounted — the next Start can pick it up.
+		// Tearing FUSE down here would force an admin password prompt on the
+		// next attempt, which is hostile.
 		store, err := metadata.Open(cfg.DBPath)
 		if err != nil {
 			return nil, err
@@ -1980,7 +1982,11 @@ func nfsServerStartSerialized(configJSON *C.char, recovery *servingDesiredRecord
 	if !startedOffline {
 		qualifyCtx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 		if err := cacheOwner.session.Qualify(qualifyCtx); err != nil {
-			jmlog.Warn("cache backend qualification unavailable; serving local mirror", "error", err.Error())
+			if isVolumeUUIDMismatch(err) {
+				jmlog.Warn("volume UUID changed (NAS may have been re-created or reformatted); keeping local mirror safe until archived", "error", err.Error())
+			} else {
+				jmlog.Warn("cache backend qualification unavailable; serving local mirror", "error", err.Error())
+			}
 		}
 		cancel()
 	}
@@ -2993,6 +2999,7 @@ func nfsServerStartSerialized(configJSON *C.char, recovery *servingDesiredRecord
 	// nils globalMonitor won't cause this closure to panic if /health is
 	// scraped during the tear-down window.
 	mon := globalMonitor
+	co := globalCacheOwner
 	metrics.Default().SetHealthProvider(func() metrics.HealthSnapshot {
 		if mon == nil {
 			return metrics.HealthSnapshot{Healthy: false, Reason: "stopped"}
@@ -3011,6 +3018,9 @@ func nfsServerStartSerialized(configJSON *C.char, recovery *servingDesiredRecord
 			"nfs":   labelFor(nfsHealthy, nfsMessage),
 			// Informational; not part of overall health.
 			"unmount_helper": unmountHelperHealthLabel(),
+		}
+		if vid := co.volumeIdentityHealth(); vid != "" {
+			comps["volume_identity"] = vid
 		}
 		reason := ""
 		overall := st.Overall && writeReady.Ready

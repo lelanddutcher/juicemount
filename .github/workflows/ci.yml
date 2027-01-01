@@ -40,6 +40,7 @@ jobs:
       run_mac_nfs: ${{ steps.paths.outputs.run_mac_nfs }}
       run_linux_tagged: ${{ steps.paths.outputs.run_linux_tagged }}
       run_setup_e2e: ${{ steps.paths.outputs.run_setup_e2e }}
+      run_uninstall_tests: ${{ steps.paths.outputs.run_uninstall_tests }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -89,6 +90,9 @@ jobs:
           bash -n .githooks/commit-msg .githooks/pre-commit build-lib.sh
           find scripts server test -type f -name '*.sh' -print0 | xargs -0 -n1 bash -n
           node --check internal/manager/static/app.js
+      - name: Uninstall script unit tests
+        if: steps.paths.outputs.run_uninstall_tests == 'true'
+        run: python3 -m unittest scripts/test_uninstall.py
       - name: Set up Go for fast static lint
         if: steps.paths.outputs.run_go_vet == 'true'
         uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
@@ -662,6 +666,9 @@ jobs:
           P96_EXPECTED_VERSION="$(awk -F'"' '/^var Version = / { print $2; exit }' internal/version/version.go)" \
           P96_EXPECTED_COMMIT="$(git rev-parse HEAD)" \
             python3 scripts/test_verify_build.py
+      - name: Uninstall script unit tests (macOS bash)
+        if: needs.hygiene.outputs.run_uninstall_tests == 'true'
+        run: python3 -m unittest scripts/test_uninstall.py
 
   # juicemount-setup end to end against real Docker: install from this
   # checkout's server/ with the latest release's image digests, wait until the

@@ -520,6 +520,73 @@ public enum NFSBridge {
         return value != 0
     }
 
+    public struct ArchiveMetadataResult: Codable, Equatable, Sendable {
+        public var ok: Bool
+        public var archivedFiles: [String]
+        public var backupDir: String
+        public var code: String
+        public var error: String
+        public var pendingSpool: Int
+        public var failedSpool: Int
+        public var pendingOther: Int
+
+        enum CodingKeys: String, CodingKey {
+            case ok
+            case archivedFiles = "archived_files"
+            case backupDir = "backup_dir"
+            case code
+            case error
+            case pendingSpool = "pending_spool"
+            case failedSpool = "failed_spool"
+            case pendingOther = "pending_other"
+        }
+
+        public init(
+            ok: Bool,
+            archivedFiles: [String] = [],
+            backupDir: String = "",
+            code: String = "",
+            error: String = "",
+            pendingSpool: Int = 0,
+            failedSpool: Int = 0,
+            pendingOther: Int = 0
+        ) {
+            self.ok = ok
+            self.archivedFiles = archivedFiles
+            self.backupDir = backupDir
+            self.code = code
+            self.error = error
+            self.pendingSpool = pendingSpool
+            self.failedSpool = failedSpool
+            self.pendingOther = pendingOther
+        }
+    }
+
+    /// Service-managed safe metadata archive (Bug 8). Forwards to the serving
+    /// process, which refuses while active or while any spool/offline write
+    /// rows remain pending, in-progress, or failed, archives metadata.db (plus
+    /// -wal/-shm if present) into a timestamped backup directory instead of
+    /// deleting it, and clears the stale volume binding so the next Start
+    /// resyncs cleanly from a re-created NAS.
+    public static func archiveMetadata(dbPath: String) throws -> ArchiveMetadataResult {
+        let c = strdup(dbPath); defer { free(c) }
+        guard let cstr = NFSServerArchiveMetadata(c) else {
+            throw ServingControlSafety.Failure.rejected(ServingControlSafety.resetUnavailable)
+        }
+        defer { NFSServerFreeString(cstr) }
+        let reply = try ServingControlSafety.decodeArchiveMetadataReply(String(cString: cstr))
+        return ArchiveMetadataResult(
+            ok: reply.ok,
+            archivedFiles: reply.archivedFiles,
+            backupDir: reply.backupDir,
+            code: reply.code,
+            error: reply.error,
+            pendingSpool: reply.pendingSpool,
+            failedSpool: reply.failedSpool,
+            pendingOther: reply.pendingOther
+        )
+    }
+
     public static var usesServingService: Bool { NFSServerUsesServingService() != 0 }
 
     // MARK: - Offline state (iter 5 — tier-1.7/1.8/1.9)
@@ -593,6 +660,22 @@ public enum NFSBridge {
         /// uses. NFS-mount health is surfaced separately via `volumeMounted`.
         public var coreHealthy: Bool {
             components["fuse"] == "ok" && components["redis"] == "ok" && components["minio"] == "ok"
+        }
+
+        /// True when the serving backend positively detected a different
+        /// JuiceFS volume UUID on the configured Redis endpoint (re-created or
+        /// reformatted NAS — Bug 8).
+        public var volumeUUIDMismatch: Bool {
+            components["volume_identity"]?.hasPrefix("uuid_mismatch") == true
+        }
+
+        /// Raw informational detail for `volume_identity` when refused (e.g.
+        /// `"uuid_mismatch: saved=... server=..."`), or nil when healthy.
+        public var volumeIdentityDetail: String? {
+            guard let value = components["volume_identity"], !value.isEmpty, value != "ok" else {
+                return nil
+            }
+            return value
         }
     }
 
