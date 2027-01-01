@@ -5,7 +5,8 @@ package manager
 //
 //	GET  /api/agent-activity/{token id}       the record and what an undo would do
 //	POST /api/agent-activity/{token id}/undo  do what is not done yet
-//	                                          (?again=1: all of it once more)
+//	                                          (?uncertain=1: also what may be
+//	                                          done; ?again=1: all of it)
 //
 // Both need the admin key and are refused to agents. A token that is gone
 // from the store still answers: the logs name it.
@@ -36,7 +37,10 @@ package manager
 // restore the agent's own work. Such a record is listed, never undone.
 //
 // Each restored version is noted in the catalog audit log by the number of
-// its file, so an undo that ended halfway is finished by the next one.
+// its file, so an undo that ended halfway is finished by the next one. A
+// restore on record without its end (the outcome was not written, or the
+// helper did not answer) may have made its copy: it is shown as uncertain and
+// not repeated unasked. While an undo runs no other one is planned.
 
 import (
 	"context"
@@ -72,6 +76,15 @@ var (
 	agentUndoWait = trashAnswerWait
 )
 
+var errRestoreUnknown = errors.New("the restore did not answer, so the copy may be there")
+
+var (
+	// agentUndoPlanned runs when an undo has read its plan; agentUndoLost says
+	// after a restore that its outcome record is not written (tests).
+	agentUndoPlanned = func() {}
+	agentUndoLost    = func(path string) bool { return false }
+)
+
 // What happened to a name.
 const (
 	agentReplaced = "replaced"
@@ -89,9 +102,11 @@ type agentChange struct {
 	ReplacedAt int64  `json:"replaced_at,omitempty"`
 	Size       int64  `json:"size,omitempty"`
 	Why        string `json:"why,omitempty"`
-	// Undone: an undo has restored this version already.
-	Undone bool `json:"undone,omitempty"`
-	ino    uint64
+	// Undone: an undo has restored this version already. Uncertain: one
+	// began to, and its end is not on record.
+	Undone    bool `json:"undone,omitempty"`
+	Uncertain bool `json:"uncertain,omitempty"`
+	ino       uint64
 	// Of an undo: where the copy is, or why there is none.
 	RestoredAt string `json:"restored_at,omitempty"`
 	Error      string `json:"error,omitempty"`
@@ -103,6 +118,8 @@ type agentUndoRun struct {
 	Done     int           `json:"done"`
 	Failed   int           `json:"failed"`
 	Restored []agentChange `json:"restored"`
+	// Uncertain: versions left out because a copy may be there already.
+	Uncertain int `json:"uncertain,omitempty"`
 }
 
 type agentActivityJSON struct {
@@ -117,12 +134,14 @@ type agentActivityJSON struct {
 	FileNote    string `json:"file_note,omitempty"`
 	// Warnings: why the list may be short. Partial: records are or may be
 	// missing, so an undo is refused. Undoable: versions not restored yet.
-	// UndoneAt: when the last of them was (0: not all are).
-	Warnings []string      `json:"warnings"`
-	Partial  bool          `json:"partial,omitempty"`
-	Undoable int           `json:"undoable"`
-	UndoneAt int64         `json:"undone_at,omitempty"`
-	Run      *agentUndoRun `json:"undo_run,omitempty"`
+	// Uncertain: versions that may be. UndoneAt: when the last was restored
+	// (0: not all are).
+	Warnings  []string      `json:"warnings"`
+	Partial   bool          `json:"partial,omitempty"`
+	Undoable  int           `json:"undoable"`
+	Uncertain int           `json:"uncertain,omitempty"`
+	UndoneAt  int64         `json:"undone_at,omitempty"`
+	Run       *agentUndoRun `json:"undo_run,omitempty"`
 }
 
 // incomplete: records of the agent are, or may be, missing.
@@ -161,9 +180,22 @@ func (h *agentActivity) serve(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	ctx, cancel := context.WithTimeout(r.Context(), 60*time.Second)
 	defer cancel()
-	was := h.runPointer(parts[0]) // before the plan is read (begin)
+	// Looked at before the plan is read: one read while an undo runs lacks what
+	// that one restores, and begin only notices a run that starts after this.
+	var was *agentUndoRun
+	if len(parts) == 2 {
+		h.mu.Lock()
+		was = h.runs[parts[0]]
+		running := was != nil && was.Running
+		h.mu.Unlock()
+		if running {
+			writeJSON(w, http.StatusConflict, map[string]any{"error": "an undo of this agent is running; look again when it has ended"})
+			return
+		}
+	}
 	out, err := h.activity(ctx, parts[0])
 	if err == nil && len(parts) == 2 {
+		agentUndoPlanned()
 		err = h.undo(w, r, out, was)
 		if err == nil {
 			return
@@ -221,13 +253,18 @@ func (h *agentActivity) activity(ctx context.Context, id string) (*agentActivity
 	var last int64
 	for i := range out.Files {
 		c := &out.Files[i]
-		if at := restored[c.ino]; c.Version != "" && at != 0 {
+		switch at, tried := restored[c.ino]; {
+		case c.Version == "":
+		case at != 0:
 			c.Undone, last = true, max(last, at)
-		} else if c.Version != "" {
+		case tried:
+			c.Uncertain = true
+			out.Uncertain++
+		default:
 			out.Undoable++
 		}
 	}
-	if out.Undoable == 0 {
+	if out.Undoable+out.Uncertain == 0 {
 		out.UndoneAt = last
 	}
 	if out.Partial {
@@ -237,8 +274,9 @@ func (h *agentActivity) activity(ctx context.Context, id string) (*agentActivity
 	return out, nil
 }
 
-// catalogRecords reads what the Manager's own log holds about the agent, and
-// returns the file numbers whose versions an undo has restored (with when).
+// catalogRecords reads what the Manager's own log holds about the agent. It
+// returns, by file number, when an undo restored that version (0: a restore of
+// it began and its end is not on record).
 func (h *agentActivity) catalogRecords(id string, since int64, out *agentActivityJSON) (map[uint64]int64, error) {
 	restored := map[uint64]int64{}
 	a := h.catalogAudit()
@@ -274,8 +312,11 @@ func (h *agentActivity) catalogRecords(id string, since int64, out *agentActivit
 			}
 			switch {
 			case r.Action == agentUndoFileAction:
-				if r.Outcome == auditlog.OutcomeCommitted {
+				switch r.Outcome {
+				case auditlog.OutcomeCommitted:
 					restored[r.Inode] = max(restored[r.Inode], r.TS)
+				case "":
+					restored[r.Inode] = max(restored[r.Inode], 0) // the entry counts
 				}
 			case len(out.Catalog) < agentActivityRecords:
 				out.Catalog = append(out.Catalog, r)
@@ -527,15 +568,19 @@ func (h *agentActivity) fileChanges(ctx context.Context, recs []auditlog.Record)
 // undo restores the versions of a plan, one after the other, and answers when
 // that has ended or, as the trash does, after some seconds.
 func (h *agentActivity) undo(w http.ResponseWriter, r *http.Request, plan *agentActivityJSON, was *agentUndoRun) error {
-	again := r.URL.Query().Get("again") == "1"
+	again, unsure := r.URL.Query().Get("again") == "1", r.URL.Query().Get("uncertain") == "1"
 	var todo []agentChange
-	versions := 0
+	versions, left := 0, 0
 	for _, c := range plan.Files {
-		if c.Version != "" {
-			versions++
-			if again || !c.Undone {
-				todo = append(todo, c)
-			}
+		if c.Version == "" {
+			continue
+		}
+		versions++
+		switch {
+		case again || !c.Undone && (!c.Uncertain || unsure):
+			todo = append(todo, c)
+		case c.Uncertain:
+			left++
 		}
 	}
 	switch {
@@ -545,6 +590,8 @@ func (h *agentActivity) undo(w http.ResponseWriter, r *http.Request, plan *agent
 		return failf(http.StatusConflict, "no automatic undo, the state before the agent is not known. %s Restore single files from Version history.", strings.Join(plan.Warnings, " "))
 	case versions == 0:
 		return failf(http.StatusConflict, "there is nothing an undo can bring back")
+	case len(todo) == 0 && left > 0:
+		return failf(http.StatusConflict, "%d file(s) may have a copy already, because the end of their restore is not on record. Look beside them; ?uncertain=1 restores them again", left)
 	case len(todo) == 0:
 		return failf(http.StatusConflict, "this agent's changes were undone already; ?again=1 makes the copies once more")
 	}
@@ -553,7 +600,7 @@ func (h *agentActivity) undo(w http.ResponseWriter, r *http.Request, plan *agent
 		return failf(http.StatusServiceUnavailable, "the catalog audit log is not configured; nothing was changed")
 	}
 	who := auditlog.Record{Principal: collectionAdminActor, Kind: "admin", Agent: plan.Agent}
-	run, unit, err := h.begin(audit, who, len(todo), was)
+	run, unit, err := h.begin(audit, who, len(todo), left, was)
 	if err != nil {
 		return err
 	}
@@ -572,7 +619,10 @@ func (h *agentActivity) undo(w http.ResponseWriter, r *http.Request, plan *agent
 			file, err := audit.intent(rec)
 			if err == nil {
 				c.RestoredAt, err = h.restore(ctx, c.Version)
-				audit.outcome(file, who, err)
+				// With no outcome the record says what is so: not known.
+				if !errors.Is(err, errRestoreUnknown) && !agentUndoLost(c.Path) {
+					audit.outcome(file, who, err)
+				}
 			}
 			if err != nil {
 				c.Error = err.Error()
@@ -608,13 +658,13 @@ func (h *agentActivity) undo(w http.ResponseWriter, r *http.Request, plan *agent
 }
 
 // begin records the intent of an undo and makes it the agent's running one.
-// was is the agent's run when the plan was read: after another one, the plan
-// would restore what that one did.
-func (h *agentActivity) begin(audit *agentAudit, who auditlog.Record, total int, was *agentUndoRun) (*agentUndoRun, uint64, error) {
+// was is the agent's run, not running, from before the plan was read: any
+// other one now has started since, and the plan may restore what it did.
+func (h *agentActivity) begin(audit *agentAudit, who auditlog.Record, total, left int, was *agentUndoRun) (*agentUndoRun, uint64, error) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	if run := h.runs[who.Agent]; run != nil && (run.Running || run != was) {
-		return nil, 0, failf(http.StatusConflict, "an undo of this agent is running or has just ended; look again")
+	if h.runs[who.Agent] != was {
+		return nil, 0, failf(http.StatusConflict, "another undo of this agent started meanwhile; look again")
 	}
 	rec := who
 	rec.Action, rec.Detail = agentUndoAction, fmt.Sprintf("restore %d versions as copies", total)
@@ -622,15 +672,9 @@ func (h *agentActivity) begin(audit *agentAudit, who auditlog.Record, total int,
 	if err != nil {
 		return nil, 0, err
 	}
-	run := &agentUndoRun{Running: true, Total: total, Restored: []agentChange{}}
+	run := &agentUndoRun{Running: true, Total: total, Uncertain: left, Restored: []agentChange{}}
 	h.runs[who.Agent] = run
 	return run, unit, nil
-}
-
-func (h *agentActivity) runPointer(id string) *agentUndoRun {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	return h.runs[id]
 }
 
 // runOf is a copy of the agent's last undo of this Manager's run (nil: none).
@@ -677,10 +721,13 @@ func (h *agentActivity) restore(ctx context.Context, versionID string) (string, 
 	<-op.ended // the helper's run has its own limits
 	reply := op.Reply
 	switch {
+	case reply.Err != nil && reply.Err.Code == voltrash.CodeInterrupt:
+		// The helper stopped, maybe after it had made the copy.
+		return "", fmt.Errorf("%w (%w)", errRestoreUnknown, reply.Err)
 	case reply.Err != nil:
 		return "", reply.Err
 	case len(reply.Restored) != 1:
-		return "", errors.New("the restore did not answer")
+		return "", errRestoreUnknown
 	case reply.Restored[0].Err != nil:
 		return "", reply.Restored[0].Err
 	}

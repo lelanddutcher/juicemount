@@ -23,6 +23,9 @@ import (
 // binary is.
 func TestMain(m *testing.M) {
 	if len(os.Args) == 2 && os.Args[1] == voltrash.HelperArg {
+		if strings.HasSuffix(os.Getenv("TMPDIR"), "helper-dies") {
+			os.Exit(1) // a helper that ends without an answer
+		}
 		if err := voltrash.Serve(os.Stdin, os.Stdout); err != nil {
 			fmt.Fprintln(os.Stderr, err)
 			os.Exit(1)

@@ -183,10 +183,10 @@ summarized per file and 10-second window.</p>
     if (t.write_budget_bytes) out += '<br>' + mb(t.write_budget_bytes) + ' (not enforced)';
     return out;
   }
-  var shown = '', undone = false;
+  var shown = '', query = '';
   function showActivity(a) {
     shown = a.agent;
-    undone = !!a.undone_at;
+    query = a.undone_at ? '?again=1' : !a.undoable && a.uncertain ? '?uncertain=1' : '';
     document.getElementById('activity').style.display = '';
     document.getElementById('activityTitle').textContent = 'Changes of ' + (a.token ? a.token.name : a.agent);
     var note = [a.file_note || ''].concat(a.warnings || []);
@@ -197,7 +197,7 @@ summarized per file and 10-second window.</p>
     document.getElementById('activityFiles').innerHTML = (a.files || []).map(function (c) {
       var d = done[c.path];
       var undo = d ? (d.error ? '<span class="note-bad">' + esc(d.error) + '</span>' : 'copied to <code>' + esc(d.restored_at) + '</code>')
-        : c.undone ? 'restored as a copy already' : a.partial && c.version ? '<span class="note">a record is missing: restore by hand from Version history</span>'
+        : c.undone ? 'restored as a copy already' : c.uncertain ? '<span class="note-bad">may have a copy already (the end of that undo is not on record): look beside the file</span>' : a.partial && c.version ? '<span class="note">a record is missing: restore by hand from Version history</span>'
         : c.version ? 'brings back the version replaced on ' + when(c.replaced_at) + ', as a copy' : '<span class="note">' + esc(c.why) + '</span>';
       return '<tr><td><code>' + esc(c.path) + '</code></td><td>' + esc(c.change) + '</td><td>' + undo + '</td></tr>';
     }).join('') || '<tr><td colspan="3" class="note">No file change is recorded.</td></tr>';
@@ -205,19 +205,19 @@ summarized per file and 10-second window.</p>
       return '<tr><td>' + when(r.ts_ms) + '</td><td>' + esc(r.action) + '<br>' + esc(r.detail) + '</td><td>' +
         esc(r.type === 'refused' ? 'refused' : r.reason || r.outcome || 'no outcome recorded') + '</td></tr>';
     }).join('');
-    document.getElementById('undo').disabled = !(a.undoable || a.undone_at) || !!a.partial || !!(run && run.running);
+    document.getElementById('undo').disabled = !(a.undoable || a.uncertain || a.undone_at) || !!a.partial || !!(run && run.running);
     document.getElementById('undoOut').textContent = run ? (run.running ? 'Restoring: ' : 'Last undo: ') + run.done + ' of ' + run.total +
       (run.failed ? ', ' + run.failed + ' failed' : '') : '';
     if (run && run.running) window.setTimeout(function () { if (shown === a.agent) activity(a.agent); }, 2000);
   }
   function activity(id) { errBox.textContent = ''; api('GET', 'agent-activity/' + id).then(showActivity, fail); }
   document.getElementById('undo').onclick = function () {
-    var id = shown, again = undone;
+    var id = shown, q = query;
     if (!window.confirm('Bring back the earlier versions as copies beside the files? Nothing is overwritten or deleted.' +
-      (again ? ' This was done before: the copies are made once more.' : ''))) return;
+      (q === '?again=1' ? ' This was done before: the copies are made once more.' : q ? ' Some may be restored already: this can make second copies.' : ''))) return;
     errBox.textContent = '';
     this.disabled = true;
-    api('POST', 'agent-activity/' + id + '/undo' + (again ? '?again=1' : '')).then(function () { activity(id); }, function (e) { activity(id); window.setTimeout(function () { fail(e); }, 500); });
+    api('POST', 'agent-activity/' + id + '/undo' + q).then(function () { activity(id); }, function (e) { activity(id); window.setTimeout(function () { fail(e); }, 500); });
   };
 
   document.getElementById('add').onclick = function () {

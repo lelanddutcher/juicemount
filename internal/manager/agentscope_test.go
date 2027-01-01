@@ -13,14 +13,12 @@ import (
 	"github.com/lelanddutcher/juicemount/internal/continuity/binder"
 )
 
-// A token of a person who may write everywhere, limited to /Clients/A:
-// nothing outside the project is found, read or changed.
+// Limited to /Clients/A, a token finds, reads and changes nothing outside.
 func TestAgentProjectScope(t *testing.T) {
 	e := newAgentEnv(t)
 	for _, bad := range []map[string]any{
-		{"projects": []string{}}, {"projects": nil}, {"projects": []string{"Clients/A"}}, {"projects": []string{"/Clients/A/../B"}},
-		{"write_budget_bytes": 0}, {"write_budget_bytes": -1},
-	} {
+		{"projects": []string{}}, {"projects": nil}, {"projects": []string{"Clients/A"}},
+		{"projects": []string{"/Clients/A/../B"}}, {"write_budget_bytes": 0}, {"write_budget_bytes": -1}} {
 		bad["name"] = "agent"
 		if rec := e.do("Al", http.MethodPost, "/api/agent-tokens", bad); rec.Code != 400 {
 			t.Errorf("mint %v: %d %s", bad, rec.Code, rec.Body)
@@ -28,16 +26,9 @@ func TestAgentProjectScope(t *testing.T) {
 	}
 	e.write("Ann", "/api/agent-tokens", map[string]any{"name": "x", "projects": []string{"/Clients/B"}}, 403) // outside her grants
 	// Projects are looked up on the volume, as grants are.
+	fails := map[string]error{"Clients/Both": fmt.Errorf("%w", errFolderFormAmbiguous), "Clients/Down": errors.New("dial tcp 10.1.2.3:6379: refused")}
 	e.people.SetGrantForm(func(_ context.Context, p string) (string, bool, error) {
-		switch p {
-		case "Clients/Both":
-			return "", false, fmt.Errorf("%w: /%s", errFolderFormAmbiguous, p)
-		case "Clients/Down":
-			return "", false, errors.New("dial tcp 10.1.2.3:6379: refused")
-		case "Clients/a":
-			return "Clients/A", true, nil
-		}
-		return p, true, nil
+		return strings.Replace(p, "Clients/a", "Clients/A", 1), true, fails[p]
 	})
 	for project, want := range map[string]int{"/Clients/Both": 400, "/Clients/Down": 503} {
 		rec := e.do("Al", http.MethodPost, "/api/agent-tokens", map[string]any{"name": "x", "projects": []string{project}})
@@ -50,7 +41,6 @@ func TestAgentProjectScope(t *testing.T) {
 		t.Fatalf("%+v", v)
 	}
 	// A Manager without scopes compares the plain hash, so it refuses this token.
-	// Below: a scoped token with no usable project covers nothing.
 	if raw, err := os.ReadFile(e.people.opts.StatePath); err != nil || bytes.Contains(raw, []byte(agentTokenHash(m.Token))) {
 		t.Fatal("the store holds the hash that a Manager without scopes accepts", err)
 	}
@@ -59,7 +49,6 @@ func TestAgentProjectScope(t *testing.T) {
 			t.Errorf("%+v covers a file", bad)
 		}
 	}
-	// Narrowing: only down, and only by its person or the admin.
 	scope := "/api/agent-tokens/" + m.AgentToken.ID + "/scope"
 	e.write("Bob", scope, map[string]any{"write_budget_bytes": 1}, 404)
 	e.write(m.Token, scope, map[string]any{"write_budget_bytes": 1}, 403)
@@ -74,8 +63,7 @@ func TestAgentProjectScope(t *testing.T) {
 	renameB := map[string]any{"name": "In B still", "operation_id": "r1"}
 	e.write(tok, "/api/collections/"+was+"/rename", renameB, 200)
 	e.write("admin", scope, map[string]any{"projects": []string{"/Clients/A"}}, 200)
-	e.write("Al", scope, map[string]any{"projects": []string{"/Clients/A", "/Clients/B"}}, 409)
-
+	e.write("Al", scope, map[string]any{"projects": []string{"/Clients/A", "/Clients/B"}}, 409) // only ever narrowed
 	col := func(name string, refs ...string) string {
 		return string(e.write("admin", "/api/collections", map[string]any{"name": name, "members": pathRefs(refs...)}, 200).Collection.ID)
 	}
@@ -84,7 +72,6 @@ func TestAgentProjectScope(t *testing.T) {
 		return string(e.queryWrite("admin", "/api/queries", map[string]any{"name": name, "folders": folders}, 200).Query.ID)
 	}
 	wide, narrow := query("Wide", "Clients/A", "Clients/B"), query("Narrow", "Clients/A")
-
 	for want, paths := range map[int][]string{
 		200: {"/api/collections/" + inside, "/api/queries/" + narrow + "/results", "/api/continuity/asset/" + aid(42)},
 		404: {"/api/collections/" + mixed, "/api/collections/" + mixed + "/members", "/api/collections/" + empty,
@@ -149,22 +136,12 @@ func TestAgentProjectScope(t *testing.T) {
 	e.vol.set(func(files map[string]uint64) { files["Clients/B/two.mov"] = 43; delete(files, "Clients/A/two.mov") })
 	refused("/api/collections/"+own+"/rename", map[string]any{"name": "x"}, 404)
 	e.vol.set(func(files map[string]uint64) { files["Clients/A/two.mov"] = 43; delete(files, "Clients/B/two.mov") })
-	// A file from outside added between the check and the edit: 409.
-	collectionBeforeApply = func() {
-		collectionBeforeApply = nil
-		e.write("admin", add, members("Clients/B/three.mov"), 200)
-	}
-	refused(add, members("Clients/A/sub/four.mov"), 409)
-
-	// The scope changes between the request and its edit: nothing is done.
-	collectionBeforeApply = func() {
-		collectionBeforeApply = nil
-		e.h.people.mu.Lock()
-		next := *e.h.people.agentTokens[m.AgentToken.ID]
-		next.Projects = []string{"/Clients/N"}
-		e.h.people.agentTokens[next.ID] = &next
-		e.h.people.mu.Unlock()
-	}
+	between := func(fn func()) { collectionBeforeApply = func() { collectionBeforeApply = nil; fn() } }
 	defer func() { collectionBeforeApply = nil }()
+	// A file from outside added between the check and the edit: 409.
+	between(func() { e.write("admin", add, members("Clients/B/three.mov"), 200) })
+	refused(add, members("Clients/A/sub/four.mov"), 409)
+	// The scope changes between the request and its edit: nothing is done.
+	between(func() { e.h.people.agentTokens[m.AgentToken.ID].Projects = []string{"/Clients/N"} })
 	e.write(tok, "/api/collections/"+own+"/rename", map[string]any{"name": "Late"}, 401)
 }

@@ -7,9 +7,9 @@ import (
 	"net"
 	"os"
 	"path"
-	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -22,8 +22,7 @@ import (
 
 const undoTestAgent = "0123456789abcdef"
 
-// asAgent runs work through a real jm-respproxy and copies its log to auditDir
-// with the agent's ID on each record, which today's proxy does not do.
+// asAgent logs work through a real jm-respproxy and adds the agent's ID.
 func asAgent(t *testing.T, url, auditDir string, work func(meta.Meta)) {
 	t.Helper()
 	must := func(err error) {
@@ -54,9 +53,7 @@ func asAgent(t *testing.T, url, auditDir string, work func(meta.Meta)) {
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	must(err)
 	go proxy.Serve(ln)
-	conf := meta.DefaultConf()
-	conf.NoBGJob, conf.MaxDeletes = true, 0
-	m := meta.NewClient(fmt.Sprintf("redis://agent:synthetic-secret@%s/%d", ln.Addr(), opts.DB), conf)
+	m := meta.NewClient(fmt.Sprintf("redis://agent:synthetic-secret@%s/%d", ln.Addr(), opts.DB), meta.DefaultConf())
 	_, err = m.Load(true)
 	must(err)
 	work(m)
@@ -81,9 +78,8 @@ func asAgent(t *testing.T, url, auditDir string, work func(meta.Meta)) {
 	must(out.Close())
 }
 
-// Undo brings back every version as a copy with the old content, and one that
-// cannot restore a file is finished by the next. JM_TEST_AGENT_UNDO_FILES=100
-// is the roadmap's check (default 10 replaced files).
+// Undo brings back every old version once, as copies. The roadmap's check is
+// JM_TEST_AGENT_UNDO_FILES=100 (default 10).
 func TestAgentUndoBringsBackEveryVersion(t *testing.T) {
 	auditDir := t.TempDir()
 	t.Setenv("JM_AUDIT_DIR", auditDir)
@@ -121,7 +117,6 @@ func TestAgentUndoBringsBackEveryVersion(t *testing.T) {
 	create(f.m, "moved.prproj")
 	inPlace, _ := create(f.m, "inplace.prproj")
 	f.on()
-
 	asAgent(t, f.url, auditDir, func(m meta.Meta) {
 		for i := range files {
 			create(m, "save.tmp")
@@ -139,7 +134,6 @@ func TestAgentUndoBringsBackEveryVersion(t *testing.T) {
 		write(m, inPlace)
 	})
 	f.do("POST", "/api/history/run", nil, 200)
-
 	url := "/api/agent-activity/" + undoTestAgent
 	changes := map[string]string{} // change -> the names
 	plan := f.do("GET", url, nil, 200)
@@ -160,22 +154,18 @@ func TestAgentUndoBringsBackEveryVersion(t *testing.T) {
 	if fmt.Sprint(changes) != fmt.Sprint(want) || int(plan["undoable"].(float64)) != files+3 || len(plan["warnings"].([]any)) != 0 {
 		t.Fatalf("plan: %v undoable %v warnings %v", changes, plan["undoable"], plan["warnings"])
 	}
-
 	// No undo with records missing: cut (as by retention), lost, or not taken.
-	segments, _ := filepath.Glob(auditDir + "/audit-*.jsonl")
-	full, err := os.ReadFile(segments[0])
-	if err != nil || len(segments) != 1 {
-		t.Fatal(err, segments)
-	}
+	segment := auditDir + "/audit-00000000000000000001.jsonl"
+	full, _ := os.ReadFile(segment)
 	incomplete := func(why string) {
 		t.Helper()
 		if got := f.do("GET", url, nil, 200); got["partial"] != true || got["undoable"].(float64) != 0 {
 			t.Fatalf("%s: %v %v", why, got["partial"], got["warnings"])
 		}
 		f.do("POST", url+"/undo", nil, 409)
-		os.WriteFile(segments[0], full, 0o600)
+		os.WriteFile(segment, full, 0o600)
 	}
-	os.WriteFile(segments[0], full[bytes.IndexByte(full, '\n')+1:], 0o600)
+	os.WriteFile(segment, full[bytes.IndexByte(full, '\n')+1:], 0o600)
 	incomplete("cut")
 	w, _ := auditlog.Open(auditDir, auditlog.Options{})
 	w.Append(&auditlog.Record{Type: auditlog.TypeGap, Dropped: 1})
@@ -184,47 +174,77 @@ func TestAgentUndoBringsBackEveryVersion(t *testing.T) {
 	os.WriteFile(auditDir+".health", fmt.Appendf(nil, `{"ts_ms":%d,"active":true}`, time.Now().UnixMilli()), 0o600)
 	incomplete("unhealthy")
 	os.Remove(auditDir + ".health")
-
 	defer func(d time.Duration) { agentUndoWait = d }(agentUndoWait)
-	agentUndoWait = 5 * time.Minute // many restores take a while
-	undo := func(done, failed int) {
+	check := func(got any, done, failed int) {
 		t.Helper()
-		run := f.do("POST", url+"/undo", nil, 200)
+		run := got.(map[string]any)
 		if run["running"] == true || int(run["failed"].(float64)) != failed || int(run["done"].(float64)) != done {
 			t.Fatalf("%v", run)
 		}
 		for _, x := range run["restored"].([]any) {
 			c := x.(map[string]any)
-			if c["error"] != nil {
+			name := path.Base(c["path"].(string))
+			want, first := before[name]
+			if c["error"] != nil || !first {
 				continue
 			}
-			name, at := path.Base(c["path"].(string)), path.Base(c["restored_at"].(string))
-			var ino meta.Ino
-			var slices []meta.Slice
-			dir := map[bool]meta.Ino{false: f.film, true: other}[name == "locked.prproj"]
+			ino, slices := meta.Ino(0), []meta.Slice(nil)
+			at, dir := path.Base(c["restored_at"].(string)), map[bool]meta.Ino{false: f.film, true: other}[name == "locked.prproj"]
 			ok(f.m.Lookup(f.ctx, dir, at, &ino, &meta.Attr{}, false))
 			ok(f.m.Read(f.ctx, ino, 0, &slices))
-			if at == name || len(slices) != 1 || slices[0].Id != before[name] {
-				t.Fatalf("%s restored at %q: %v, before it was %d", name, at, slices, before[name])
+			if at == name || len(slices) != 1 || slices[0].Id != want {
+				t.Fatalf("%s restored at %q: %v, before it was %d", name, at, slices, want)
 			}
 			delete(before, name)
 		}
 	}
-	lock := func(flags uint8) { ok(f.m.SetAttr(f.ctx, other, meta.SetAttrFlag, 0, &meta.Attr{Flags: flags})) }
-	lock(meta.FlagImmutable)
-	undo(files+3, 1)
-	half := f.do("GET", url, nil, 200)
-	last := half["catalog"].([]any)[0].(map[string]any)
-	if half["undone_at"] != nil || half["undoable"].(float64) != 1 || last["outcome"] != auditlog.OutcomeRefused || !strings.Contains(last["reason"].(string), "incomplete") {
-		t.Fatalf("after a failed file: %v %v %v", half["undone_at"], half["undoable"], last)
+	// state reads what is left to do; not all done is not marked as undone.
+	state := func(undoable, uncertain float64) map[string]any {
+		t.Helper()
+		got := f.do("GET", url, nil, 200)
+		unsure, _ := got["uncertain"].(float64)
+		if got["undoable"] != undoable || unsure != uncertain || (got["undone_at"] != nil) != (undoable+uncertain == 0) {
+			t.Fatalf("undoable %v uncertain %v undone_at %v, want %v %v", got["undoable"], unsure, got["undone_at"], undoable, uncertain)
+		}
+		return got
 	}
+	lock := func(flags uint8) { ok(f.m.SetAttr(f.ctx, other, meta.SetAttrFlag, 0, &meta.Attr{Flags: flags})) }
+	// The first undo fails one file, loses another's outcome and is held.
+	lock(meta.FlagImmutable)
+	hold := make(chan struct{})
+	agentUndoLost = func(p string) bool { <-hold; return strings.HasSuffix(p, "gone.prproj") }
+	agentUndoWait = 0
+	f.do("POST", url+"/undo", nil, 202)
+	release := sync.OnceFunc(func() {
+		close(hold)
+		for end := time.Now().Add(time.Minute); f.do("GET", url, nil, 200)["undo_run"].(map[string]any)["running"] == true && time.Now().Before(end); {
+			time.Sleep(10 * time.Millisecond)
+		}
+	})
+	agentUndoPlanned = release          // a plan read during the run would be used after it
+	f.do("POST", url+"/undo", nil, 409) // refused before it reads one
+	release()
+	agentUndoWait, agentUndoPlanned, agentUndoLost = 5*time.Minute, func() {}, func(string) bool { return false }
+	half := state(1, 1)
+	check(half["undo_run"], files+3, 1)
+	if last := half["catalog"].([]any)[0].(map[string]any); last["outcome"] != auditlog.OutcomeRefused || !strings.Contains(last["reason"].(string), "incomplete") {
+		t.Fatalf("after a failed file: %v", last)
+	}
+	// A retry skips the uncertain one; its helper dies, which makes a second.
 	lock(0)
-	undo(1, 0) // only the one that is left
+	t.Setenv("TMPDIR", "/nonexistent/helper-dies")
+	run := f.do("POST", url+"/undo", nil, 200)
+	check(run, 1, 1)
+	if run["uncertain"] != 1.0 {
+		t.Fatalf("%v", run)
+	}
+	t.Setenv("TMPDIR", "")
+	state(0, 2)
+	f.do("POST", url+"/undo", nil, 409)
+	check(f.do("POST", url+"/undo?uncertain=1", nil, 200), 2, 0)
 	if len(before) != 0 {
 		t.Fatalf("not brought back: %v", before)
 	}
-	if f.do("GET", url, nil, 200)["undone_at"] == nil {
-		t.Fatal("not marked as undone")
-	}
+	state(0, 0)
 	f.do("POST", url+"/undo", nil, 409)
 }
