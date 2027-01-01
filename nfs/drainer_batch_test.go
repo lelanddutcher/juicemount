@@ -73,7 +73,7 @@ func newBatchWiredHandlerNoDispatch(t *testing.T, maxOps int) (*juiceFS, *SpoolS
 	// would, so the batched commit path is exercised end to end.
 	handler.SetSpool(spool, nil)
 	drainer.SetOnDrainCommit(store.DrainComplete)
-	drainer.SetOnDrainAdmission(func(name string) *namespaceOperation { return handler.namespace.begin([]string{name}) })
+	drainer.SetOnDrainAdmission(func(name string) *namespaceOperation { return handler.namespace.beginDrain([]string{name}) })
 	drainer.SetOnDrainEffects(handler.applyLegacyDrainEffects)
 	drainer.SetOnBatchDrainCompleteExact(store.BatchDrainCompleteExact)
 	t.Cleanup(func() {

@@ -135,11 +135,12 @@ const (
 // Like macOS it sends a call again only after "try later" (NFS3ERR_JUKEBOX),
 // and takes "not found" on a RENAME for the answer to a resend: success.
 type macClient struct {
-	t    *testing.T
-	v    *nfsc.Target
-	dirs map[string][]byte
-	log  []string  // every answer since the last reset
-	end  time.Time // when set: stop to send calls again
+	t         *testing.T
+	v         *nfsc.Target
+	dirs      map[string][]byte
+	log       []string  // every answer since the last reset
+	end       time.Time // when set: stop to send calls again
+	jukeboxes atomic.Int64
 }
 
 func (a *timeoutApp) dial() *macClient {
@@ -181,6 +182,9 @@ func (c *macClient) call(what string, args any) (uint32, io.ReadSeeker) {
 			c.t.Fatal(err)
 		}
 		c.log = append(c.log, fmt.Sprintf("%s %s -> %d (%d ms)", start.Format("05.000"), what, st, time.Since(start).Milliseconds()))
+		if st == stJukebox {
+			c.jukeboxes.Add(1)
+		}
 		if st != stJukebox || n == 4800 || (!c.end.IsZero() && time.Now().After(c.end)) { // with a 10 ms limit a busy machine needs many turns
 			return st, r
 		}
