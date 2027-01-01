@@ -1,6 +1,7 @@
 package nfs
 
 import (
+	"context"
 	"errors"
 	"io"
 	"os"
@@ -119,13 +120,17 @@ func TestLooksWaitForAPlace(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	looks := map[string]func() error{
-		"lookup":   func() error { _, err := eng.Lookup(ctx, NodeRef{Ino: 1}, "d"); return err },
-		"readdir":  func() error { _, err := eng.ReadDir(ctx, NodeRef{Ino: 1}, true, 0, 100, 0, ""); return err },
-		"resolve":  func() error { _, err := eng.ResolvePath(ctx, "d"); return err },
-		"readlink": func() error { _, err := eng.Readlink(ctx, NodeRef{Ino: link.Ino}); return err },
+	looks := map[string]func(context.Context) error{
+		"lookup": func(ctx context.Context) error { _, err := eng.Lookup(ctx, NodeRef{Ino: 1}, "d"); return err },
+		"readdir": func(ctx context.Context) error {
+			_, err := eng.ReadDir(ctx, NodeRef{Ino: 1}, true, 0, 100, 0, "")
+			return err
+		},
+		"resolve":  func(ctx context.Context) error { _, err := eng.ResolvePath(ctx, "d"); return err },
+		"readlink": func(ctx context.Context) error { _, err := eng.Readlink(ctx, NodeRef{Ino: link.Ino}); return err },
 	}
-	for op, look := range looks {
+	for op, do := range looks {
+		look := func() error { return do(ctx) }
 		var busy atomic.Int64
 		full := func(busyFor int64) func(string) error {
 			busy.Store(0)
@@ -153,6 +158,16 @@ func TestLooksWaitForAPlace(t *testing.T) {
 		if eng.awayAt.Load() != 0 { // a full lane is no helper that went away: no outage in 90 s
 			t.Errorf("%s with no place started the clock of a helper that is away", op)
 		}
+		// Nor does it end an absence that a cut began: the clock goes on.
+		at := time.Now().Add(-time.Second).UnixNano()
+		eng.awayAt.Store(at)
+		short, cancel := context.WithTimeout(ctx, 50*time.Millisecond)
+		_ = looks[op](short)
+		cancel()
+		if eng.awayAt.Load() != at {
+			t.Errorf("%s with no place ended the absence of the helper", op)
+		}
+		eng.awayAt.Store(0)
 	}
 }
 
@@ -218,7 +233,7 @@ func TestReadHandlesAreReleasedWhenPlacesFree(t *testing.T) {
 		if took := time.Since(began); took > time.Second {
 			t.Errorf("%d closes took %v", n, took)
 		}
-		if more := runtime.NumGoroutine() - before; more > n/4 {
+		if more := runtime.NumGoroutine() - before; more > 1+n/4 { // a worker of a line
 			t.Errorf("%d closes with the lane full left %d more goroutines", n, more)
 		}
 	}
@@ -238,6 +253,44 @@ func TestReadHandlesAreReleasedWhenPlacesFree(t *testing.T) {
 	again()
 	closeAll(3) // the next helper has f too; it never says "no place" (full is false)
 	waitOpened(t, helperOfEngine(eng), 0)
+
+	// A client whose lane stays full holds up the releases of no other, and the worker
+	// of its line ends with its engine.
+	c2, eng2 := newFolderHelper(t, root)
+	stuck := func(op string) error {
+		if op == "release" {
+			return enginehost.ErrNoPlace
+		}
+		return nil
+	}
+	c2.onCall.Store(&stuck)
+	base := runtime.NumGoroutine()
+	r2, _, err := eng2.OpenRead(t.Context(), NodeRef{Ino: a.Ino})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := r2.Close(); err != nil {
+		t.Fatal(err)
+	}
+	cur := helperOfEngine(eng)
+	var refused atomic.Int64
+	busy := func(op string) error {
+		if op == "release" && refused.Add(1) <= 3 {
+			return enginehost.ErrNoPlace
+		}
+		return nil
+	}
+	cur.onCall.Store(&busy)
+	closeAll(3) // each waits in a line, behind the one of the other client or not
+	waitOpened(t, cur, 0)
+	if err := eng2.Close(); err != nil {
+		t.Fatal(err)
+	}
+	for end := time.Now().Add(5 * time.Second); runtime.NumGoroutine() > base; time.Sleep(5 * time.Millisecond) {
+		if time.Now().After(end) {
+			t.Fatalf("%d goroutines more after the engine closed", runtime.NumGoroutine()-base)
+		}
+	}
 }
 
 func helperOfEngine(e *DirectEngine) *folderHelper { return e.src.(*dSource).Client().(*folderHelper) }

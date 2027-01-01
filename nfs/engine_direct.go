@@ -226,6 +226,9 @@ var errHelperCut = errors.New("the engine helper went away in the call")
 // it errHelperCut: a helper that dies in each call is away as one that is not there. Any
 // other end of a call is an answer. Past blipParkWindow the cut is errHelperGone.
 func (e *DirectEngine) heard(err error) error {
+	if errors.Is(err, enginehost.ErrNoPlace) {
+		return err // the client can refuse it without the helper: that says nothing of it
+	}
 	if !helperCut(err) {
 		if e.awayAt.Load() != 0 {
 			e.awayAt.Store(0)
@@ -284,7 +287,7 @@ func (e *DirectEngine) OpenRead(ctx context.Context, ref NodeRef) (ReadHandle, E
 	r, err := readWhenFree(ctx, func() (directPair[ReadHandle, EngineAttr], error) {
 		return directCall(ctx, e, hybridClient.SupportsReads, []NodeRef{ref}, false, nil, func(cl hybridClient, inos []uint64) (directPair[ReadHandle, EngineAttr], error) {
 			fh, a, err := cl.Open(ctx, inos[0], syscall.O_RDONLY)
-			return directPair[ReadHandle, EngineAttr]{&doorReadHandle{cl: cl, ino: inos[0], fh: fh, epoch: gen}, wireAttrToEngineAttr(a)}, err
+			return directPair[ReadHandle, EngineAttr]{&doorReadHandle{cl: cl, ino: inos[0], fh: fh, epoch: gen, stop: &e.closed}, wireAttrToEngineAttr(a)}, err
 		})
 	})
 	return r.a, r.b, err

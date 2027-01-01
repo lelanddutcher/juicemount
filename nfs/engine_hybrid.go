@@ -408,7 +408,7 @@ func (e *HybridEngine) OpenRead(ctx context.Context, ref NodeRef) (ReadHandle, E
 	}
 	fh, attr, err := cl.Open(ctx, ref.Ino, syscall.O_RDONLY)
 	if err == nil {
-		return &doorReadHandle{cl: cl, ino: ref.Ino, fh: fh, epoch: gen}, wireAttrToEngineAttr(attr), nil
+		return &doorReadHandle{cl: cl, ino: ref.Ino, fh: fh, epoch: gen, stop: &e.closed}, wireAttrToEngineAttr(attr), nil
 	}
 	if out, done := answered(ctx, err); done {
 		return nil, EngineAttr{}, out
@@ -476,6 +476,7 @@ type doorReadHandle struct {
 	cl             hybridClient
 	ino, fh, epoch uint64
 	closed         atomic.Bool
+	stop           *atomic.Bool // the engine's: once closed, a release that waits ends
 }
 
 func (h *doorReadHandle) Ino() uint64   { return h.ino }
@@ -597,34 +598,58 @@ func releaseGone(err error) bool {
 	return false
 }
 
-// The releases that found no place wait in one line, for the helper's number of
-// handles at most, and one worker sends them as places free. A release ends when the
-// helper answers or its client is closed (a helper that went away, or the next one
-// came): the handle has gone with it. What cannot wait, or fails, is told.
-const releaseLineLen = 4096
-
+// The releases that found no place wait in a line of their client, and its own worker
+// sends them as places free, taking turns. So a client whose lane stays full holds up
+// no other. A release ends when the helper answers, when its client is closed (a helper
+// that went away, or the next one came: the handle has gone with it), or when its engine
+// is closed. The worker ends when its line is empty. A release that fails is told.
 var (
-	releaseLine   = make(chan *doorReadHandle, releaseLineLen)
-	releaseWorker sync.Once
+	releaseLinesMu sync.Mutex
+	releaseLines   = map[hybridClient][]*doorReadHandle{}
 )
 
 func (h *doorReadHandle) releaseLater() {
-	releaseWorker.Do(func() { go releaseInLine() })
-	select {
-	case releaseLine <- h:
-	default:
-		jmlog.Warn("engine: a read handle stays open in the helper: too many releases wait", "inode", h.ino)
+	releaseLinesMu.Lock()
+	defer releaseLinesMu.Unlock()
+	line, working := releaseLines[h.cl]
+	releaseLines[h.cl] = append(line, h)
+	if !working {
+		go releaseInLine(h.cl)
 	}
 }
 
-func releaseInLine() {
-	for h := range releaseLine {
-		err := h.release(context.Background())
-		for errors.Is(err, enginehost.ErrNoPlace) {
-			time.Sleep(inPlacePause)
-			err = h.release(context.Background())
+// nextRelease takes the first release of cl's line, or ends the line: ok is false.
+func nextRelease(cl hybridClient, again *doorReadHandle) (h *doorReadHandle, ok bool) {
+	releaseLinesMu.Lock()
+	defer releaseLinesMu.Unlock()
+	line := releaseLines[cl]
+	if again != nil {
+		line = append(line, again) // its turn comes after the others
+	}
+	if len(line) == 0 {
+		delete(releaseLines, cl)
+		return nil, false
+	}
+	releaseLines[cl] = line[1:]
+	return line[0], true
+}
+
+func releaseInLine(cl hybridClient) {
+	var again *doorReadHandle
+	for {
+		h, ok := nextRelease(cl, again)
+		if !ok {
+			return
 		}
-		if err != nil && !releaseGone(err) {
+		again = nil
+		if h.stop != nil && h.stop.Load() {
+			continue
+		}
+		switch err := h.release(context.Background()); {
+		case errors.Is(err, enginehost.ErrNoPlace):
+			again = h
+			time.Sleep(inPlacePause)
+		case err != nil && !releaseGone(err):
 			jmlog.Warn("engine: the helper did not release a read handle", "inode", h.ino, "error", err.Error())
 		}
 	}
