@@ -52,7 +52,7 @@ func readServingDesired() (servingDesiredRecord, error) {
 	}
 	if r.Build != version.Commit {
 		if r.Desired != "stopped" {
-			return servingDesiredRecord{}, errors.New("legacy desired state is not stopped")
+			return servingDesiredRecord{}, fmt.Errorf("legacy desired state is not stopped: build %q left %q; choose Stop everything in that build first", r.Build, r.Desired)
 		}
 		// Preserve H-13's never-owned stopped record. A previously mounted
 		// record needs terminal proof, not merely a stopped label.
@@ -100,7 +100,10 @@ func readServingDesiredRecord(scope appisolation.Scope, leaf string) (servingDes
 	d := json.NewDecoder(bytes.NewReader(data))
 	d.DisallowUnknownFields()
 	if err := d.Decode(&r); err != nil {
-		return servingDesiredRecord{}, err
+		return servingDesiredRecord{}, servingDesiredSchemaError(data, err)
+	}
+	if r.Version != 1 {
+		return servingDesiredRecord{}, servingDesiredSchemaError(data, fmt.Errorf("schema version %d", r.Version))
 	}
 	if err := d.Decode(new(any)); err != io.EOF {
 		return servingDesiredRecord{}, errors.New("desired record trailing data")
@@ -121,6 +124,78 @@ func readServingDesiredRecord(scope appisolation.Scope, leaf string) (servingDes
 		return servingDesiredRecord{}, errors.New("bound NFS operation unavailable")
 	}
 	return r, nil
+}
+
+// errServingDesiredNewerSchema marks a desired record this build cannot parse
+// because another (usually newer) build wrote fields or a version it lacks.
+var errServingDesiredNewerSchema = errors.New("serving-desired.json was written by another JuiceMount build with a schema this build does not know")
+
+// servingDesiredSchemaError names the writer of an unreadable record so a
+// downgrade failure says "use Stop everything in build X", not a bare JSON error.
+func servingDesiredSchemaError(data []byte, cause error) error {
+	var peek struct {
+		Version int    `json:"version"`
+		Build   string `json:"build"`
+		Desired string `json:"desired"`
+	}
+	if json.Unmarshal(data, &peek) != nil {
+		return fmt.Errorf("desired record unreadable: %w", cause)
+	}
+	return fmt.Errorf("%w (schema %d, build %q, desired %q; this build %q): %v; choose Stop everything in build %q, then start this build",
+		errServingDesiredNewerSchema, peek.Version, peek.Build, peek.Desired, version.Commit, cause, peek.Build)
+}
+
+// servingDesiredLegacyKeys is the exact JSON shape that 0.5.1 and 0.5.2 read
+// with DisallowUnknownFields. A "stopped" record must stay inside it so a
+// person can go back to those releases after Stop everything (LIFE-6). Never
+// add a key here: a new field must be absent (omitempty, zero) when stopped.
+var servingDesiredLegacyKeys = map[string][]string{
+	"": {"version", "build", "root", "revision", "desired", "config", "owner", "nfs_phase", "nfs_record"},
+	"config": {"redis_url", "fuse_path", "mount_point", "volume_name", "listen_addr", "db_path", "cache_size",
+		"metrics_addr", "log_file", "log_level", "bucket_override", "juicefs_bin", "spool_dir", "fuse_metrics_addr",
+		"net_control_url", "net_authkey", "net_hostname", "net_nas_addr", "spool_enable", "spool_size_gb",
+		"replacement_recovery", "native_preview_warm", "open_cache_ttl", "memory_buffer_mb", "membuf_file_limit_mb",
+		"reconcile_seconds", "object_access_key", "object_secret_key", "engine_level"},
+	"owner":            {"version", "build", "root", "instance", "config_digest", "claim_id", "mount_id", "startup_probe_id"},
+	"nfs_record":       {"version", "operation_id", "boot_id", "spec", "state", "mount"},
+	"nfs_record.spec":  {"mount_path", "source", "endpoint", "export_path", "metadata_path"},
+	"nfs_record.mount": {"path", "source", "type", "fsid"},
+}
+
+func legacyStoppedShape(b []byte) error {
+	var v any
+	if err := json.Unmarshal(b, &v); err != nil {
+		return err
+	}
+	var walk func(path string, v any) error
+	walk = func(path string, v any) error {
+		obj, ok := v.(map[string]any)
+		if !ok {
+			return nil
+		}
+		allowed, known := servingDesiredLegacyKeys[path]
+		if !known {
+			return fmt.Errorf("stopped desired record has object %q unknown to 0.5.1/0.5.2", path)
+		}
+		for k, child := range obj {
+			found := false
+			for _, a := range allowed {
+				found = found || a == k
+			}
+			if !found {
+				return fmt.Errorf("stopped desired record has field %q unknown to 0.5.1/0.5.2", path+"."+k)
+			}
+			next := k
+			if path != "" {
+				next = path + "." + k
+			}
+			if err := walk(next, child); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	return walk("", v)
 }
 
 // Caller owns servingDesiredMu. An uncertain write is a HOLD, including
@@ -150,6 +225,11 @@ func writeServingDesired(r servingDesiredRecord) error {
 	}
 	if len(b) > servingDesiredLimit {
 		return errors.New("desired record too large")
+	}
+	if r.Desired == "stopped" {
+		if err := legacyStoppedShape(b); err != nil {
+			return err
+		}
 	}
 	dir, err := os.Open(scope.Root)
 	if err != nil {

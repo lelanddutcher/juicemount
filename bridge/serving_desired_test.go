@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
@@ -676,5 +677,97 @@ func TestRetiredServingUpgradeGuardRetainsCallerFence(t *testing.T) {
 	}
 	if _, err := validateRetiredServingForUpgrade(l, "wrong-build"); err == nil {
 		t.Fatal("wrong expected build admitted")
+	}
+}
+
+// LIFE-6: every JSON key the live record types can ever write must be one
+// 0.5.1/0.5.2 know, or "stopped" must omit it; a new field fails here in CI.
+func TestServingDesiredStoppedRecordStaysLegacyReadable(t *testing.T) {
+	var walk func(path string, typ reflect.Type)
+	walk = func(path string, typ reflect.Type) {
+		for typ.Kind() == reflect.Pointer {
+			typ = typ.Elem()
+		}
+		if typ.Kind() != reflect.Struct {
+			return
+		}
+		allowed := servingDesiredLegacyKeys[path]
+		for i := 0; i < typ.NumField(); i++ {
+			f := typ.Field(i)
+			name, opts, _ := strings.Cut(f.Tag.Get("json"), ",")
+			if name == "-" || !f.IsExported() {
+				continue
+			}
+			found := false
+			for _, a := range allowed {
+				found = found || a == name
+			}
+			if !found && !strings.Contains(opts, "omitempty") {
+				t.Fatalf("%s.%s is unknown to 0.5.1/0.5.2 and always written", path, name)
+			}
+			next := name
+			if path != "" {
+				next = path + "." + name
+			}
+			walk(next, f.Type)
+		}
+	}
+	walk("", reflect.TypeOf(servingDesiredRecord{}))
+
+	_, owner, revision := confirmedServingFixture(t)
+	rec := &mountbroker.Record{Version: 1, OperationID: "op", BootID: "boot", State: mountbroker.Observed,
+		Spec:  mountbroker.Spec{MountPath: "/Volumes/v", Source: "127.0.0.1:/jm-0123456789abcdef0123456789abcdef/v"},
+		Mount: &mounttable.MountEntry{Path: "/Volumes/v", Source: "127.0.0.1:/jm-x/v", Type: "nfs", FSID: [2]int32{1, 2}}}
+	if err := updateServingDesired(revision, func(r *servingDesiredRecord) error {
+		r.NFSPhase, r.NFSRecord = "bound", rec
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := stopServingDesired(); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(filepath.Join(owner.Root, servingDesiredLeaf))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := legacyStoppedShape(raw); err != nil || !bytes.Contains(raw, []byte(`"desired":"stopped"`)) {
+		t.Fatalf("stopped record not 0.5.2-readable: %v\n%s", err, raw)
+	}
+	for _, bad := range []string{`{"version":1,"future":1}`, `{"config":{"future_knob":true}}`, `{"nfs_record":{"spec":{"x":1}}}`} {
+		if legacyStoppedShape([]byte(bad)) == nil {
+			t.Fatalf("legacy shape accepted %s", bad)
+		}
+	}
+}
+
+// LIFE-6: a record from a newer build names that build and the way back,
+// instead of a bare JSON error or an unrelated address complaint.
+func TestServingDesiredNewerSchemaNamesWriter(t *testing.T) {
+	servingDesiredFixture(t)
+	if _, err := stopServingDesired(); err != nil {
+		t.Fatal(err)
+	}
+	scope, _, err := selectedOwnerScope()
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(scope.Root, servingDesiredLeaf)
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	newer := bytes.Replace(raw, []byte(`"build":"`+version.Commit+`"`), []byte(`"build":"future-build"`), 1)
+	for name, body := range map[string][]byte{
+		"unknown field": bytes.Replace(newer, []byte(`{"version":1,`), []byte(`{"version":1,"future":true,`), 1),
+		"version 2":     bytes.Replace(newer, []byte(`{"version":1,`), []byte(`{"version":2,`), 1),
+	} {
+		if err := os.WriteFile(path, body, 0600); err != nil {
+			t.Fatal(err)
+		}
+		_, err := readServingDesired()
+		if !errors.Is(err, errServingDesiredNewerSchema) || !strings.Contains(err.Error(), `Stop everything in build "future-build"`) {
+			t.Fatalf("%s: diagnostic = %v", name, err)
+		}
 	}
 }
