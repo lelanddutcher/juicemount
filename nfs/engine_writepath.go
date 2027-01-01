@@ -210,6 +210,9 @@ type renameGuess struct {
 	// only, when set, is no guess: a second try renames this file, and nothing when another
 	// one has the old name by now (hold_answer.go).
 	only uint64
+	// check, when set, runs directly before each rename call; its error is the rename's
+	// (uploadedAtName.verify).
+	check func() error
 }
 
 // fsRenameGuessed is fsRename with the mirror's guess of the two files. Only
@@ -274,6 +277,11 @@ func (e *renameEnds) look() (os.FileInfo, error) {
 }
 
 func (e *renameEnds) rename(flags uint32) error {
+	if e.guess.check != nil {
+		if err := e.guess.check(); err != nil {
+			return err
+		}
+	}
 	if e.we == nil {
 		fromRel, err := writeRel(e.from, false)
 		if err != nil {

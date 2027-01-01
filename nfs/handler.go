@@ -6339,6 +6339,11 @@ func (jfs *juiceFS) rename(oldpath, newpath string, op *namespaceOperation) erro
 			// stays, and the save becomes a conflict copy beside it.
 			move = func(from, to string) error {
 				asked()
+				if guess.check != nil {
+					if err := guess.check(); err != nil {
+						return err
+					}
+				}
 				err := d.nsRename(d.nsRoute(), from, to, wire.RenameFlagNoReplace)
 				if errors.Is(err, os.ErrExist) {
 					if uploaded != nil {
@@ -6376,6 +6381,11 @@ func (jfs *juiceFS) rename(oldpath, newpath string, op *namespaceOperation) erro
 			}
 			if link == nil {
 				return plain(from, to)
+			}
+			if guess.check != nil {
+				if err := guess.check(); err != nil {
+					return err
+				}
 			}
 			err := jfs.handler.linkHidden(link)
 			if errors.Is(err, errNotThatFile) {
@@ -6423,7 +6433,7 @@ func (jfs *juiceFS) rename(oldpath, newpath string, op *namespaceOperation) erro
 		// below (metadata/mtime_span.go; review N2 of #99).
 		jfs.handler.store.NoteOwnWrite(oldpath)
 		if uploaded != nil && migrated > 0 {
-			uploaded.beforeMove(oldpath)
+			guess.check = func() error { return uploaded.verify(oldpath) } // each try
 		}
 		if oldEntry != nil && oldEntry.Mode.IsRegular() && destEntry == nil {
 			shown := shownFile{entry: oldEntry, save: save}
@@ -6439,12 +6449,7 @@ func (jfs *juiceFS) rename(oldpath, newpath string, op *namespaceOperation) erro
 		}
 		var file uint64 // set when the server is asked what became of the rename
 		done := jfs.handler.ownChange(oldpath, newpath)
-		gone, err := askAgainOn(op, func() error {
-			if uploaded != nil && migrated > 0 && uploaded.changed() {
-				return errTheirs // the save goes beside the teammate's version, which keeps the name
-			}
-			return move(oldpath, newpath)
-		}, func() (became, error) {
+		gone, err := askAgainOn(op, func() error { return move(oldpath, newpath) }, func() (became, error) {
 			if file = jfs.handler.numberOf(oldpath, oldEntry, save); uploaded != nil {
 				file = uploaded.ino
 			}

@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -227,8 +228,8 @@ func TestARenameOrDeleteWhileAStoppedUploadBeginsAgain(t *testing.T) {
 		event string
 		over  bool
 	}
-	edited, replaced := "rename after a teammate's change", "rename as a teammate replaces it"
-	for _, n := range []next{{"rename", false}, {"rename", true}, {"delete", false}, {"delete", true}, {edited, true}, {replaced, true}} {
+	edited, replaced, again := "rename after a teammate's change", "rename as a teammate replaces it", "rename tried again after a teammate's change"
+	for _, n := range []next{{"rename", false}, {"rename", true}, {"delete", false}, {"delete", true}, {edited, true}, {replaced, true}, {again, true}} {
 		event, over := n.event, n.over
 		t.Run(fmt.Sprintf("%s/over %v", event, over), func(t *testing.T) {
 			soonLooksForStages(t)
@@ -297,6 +298,20 @@ func TestARenameOrDeleteWhileAStoppedUploadBeginsAgain(t *testing.T) {
 						swap := func() { once.Do(func() { a.teammateChanges(stateName, theirs, false) }) }
 						uploadedBeforeMoveHook.Store(&swap)
 						t.Cleanup(func() { uploadedBeforeMoveHook.Store(nil) })
+					}
+					if event == again { // the first try has no answer, and the app tries again
+						var once sync.Once
+						fail := func() (err error) {
+							once.Do(func() {
+								a.teammateChanges(stateName, theirs, true)
+								pin.SetOffline(true)
+								pin.SetOffline(false)
+								err = syscall.EIO
+							})
+							return err
+						}
+						a.atRename.Store(&fail)
+						t.Cleanup(func() { a.atRename.Store(nil) })
 					}
 					renamed := a.c.rename("/"+stateName, "/"+otherName)
 					close(goOn)

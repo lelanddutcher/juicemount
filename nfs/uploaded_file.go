@@ -105,7 +105,7 @@ func (h *JuiceMountHandler) uploadedAt(name string, before func()) (*uploadedAtN
 	}
 	u.st, err = u.look(name)
 	if errors.Is(err, errServerRefuses) || errors.Is(err, metadata.ErrMirrorConflict) {
-		err = nil // trying again does not help; u.st is the kernel's answer, and the record stays behind (beforeMove)
+		err = nil // trying again does not help; u.st is the kernel's answer, and the record stays behind (verify)
 	}
 	switch {
 	case errors.Is(err, os.ErrNotExist):
@@ -134,24 +134,28 @@ func (u *uploadedAtName) look(name string) (unix.Stat_t, error) {
 	return u.d.askServer(name, st)
 }
 
-// beforeMove looks again directly before the rename on the volume. The rows have
-// moved since the first look, and a teammate can have changed the file meanwhile.
-func (u *uploadedAtName) beforeMove(name string) {
+// verify looks again directly before each try of the rename on the volume (renameEnds
+// calls it after the look at the new name). The rows have moved since the first look,
+// and a teammate can have changed or replaced the file meanwhile, also while a try had
+// no answer. Such a file is not the save's to move: errTheirs, and the save goes beside
+// it. A look without an answer counts as a change: the save's own file, if it was, is
+// removed later when its bytes say so (sent_files.go). No rename of JuiceFS compares the
+// version of the file that it moves, so about one trip to the server stays open.
+func (u *uploadedAtName) verify(name string) error {
 	if hook := uploadedBeforeMoveHook.Load(); hook != nil {
 		(*hook)()
 	}
 	st, err := u.look(name)
-	u.same = err == nil && sameFile(&st, &u.st)
+	if errors.Is(err, errServerRefuses) || errors.Is(err, metadata.ErrMirrorConflict) {
+		err = nil // as in uploadedAt: st is the kernel's answer
+	}
+	if u.same = err == nil && sameFile(&st, &u.st); !u.same {
+		return errTheirs
+	}
+	return nil
 }
 
 var uploadedBeforeMoveHook atomic.Pointer[func()] // tests only
-
-// changed reports that the file which the save replaces is not as the first look found
-// it, directly before the rename (beforeMove): a teammate's version does not go with the
-// save. The file of a claimed upload goes as before; its record stays behind (moved).
-func (u *uploadedAtName) changed() bool {
-	return u.base.Kind == metadata.SpoolBaseReplace && !u.same
-}
 
 // moved follows this Mac's own rename to name, which gave the file another
 // change time. The record goes with it only if the file was as recorded before.
