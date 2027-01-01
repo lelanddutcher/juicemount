@@ -224,7 +224,11 @@ func TestReadHandlesAreReleasedWhenPlacesFree(t *testing.T) {
 	}
 	full.Store(true)
 	closeAll(100)
-	time.Sleep(300 * time.Millisecond) // many tries without a place
+	for end, tried := time.Now().Add(5*time.Second), c.count("release"); c.count("release") < tried+20; time.Sleep(5 * time.Millisecond) {
+		if time.Now().After(end) { // many tries without a place
+			t.Fatalf("%d tries of a release", c.count("release")-tried)
+		}
+	}
 	full.Store(false)
 	waitOpened(t, c, 0)
 	full.Store(true)
@@ -232,10 +236,8 @@ func TestReadHandlesAreReleasedWhenPlacesFree(t *testing.T) {
 	again := c.die()
 	full.Store(false)
 	again()
-	c = helperOfEngine(eng)
-	c.onCall.Store(&f)
-	closeAll(3)
-	waitOpened(t, c, 0)
+	closeAll(3) // the next helper has f too; it never says "no place" (full is false)
+	waitOpened(t, helperOfEngine(eng), 0)
 }
 
 func helperOfEngine(e *DirectEngine) *folderHelper { return e.src.(*dSource).Client().(*folderHelper) }
