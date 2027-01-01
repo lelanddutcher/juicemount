@@ -4935,6 +4935,7 @@ func (jfs *juiceFS) openFile(filename string, flag int, perm os.FileMode) (billy
 
 // openFileExpected opens filename. op owns the name; nil for a read.
 func (jfs *juiceFS) openFileExpected(op *namespaceOperation, filename string, flag int, perm os.FileMode, cohort *continuationFS) (billy.File, error) {
+	arrived := time.Now() // before any open: what that one looks at is new enough
 	filename = strings.TrimPrefix(filename, "/")
 
 	// Detect write intent
@@ -5118,7 +5119,7 @@ func (jfs *juiceFS) openFileExpected(op *namespaceOperation, filename string, fl
 			}
 			shownMtime, shownCtime, _ := jfs.handler.shownDates(e)
 			return &cachedFile{
-				arrived:               time.Now(),
+				arrived:               arrived,
 				cacheIdentityConflict: conflict,
 				cacheIdentity:         identity,
 				name:                  filename,
@@ -7703,6 +7704,7 @@ func readAtCallBoundedLate(read func([]byte, int64) (int, error), buf []byte, of
 
 type cachedFile struct {
 	arrived               time.Time              // when the request that made this began
+	fromStart             atomic.Bool            // the READ in hand begins at offset 0
 	snapshotProof         *sidecarSnapshotHandle // immutable read-only body, attrs and terminal size
 	sidecarProof          *sidecarReadProof      // immutable body pinned through the entire READ RPC
 	pathRefused           bool                   // the server was asked for this READ and refused or said nothing: no cached bytes (ServerQuestion)
@@ -7822,6 +7824,17 @@ func (f *cachedFile) ensureFuseFD() error {
 	if err := f.handler.cacheBackendError(); err != nil {
 		return err
 	}
+	if err := f.leaseOnce(); err != nil || f.reads == nil || !f.fromStart.Load() {
+		return err
+	}
+	// A reader starts on the file: a handle that was pooled before this READ
+	// came serves it only after a look at its name made for it.
+	ctx, cancel := context.WithTimeout(context.Background(), readOpenTimeout())
+	defer cancel()
+	return f.reads.confirmName(ctx, f.readRef(), f.arrived)
+}
+
+func (f *cachedFile) leaseOnce() error {
 	f.fdMu.Lock()
 	defer f.fdMu.Unlock()
 	if f.closed {
@@ -8594,15 +8607,8 @@ func (f *cachedFile) readAtUnprotectedTraced(p []byte, off int64, trace *cachedR
 	if s := f.successor.Load(); s != nil {
 		return s.readAtUnprotectedTraced(p, off, trace)
 	}
-	n, err := 0, error(nil)
-	if off == 0 && f.reads != nil { // a reader starts on the file
-		ctx, cancel := context.WithTimeout(context.Background(), readOpenTimeout())
-		err = f.reads.confirmName(ctx, f.readRef(), f.arrived)
-		cancel()
-	}
-	if err == nil {
-		n, err = f.readAtOwn(p, off, trace)
-	}
+	f.fromStart.Store(off == 0) // ensureFuseFD: once the local caches have missed
+	n, err := f.readAtOwn(p, off, trace)
 	// ENOENT from a file that is open: another client deleted it.
 	if errors.Is(err, syscall.ESTALE) || errors.Is(err, syscall.ENOENT) {
 		s, err := f.successorFile(err)

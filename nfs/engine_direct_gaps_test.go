@@ -89,8 +89,15 @@ func TestDirectReadOfAFileATeammateReplacedOrDeleted(t *testing.T) {
 				read("new!")
 			case "replaced under a pooled handle":
 				read("old!")
+				if n := len(cl.lookups); n != 1 {
+					t.Fatalf("a cold read asked for the name %d times", n)
+				}
 				cl.put("a.bak", 100, "old!")
 				replace()
+				f := &cachedFile{name: "a.mov", handler: h, reads: h.reads, inode: 100, arrived: time.Now(), cacheIdentityConflict: true}
+				if _, err := readFile(f, 4); !errors.Is(err, syscall.EAGAIN) || len(cl.lookups) != 1 {
+					t.Fatalf("a read that is refused here = %v, after %d looks", err, len(cl.lookups))
+				}
 				read("new!") // at once: a read from the start asks anew
 			case "one of two names deleted": // the other one keeps the number alive
 				cl.put("a.bak", 100, "old!")
@@ -208,6 +215,30 @@ func TestDirectPooledHandleLooksAtItsName(t *testing.T) {
 	cl.mu.Unlock()
 	if err := acquire(); !errors.Is(err, errBackendBlip) {
 		t.Fatalf("no answer = %v, want the retryable error", err)
+	}
+	cl.mu.Lock()
+	cl.lookupErr = syscall.EACCES
+	cl.mu.Unlock()
+	if err := acquire(); !errors.Is(err, syscall.EACCES) || errors.Is(err, errBackendBlip) {
+		t.Fatalf("a folder that refuses = %v, want EACCES", err)
+	}
+	e := pool.entries[200]
+	pool.invalidateInode(200)
+	if err := pool.confirm(context.Background(), eng, ref, "a.mov", e, pool.nowFn()); !errors.Is(err, errHandleDropped) {
+		t.Fatalf("a dropped handle = %v, want no question about it", err)
+	}
+	hung := make(chan struct{})
+	defer close(hung)
+	cl.mu.Lock()
+	cl.lookupErr, cl.openErr = nil, syscall.EIO
+	cl.lookupHook = func(uint64, string) (wire.Attr, error) { <-hung; return wire.Attr{}, syscall.EIO }
+	cl.mu.Unlock()
+	opened := make(chan error, 1)
+	go func() { _, _, err := eng.OpenRead(context.Background(), ref); opened <- err }()
+	select {
+	case <-opened:
+	case <-time.After(5 * time.Second):
+		t.Fatal("a failed open waited for the look at the name")
 	}
 }
 

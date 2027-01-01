@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"os"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -232,7 +233,7 @@ var errHelperCut = errors.New("the engine helper went away in the call")
 // it errHelperCut: a helper that dies in each call is away as one that is not there. Any
 // other end of a call is an answer. Past blipParkWindow the cut is errHelperGone.
 func (e *DirectEngine) heard(err error) error {
-	if errors.Is(err, enginehost.ErrNoPlace) {
+	if errors.Is(err, enginehost.ErrNoPlace) || errors.Is(err, context.Canceled) {
 		return err // the client can refuse it without the helper: that says nothing of it
 	}
 	if !helperCut(err) {
@@ -292,24 +293,30 @@ func (e *DirectEngine) OpenRead(ctx context.Context, ref NodeRef) (ReadHandle, E
 	gen := e.epoch.Load()
 	// The number can live on under another name while the caller's name has
 	// another file. Asked beside the open, so it costs no round trip of its own.
+	cctx, cancel := context.WithCancel(ctx)
+	defer cancel() // a failed open does not wait for the look
 	named := make(chan error, 1)
-	go func() { named <- e.checkName(ctx, ref) }()
+	go func() { named <- e.checkName(cctx, ref) }()
 	r, err := readWhenFree(ctx, func() (directPair[ReadHandle, EngineAttr], error) {
 		return directCall(ctx, e, hybridClient.SupportsReads, []NodeRef{ref}, false, nil, func(cl hybridClient, inos []uint64) (directPair[ReadHandle, EngineAttr], error) {
 			fh, a, err := cl.Open(ctx, inos[0], syscall.O_RDONLY)
 			return directPair[ReadHandle, EngineAttr]{&doorReadHandle{cl: cl, ino: inos[0], fh: fh, epoch: gen}, wireAttrToEngineAttr(a)}, err
 		})
 	})
-	if nameErr := <-named; err == nil && nameErr != nil {
+	if err != nil {
+		return r.a, r.b, err
+	}
+	if nameErr := <-named; nameErr != nil {
 		_ = r.a.Close()
 		return nil, EngineAttr{}, nameErr
 	}
-	return r.a, r.b, err
+	return r.a, r.b, nil
 }
 
 // checkName is ESTALE when the name ref.RelPath does not lead to ref.Ino, as an
 // open by path says on the mount. Only a waiting rename of this Mac excuses a
-// name with nothing on it. No answer is errNameUnchecked.
+// name with nothing on it. No answer is errNameUnchecked; a refusal, a helper
+// that stays away, a closed engine and the end of ctx are told as they are.
 func (e *DirectEngine) checkName(ctx context.Context, ref NodeRef) error {
 	rel := normRel(ref.RelPath)
 	if ref.Ino == 0 || rel == "" || pin.IsOffline() {
@@ -330,6 +337,10 @@ func (e *DirectEngine) checkName(ctx context.Context, ref NodeRef) error {
 		return syscall.ESTALE
 	case errors.Is(err, syscall.ENOSYS): // an engine that cannot be asked
 		return nil
+	case err != nil && ctx.Err() != nil:
+		return ctx.Err()
+	case errors.Is(err, syscall.EACCES), errors.Is(err, syscall.EPERM), errors.Is(err, errHelperGone), errors.Is(err, os.ErrClosed):
+		return err
 	case err != nil:
 		return fmt.Errorf("%w: %w", errNameUnchecked, err)
 	case now != ref.Ino:

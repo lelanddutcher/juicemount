@@ -3,6 +3,7 @@ package nfs
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io/fs"
 	"os"
 	"path"
@@ -130,10 +131,14 @@ type rhEntry struct {
 }
 
 type nameCheck struct {
-	rel  string
-	done chan struct{}
-	err  error // set before done closes
+	rel   string
+	asked time.Time
+	done  chan struct{}
+	err   error // set before done closes
 }
+
+// errHandleDropped: the pool let go of the handle while its name was in question.
+var errHandleDropped = fmt.Errorf("%w: the read handle was dropped", syscall.ESTALE)
 
 // nameRecheck bounds how old the last look at a pooled handle's name can be
 // for a read inside the file, as the mount's kernel trusts a name for its entry
@@ -156,21 +161,32 @@ func (p *readHandlePool) checkLocked(d *DirectEngine, ref NodeRef, rel string, e
 	if e.checking != nil {
 		return e.checking
 	}
-	c, asked := &nameCheck{rel: rel, done: make(chan struct{})}, p.nowFn()
+	c := &nameCheck{rel: rel, asked: p.nowFn(), done: make(chan struct{})}
 	e.checking = c
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), readOpenTimeout())
 		defer cancel()
+		go func() {
+			select {
+			case <-p.stopCh:
+				cancel()
+			case <-ctx.Done():
+			}
+		}()
 		c.err = d.checkName(ctx, ref)
+		var toClose []ReadHandle
 		p.mu.Lock()
 		e.checking = nil
 		if c.err == nil {
-			e.named, e.namedAt = rel, asked
+			e.named, e.namedAt = rel, c.asked
+		} else if errors.Is(c.err, syscall.ESTALE) && p.entries[e.ino] == e { // never a newer handle
+			for fl := range p.activeFlights {
+				fl.poisoned = fl.poisoned || fl.ino == e.ino
+			}
+			p.unmapLocked(e, &toClose)
 		}
 		p.mu.Unlock()
-		if errors.Is(c.err, syscall.ESTALE) {
-			p.invalidateInode(ref.Ino)
-		}
+		closeHandles(toClose)
 		close(c.done)
 	}()
 	return c
@@ -186,6 +202,14 @@ func (p *readHandlePool) confirm(ctx context.Context, d *DirectEngine, ref NodeR
 			p.mu.Unlock()
 			return nil
 		}
+		if p.stopped {
+			p.mu.Unlock()
+			return os.ErrClosed
+		}
+		if e.unmapped {
+			p.mu.Unlock()
+			return errHandleDropped
+		}
 		c := p.checkLocked(d, ref, rel, e)
 		p.mu.Unlock()
 		select {
@@ -193,7 +217,9 @@ func (p *readHandlePool) confirm(ctx context.Context, d *DirectEngine, ref NodeR
 		case <-ctx.Done():
 			return errNameUnchecked
 		}
-		if c.rel == rel && c.err != nil {
+		// The answer itself counts: a reader of a second name of the file may
+		// have the entry's name by now.
+		if c.rel == rel && (c.err != nil || !c.asked.Before(since)) {
 			return c.err
 		}
 	}
@@ -312,6 +338,9 @@ func (p *readHandlePool) acquireCtx(ctx context.Context, ref NodeRef) (*readHand
 			p.mu.Unlock()
 			if err := p.confirm(ctx, d, ref, rel, e, now.Add(-nameRecheck)); err != nil {
 				lease.Release()
+				if errors.Is(err, errHandleDropped) {
+					continue // open anew
+				}
 				return nil, err
 			}
 			return lease, nil
@@ -393,6 +422,9 @@ func (p *readHandlePool) openLocked(ctx context.Context, ref NodeRef, rel string
 	if existing := p.entries[ino]; existing != nil && h.Epoch() <= existing.h.Epoch() {
 		toClose = append(toClose, h)
 		lease = p.useEntryLocked(existing, now)
+		if ref.Ino != 0 && fl.started.After(existing.namedAt) { // this open looked
+			existing.named, existing.namedAt = rel, fl.started
+		}
 	} else {
 		p.unmapLocked(existing, &toClose)
 		p.lruSeq++

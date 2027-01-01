@@ -82,7 +82,7 @@ func (rc *RedisClient) OnVolume(ctx context.Context, inode uint64) (exists bool,
 		if serr != nil {
 			return false, 0, serr
 		}
-		exists = st.Exists && st.TrashDir == 0
+		exists = st.Exists && st.Nlink > 0 && st.TrashDir == 0
 	}
 	return exists, parent, nil
 }
