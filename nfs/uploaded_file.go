@@ -86,7 +86,13 @@ func (h *JuiceMountHandler) uploadedAt(name string, before func()) (*uploadedAtN
 		return nil, nil //nolint:nilerr // no waiting save
 	}
 	base, _ := d.rowDrainBase(row)
-	if base.Kind != metadata.SpoolBaseClaimed {
+	// The next upload of a save can take the file of its first one as the file that it
+	// replaces (ReplaceOwnUpload). The mirror still shows the file from before that first
+	// upload, and without this the rename would take the save's own file for a teammate's
+	// (rowOfAnother) and leave it under the old name. A file that the mirror shows is
+	// moved as the one that the save replaces (overAFile), as before.
+	ownReplaced := base.Kind == metadata.SpoolBaseReplace && mirrorIsAnother(h.store, base, h.store.LookupByPath(name))
+	if base.Kind != metadata.SpoolBaseClaimed && !ownReplaced {
 		return nil, nil
 	}
 	u := &uploadedAtName{d: d, rt: d.nsRoute(), ino: base.Ino, base: base}

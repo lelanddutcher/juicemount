@@ -6170,7 +6170,7 @@ func (jfs *juiceFS) rename(oldpath, newpath string, op *namespaceOperation) erro
 		absent := metadata.SpoolBase{Kind: metadata.SpoolBaseAbsent}
 		known = &knownFile{base: absent, epoch: save.epoch, waits: true, own: &absent}
 	}
-	if save.waits && oldEntry != nil && oldpath != newpath && mirrorIsAnother(jfs.handler.store, save.base, oldEntry) {
+	if save.waits && oldEntry != nil && oldpath != newpath && uploaded == nil && mirrorIsAnother(jfs.handler.store, save.base, oldEntry) {
 		if known == nil {
 			known = &knownFile{offline: offline}
 		}

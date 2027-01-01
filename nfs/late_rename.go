@@ -1996,6 +1996,13 @@ func (jfs *juiceFS) teammateSinceRemove(name string, save localSave) (late bool,
 			}
 			if info.hadWaitingSave {
 				wb := info.waitingBase
+				if wb.Kind == metadata.SpoolBaseClaimed && save.base.Kind == metadata.SpoolBaseReplace && save.base.Ino != 0 &&
+					h.store.SameFile(wb.Ino, save.base.Ino) {
+					// While the REMOVE waited, the save's next upload proved that the file of
+					// its first one is this Mac's own, and replaces it now (ReplaceOwnUpload).
+					// No teammate's version came: the server's file must still be that one.
+					wb, info.waitingBase = save.base, save.base
+				}
 				if (wb.Kind != metadata.SpoolBasePresent && wb.Kind != metadata.SpoolBaseMoved && wb.Kind != metadata.SpoolBaseReplace) ||
 					wb.Ino == 0 ||
 					save.base.Kind == metadata.SpoolBaseWeak || save.base.Ino == 0 ||

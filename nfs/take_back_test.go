@@ -544,15 +544,17 @@ func TestASaveAfterAConflictCopyWasTakenBack(t *testing.T) {
 	a.beside(name, theirs, again)
 }
 
-// untilStep sends until the work that waits for a step of an upload is done.
+// untilStep sends until the work that waits for a step of an upload is done. It sends
+// nothing after that: a send then could start the next upload before what the test
+// does next.
 func (a *offlineApp) untilStep(done chan struct{}) {
 	a.t.Helper()
 	untilTrue(a.t, "the upload comes to the step", func() bool {
-		a.send()
 		select {
 		case <-done:
 			return true
 		default:
+			a.send()
 			return false
 		}
 	})
