@@ -1251,16 +1251,25 @@ func (h *JuiceMountHandler) removeHiddenName(hidden string) (done bool, _ error)
 		return true, errFUSETimeout // hold has not settled yet; never remove .nfs... and drop k
 	}
 	var began atomic.Bool
-	done, err := runNamespaceOperation(h, []string{name}, func(*namespaceOperation) (bool, error) {
-		began.Store(true)
-		switch now, at := h.sharedFile(hidden); {
-		case now == nil:
-			return false, nil // the upload took the name meanwhile: the file has the hidden name alone
-		case now != k || at != name:
-			return true, busyNamespace{msg: "the file of the hidden name " + hidden + " changed its name while its close waited"}
+	var err error
+	// Twice: an upload takes the name again and again (its steps), and for a moment a
+	// new step does not count as one of an upload yet (beginFinishLease). A close that
+	// asks in that moment is not told to wait, and would send the client away for seconds.
+	for range 2 {
+		done, err = runNamespaceOperation(h, []string{name}, func(*namespaceOperation) (bool, error) {
+			began.Store(true)
+			switch now, at := h.sharedFile(hidden); {
+			case now == nil:
+				return false, nil // the upload took the name meanwhile: the file has the hidden name alone
+			case now != k || at != name:
+				return true, busyNamespace{msg: "the file of the hidden name " + hidden + " changed its name while its close waited"}
+			}
+			return h.removeHiddenNameOf(k, hidden, name)
+		}, nil)
+		if began.Load() || !errors.Is(err, errFUSETimeout) {
+			break
 		}
-		return h.removeHiddenNameOf(k, hidden, name)
-	}, nil)
+	}
 	switch {
 	case err == nil:
 		return done, nil

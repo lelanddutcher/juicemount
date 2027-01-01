@@ -390,7 +390,7 @@ func TestTheCloseOfTheOldFileWaitsForTheInstall(t *testing.T) {
 			select {
 			case st := <-closed:
 				if later := strings.Count(strings.Join(a.c.log, "\n"), fmt.Sprintf("-> %d ", stJukebox)); st != stOK || later != 0 {
-					t.Errorf("the close of the old file: %d, and %d times \"try later\"", st, later)
+					t.Errorf("the close of the old file: %d, and %d times \"try later\": %s", st, later, a.c.log)
 				}
 			case <-time.After(20 * time.Second):
 				t.Fatal("the close of the old file does not end")
