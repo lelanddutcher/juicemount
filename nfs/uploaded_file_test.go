@@ -652,7 +652,8 @@ func TestRenameLeavesATeammatesFile(t *testing.T) {
 
 // The rename looks at the uploaded file, then moves the rows, then renames on the
 // volume. A teammate's change in between, of the same length and with the old
-// date, is not our upload: our next save becomes a conflict copy beside it.
+// date, is not our upload: it keeps the old name, as a teammate's file does
+// (TestRenameLeavesATeammatesFile), and our next save has the new one.
 func TestRenameSeesATeammatesChangeInBetween(t *testing.T) {
 	u := startEndless(t, "refused", largeFile, false, nil)
 	if !u.base().Uploaded {
@@ -676,15 +677,14 @@ func TestRenameSeesATeammatesChangeInBetween(t *testing.T) {
 	u.name = "final.mov"
 	u.save(patternedPayload(largeFile, 2))
 	u.drain(3)
-	if got, err := os.ReadFile(filepath.Join(u.root, u.name)); err != nil || !bytes.Equal(got, theirs) {
-		t.Errorf("the teammate's change is gone: %d bytes, %v", len(got), err)
+	if got, err := os.ReadFile(u.dest); err != nil || !bytes.Equal(got, theirs) {
+		t.Errorf("the teammate's change is gone from the old name: %d bytes, %v", len(got), err)
 	}
-	copies, _ := filepath.Glob(filepath.Join(u.root, "final (conflict*"))
-	if len(copies) != 1 {
-		t.Fatalf("conflict copies: %q, want our save", copies)
+	if got, err := os.ReadFile(filepath.Join(u.root, u.name)); err != nil || !bytes.Equal(got, patternedPayload(largeFile, 2)) {
+		t.Errorf("our save is not under its new name: %d bytes, %v", len(got), err)
 	}
-	if got, err := os.ReadFile(copies[0]); err != nil || !bytes.Equal(got, patternedPayload(largeFile, 2)) {
-		t.Errorf("our save's copy: %d bytes, %v", len(got), err)
+	if copies, _ := filepath.Glob(filepath.Join(u.root, "*(conflict*")); len(copies) != 0 {
+		t.Errorf("conflict copies: %q, want none", copies)
 	}
 }
 

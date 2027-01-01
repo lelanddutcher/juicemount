@@ -21,6 +21,36 @@ import (
 
 var ErrVolumeBinding = errors.New("cache volume identity is not qualified")
 
+// ErrVolumeUUIDMismatch is a specialized ErrVolumeBinding returned when the
+// configured Redis endpoint serves a valid JuiceFS volume whose UUID differs
+// from this Mac's saved binding (for example after the NAS was re-created or
+// reformatted). Wrapping ErrVolumeBinding preserves every fail-closed read and
+// qualification refusal gate while letting recovery distinguish a re-created
+// NAS from a corrupt/unreachable binding or changed endpoint selector.
+var ErrVolumeUUIDMismatch = fmt.Errorf("%w: volume UUID changed (NAS may have been re-created or reformatted)", ErrVolumeBinding)
+
+// VolumeUUIDMismatchError carries the saved and observed JuiceFS volume UUIDs
+// when known (neither is a secret). It matches both ErrVolumeUUIDMismatch and
+// ErrVolumeBinding via Unwrap.
+type VolumeUUIDMismatchError struct {
+	ExpectedUUID string
+	ObservedUUID string
+}
+
+func (e *VolumeUUIDMismatchError) Error() string {
+	if e.ExpectedUUID != "" && e.ObservedUUID != "" {
+		return fmt.Sprintf("%v (saved %s, server %s)", ErrVolumeUUIDMismatch, e.ExpectedUUID, e.ObservedUUID)
+	}
+	if e.ExpectedUUID != "" {
+		return fmt.Sprintf("%v (saved %s)", ErrVolumeUUIDMismatch, e.ExpectedUUID)
+	}
+	return ErrVolumeUUIDMismatch.Error()
+}
+
+func (e *VolumeUUIDMismatchError) Unwrap() error {
+	return ErrVolumeUUIDMismatch
+}
+
 const volumeBindingKey = "cache_volume_binding_v1"
 
 // VolumeBinding binds inode mappings to a selected Redis database and a
@@ -124,13 +154,25 @@ func readVolumeBindingWithDeadline(ctx context.Context, rdb *redis.Client, logic
 	if rdb.Options().DB != opts.DB {
 		return VolumeBinding{}, ErrVolumeBinding
 	}
+	binding, encrypted, err := readSettingBinding(ctx, rdb, backend)
+	if err != nil {
+		return VolumeBinding{}, err
+	}
+	observedShape.Store(&VolumeShape{BlockSize: binding.BlockSize, Encrypted: encrypted})
+	return binding, nil
+}
+
+// readSettingBinding executes the pinned setting-inspection script and runs
+// Go's strict format validation (UUID, integer power-of-two BlockSize, size
+// bounds) without updating global observedShape.
+func readSettingBinding(ctx context.Context, rdb *redis.Client, backend string) (VolumeBinding, bool, error) {
 	raw, err := rdb.Eval(ctx, `
 if redis.call('TYPE', KEYS[1]).ok ~= 'string' then return redis.error_reply('JM_CACHE_FORMAT_INVALID') end
 local n = redis.call('STRLEN', KEYS[1])
 if n == 0 or n > 65536 then return redis.error_reply('JM_CACHE_FORMAT_INVALID') end
 return redis.call('GET', KEYS[1])`, []string{"setting"}).Text()
 	if err != nil {
-		return VolumeBinding{}, fmt.Errorf("observe cache volume: %w", classifyVolumeError(err))
+		return VolumeBinding{}, false, fmt.Errorf("observe cache volume: %w", classifyVolumeError(err))
 	}
 	var format struct {
 		UUID       string
@@ -138,14 +180,13 @@ return redis.call('GET', KEYS[1])`, []string{"setting"}).Text()
 		EncryptKey string // only its presence is kept; never logged
 	}
 	if json.Unmarshal([]byte(raw), &format) != nil || format.BlockSize > 16384 || format.BlockSize < 64 {
-		return VolumeBinding{}, ErrVolumeBinding
+		return VolumeBinding{}, false, ErrVolumeBinding
 	}
 	binding := VolumeBinding{Version: 1, Backend: backend, UUID: format.UUID, BlockSize: format.BlockSize * 1024}
 	if !binding.valid() {
-		return VolumeBinding{}, ErrVolumeBinding
+		return VolumeBinding{}, false, ErrVolumeBinding
 	}
-	observedShape.Store(&VolumeShape{BlockSize: binding.BlockSize, Encrypted: format.EncryptKey != ""})
-	return binding, nil
+	return binding, format.EncryptKey != "", nil
 }
 
 // VolumeShape says how the online volume's objects are fetched. It is kept
@@ -180,7 +221,13 @@ func SaveVolumeBinding(store BindingStore, binding VolumeBinding) error {
 		return err
 	} else if exists {
 		var old VolumeBinding
-		if len(raw) > 4096 || json.Unmarshal([]byte(raw), &old) != nil || old != binding {
+		if len(raw) > 4096 || json.Unmarshal([]byte(raw), &old) != nil || !old.valid() {
+			return ErrVolumeBinding
+		}
+		if old != binding {
+			if old.Backend == binding.Backend && old.UUID != binding.UUID {
+				return &VolumeUUIDMismatchError{ExpectedUUID: old.UUID, ObservedUUID: binding.UUID}
+			}
 			return ErrVolumeBinding
 		}
 		return nil
@@ -275,7 +322,7 @@ func (r *Reader) validateVolumeWithDeadline(ctx context.Context) error {
 	if rdb == nil || !rdb.Options().ContextTimeoutEnabled {
 		return ErrVolumeBinding
 	}
-	return classifyVolumeError(rdb.Eval(ctx, boundMappingLua, []string{"setting"}, r.binding.UUID, r.binding.BlockSize/1024).Err())
+	return r.classifyVolumeError(ctx, rdb, rdb.Eval(ctx, boundMappingLua, []string{"setting"}, r.binding.UUID, r.binding.BlockSize/1024).Err())
 }
 
 // The format comparison and LRANGE share one Redis execution. A separate GET
@@ -353,7 +400,7 @@ func (r *Reader) fetchMappingWithAttrBounded(ctx context.Context, client *redis.
 		[]string{"setting", key, "i" + strconv.FormatUint(inode, 10)},
 		r.binding.UUID, r.binding.BlockSize/1024, prepareMappingMaxRecords).StringSlice()
 	if err != nil {
-		return nil, ResidentAttr{}, classifyMappingError(err)
+		return nil, ResidentAttr{}, r.classifyMappingError(ctx, client, err)
 	}
 	if len(items) == 0 || len(items) > prepareMappingMaxRecords+1 {
 		return nil, ResidentAttr{}, ErrSliceMapping
@@ -371,7 +418,7 @@ func (r *Reader) fetchMappingWithAttr(ctx context.Context, client *redis.Client,
 		[]string{"setting", key, "i" + strconv.FormatUint(inode, 10)},
 		r.binding.UUID, r.binding.BlockSize/1024).StringSlice()
 	if err != nil {
-		return nil, ResidentAttr{}, classifyMappingError(err)
+		return nil, ResidentAttr{}, r.classifyMappingError(ctx, client, err)
 	}
 	if len(items) == 0 {
 		return nil, ResidentAttr{}, ErrSliceMapping
@@ -385,7 +432,7 @@ func (r *Reader) fetchSliceRecords(ctx context.Context, client *redis.Client, ke
 		return client.LRange(ctx, key, 0, -1).Result()
 	}
 	items, err := client.Eval(ctx, boundMappingLua, []string{"setting", key}, r.binding.UUID, r.binding.BlockSize/1024).StringSlice()
-	return items, classifyMappingError(err)
+	return items, r.classifyMappingError(ctx, client, err)
 }
 
 // Definite identity failures must never be handled as transport failures that
@@ -397,6 +444,28 @@ func classifyVolumeError(err error) error {
 	return err
 }
 
+// classifyVolumeError refines a definite JM_CACHE_VOLUME_MISMATCH on the error
+// path by inspecting setting with the already-pinned ReadVolumeBinding script
+// and Go's strict validation. Only a valid JuiceFS volume with a different UUID
+// classifies as VolumeUUIDMismatchError; malformed formats, block-size-only
+// mismatches, and probe failures fail closed as ErrVolumeBinding.
+func (r *Reader) classifyVolumeError(ctx context.Context, client *redis.Client, err error) error {
+	if err == nil {
+		return nil
+	}
+	if redis.HasErrorPrefix(err, "JM_CACHE_VOLUME_MISMATCH") {
+		if client != nil && client.Options().ContextTimeoutEnabled && r.binding.valid() {
+			probeCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+			defer cancel()
+			if observed, _, obsErr := readSettingBinding(probeCtx, client, r.binding.Backend); obsErr == nil && observed.UUID != r.binding.UUID {
+				return &VolumeUUIDMismatchError{ExpectedUUID: r.binding.UUID, ObservedUUID: observed.UUID}
+			}
+		}
+		return ErrVolumeBinding
+	}
+	return classifyVolumeError(err)
+}
+
 // MappingSnapshotPath leaves unqualified legacy maps untouched and enables
 // durable working-set publication for this exact library and cache location.
 func (r *Reader) MappingSnapshotPath(stateDir string) string {
@@ -406,8 +475,8 @@ func (r *Reader) MappingSnapshotPath(stateDir string) string {
 	return filepath.Join(stateDir, "cache-mappings-v2-"+hex.EncodeToString(sum[:])+".gob")
 }
 
-func classifyMappingError(err error) error {
-	if classified := classifyVolumeError(err); classified != err {
+func (r *Reader) classifyMappingError(ctx context.Context, client *redis.Client, err error) error {
+	if classified := r.classifyVolumeError(ctx, client, err); classified != err {
 		return classified
 	}
 	if redis.HasErrorPrefix(err, "WRONGTYPE") {

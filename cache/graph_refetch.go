@@ -105,7 +105,7 @@ func (r *Reader) RefetchGraphs(ctx context.Context, files []GraphRequest) ([]Con
 		for n, it := range trip {
 			w, last := &work[it.file], it.chunk == len(work[it.file].keys)-1
 			rows, err := cmds[n].StringSlice()
-			if err = classifyMappingError(err); errors.Is(err, ErrVolumeBinding) {
+			if err = r.classifyMappingError(ctx, rdb, err); errors.Is(err, ErrVolumeBinding) {
 				return out, err
 			}
 			if err != nil || len(rows) == 0 || decodeResidentAttr(rows[0]) != files[it.file].Attr {

@@ -210,6 +210,17 @@ type renameGuess struct {
 	// only, when set, is no guess: a second try renames this file, and nothing when another
 	// one has the old name by now (hold_answer.go).
 	only uint64
+	// check, when set, runs directly before each rename call, also after a wait for a
+	// free place; its error is the rename's (uploadedAtName.verify).
+	check func() error
+}
+
+// checked runs check, when there is one.
+func checked(check func() error) error {
+	if check == nil {
+		return nil
+	}
+	return check()
 }
 
 // fsRenameGuessed is fsRename with the mirror's guess of the two files. Only
@@ -285,6 +296,9 @@ func (e *renameEnds) rename(flags uint32) error {
 		}
 		ensurePinnedRoot(e.h.fusePath)
 		from, to := path.Join(e.h.fusePath, fromRel), path.Join(e.h.fusePath, toRel)
+		if err := checked(e.guess.check); err != nil {
+			return err
+		}
 		if flags == wire.RenameFlagNoReplace {
 			return drainRenameNoReplace(from, to)
 		}
@@ -296,6 +310,9 @@ func (e *renameEnds) rename(flags uint32) error {
 	ctx, cancel := foregroundCtx()
 	defer cancel()
 	return whenFree(ctx, func() error {
+		if err := checked(e.guess.check); err != nil {
+			return err
+		}
 		if gr, ok := e.we.(renameGuesser); ok && e.guess.src != 0 {
 			return foregroundErr(gr.RenameGuessed(ctx, e.op, e.ob, e.np, e.nb, flags, e.guess.src, e.guess.dst, e.guess.dstDir))
 		}

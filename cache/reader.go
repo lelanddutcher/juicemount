@@ -308,13 +308,13 @@ func (r *Reader) compareMappings(ctx context.Context, rdb *redis.Client, batch [
 		}
 	}
 	if _, execErr := pipe.Exec(ctx); execErr != nil {
-		return fmt.Errorf("revalidate slice mappings: %w", classifyMappingError(execErr))
+		return fmt.Errorf("revalidate slice mappings: %w", r.classifyMappingError(ctx, rdb, execErr))
 	}
 	for i, cmd := range cmds {
 		m := &batch[i]
 		items, cmdErr := cmd()
 		if cmdErr != nil {
-			return fmt.Errorf("revalidate slice mapping %q: %w", m.key, classifyMappingError(cmdErr))
+			return fmt.Errorf("revalidate slice mapping %q: %w", m.key, r.classifyMappingError(ctx, rdb, cmdErr))
 		}
 		if bound {
 			if len(items) == 0 {

@@ -28,6 +28,7 @@ GATE_KEYS = (
     "run_mac_nfs",
     "run_linux_tagged",
     "run_setup_e2e",
+    "run_uninstall_tests",
 )
 
 FORCE_ALL_EXACT = frozenset({
@@ -124,6 +125,12 @@ MAC_APP_SCRIPTS = frozenset({
     "scripts/install.sh",
     "scripts/uninstall.sh",
     "scripts/test_install.py",
+    "scripts/test_uninstall.py",
+})
+
+UNINSTALL_TEST_SCRIPTS = frozenset({
+    "scripts/uninstall.sh",
+    "scripts/test_uninstall.py",
 })
 
 
@@ -238,6 +245,11 @@ def needs_setup_e2e(path: str) -> bool:
     return p in FORCE_ALL_EXACT or p.startswith(SETUP_E2E_PREFIXES)
 
 
+def needs_uninstall_tests(path: str) -> bool:
+    p = _norm(path)
+    return p in FORCE_ALL_EXACT or p in UNINSTALL_TEST_SCRIPTS
+
+
 def classify_paths(changed_files: list[str] | None, event_name: str) -> dict[str, bool]:
     """Return job gate booleans for the given event and changed file list."""
     if event_name != "pull_request":
@@ -260,6 +272,7 @@ def classify_paths(changed_files: list[str] | None, event_name: str) -> dict[str
         "run_mac_nfs": any(needs_mac_nfs(p) for p in normed),
         "run_linux_tagged": any(needs_linux_tagged(p) for p in normed),
         "run_setup_e2e": any(needs_setup_e2e(p) for p in normed),
+        "run_uninstall_tests": any(needs_uninstall_tests(p) for p in normed),
     }
 
 

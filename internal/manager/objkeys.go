@@ -649,7 +649,7 @@ func (s *PrincipalStore) writeObjKeysDesiredLocked(app *objKeysApplied) error {
 		next := *r
 		if next.ObjKeyName != "" && (next.ObjKeyState == ObjKeyMinting || next.ObjKeyState == ObjKeyActive) {
 			doc.Keys = append(doc.Keys, objKeysDesiredK{Name: next.ObjKeyName, State: "active", NeedsSecret: next.ObjKeyNeedsSecret})
-			if next.ObjKeyState == ObjKeyMinting && next.ObjKeyMintSeq == 0 {
+			if next.ObjKeyMintSeq == 0 {
 				next.ObjKeyMintSeq = seq
 				changed = true
 			}
@@ -827,10 +827,14 @@ func (s *PrincipalStore) reconcileObjKeysLocked(forceDesired bool) error {
 			storeDirty, desiredDirty = true, true
 			continue
 		}
+		if next.ObjKeySecret == rf.secret && !next.ObjKeyNeedsSecret {
+			continue // already persisted, awaiting cleanup
+		}
 		next.ObjKeySecret = rf.secret
 		if next.ObjKeyNeedsSecret {
 			next.ObjKeyNeedsSecret = false
-			desiredDirty = true // desired.json loses needs_secret before the file goes
+			next.ObjKeyMintSeq = 0 // stamp the clear even if the key becomes active below
+			desiredDirty = true
 		}
 		s.recs[p] = &next
 		storeDirty = true
@@ -969,6 +973,14 @@ func (s *PrincipalStore) reconcileObjKeysLocked(forceDesired bool) error {
 	}
 	// Every decision is persisted: drop the consumed results.
 	for _, rf := range results {
+		// keyd may already have read a newer needs_secret request, but
+		// not yet checked results/. Keep the delivered secret in place
+		// until keyd applies the clear. The stamp survives a restart.
+		p, _, _ := splitObjKeyName(rf.name)
+		if r := s.recs[p]; r != nil && r.ObjKeyName == rf.name && rf.secret != "" &&
+			(app == nil || app.Seq < r.ObjKeyMintSeq) {
+			continue
+		}
 		if err := os.Remove(rf.path); err != nil && !errors.Is(err, os.ErrNotExist) {
 			log.Printf("manager: objkeys: cannot delete %s: %v", rf.path, err)
 		}

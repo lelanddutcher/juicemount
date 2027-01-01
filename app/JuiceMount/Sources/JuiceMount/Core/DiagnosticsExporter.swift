@@ -1,5 +1,6 @@
 import Foundation
 import AppKit
+import Darwin
 import os.log
 
 /// Bundles the artifacts a support engineer needs to triage a JuiceMount
@@ -71,6 +72,7 @@ public final class DiagnosticsExporter {
         //    into `errors` rather than throwing.
         collectAppLog(into: stageRoot, errors: &errors)
         collectJuiceFSLog(into: stageRoot, errors: &errors)
+        collectUnmountdLog(into: stageRoot, errors: &errors)
         collectHTTPSnapshot(path: "/metrics",
                             file: "metrics.json",
                             into: stageRoot, errors: &errors)
@@ -180,6 +182,95 @@ public final class DiagnosticsExporter {
             try copyRedactedLog(of: logURL, to: dest, maxBytes: 1 * 1024 * 1024)
         } catch {
             errors.append("juicefs.log: \(error.localizedDescription)")
+        }
+    }
+
+    private static var defaultUnmountdLogDir: URL {
+        AppIsolation.active.map { URL(fileURLWithPath: $0.child("Library/Logs/JuiceMount"), isDirectory: true) }
+            ?? URL(fileURLWithPath: "/Library/Logs/JuiceMount", isDirectory: true)
+    }
+
+    private func collectUnmountdLog(into stage: URL, errors: inout [String]) {
+        collectUnmountdLog(from: Self.defaultUnmountdLogDir, into: stage, errors: &errors)
+    }
+
+    /// LIFE-7: collect the root eject helper's bounded log (`unmountd.log` and
+    /// its single rotated `.1` predecessor from `cmd/juicemount-unmountd/logfile.go`).
+    /// Pins the directory once with `O_DIRECTORY | O_NOFOLLOW` and opens each
+    /// file relative to that descriptor with `O_NONBLOCK | O_NOFOLLOW`, so a
+    /// swapped symlink or FIFO under `/Library/Logs` is never followed or
+    /// blocked on, while applying bounded reads and credential redaction.
+    func collectUnmountdLog(from logDir: URL, into stage: URL, errors: inout [String]) {
+        let dirPath = logDir.path
+        let dirFD = open(dirPath, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        if dirFD < 0 {
+            let code = errno
+            let dest = stage.appendingPathComponent("unmountd.log")
+            if code == ENOENT {
+                try? writeRedacted("(unmountd.log not present at \(logDir.appendingPathComponent("unmountd.log").path))\n",
+                                   to: dest, maxBytes: 64 * 1024)
+            } else {
+                errors.append("unmountd.log: refused or unreadable log directory (errno=\(code))")
+                try? writeRedacted("(unmountd.log unavailable: errno=\(code))\n",
+                                   to: dest, maxBytes: 64 * 1024)
+            }
+            return
+        }
+        defer { close(dirFD) }
+
+        var dirInfo = stat()
+        guard fstat(dirFD, &dirInfo) == 0, (dirInfo.st_mode & S_IFMT) == S_IFDIR else {
+            errors.append("unmountd.log: log directory stat check failed")
+            return
+        }
+
+        // Matches cmd/juicemount-unmountd/logfile.go (1 MiB rotation cap, plus
+        // headroom for a Go runtime crash dump written via SetCrashOutput).
+        let maxBytes = 2 * 1024 * 1024
+        for (leaf, required) in [("unmountd.log", true), ("unmountd.log.1", false)] {
+            let dest = stage.appendingPathComponent(leaf)
+            let fd = openat(dirFD, leaf, O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC)
+            if fd < 0 {
+                let code = errno
+                if code == ENOENT {
+                    if required {
+                        try? writeRedacted("(unmountd.log not present at \(logDir.appendingPathComponent(leaf).path))\n",
+                                           to: dest, maxBytes: 64 * 1024)
+                    }
+                    continue
+                }
+                errors.append("\(leaf): refused or unreadable file (errno=\(code))")
+                continue
+            }
+            defer { close(fd) }
+
+            var fileInfo = stat()
+            guard fstat(fd, &fileInfo) == 0 else {
+                errors.append("\(leaf): fstat failed (errno=\(errno))")
+                continue
+            }
+            guard (fileInfo.st_mode & S_IFMT) == S_IFREG else {
+                errors.append("\(leaf): refused non-regular file")
+                continue
+            }
+            do {
+                if Int64(fileInfo.st_size) > Int64(maxBytes) {
+                    try writeRedacted("(content omitted: oversized log)\n",
+                                      to: dest, maxBytes: maxBytes)
+                    continue
+                }
+                let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: false)
+                let data = handle.readData(ofLength: maxBytes + 1)
+                if data.count > maxBytes {
+                    try writeRedacted("(content omitted: oversized log)\n",
+                                      to: dest, maxBytes: maxBytes)
+                    continue
+                }
+                try writeRedacted(String(decoding: data, as: UTF8.self),
+                                  to: dest, maxBytes: maxBytes)
+            } catch {
+                errors.append("\(leaf): \(error.localizedDescription)")
+            }
         }
     }
 

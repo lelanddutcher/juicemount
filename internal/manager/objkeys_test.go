@@ -1132,6 +1132,10 @@ func TestObjKeysCrashBeforeResultRecreates(t *testing.T) {
 	if needs, _ := r.desired().has(key); needs {
 		t.Fatal("desired.json still has needs_secret after the secret was taken")
 	}
+	r.kd.step() // acknowledge the cleared needs_secret before cleanup
+	if err := r.s.ReconcileObjKeys(); err != nil {
+		t.Fatal(err)
+	}
 	if fileExists(filepath.Join(r.objDir, "results", key+".json")) {
 		t.Fatal("result file not consumed")
 	}
@@ -1500,4 +1504,58 @@ func TestObjKeysRevokeAgainRetiresMintingKey(t *testing.T) {
 	if _, ok := r.kd.minio(name + "-1"); ok {
 		t.Fatal("forgotten Mac's key still in MinIO")
 	}
+}
+
+func TestObjKeysStaleNeedsSecretAfterDelivery(t *testing.T) {
+	r := newObjRig(t)
+	name, _ := r.enroll(9)
+	key := name + "-1"
+	if err := r.s.Approve(name); !errors.Is(err, ErrObjectKeyNotReady) {
+		t.Fatal(err)
+	}
+	r.kd.crashNextCreate = true
+	r.kd.step()
+	r.kd.restart()
+	r.kd.step()
+	reconcile := func() {
+		t.Helper()
+		if err := r.s.ReconcileObjKeys(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	reconcile()
+	retry := r.desired()
+	r.kd.step() // retry creates the key and delivers the result
+	if err := r.s.syncObjKeys(); err != nil {
+		t.Fatal(err)
+	}
+	// Pause keyd after reading the newer request but before checking results/.
+	stale := r.desired()
+	if needs, ok := stale.has(key); !ok || !needs || stale.Seq <= retry.Seq {
+		t.Fatal("expected a newer needs_secret request")
+	}
+	reconcile()
+	if err := r.s.Approve(name); err != nil {
+		t.Fatal(err)
+	}
+	secret := r.rec(name).ObjKeySecret
+	r.open() // restart before keyd has acknowledged the clear
+	reconcile()
+	keys := map[string]bool{key: true}
+	if !r.kd.apply(stale, keys, keys) {
+		t.Fatal("keyd refused the in-flight request")
+	}
+	if got := r.kd.createCount(key); got != 2 {
+		t.Fatalf("stale needs_secret replaced a delivered key: %d creates, want 2", got)
+	}
+	result := filepath.Join(r.objDir, "results", key+".json")
+	if !fileExists(result) {
+		t.Fatal("result removed before keyd acknowledged the clear")
+	}
+	r.kd.step()
+	reconcile()
+	if fileExists(result) || r.rec(name).ObjKeySecret != secret {
+		t.Fatal("expected cleanup with the delivered secret unchanged")
+	}
+	r.checkInvariant("after stale needs_secret")
 }

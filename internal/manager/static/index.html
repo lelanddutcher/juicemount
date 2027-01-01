@@ -32,6 +32,7 @@
         <li><a href="#/migrations"   data-tab-link="migrations">Migrations</a></li>
         <li><a href="#/trash"        data-tab-link="trash">Trash</a></li>
         <li><a href="#/history"      data-tab-link="history">Version history</a></li>
+        <li><a href="#/branches"     data-tab-link="branches">Branches</a></li>
         <li><a href="#/destinations" data-tab-link="destinations">Destinations</a></li>
         <li><a href="#/backups"      data-tab-link="backups">Backups</a></li>
         <li><a href="#/maintenance"  data-tab-link="maintenance">Maintenance</a></li>
@@ -791,6 +792,46 @@
             <button id="history-defaults" type="button">Show the default kinds and times</button>
           </div>
           <p id="history-saved" class="settings-saved" role="status" hidden>Saved.</p>
+        </form>
+      </section>
+
+      <!-- Branches: clones of a folder and what differs between two folders
+           (internal/manager/branches.go). -->
+      <section data-tab="branches" class="tab-pane history-pane" hidden>
+        <header class="settings-header">
+          <h2>Branches</h2>
+          <p class="hint">
+            A branch is a copy of a folder that the server makes in one step. It reads and stores no file data:
+            the two share it until a file is changed. The volume's "Used" figure still counts a branch at its full size,
+            and each file in it needs a little of the metadata server's memory.
+          </p>
+        </header>
+        <p id="branch-error" class="error" role="status" hidden></p>
+
+        <form id="branch-form">
+          <fieldset class="settings-section">
+            <legend>New branch</legend>
+            <label class="field"><span>Folder to branch (from the top of the volume)</span>
+              <input id="branch-from" type="text" placeholder="/Work/ProjA" required spellcheck="false"></label>
+            <label class="field"><span>New folder (must not exist yet)</span>
+              <input id="branch-to" type="text" placeholder="/Work/ProjA-branch" required spellcheck="false"></label>
+            <button id="branch-create" type="submit">Create branch</button>
+            <ul id="branch-list" class="overview-jobs"></ul>
+          </fieldset>
+        </form>
+
+        <form id="diff-form">
+          <fieldset class="settings-section">
+            <legend>See what changed</legend>
+            <p class="hint">Compares names, sizes and dates of change. File contents are not read.</p>
+            <label class="field"><span>From</span>
+              <input id="diff-from" type="text" placeholder="/Work/ProjA" required spellcheck="false"></label>
+            <label class="field"><span>To</span>
+              <input id="diff-to" type="text" placeholder="/Work/ProjA-branch" required spellcheck="false"></label>
+            <button id="diff-run" type="submit">Compare</button>
+            <p id="diff-summary" role="status" hidden></p>
+            <ul id="diff-list" class="overview-jobs"></ul>
+          </fieldset>
         </form>
       </section>
 

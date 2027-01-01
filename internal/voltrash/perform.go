@@ -49,6 +49,10 @@ func perform(ctx context.Context, req *Request, progress func(int)) *Reply {
 		m.Progress = progress
 		r, err := m.Remove(ctx, unpackMarks(req.Marks))
 		return &Reply{Removed: r, Err: asError(err)}
+	case OpBranch:
+		m.Progress = progress
+		r, err := m.Branch(ctx, req.From, req.To)
+		return &Reply{Branch: r, Err: asError(err)}
 	case OpHistory:
 		if req.History == nil {
 			break

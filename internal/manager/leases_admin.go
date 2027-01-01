@@ -306,8 +306,10 @@ type ProjectLeaser interface {
 }
 
 type checkoutLeaser struct {
-	client LeaseClient
-	ttl    time.Duration // checkout length; renewed every ttl/3
+	mu       sync.Mutex
+	projects map[string]*projectCheckout
+	client   LeaseClient
+	ttl      time.Duration // checkout length; renewed every ttl/3
 }
 
 // NewProjectLeaser returns the production leaser: one-hour checkouts,
@@ -320,9 +322,42 @@ func NewProjectLeaser(c LeaseClient) ProjectLeaser {
 	return &checkoutLeaser{client: c, ttl: time.Hour}
 }
 
+// Serialize proxy calls only within one project. Keep a reference while
+// waiting for its mutex too, so a final release cannot race a new acquire.
+type projectCheckout struct {
+	users int // protected by checkoutLeaser.mu
+	mu    sync.Mutex
+	refs  map[int64]int // holders by epoch, protected by mu
+}
+
+func (l *checkoutLeaser) pin(project string) *projectCheckout {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.projects == nil {
+		l.projects = make(map[string]*projectCheckout)
+	}
+	p := l.projects[project]
+	if p == nil {
+		p = &projectCheckout{refs: make(map[int64]int)}
+		l.projects[project] = p
+	}
+	p.users++
+	return p
+}
+
+func (l *checkoutLeaser) unpin(project string, p *projectCheckout) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	p.users--
+	if p.users == 0 {
+		delete(l.projects, project)
+	}
+}
+
 type heldLease struct {
 	proj  string
 	epoch int64
+	state *projectCheckout
 }
 
 func (l *checkoutLeaser) Checkout(ctx context.Context, projects []string) (func(), <-chan struct{}, error) {
@@ -333,13 +368,32 @@ func (l *checkoutLeaser) Checkout(ctx context.Context, projects []string) (func(
 		rctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
 		for _, h := range held {
-			if st, err := l.client.Release(rctx, h.proj, h.epoch); err != nil || st != "RELEASED" {
-				log.Printf("manager: lease release %s epoch %d: %s %v", h.proj, h.epoch, st, err)
+			p := h.state
+			p.mu.Lock()
+			p.refs[h.epoch]--
+			if p.refs[h.epoch] == 0 {
+				delete(p.refs, h.epoch)
+				if st, err := l.client.Release(rctx, h.proj, h.epoch); err != nil || st != "RELEASED" {
+					log.Printf("manager: lease release %s epoch %d: %s %v", h.proj, h.epoch, st, err)
+				}
 			}
+			p.mu.Unlock()
+			l.unpin(h.proj, p)
 		}
 	}
 	for _, p := range projects {
+		// Revalidate even a shared checkout: an admin may have broken it.
+		state := l.pin(p)
+		state.mu.Lock()
 		g, err := l.client.Acquire(ctx, p, "checkout", l.ttl)
+		if err == nil && (g.Status == "GRANTED" || g.Status == "RENEWED") {
+			state.refs[g.Epoch]++
+			state.mu.Unlock()
+			held = append(held, heldLease{proj: p, epoch: g.Epoch, state: state})
+			continue
+		}
+		state.mu.Unlock()
+		l.unpin(p, state)
 		switch {
 		case errors.Is(err, ErrLeasesUnsupported):
 			// No lease service on this endpoint (pre-L2 proxy or direct
@@ -352,18 +406,16 @@ func (l *checkoutLeaser) Checkout(ctx context.Context, projects []string) (func(
 		case err != nil:
 			releaseAll()
 			return nil, nil, fmt.Errorf("lease checkout %s: %w", p, err)
-		}
-		if g.Status != "GRANTED" && g.Status != "RENEWED" {
+		default:
 			releaseAll()
 			return nil, nil, &ProjectLeasedError{Project: p, Holder: g.Holder}
 		}
-		held = append(held, heldLease{proj: p, epoch: g.Epoch})
 	}
 	lost := make(chan struct{})
 	stop := make(chan struct{})
-	var once sync.Once
+	var workers sync.WaitGroup
 	if len(held) > 0 {
-		go func() {
+		workers.Go(func() {
 			t := time.NewTicker(l.ttl / 3)
 			defer t.Stop()
 			for {
@@ -372,23 +424,32 @@ func (l *checkoutLeaser) Checkout(ctx context.Context, projects []string) (func(
 					return
 				case <-t.C:
 					for _, h := range held {
+						h.state.mu.Lock()
+						select {
+						case <-stop:
+							h.state.mu.Unlock()
+							return
+						default:
+						}
 						rctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 						g, err := l.client.Acquire(rctx, h.proj, "checkout", l.ttl)
 						cancel()
+						h.state.mu.Unlock()
 						if err == nil && g.Status != "GRANTED" && g.Status != "RENEWED" {
 							log.Printf("manager: checkout of %s lost to %s; stopping the write", h.proj, g.Holder)
-							once.Do(func() { close(lost) })
+							close(lost)
 							return
 						}
 					}
 				}
 			}
-		}()
+		})
 	}
 	var relOnce sync.Once
 	release := func() {
 		relOnce.Do(func() {
 			close(stop)
+			workers.Wait()
 			releaseAll()
 		})
 	}

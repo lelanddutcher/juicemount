@@ -49,7 +49,7 @@ func (r *PrincipalReloader) Tick() (err error) {
 		// token to learn which principals file versions this proxy reads
 		// (it writes version 2 only while a fresh heartbeat names it). A
 		// proxy built before version 2 writes the time alone.
-		heartbeat := []byte(strconv.FormatInt(time.Now().Unix(), 10) + " " + HeartbeatFormatToken + strconv.Itoa(PrincipalsFormat) + "\n")
+		heartbeat := []byte(strconv.FormatInt(time.Now().Unix(), 10) + " " + HeartbeatFormatToken + strconv.Itoa(PrincipalsFormat) + " agent-expiry=1\n")
 		if e := writeReloadFile(filepath.Join(r.dir, "reload.heartbeat"), heartbeat); e != nil {
 			err = errors.Join(err, fmt.Errorf("refresh reload heartbeat: %w", e))
 		}

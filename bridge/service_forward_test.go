@@ -60,6 +60,7 @@ func TestServingClientForwardsEveryExportWithoutOwningEngine(t *testing.T) {
 		{"NFSServerCacheStatus", "cache-status", nil, nil}, {"NFSServerSetOffline", "set-offline", nil, []int{1}},
 		{"NFSServerIsOffline", "is-offline", nil, nil}, {"NFSServerSetNetworkCost", "network-cost", nil, []int{1, 0}},
 		{"NFSServerLog", "log", []string{"fixture"}, nil},
+		{"NFSServerArchiveMetadata", "archive-metadata", []string{"/fixture/metadata.db"}, nil},
 	}
 	covered := map[string]bool{"NFSServerFreeString": true}
 	var calls []servicecontrol.Request
@@ -108,11 +109,13 @@ func TestServingClientAmbiguousFailureNeverFallsBackOrRetries(t *testing.T) {
 		calls++
 		return servicecontrol.Response{}, errors.New("reply lost after request write")
 	})
-	for _, method := range []string{"start", "start-automatic", "shutdown", "stop", "stop-mount", "shutdown-forced", "is-offline"} {
+	for _, method := range []string{"start", "start-automatic", "shutdown", "stop", "stop-mount", "shutdown-forced", "is-offline", "archive-metadata"} {
 		before := calls
 		req := servicecontrol.Request{Version: 1, Build: version.Commit, Method: method}
 		if method == "start" || method == "start-automatic" {
 			req.Strings = []string{"{}"}
+		} else if method == "archive-metadata" {
+			req.Strings = []string{"/fixture/metadata.db"}
 		}
 		got := dispatchServingRequest(req)
 		if calls == before {
@@ -121,8 +124,8 @@ func TestServingClientAmbiguousFailureNeverFallsBackOrRetries(t *testing.T) {
 		if calls != before+1 {
 			t.Fatalf("%s retried", method)
 		}
-		if (method == "start" || method == "start-automatic") && !strings.HasPrefix(got.Text, "error:") {
-			t.Fatalf("start lost error: %+v", got)
+		if (method == "start" || method == "start-automatic" || method == "archive-metadata") && !strings.HasPrefix(got.Text, "error:") {
+			t.Fatalf("%s lost error: %+v", method, got)
 		}
 		if method == "is-offline" {
 			if got.Int != -1 {

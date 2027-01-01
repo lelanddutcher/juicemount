@@ -2,6 +2,8 @@ package main
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"path/filepath"
 	"sync"
 	"sync/atomic"
@@ -266,4 +268,33 @@ func (o *bridgeCacheOwner) stop() {
 
 func cacheSessionStateDir(dbPath string) (string, error) {
 	return filepath.Abs(filepath.Dir(dbPath))
+}
+
+func isVolumeUUIDMismatch(err error) bool {
+	return errors.Is(err, cache.ErrVolumeUUIDMismatch)
+}
+
+// volumeIdentityHealth returns an informational /health component value when
+// cache qualification refused volume identity, clearly distinguishing a
+// re-created/reformatted NAS (ErrVolumeUUIDMismatch) from other binding errors.
+// Returns "" when qualified or not yet refused.
+func (o *bridgeCacheOwner) volumeIdentityHealth() string {
+	if o == nil {
+		return ""
+	}
+	st := o.status.Load()
+	if st == nil || st.qualified || st.err == nil {
+		return ""
+	}
+	if errors.Is(st.err, cache.ErrVolumeUUIDMismatch) {
+		var m *cache.VolumeUUIDMismatchError
+		if errors.As(st.err, &m) && m.ExpectedUUID != "" && m.ObservedUUID != "" {
+			return fmt.Sprintf("uuid_mismatch: saved=%s server=%s", m.ExpectedUUID, m.ObservedUUID)
+		}
+		return "uuid_mismatch"
+	}
+	if errors.Is(st.err, cache.ErrVolumeBinding) {
+		return "binding_refused"
+	}
+	return ""
 }

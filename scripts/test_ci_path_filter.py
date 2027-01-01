@@ -158,7 +158,7 @@ class CIPathFilterTest(unittest.TestCase):
         # nfs/link.go imports internal/respproxy, and bridge imports nfs -> must run mac-app & mac-nfs!
         self.assertEqual(
             pf.classify_paths(["internal/respproxy/guard.go"], "pull_request"),
-            ALL_TRUE,
+            {**ALL_TRUE, "run_uninstall_tests": False},
         )
 
     def test_client_nfs_and_shared_packages_run_all_code_jobs(self):
@@ -210,6 +210,11 @@ class CIPathFilterTest(unittest.TestCase):
             pf.classify_paths(["scripts/ci-test-budget.py"], "pull_request"),
             gates(run_linux=True),
         )
+        for path in ("scripts/uninstall.sh", "scripts/test_uninstall.py"):
+            self.assertEqual(
+                pf.classify_paths([path], "pull_request"),
+                gates(run_linux=True, run_mac_app=True, run_uninstall_tests=True),
+            )
 
     def test_workflow_and_filter_changes_run_everything(self):
         for path in (".github/workflows/ci.yml", "scripts/ci-path-filter.py"):

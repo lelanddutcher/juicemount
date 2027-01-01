@@ -1091,6 +1091,9 @@ func OpenWithMaxCacheSize(dbPath string, maxCacheSize int) (*Store, error) {
 	}()
 	if canonicalPath != "" {
 		dbPath = canonicalPath
+		if err := recoverInterruptedArchiveUnderLock(canonicalPath); err != nil {
+			return nil, fmt.Errorf("recover interrupted metadata archive: %w", err)
+		}
 	}
 
 	// For in-memory databases with multiple connections, use shared cache

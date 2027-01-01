@@ -177,8 +177,19 @@ func TestAgentTokenCapPerPerson(t *testing.T) {
 	for i := 0; i < agentTokensPerPerson; i++ {
 		e.mint("Ann", map[string]any{"name": "a"})
 	}
+	// A full hash queue must not mask a refusal that needs no hash.
+	for range cap(e.people.hashSem) {
+		e.people.hashSem <- struct{}{}
+	}
+	var refusal *httpError
+	if _, err := e.people.mintAgentToken("missing", e.ids["Ann"], "", "", "", 1, time.Time{}, agentScope{}); !errors.As(err, &refusal) || refusal.code != http.StatusForbidden {
+		t.Fatalf("missing Mac with busy hash queue: %v", err)
+	}
 	if rec := e.do("Ann", http.MethodPost, "/api/agent-tokens", map[string]any{"name": "one too many"}); rec.Code != 409 {
 		t.Fatalf("over the cap: %d %s", rec.Code, rec.Body)
+	}
+	for range cap(e.people.hashSem) {
+		<-e.people.hashSem
 	}
 	e.mint("Bob", map[string]any{"name": "b"}) // per person
 	id := e.tokenList("Ann")[0].ID

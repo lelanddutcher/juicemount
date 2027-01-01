@@ -104,15 +104,16 @@ func (v *lockedVolume) setFail(on bool) {
 // collectionsEnv: a binder over a fake volume, people with Macs, and the
 // collections routes.
 type collectionsEnv struct {
-	t      *testing.T
-	a      *API
-	mux    *http.ServeMux
-	svc    *continuityService
-	vol    *lockedVolume
-	people *PrincipalStore
-	macs   map[string][3]string // person name -> instance ID, poll token, device digest
-	ids    map[string]string    // person name -> person ID
-	h      *collectionsAPI
+	stopReload func()
+	t          *testing.T
+	a          *API
+	mux        *http.ServeMux
+	svc        *continuityService
+	vol        *lockedVolume
+	people     *PrincipalStore
+	macs       map[string][3]string // person name -> instance ID, poll token, device digest
+	ids        map[string]string    // person name -> person ID
+	h          *collectionsAPI
 }
 
 const collectionsAdminKey = "test-admin-key"
@@ -149,8 +150,8 @@ func newCollectionsEnv(t *testing.T) *collectionsEnv {
 	if err != nil {
 		t.Fatal(err)
 	}
-	startRealProxyReloader(t, proxyDir)
-	env := &collectionsEnv{t: t, svc: svc, vol: vol, people: people, macs: map[string][3]string{}, ids: map[string]string{}}
+	stopReload := startRealProxyReloader(t, proxyDir)
+	env := &collectionsEnv{stopReload: stopReload, t: t, svc: svc, vol: vol, people: people, macs: map[string][3]string{}, ids: map[string]string{}}
 	for i, spec := range []struct{ name, grant string }{
 		{"Ann", "/Clients/A"}, {"Bob", "/Clients/B"}, {"Al", ""}, {"Nia", "/Clients/N"}, {"Pending", ""}, {"Nobody", ""},
 	} {

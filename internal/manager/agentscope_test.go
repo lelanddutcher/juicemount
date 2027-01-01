@@ -37,7 +37,7 @@ func TestAgentProjectScope(t *testing.T) {
 		}
 	}
 	m := e.mint("Al", map[string]any{"name": "agent", "projects": []string{"/Clients/A", "/Clients/a", "/Clients/B"}, "write_budget_bytes": 1000})
-	if v := m.AgentToken; !v.Scoped || len(v.Projects) != 2 || v.WriteBudgetBytes != 1000 || v.WriteBudgetEnforced == nil || *v.WriteBudgetEnforced {
+	if v := m.AgentToken; !v.Scoped || len(v.Projects) != 2 || v.WriteBudgetBytes != 1000 || v.WriteBudgetEnforced == nil || !*v.WriteBudgetEnforced || v.ProxyLogin != "agent-"+v.ID {
 		t.Fatalf("%+v", v)
 	}
 	// A Manager without scopes compares the plain hash, so it refuses this token.

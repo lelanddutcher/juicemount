@@ -63,6 +63,10 @@ char* NFSServerUnpin(char* rootPath);
 char* NFSServerCacheStatus(void);
 char* NFSServerSetOffline(int on);
 int NFSServerIsOffline(void);
+// Service-managed safe metadata archive (Bug 8): refuses while active or when
+// any spool/offline-write rows exist, archives metadata.db (+ -wal/-shm) to a
+// timestamped backup directory, and clears the stale volume binding.
+char* NFSServerArchiveMetadata(char* dbPath);
 
 // Logging — bridge a Swift-side line into the Go rotating file log
 // (~/Library/Logs/JuiceMount/juicemount.log), prefixed "[swift]".

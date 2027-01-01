@@ -23,6 +23,7 @@ const (
 	OpRestore     = "restore"      // Items
 	OpRestoreFrom = "restore_from" // Folder
 	OpRemove      = "remove"       // Marks
+	OpBranch      = "branch"       // From, To
 )
 
 // Item is one entry to restore. Stamp is Entry.Stamp of what the user saw; 0
@@ -53,6 +54,9 @@ type Request struct {
 	// Zone is the time zone of the person, in minutes east of UTC, for the time
 	// in a copy's name. Without it the server's zone counts.
 	Zone *int `json:"zone,omitempty"`
+	// From and To are the folder of a branch and its new path.
+	From string `json:"from,omitempty"`
+	To   string `json:"to,omitempty"`
 }
 
 // Reply is what an operation did. Err is set when it stopped before the end;
@@ -61,6 +65,7 @@ type Reply struct {
 	Restored []Restored     `json:"restored,omitempty"`
 	Removed  *Removed       `json:"removed,omitempty"`
 	History  *HistoryReport `json:"history,omitempty"`
+	Branch   *Branched      `json:"branch,omitempty"`
 	Err      *Error         `json:"error,omitempty"`
 }
 

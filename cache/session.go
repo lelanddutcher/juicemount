@@ -228,7 +228,11 @@ func (s *Session) Qualify(caller context.Context) error {
 	s.mu.Unlock()
 	live, err := readVolumeBindingWithDeadline(ctx, probe, s.cfg.LogicalURL, false, s.cfg.Selection...)
 	if err == nil && binding != (VolumeBinding{}) && binding != live {
-		err = ErrVolumeBinding
+		if binding.Backend == live.Backend && binding.UUID != live.UUID {
+			err = &VolumeUUIDMismatchError{ExpectedUUID: binding.UUID, ObservedUUID: live.UUID}
+		} else {
+			err = ErrVolumeBinding
+		}
 	}
 	var created *Reader
 	var readerError error

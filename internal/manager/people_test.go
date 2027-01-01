@@ -22,7 +22,12 @@ import (
 // reads.
 func startRealProxyReloader(t *testing.T, dir string) (stop func()) {
 	t.Helper()
-	r, err := respproxy.NewPrincipalReloader(filepath.Join(dir, proxyPrincipalsName), respproxy.NewAuthenticator(nil))
+	return startProxyReloadLoop(t, dir, respproxy.NewAuthenticator(nil))
+}
+
+func startProxyReloadLoop(t *testing.T, dir string, auth *respproxy.Authenticator) (stop func()) {
+	t.Helper()
+	r, err := respproxy.NewPrincipalReloader(filepath.Join(dir, proxyPrincipalsName), auth)
 	if err != nil {
 		t.Fatal(err)
 	}
