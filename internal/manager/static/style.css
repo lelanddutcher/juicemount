@@ -2640,3 +2640,7 @@ pre,
     transition-duration: 0.01ms !important;
   }
 }
+
+/* Branches: long paths wrap beside their button. */
+#branch-list li,
+#diff-list li { grid-template-columns: minmax(0, 1fr) max-content; overflow-wrap: anywhere; }
