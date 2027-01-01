@@ -318,7 +318,7 @@ func TestPeerRejectedEventLosesLease(t *testing.T) {
 // instead of the 100 ms CallTimeout.
 func TestPrepareMountpointHonorsCallerDeadline(t *testing.T) {
 	conn := newFakeConn(func(r Request) (Response, error) {
-		time.Sleep(300 * time.Millisecond)
+		<-time.After(300 * time.Millisecond) //tier0:allow test-sleep: models a daemon slower than CallTimeout
 		return Response{Code: CodeOK, Mountpoint: &MountpointResult{Request: *r.Mountpoint, State: MountpointCreated}}, nil
 	})
 	c, _ := clientWith(conn)
