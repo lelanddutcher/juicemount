@@ -194,12 +194,23 @@ func (e *DirectEngine) lost(err error) bool {
 	if errors.Is(err, errNoHelper) || errors.As(err, &refused) && refused.Op == wire.OpHello {
 		return true
 	}
-	if _, answered := hybridErr(err); answered || errors.Is(err, context.DeadlineExceeded) { // which is a net.Error too
+	return helperCut(err)
+}
+
+// helperCut reports that a helper went away in a call, before its answer: the socket
+// ended or failed. A full lane (ErrNoPlace) is none, nor is any other wrapped errno (a
+// syscall.Errno is a net.Error too), nor errHelperGone.
+func helperCut(err error) bool {
+	if err == nil || errors.Is(err, errHelperGone) || errors.Is(err, enginehost.ErrNoPlace) {
 		return false
 	}
-	var socket net.Error
+	if _, answered := hybridErr(err); answered || errors.Is(err, context.DeadlineExceeded) {
+		return false
+	}
+	var socket *net.OpError
 	return errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, enginehost.ErrClosed) ||
-		errors.Is(err, net.ErrClosed) || errors.As(err, &socket)
+		errors.Is(err, net.ErrClosed) || errors.As(err, &socket) ||
+		errors.Is(err, syscall.EPIPE) || errors.Is(err, syscall.ECONNRESET)
 }
 
 // steady runs step, again if the helper was lost in it, until helperPatience is over.

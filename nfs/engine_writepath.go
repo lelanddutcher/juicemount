@@ -87,14 +87,22 @@ func foregroundCtx() (context.Context, context.CancelFunc) {
 	return context.WithTimeout(context.Background(), retainedWriteTimeout())
 }
 
-// foregroundErr turns an ended deadline into the retryable answer (JUKEBOX): any
-// other error is the volume's and stays as it is.
+// foregroundErr turns an ended deadline into the retryable answer (JUKEBOX), and so a
+// helper that is away for a moment: without one nothing was sent (errNotSent), and
+// one that went away in the call may have made the change (errFUSETimeout), as a call
+// that ran out of time. Past blipParkWindow that is errHelperGone, an EIO. Any other
+// error is the volume's and stays as it is.
 func foregroundErr(err error) error {
-	if errors.Is(err, enginehost.ErrCallEnded) {
+	switch {
+	case errors.Is(err, enginehost.ErrCallEnded):
 		return errCallEnded
-	}
-	if errors.Is(err, context.DeadlineExceeded) {
+	case errors.Is(err, context.DeadlineExceeded):
 		return errFUSETimeout
+	case !blipParkEnabled:
+	case errors.Is(err, errNoHelper):
+		return fmt.Errorf("%w: %w", errNotSent, err)
+	case errors.Is(err, errHelperCut):
+		return fmt.Errorf("%w: %w", errFUSETimeout, err)
 	}
 	return err
 }
@@ -110,7 +118,11 @@ var errNotSent = fmt.Errorf("%w before the change", errCallEnded)
 // notSent is foregroundErr of a look before the change. A look that says nothing about
 // the name (EIO: the server did not answer the helper) is one that ran out of time.
 func notSent(err error) error {
-	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, errFUSETimeout) || errors.Is(err, syscall.EIO) {
+	switch {
+	case errors.Is(err, errHelperGone):
+		return err
+	case errors.Is(err, context.DeadlineExceeded), errors.Is(err, errFUSETimeout), errors.Is(err, syscall.EIO),
+		blipParkEnabled && errors.Is(err, errHelperCut):
 		return errNotSent
 	}
 	return err

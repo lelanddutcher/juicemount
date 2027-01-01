@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"math"
 	"os"
 	"path/filepath"
 	"sync"
@@ -397,8 +398,9 @@ func TestLateRemoveRetryTransientStatError(t *testing.T) {
 				}
 				free()
 
-				// Inject a single transient error in lookNowBounded (while link is not in doubt):
-				// mount hits redisFileAt; direct hits cutClient.Lookup via a.busy.
+				// Inject a transient error in lookNowBounded (while link is not in doubt):
+				// mount hits redisFileAt once; direct finds no place in the helper for as long
+				// as the look waits for one (a single refusal is waited out, engine_places.go).
 				if a.cl == nil {
 					wasRedis := redisFileAt
 					var failOnce atomic.Bool
@@ -410,7 +412,7 @@ func TestLateRemoveRetryTransientStatError(t *testing.T) {
 					}
 					t.Cleanup(func() { redisFileAt = wasRedis })
 				} else {
-					a.busy.Store(1)
+					a.busy.Store(math.MaxInt32)
 					t.Cleanup(func() { a.busy.Store(0) })
 				}
 
@@ -418,6 +420,7 @@ func TestLateRemoveRetryTransientStatError(t *testing.T) {
 				if !errors.Is(err, errFUSETimeout) {
 					t.Fatalf("retry with transient stat err (%s): got %v, want errFUSETimeout", how, err)
 				}
+				a.busy.Store(0)
 				if err := a.asksAgain(func() error { return a.fs().Remove("x.json") }); err != nil {
 					t.Fatalf("final retry (%s): %v", how, err)
 				}

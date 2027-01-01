@@ -17,6 +17,7 @@ import (
 
 	"github.com/juicedata/juicefs/pkg/jmengine/wire"
 	"github.com/lelanddutcher/juicemount/internal/enginehost"
+	"github.com/lelanddutcher/juicemount/internal/jmlog"
 	"github.com/lelanddutcher/juicemount/metadata"
 	"golang.org/x/sys/unix"
 )
@@ -572,15 +573,90 @@ func (h *doorReadHandle) Close() error {
 	if !h.closed.CompareAndSwap(false, true) {
 		return nil
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), doorStatTimeout)
-	defer cancel()
-	err := h.cl.Release(ctx, h.ino, h.fh)
-	for _, gone := range []error{enginehost.ErrClosed, io.EOF, io.ErrUnexpectedEOF, syscall.EPIPE, syscall.ECONNRESET, net.ErrClosed} {
-		if errors.Is(err, gone) {
-			return nil
-		}
+	err := h.release(context.Background())
+	switch {
+	case errors.Is(err, enginehost.ErrNoPlace):
+		// A lane that is taken sent nothing: the helper would keep the file open for
+		// good. The release waits in line for a place, but not the open that made room
+		// in the pool of handles (closeHandles).
+		h.releaseLater()
+		return nil
+	case releaseGone(err):
+		return nil
 	}
 	return mapErr(err)
+}
+
+// releaseGone reports a release whose client is gone: so is the handle.
+func releaseGone(err error) bool {
+	for _, gone := range []error{enginehost.ErrClosed, io.EOF, io.ErrUnexpectedEOF, syscall.EPIPE, syscall.ECONNRESET, net.ErrClosed} {
+		if errors.Is(err, gone) {
+			return true
+		}
+	}
+	return false
+}
+
+// The releases that found no place wait in a line of their client, and its own worker
+// sends them as places free, taking turns. So a client whose lane stays full holds up
+// no other. A release ends when the helper answers or its client is closed (a helper
+// that went away, or the next one came: the handle has gone with it). A closed engine
+// does not close its helper, so its releases still go. The worker ends when its line is
+// empty. A release that fails is told.
+var (
+	releaseLinesMu sync.Mutex
+	releaseLines   = map[hybridClient][]*doorReadHandle{}
+)
+
+func (h *doorReadHandle) releaseLater() {
+	releaseLinesMu.Lock()
+	defer releaseLinesMu.Unlock()
+	line, working := releaseLines[h.cl]
+	releaseLines[h.cl] = append(line, h)
+	if !working {
+		go releaseInLine(h.cl)
+	}
+}
+
+// nextRelease takes the first release of cl's line, or ends the line: ok is false.
+func nextRelease(cl hybridClient, again *doorReadHandle) (h *doorReadHandle, ok bool) {
+	releaseLinesMu.Lock()
+	defer releaseLinesMu.Unlock()
+	line := releaseLines[cl]
+	if again != nil {
+		line = append(line, again) // its turn comes after the others
+	}
+	if len(line) == 0 {
+		delete(releaseLines, cl)
+		return nil, false
+	}
+	releaseLines[cl] = line[1:]
+	return line[0], true
+}
+
+func releaseInLine(cl hybridClient) {
+	var again *doorReadHandle
+	for {
+		h, ok := nextRelease(cl, again)
+		if !ok {
+			return
+		}
+		again = nil
+		switch err := h.release(context.Background()); {
+		case errors.Is(err, enginehost.ErrNoPlace):
+			again = h
+			time.Sleep(inPlacePause)
+		case err != nil && !releaseGone(err):
+			jmlog.Warn("engine: the helper did not release a read handle", "inode", h.ino, "error", err.Error())
+		}
+	}
+}
+
+// release is one Release of the handle, in doorStatTimeout.
+func (h *doorReadHandle) release(parent context.Context) error {
+	ctx, cancel := context.WithTimeout(parent, doorStatTimeout)
+	defer cancel()
+	return h.cl.Release(ctx, h.ino, h.fh)
 }
 
 var wireTypes = map[uint8]uint32{1: unix.S_IFREG, 2: unix.S_IFDIR, 3: unix.S_IFLNK, 4: unix.S_IFIFO, 5: unix.S_IFBLK, 6: unix.S_IFCHR, 7: unix.S_IFSOCK}

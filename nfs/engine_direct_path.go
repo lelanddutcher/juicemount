@@ -6,7 +6,6 @@ import (
 	"io/fs"
 	"path"
 	"syscall"
-	"time"
 
 	"github.com/juicedata/juicefs/pkg/jmengine/wire"
 )
@@ -62,25 +61,29 @@ var errWalk = errors.New("the path is resolved name by name")
 // the metadata server has it now. The last name is not followed when it is a
 // symbolic link.
 func (e *DirectEngine) ResolvePath(ctx context.Context, rel string) (EngineMetaAttr, error) {
+	return readWhenFree(ctx, func() (EngineMetaAttr, error) { return e.resolvePath(ctx, rel) })
+}
+
+func (e *DirectEngine) resolvePath(ctx context.Context, rel string) (EngineMetaAttr, error) {
 	if err := liveWrite(&e.closed, ctx); err != nil {
 		return EngineMetaAttr{}, err
 	}
-	cl := e.src.Client()
-	if cl == nil {
-		// Said as every other call says it: a write in place waits for the next helper.
-		e.awayAt.CompareAndSwap(0, time.Now().UnixNano())
-		return EngineMetaAttr{}, errNoHelper
+	// Said as every other call says it: a write in place waits for the next helper.
+	cl, err := e.client()
+	if err != nil {
+		return EngineMetaAttr{}, err
 	}
 	pc, ok := cl.(pathClient)
 	if !ok || !pc.SupportsResolve() {
 		return EngineMetaAttr{}, errWalk
 	}
 	a, err := pc.Resolve(ctx, directRootInode, rel)
+	err = e.heard(writeErr(ctx, err)) // an answer, a good one too, ends an absence
 	switch {
 	case errors.Is(err, syscall.ENOTSUP), errors.Is(err, syscall.ENOSYS):
 		return EngineMetaAttr{}, errWalk
 	case err != nil:
-		return EngineMetaAttr{}, writeErr(ctx, err)
+		return EngineMetaAttr{}, err
 	case a.Inode == 0:
 		return EngineMetaAttr{}, errWalk
 	}
