@@ -322,6 +322,7 @@ func (s *Service) Register(caller Caller, req RegisterRequest) (Receipt, error) 
 	if err := s.store.Put(r); err != nil {
 		return Receipt{}, err
 	}
+	s.logf("unmountd: registered op=%s fsid=%s type=%s on=%q from=%q by %s", r.OpID, r.FSID, r.Type, r.MntOnName, r.MntFromName, caller)
 	return r, nil
 }
 
@@ -335,6 +336,7 @@ func (s *Service) Retire(ctx context.Context, caller Caller, opID string, req Re
 	}
 	// A new owner request supersedes an earlier Cancel.
 	s.setWithdrawn(jobKey{caller.UID, opID}, false)
+	s.logf("unmountd: retire requested uid=%d op=%s liveness=%v eject_now=%v", caller.UID, opID, req.Liveness, req.EjectNow)
 	j, err := s.startOrJoin(caller, opID, req)
 	if err != nil {
 		return Outcome{}, err
@@ -480,6 +482,7 @@ func (s *Service) run(j *job) {
 		s.logf("unmountd: op=%s revived by a request that arrived as it was withdrawn", j.key.op)
 	}
 	j.update(func(o *Outcome) { *o = out })
+	s.logf("unmountd: op=%s finished state=%s reason=%q syscalls=%d forced=%v err=%v", j.key.op, out.State, out.Reason, out.Syscalls, out.Forced, out.Err)
 	if s.beforeRemove != nil {
 		s.beforeRemove(j.key.op)
 	}

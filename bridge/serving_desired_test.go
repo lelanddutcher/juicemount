@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
@@ -676,5 +677,106 @@ func TestRetiredServingUpgradeGuardRetainsCallerFence(t *testing.T) {
 	}
 	if _, err := validateRetiredServingForUpgrade(l, "wrong-build"); err == nil {
 		t.Fatal("wrong expected build admitted")
+	}
+}
+
+// servingDesiredV052Keys: the JSON shape v0.5.2 reads with DisallowUnknownFields
+// (v0.5.1 also lacks the omitempty config.volume_name and config.engine_level).
+// Never add a key: going back to 0.5.2 after Stop everything would break.
+var servingDesiredV052Keys = map[string]string{
+	"":      "version build root revision desired config owner nfs_phase nfs_record",
+	"owner": "version build root instance config_digest claim_id mount_id startup_probe_id",
+	"config": "redis_url fuse_path mount_point volume_name listen_addr db_path cache_size metrics_addr log_file " +
+		"log_level bucket_override juicefs_bin spool_dir fuse_metrics_addr net_control_url net_authkey net_hostname " +
+		"net_nas_addr spool_enable spool_size_gb replacement_recovery native_preview_warm open_cache_ttl " +
+		"memory_buffer_mb membuf_file_limit_mb reconcile_seconds object_access_key object_secret_key engine_level",
+	"nfs_record":       "version operation_id boot_id spec state mount",
+	"nfs_record.spec":  "mount_path source endpoint export_path metadata_path",
+	"nfs_record.mount": "path source type fsid",
+}
+
+// checkV052Shape checks every key of a decoded record (typ nil) or every
+// json tag of a record type, set or omitempty, against v0.5.2's shape.
+func checkV052Shape(t *testing.T, path string, v any, typ reflect.Type) {
+	t.Helper()
+	keys := map[string]any{}
+	if obj, ok := v.(map[string]any); ok {
+		keys = obj
+	}
+	for typ != nil && typ.Kind() == reflect.Pointer {
+		typ = typ.Elem()
+	}
+	for i := 0; typ != nil && typ.Kind() == reflect.Struct && i < typ.NumField(); i++ {
+		name, _, _ := strings.Cut(typ.Field(i).Tag.Get("json"), ",")
+		keys[name] = typ.Field(i).Type
+	}
+	for k, child := range keys {
+		if !strings.Contains(" "+servingDesiredV052Keys[path]+" ", " "+k+" ") {
+			t.Fatalf("%s.%s is unknown to v0.5.2", path, k)
+		}
+		ct, _ := child.(reflect.Type)
+		checkV052Shape(t, strings.TrimPrefix(path+"."+k, "."), child, ct)
+	}
+}
+
+// LIFE-6: no field of the live record types, set or not, is unknown to
+// v0.5.2, and a real Stop of a bound volume writes only v0.5.2 keys.
+func TestServingDesiredStoppedRecordStaysLegacyReadable(t *testing.T) {
+	checkV052Shape(t, "", nil, reflect.TypeOf(servingDesiredRecord{}))
+	_, owner, revision := confirmedServingFixture(t)
+	rec := &mountbroker.Record{Version: 1, OperationID: "op", BootID: "boot", State: mountbroker.Observed,
+		Mount: &mounttable.MountEntry{Path: "/Volumes/v", Source: "127.0.0.1:/jm-x/v", Type: "nfs"}}
+	if err := updateServingDesired(revision, func(r *servingDesiredRecord) error {
+		r.NFSPhase, r.NFSRecord = "bound", rec
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := stopServingDesired(); err != nil {
+		t.Fatal(err)
+	}
+	raw, _ := os.ReadFile(filepath.Join(owner.Root, servingDesiredLeaf))
+	var v any
+	if json.Unmarshal(raw, &v) != nil || !bytes.Contains(raw, []byte(`"desired":"stopped"`)) {
+		t.Fatalf("stopped record unreadable:\n%s", raw)
+	}
+	checkV052Shape(t, "", v, nil)
+}
+
+// LIFE-6: a record from a newer build names that build and the way back,
+// instead of a bare JSON error or an unrelated address complaint.
+func TestServingDesiredNewerSchemaNamesWriter(t *testing.T) {
+	servingDesiredFixture(t)
+	if _, err := stopServingDesired(); err != nil {
+		t.Fatal(err)
+	}
+	scope, _, err := selectedOwnerScope()
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(scope.Root, servingDesiredLeaf)
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	newer := bytes.Replace(raw, []byte(`"build":"`+version.Commit+`"`), []byte(`"build":"future-build"`), 1)
+	for name, body := range map[string][]byte{
+		"unknown field": bytes.Replace(newer, []byte(`{"version":1,`), []byte(`{"version":1,"future":true,`), 1),
+		"version 2":     bytes.Replace(newer, []byte(`{"version":1,`), []byte(`{"version":2,`), 1),
+	} {
+		if err := os.WriteFile(path, body, 0600); err != nil {
+			t.Fatal(err)
+		}
+		_, err := readServingDesired()
+		if !errors.Is(err, errServingDesiredNewerSchema) || !strings.Contains(err.Error(), `Stop everything in build "future-build"`) {
+			t.Fatalf("%s: diagnostic = %v", name, err)
+		}
+	}
+	// Corrupt or same-build bytes are unreadable, not "another build".
+	for _, body := range [][]byte{[]byte(`{}`), bytes.Replace(raw, []byte(`{"version":1,`), []byte(`{"version":1,"x":1,`), 1)} {
+		os.WriteFile(path, body, 0600)
+		if _, err := readServingDesired(); err == nil || errors.Is(err, errServingDesiredNewerSchema) {
+			t.Fatalf("%s misread as another build: %v", body, err)
+		}
 	}
 }

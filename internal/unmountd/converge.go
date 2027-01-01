@@ -252,12 +252,21 @@ func (s *Service) converge(j *job) Outcome {
 			continue // another job's call is in the kernel; loop top waits
 		}
 		pre = snap
+		first := false
 		j.update(func(o *Outcome) {
+			first = o.Syscalls == 0
 			o.Syscalls++
 			if flags&FlagForce != 0 {
 				o.Forced = true
 			}
 		})
+		// Every force is logged; an ordinary call only once per job, since a
+		// busy volume retries it with backoff for as long as it stays busy.
+		if flags&FlagForce != 0 {
+			s.logf("unmountd: forcing op=%s fsid=%s eject_now=%v liveness=%v", r.OpID, r.FSID, j.request().EjectNow, j.request().Liveness)
+		} else if first {
+			s.logf("unmountd: unmounting op=%s fsid=%s on=%q", r.OpID, r.FSID, r.MntOnName)
+		}
 		select {
 		case <-c.done:
 			if flags == FlagNoBlock && len(v.Descendants) > 0 && isErrno(c.err, syscall.EBUSY) {

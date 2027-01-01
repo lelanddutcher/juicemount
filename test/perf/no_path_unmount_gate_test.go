@@ -112,8 +112,8 @@ var gateAllowlist = []gateAllow{
 	},
 	{
 		path: "scripts/uninstall.sh", pattern: "sudo",
-		line: regexp.MustCompile(`SUDOERS_FILE|/etc/sudoers\.d/juicemount-mount|Legacy sudoers rule`),
-		why:  "removes the legacy /etc/sudoers.d/juicemount-mount rule that older versions offered; that rule granted passwordless umount, so removing it is the hardening step",
+		line: regexp.MustCompile(`SUDOERS_FILE|/etc/sudoers\.d/juicemount-mount|Legacy sudoers rule|\[dry-run\] sudo|sudo -n "\$@"|^\s*sudo "\$@"$|sudo launchctl bootout system/\$HELPER_LABEL|\$SYSTEM_(SUPPORT|LOG)_DIR \(needs sudo\)|sudo rm -rf \\"\$d\\"`),
+		why:  "uninstall.sh only uses sudo to remove legacy /etc/sudoers.d/juicemount-mount, bootout system/com.juicemount.unmountd after mounts are gone, and remove /Library/{Application Support,Logs}/JuiceMount; it never runs umount",
 	},
 	{
 		path: "cmd/jmctl/main.go", pattern: "umount",

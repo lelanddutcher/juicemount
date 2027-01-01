@@ -52,7 +52,7 @@ func readServingDesired() (servingDesiredRecord, error) {
 	}
 	if r.Build != version.Commit {
 		if r.Desired != "stopped" {
-			return servingDesiredRecord{}, errors.New("legacy desired state is not stopped")
+			return servingDesiredRecord{}, fmt.Errorf("legacy desired state is not stopped: build %q left %q; choose Stop everything in that build first", r.Build, r.Desired)
 		}
 		// Preserve H-13's never-owned stopped record. A previously mounted
 		// record needs terminal proof, not merely a stopped label.
@@ -100,7 +100,10 @@ func readServingDesiredRecord(scope appisolation.Scope, leaf string) (servingDes
 	d := json.NewDecoder(bytes.NewReader(data))
 	d.DisallowUnknownFields()
 	if err := d.Decode(&r); err != nil {
-		return servingDesiredRecord{}, err
+		return servingDesiredRecord{}, servingDesiredSchemaError(data, err)
+	}
+	if r.Version != 1 {
+		return servingDesiredRecord{}, servingDesiredSchemaError(data, fmt.Errorf("schema version %d", r.Version))
 	}
 	if err := d.Decode(new(any)); err != io.EOF {
 		return servingDesiredRecord{}, errors.New("desired record trailing data")
@@ -121,6 +124,29 @@ func readServingDesiredRecord(scope appisolation.Scope, leaf string) (servingDes
 		return servingDesiredRecord{}, errors.New("bound NFS operation unavailable")
 	}
 	return r, nil
+}
+
+// errServingDesiredNewerSchema marks a desired record this build cannot parse
+// because another (usually newer) build wrote fields or a version it lacks.
+var errServingDesiredNewerSchema = errors.New("serving-desired.json was written by another JuiceMount build with a schema this build does not know")
+
+// servingDesiredSchemaError names the writer of an unreadable record so a
+// downgrade failure says "use Stop everything in build X", not a bare JSON error.
+func servingDesiredSchemaError(data []byte, cause error) error {
+	var peek struct {
+		Version int    `json:"version"`
+		Build   string `json:"build"`
+		Desired string `json:"desired"`
+	}
+	if json.Unmarshal(data, &peek) != nil || (peek.Version <= 1 && (peek.Build == "" || peek.Build == version.Commit)) {
+		return fmt.Errorf("desired record unreadable: %w", cause)
+	}
+	writer := "the newer JuiceMount"
+	if peek.Build != "" {
+		writer = fmt.Sprintf("build %q", peek.Build)
+	}
+	return fmt.Errorf("%w (schema %d, build %q, desired %q; this build %q): %v; choose Stop everything in %s, then start this build",
+		errServingDesiredNewerSchema, peek.Version, peek.Build, peek.Desired, version.Commit, cause, writer)
 }
 
 // Caller owns servingDesiredMu. An uncertain write is a HOLD, including

@@ -9,6 +9,9 @@
 // alone: arming orphan retirement with no transport would retire live mounts
 // whose owners have no way to reclaim them.
 //
+// It logs to stderr and to a bounded file (-log, default
+// /Library/Logs/JuiceMount/unmountd.log, one ".1" predecessor).
+//
 // Two flags run without root and exit, for scripts/verify-build.sh:
 //
 //	-print-requirements          the peer code-signing requirements compiled in
@@ -46,6 +49,7 @@ func run(args []string, euid int, stderr io.Writer) int {
 	fs := flag.NewFlagSet("juicemount-unmountd", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	root := fs.String("root", defaultRoot, "root-owned receipt directory")
+	logPath := fs.String("log", defaultLogPath, "bounded log file (rotates to .1); stderr is kept")
 	printReq := fs.Bool("print-requirements", false, "print the compiled-in peer code-signing requirements and exit")
 	checkPath := fs.String("check-peer", "", "statically check the signed code at this path against a listener requirement and exit")
 	checkRole := fs.String("check-peer-role", "service", "listener for -check-peer: service or status")
@@ -73,6 +77,12 @@ func run(args []string, euid int, stderr io.Writer) int {
 	if euid != 0 {
 		logger.Print("refusing to run: must be root (launched by launchd as a LaunchDaemon)")
 		return 1
+	}
+	if blog, err := openBoundedLog(*logPath, euid, defaultLogLimit); err != nil {
+		logger.Printf("log file %s unavailable, stderr only: %v", *logPath, err)
+	} else {
+		defer blog.Close()
+		logger.SetOutput(teeWriter{stderr, blog})
 	}
 	if err := os.MkdirAll(filepath.Dir(*root), 0o755); err != nil {
 		logger.Printf("receipt parent: %v", err)
