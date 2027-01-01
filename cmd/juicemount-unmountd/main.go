@@ -82,7 +82,7 @@ func run(args []string, euid int, stderr io.Writer) int {
 		logger.Printf("log file %s unavailable, stderr only: %v", *logPath, err)
 	} else {
 		defer blog.Close()
-		logger.SetOutput(io.MultiWriter(stderr, blog))
+		logger.SetOutput(teeWriter{stderr, blog})
 	}
 	if err := os.MkdirAll(filepath.Dir(*root), 0o755); err != nil {
 		logger.Printf("receipt parent: %v", err)

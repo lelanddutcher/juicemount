@@ -101,7 +101,6 @@ SPOOL_DIR="$APP_SUPPORT_DIR/spool"
 LOG_DIR="$HOME/Library/Logs/JuiceMount"
 JUICEFS_CACHE_DIR="$HOME/.juicefs/cache"
 DEFAULTS_DOMAIN="com.juicemount.app"
-FUSE_INTERNAL="$STATE_DIR/fuse-internal"
 SYSTEM_SUPPORT_DIR="/Library/Application Support/JuiceMount"
 SYSTEM_LOG_DIR="/Library/Logs/JuiceMount"
 KEYCHAIN_SERVICES="com.juicemount.redis-metadata com.juicemount.agent-token"
@@ -183,25 +182,58 @@ jm_processes() {
     [ "$count" -gt 0 ] || return 2
 }
 
-# jm_mounts — prints the mount point of every JuiceMount volume:
+# mount_table — the mount list, or status 2 when the query fails or is
+# empty (a Mac always has "/"). Uncertainty is never absence.
+mount_table() {
+    local out
+    out="$(mount)" || return 2
+    [ -n "$out" ] || return 2
+    printf '%s\n' "$out"
+}
+
+# The folders this script deletes, also in their /private and resolved
+# spellings, since mount(8) prints the kernel's path.
+GUARD_ROOTS=()
+for d in "$STATE_DIR" "$APP_SUPPORT_DIR" "$LOG_DIR" "$JUICEFS_CACHE_DIR"; do
+    GUARD_ROOTS+=("$d" "/private$d")
+    real="$(cd "$d" 2>/dev/null && pwd -P)" && GUARD_ROOTS+=("$real")
+done
+
+# jm_mounts — prints each JuiceMount volume, and each mount inside a folder
+# this script deletes (the engine's fuse-internal and its generations):
 #   127.0.0.1:/jm-<32 hex>[/<name>] on /Volumes/NAME (nfs, ...)   current
 #   127.0.0.1:/ on /Volumes/NAME (nfs, ...)                        0.4 and older
-#   JuiceFS:<vol> on PATH (macfuse, ...)                           engine mount
+#   JuiceFS:<vol name> on PATH (macfuse, ...)                      engine mount
 # A <name> holds no "/", so the first " on /" ends the source even when the
-# name itself contains " on ". A failed mount query returns 2.
+# name contains spaces or " on ". Patterns sit in variables for bash 3.2.
 jm_mounts() {
-    local out line
-    out="$(mount)" || return 2
+    local out line root
+    local nfs_re='^127\.0\.0\.1:/(jm-[0-9a-f]{32}(/[^/]*)?)? on (/.*) \(nfs[,)]'
+    local fuse_re='^JuiceFS:[^/]* on (/.*) \((macfuse|osxfuse|fuse)'
+    out="$(mount_table)" || return 2
     while IFS= read -r line; do
-        if [[ "$line" =~ ^127\.0\.0\.1:/(jm-[0-9a-f]{32}(/[^/]*)?)?\ on\ (/.*)\ \(nfs[,\)] ]]; then
+        if [[ "$line" =~ $nfs_re ]]; then
             printf '%s\n' "${BASH_REMATCH[3]}"
-        elif [[ "$line" =~ ^JuiceFS:[^\ ]*\ on\ (/.*)\ \((macfuse|osxfuse|fuse) ]]; then
+        elif [[ "$line" =~ $fuse_re ]]; then
             printf '%s\n' "${BASH_REMATCH[1]}"
-        elif [[ "$line" == *" on $FUSE_INTERNAL ("* ]]; then
-            printf '%s\n' "$FUSE_INTERNAL"
+        else
+            for root in "${GUARD_ROOTS[@]}"; do
+                case "$line" in
+                    *" on $root ("*|*" on $root/"*) printf '%s (or inside it)\n' "$root"; break ;;
+                esac
+            done
         fi
     done <<< "$out"
     return 0
+}
+
+# count_spool — files in the write spool (uploads that never reached the
+# server), or status 2 when the spool cannot be read completely.
+count_spool() {
+    local list
+    [ -e "$SPOOL_DIR" ] || { echo 0; return 0; }
+    list="$(find "$SPOOL_DIR" -type f ! -name 'manifest.log')" || return 2
+    if [ -z "$list" ]; then echo 0; else printf '%s\n' "$list" | wc -l | tr -d ' '; fi
 }
 
 # ---------------------------------------------------------------------------
@@ -263,11 +295,10 @@ note "(its bundled juicefs goes with it) and macFUSE."
 echo ""
 
 # Spool check — pending uploads are data that exists ONLY on this Mac.
-SPOOL_FILES=0
-if [ -d "$SPOOL_DIR" ]; then
-    SPOOL_FILES=$(find "$SPOOL_DIR" -type f ! -name 'manifest.log' 2>/dev/null | wc -l | tr -d ' ')
-fi
-if [ "$SPOOL_FILES" -gt 0 ]; then
+SPOOL_FILES="$(count_spool 2>/dev/null)" || SPOOL_FILES=unreadable
+if [ "$SPOOL_FILES" = unreadable ]; then
+    warn "cannot read all of $SPOOL_DIR; it is kept (it may hold unsent saves)."
+elif [ "$SPOOL_FILES" -gt 0 ]; then
     echo "!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!"
     warn "the write spool still contains $SPOOL_FILES file(s), $(du_h "$SPOOL_DIR") at:"
     warn "  $SPOOL_DIR"
@@ -338,22 +369,38 @@ fi
 note "nothing mounted, nothing serving."
 
 info "Stopping the eject helper ($HELPER_LABEL)"
+# Stopped means: no longer loaded (it is started on demand, so an idle
+# helper shows no process) AND a successful process query shows none.
+helper_gone() {
+    local procs
+    procs="$(jm_processes)" || return 1
+    ! printf '%s\n' "$procs" | grep -q '^helper '
+}
 HELPER_STOPPED=0
-if as_root launchctl bootout "system/$HELPER_LABEL" 2>/dev/null; then
-    HELPER_STOPPED=1
-elif ! jm_processes | grep -q '^helper '; then
-    HELPER_STOPPED=1  # not loaded
+if as_root launchctl bootout "system/$HELPER_LABEL" 2>/dev/null ||
+    ! launchctl print "system/$HELPER_LABEL" >/dev/null 2>&1; then
+    waited=0
+    until helper_gone || [ "$waited" -ge 10 ]; do
+        sleep 1
+        waited=$((waited + 1))
+    done
+    helper_gone && HELPER_STOPPED=1
 fi
 if [ "$HELPER_STOPPED" -eq 1 ]; then
     note "stopped."
 else
-    warn "could not stop the eject helper (needs an administrator password)."
+    warn "could not stop the eject helper, or could not prove it stopped."
     kept "eject helper and $SYSTEM_SUPPORT_DIR, $SYSTEM_LOG_DIR — rerun in a Terminal to give the password"
 fi
 
-# A SEPARATE, explicit confirmation if un-uploaded spool data exists.
+# Count the spool again now that nothing can add to it: a save made while
+# the app and service stopped counts. A SEPARATE, explicit confirmation if
+# un-uploaded spool data exists; an unreadable spool is kept.
 REMOVE_APP_SUPPORT=1
-if [ "$SPOOL_FILES" -gt 0 ]; then
+if ! SPOOL_FILES="$(count_spool)"; then
+    REMOVE_APP_SUPPORT=0
+    kept "$APP_SUPPORT_DIR (the spool could not be read completely)"
+elif [ "$SPOOL_FILES" -gt 0 ]; then
     if [ "$DELETE_PENDING_UPLOADS" -eq 1 ]; then
         warn "--delete-pending-uploads given: deleting $SPOOL_FILES un-uploaded file(s)."
     elif [ "$ASSUME_YES" -ne 1 ] && confirm "DELETE the $SPOOL_FILES un-uploaded file(s) in the spool (PERMANENT)?"; then
@@ -368,17 +415,28 @@ fi
 # 5. Remove
 
 remove_dir() {
-    # remove_dir <path> — refuses a path that is, or contains, a mount point.
-    local p="$1"
+    # remove_dir <path> — refuses a path that is, or contains, a mount point,
+    # and refuses when the mount list cannot be read.
+    local p="$1" table
     if [ ! -e "$p" ] && [ ! -L "$p" ]; then
         return 0
     fi
-    if mount | grep -qF " on $p " || mount | grep -qF " on $p/"; then
-        warn "$p still contains an active mount — NOT deleting."
-        kept "$p (contains a mount)"
+    if ! table="$(mount_table)"; then
+        warn "cannot query mounts — NOT deleting $p."
+        kept "$p (mounts could not be checked)"
         return 1
     fi
-    rm -rf "$p"
+    case "$table" in
+        *" on $p ("*|*" on $p/"*)
+            warn "$p still contains an active mount — NOT deleting."
+            kept "$p (contains a mount)"
+            return 1 ;;
+    esac
+    if ! rm -rf "$p"; then
+        warn "could not fully remove $p."
+        kept "$p (partly removed)"
+        return 1
+    fi
     note "removed $p"
 }
 
