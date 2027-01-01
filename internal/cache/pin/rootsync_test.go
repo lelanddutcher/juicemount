@@ -119,7 +119,7 @@ func TestPinRootUnpinsOnlyAfterTwoCleanWalks(t *testing.T) {
 	if rep := sync(); rep.Removed != 0 {
 		t.Fatalf("first walk that missed the file unpinned it: %+v", rep)
 	}
-	time.Sleep(60 * time.Millisecond)
+	time.Sleep(60 * time.Millisecond) //tier0:allow test-sleep: advance wall clock past 50ms rootPruneAfter window
 
 	// A walk that could not read B must not unpin A/b.mov.
 	b := filepath.Join(root, "B")
@@ -142,7 +142,7 @@ func TestPinRootUnpinsOnlyAfterTwoCleanWalks(t *testing.T) {
 		_ = os.Remove(filepath.Join(root, f))
 	}
 	sync()
-	time.Sleep(60 * time.Millisecond)
+	time.Sleep(60 * time.Millisecond) //tier0:allow test-sleep: advance wall clock past 50ms rootPruneAfter window
 	if rep := sync(); rep.Removed != 0 {
 		t.Fatalf("empty walk unpinned %d files", rep.Removed)
 	}
