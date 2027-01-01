@@ -264,6 +264,17 @@ func TestAgentInvalidRows(t *testing.T) {
 		t.Fatal(err)
 	}
 	f := principalsFile{Version: 2, People: []PersonEntry{{ID: "owner", Access: AccessAll}}, Principals: []PrincipalEntry{{Name: "mac", Kind: KindMac, Argon2id: hash}}}
+	for _, expiry := range []string{`"2030-01-01T00:00:00Z"`, `"bad"`, "null"} {
+		f.Principals[0].ExpiresAt = json.RawMessage(expiry)
+		body, err := json.Marshal(f)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := ParsePrincipals(body); err == nil {
+			t.Errorf("accepted expires_at %s on a Mac", expiry)
+		}
+	}
+	f.Principals[0].ExpiresAt = nil
 	for _, name := range []string{"valid", "expired", "badDate", "null", "wrongType", "orphan", "empty", "invalid", "badHash", "dup1", "dup2"} {
 		e := PrincipalEntry{Name: name, Kind: KindAgent, Argon2id: hash, Agent: name, AgentName: name, Person: "owner", Projects: []string{"/Projects/A"}}
 		switch name {

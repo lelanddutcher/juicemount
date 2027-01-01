@@ -241,8 +241,33 @@ func (s *PrincipalStore) agentTokensToKeepLocked() []AgentToken {
 	return out
 }
 
+// Check before reserving a hash slot and again before committing, since
+// Mac approval and the live token count can change during Argon2id.
+func (s *PrincipalStore) checkAgentMintLocked(mac, personID string, now time.Time) error {
+	rec := s.recs[mac]
+	if rec == nil || rec.Status != PrincipalApproved || rec.DeviceMismatch || rec.Person != personID || s.people[personID] == nil {
+		return failf(http.StatusForbidden, "this Mac no longer belongs to that person")
+	}
+	n := 0
+	for _, t := range s.agentTokens {
+		if t.Person == personID && s.agentTokenProblemLocked(t, now) == nil {
+			n++
+		}
+	}
+	if n >= agentTokensPerPerson {
+		return failf(http.StatusConflict, "%s already has %d agent tokens, the most one person may have; revoke one first", s.people[personID].Name, n)
+	}
+	return nil
+}
+
 // mintAgentToken records a token the Mac mac of person personID mints.
 func (s *PrincipalStore) mintAgentToken(mac, personID, id, token, name string, days int, until time.Time, scope agentScope) (AgentToken, error) {
+	s.mu.Lock()
+	err := s.checkAgentMintLocked(mac, personID, s.opts.Now())
+	s.mu.Unlock()
+	if err != nil {
+		return AgentToken{}, err
+	}
 	// Prepare a verifier even for an unscoped token so a later narrowing
 	// can provision it without asking for the plaintext again.
 	select {
@@ -257,20 +282,11 @@ func (s *PrincipalStore) mintAgentToken(mac, personID, id, token, name string, d
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	rec := s.recs[mac]
-	if rec == nil || rec.Status != PrincipalApproved || rec.DeviceMismatch || rec.Person != personID || s.people[personID] == nil {
-		return AgentToken{}, failf(http.StatusForbidden, "this Mac no longer belongs to that person")
-	}
 	now := s.opts.Now()
-	n := 0
-	for _, t := range s.agentTokens {
-		if t.Person == personID && s.agentTokenProblemLocked(t, now) == nil {
-			n++
-		}
+	if err := s.checkAgentMintLocked(mac, personID, now); err != nil {
+		return AgentToken{}, err
 	}
-	if n >= agentTokensPerPerson {
-		return AgentToken{}, failf(http.StatusConflict, "%s already has %d agent tokens, the most one person may have; revoke one first", s.people[personID].Name, n)
-	}
+	rec := s.recs[mac]
 	if s.agentTokens[id] != nil {
 		return AgentToken{}, errors.New("agent token ID collision")
 	}

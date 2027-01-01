@@ -208,7 +208,7 @@ func ParsePrincipals(data []byte) (*Principals, error) {
 		default:
 			return nil, fmt.Errorf("principals[%d] %s: unknown kind %q", i, e.Name, e.Kind)
 		}
-		if e.Agent != "" || e.AgentName != "" || e.Person != "" || e.Projects != nil || e.WriteBudgetBytes != 0 {
+		if e.Agent != "" || e.AgentName != "" || e.Person != "" || e.Projects != nil || e.WriteBudgetBytes != 0 || e.ExpiresAt != nil {
 			return nil, fmt.Errorf("principals[%d]: agent fields require agent kind", i)
 		}
 		if _, dup := ps.byName[e.Name]; dup {
@@ -218,11 +218,10 @@ func ParsePrincipals(data []byte) (*Principals, error) {
 		if err != nil {
 			return nil, fmt.Errorf("principals[%d] %s: %w", i, e.Name, err)
 		}
-		expiry, valid := e.expiry()
-		if e.Disabled || !valid {
+		if e.Disabled {
 			continue
 		}
-		ps.byName[e.Name] = principalRec{expires: expiry, p: Principal{Name: e.Name, Kind: e.Kind, Host: e.Host}, hash: h}
+		ps.byName[e.Name] = principalRec{p: Principal{Name: e.Name, Kind: e.Kind, Host: e.Host}, hash: h}
 	}
 	if err := ps.parsePeople(f.People, f.Principals); err != nil {
 		return nil, err

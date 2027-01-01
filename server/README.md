@@ -225,6 +225,12 @@ one-time token. If Manager has saved a restriction or revocation but cannot
 confirm the reload within five seconds, it reports HTTP 503 and the previous
 proxy permissions may still apply until reload.
 
+**Rollback.** After rolling Manager back to a version without agent proxy
+support, restart `jm-respproxy` to clear existing `agent-*` logins that the
+older Manager cannot revoke. After a normal proxy restart, active agent
+logins return once a compatible Manager is running and reconciles the
+principals file.
+
 `GET /api/continuity/find` pages through the catalogued files (admin key, a
 Mac's credentials or an agent token) with filters `name` (a fragment,
 ignoring case), `folder` (repeatable), `collection`, `modified_after` (RFC
