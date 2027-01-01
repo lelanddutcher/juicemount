@@ -198,12 +198,8 @@ func (d *Drainer) fileInRedisWithParent(name string, inode uint64) (metadata.Fil
 // file between the look and the rename (even with the same size and mtime,
 // changing only ctime while stage.replace.ctimeNs == 0), the retry refuses to
 // overwrite it and returns matches=false so the save goes beside it.
-//
-// One later change time is not a teammate's: this Mac's own change of a name of
-// that file since the first look (ownNameMoved).
 func (d *Drainer) replaceAtName(rt drainRoute, stage *drainStage, dest string) (matches bool, replaced replacedTarget, lookErr, err error) {
-	var pinned *lookPin
-	ownBefore := ownNames.of(stage.replace.ino)
+	var pinned *metadata.FileNow
 	for looks := 0; looks <= drainLooksLimit; looks++ {
 		matches, replaced, lookErr, err = d.replaceOnce(rt, stage, dest, pinned)
 		if !matches || !nameTaken(err) {
@@ -213,7 +209,8 @@ func (d *Drainer) replaceAtName(rt drainRoute, stage *drainStage, dest string) (
 			return matches, replaced, lookErr, err
 		}
 		if pinned == nil {
-			pinned = &lookPin{file: replaced.old, own: ownBefore}
+			first := replaced.old
+			pinned = &first
 		}
 	}
 	return false, replacedTarget{}, errDestinationChanging, nil
@@ -223,14 +220,14 @@ func (d *Drainer) replaceAtName(rt drainRoute, stage *drainStage, dest string) (
 // mount the rename then finds no stage in the new folder, and fails. Without a
 // mount the two ends of a rename are resolved one after the other, so the folder
 // is resolved once, for the look and for both ends.
-func (d *Drainer) replaceOnce(rt drainRoute, stage *drainStage, dest string, pinned *lookPin) (matches bool, replaced replacedTarget, lookErr, err error) {
+func (d *Drainer) replaceOnce(rt drainRoute, stage *drainStage, dest string, pinned *metadata.FileNow) (matches bool, replaced replacedTarget, lookErr, err error) {
 	if !rt.active() {
 		st, parentIno, err := d.lookNowWithParent(rt, dest)
 		if err != nil || !stage.replace.matches(&st) {
 			return false, replacedTarget{}, err, nil
 		}
 		over := fileNow(&st)
-		if pinned != nil && !pinned.still(stage.replace, over) {
+		if pinned != nil && !sameObservedFile(*pinned, over) {
 			return false, replacedTarget{}, nil, nil
 		}
 		destName := filepath.Base(dest)
@@ -259,49 +256,13 @@ func (d *Drainer) replaceOnce(rt drainRoute, stage *drainStage, dest string, pin
 		return false, replacedTarget{}, nil, nil
 	}
 	over := fileNow(&st)
-	if pinned != nil && !pinned.still(stage.replace, over) {
+	if pinned != nil && !sameObservedFile(*pinned, over) {
 		return false, replacedTarget{}, nil, nil
 	}
 	rep := replacedTarget{parentIno: folder.Ino, destName: name, old: over}
 	return true, rep, nil, d.ns.renameOver(stage.ino, over, func() error {
 		return rt.we.Rename(ctx, folder, path.Base(stage.path), folder, name, 0)
 	})
-}
-
-// lookPin is the file that the first look of an install found, and up to when its
-// change time was this Mac's own (ownNames) just before that look.
-type lookPin struct {
-	file metadata.FileNow
-	own  int64
-}
-
-// still reports that over, a later look, is the pinned file and that no teammate
-// changed it in between.
-func (p *lookPin) still(expect *replaceExpect, over metadata.FileNow) bool {
-	return sameObservedFile(p.file, over) || expect.ownNameMoved(p, over)
-}
-
-// ownNameMoved reports that over is the pinned file with nothing but a later change
-// time, and that this Mac gave it that one since the first look: it changed one of the
-// names of the file. A program closes the old file that it had open while the save
-// that replaces it is installed, and the NFS client removes the hidden name
-// (removeHiddenName). The rename of the save compares the exact change time, finds
-// another one, and the look is made again. Without this the save became a conflict
-// copy of this Mac's own close.
-//
-// It is no more than what every look of such a save allows (replaceExpect.matches):
-//
-//   - the save has a base whose change time is a bound of this Mac's own changes
-//     (negative). An exact one, or none, keeps the exact pin.
-//   - the number, the length and the date are the pinned ones, exactly.
-//   - this Mac noted a change of a name of the file since the first look, and the
-//     change time is not later than that note. A note is made only for a file that
-//     was as this Mac knew it in the same step as the change (removeOnly). A
-//     teammate's change before that leaves no note, and one after it is later.
-func (r *replaceExpect) ownNameMoved(pinned *lookPin, over metadata.FileNow) bool {
-	own := ownNames.of(r.ino)
-	return r.ctimeNs < -1 && pinned.file.Inode == over.Inode && pinned.file.Size == over.Size && pinned.file.MtimeNs == over.MtimeNs &&
-		over.CtimeNs > pinned.file.CtimeNs && own != pinned.own && over.CtimeNs <= own
 }
 
 func sameObservedFile(a, b metadata.FileNow) bool {

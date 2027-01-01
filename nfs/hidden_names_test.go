@@ -322,82 +322,123 @@ func TestAWriteInPlaceJustBeforeTheSave(t *testing.T) {
 }
 
 // The program closes the old file, or a delete of it that waited is done, while the
-// upload of the save is about to take the name. The change time that this gives the old
-// file is this Mac's own.
+// upload of the save is about to take the name. The close waits for that step of the
+// upload (removeHiddenName), so it runs beside it here.
 func TestTheOldFileIsClosedDuringTheUpload(t *testing.T) {
 	eachEngine(t, func(t *testing.T, a *offlineApp) {
 		a.savedOverOpen()
 		var once sync.Once
 		was := drainPreReplaceHook
 		t.Cleanup(func() { drainPreReplaceHook = was })
-		var st atomic.Uint32
-		drainPreReplaceHook = func(string) { once.Do(func() { st.Store(a.c.remove("/" + macHidden)) }) }
-		a.uploadsAll()
-		if st.Load() != stOK {
-			t.Errorf("the close: %d", st.Load())
+		st := make(chan uint32, 1)
+		drainPreReplaceHook = func(string) {
+			once.Do(func() { go func() { st <- a.c.remove("/" + macHidden) }() })
+		}
+		a.uploads(true)
+		a.send()
+		if got := <-st; got != stOK {
+			t.Errorf("the close: %d", got)
 		}
 		a.ends(map[string][]byte{"x": stayNew})
 	})
 }
 
-// The program closes the old file between the upload's last look at it and the rename
-// that takes its name. juicefs compares inside the rename and refuses, and the look is
-// made again. The later change time is this Mac's own close: no conflict copy. A
-// teammate's change in the same moment keeps the number, the length and the date, and
-// it stays. (The folder that stands for the mount in these tests does not compare
-// inside a rename.)
-func TestTheOldFileIsClosedBetweenTheLookAndTheRename(t *testing.T) {
+// The program closes the old file after the upload of the save has looked at it, and
+// before the rename that takes its name. The close moves the change time, and juicefs
+// compares that inside the rename: the save became a conflict copy of this Mac's own
+// close. The close waits for that step of the upload now. A teammate's change in the
+// same moment, which keeps the number, the length and the date, still stays. (The
+// folder that stands for the mount in these tests does not compare inside a rename.)
+func TestTheCloseOfTheOldFileWaitsForTheInstall(t *testing.T) {
 	theirs := patternedPayload(len(stayOld), 31)
-	closes := func(a *offlineApp) {
-		if st := a.c.remove("/" + macHidden); st != stOK {
-			a.t.Errorf("the close of the old file: %d", st)
-		}
-	}
-	teammate := func(a *offlineApp) {
-		a.cl.mu.Lock()
-		defer a.cl.mu.Unlock()
-		ino, _ := a.cl.resolveInoLocked("x")
-		attr := a.cl.attrs[ino]
-		attr.Ctime = time.Now().UnixNano()
-		a.cl.attrs[ino], a.cl.data[ino] = attr, bytes.Clone(theirs)
-	}
 	for name, tc := range map[string]struct {
-		moment []func(*offlineApp)
-		theirs bool
+		start    func(*testing.T) *offlineApp
+		teammate bool
 	}{
-		"the close alone":                        {[]func(*offlineApp){closes}, false},
-		"a teammate's change and then the close": {[]func(*offlineApp){teammate, closes}, true},
-		"the close and then a teammate's change": {[]func(*offlineApp){closes, teammate}, true},
+		"mount":                       {startOfflineApp, false},
+		"direct":                      {startOfflineDirectApp, false},
+		"direct, a teammate's change": {startOfflineDirectApp, true},
 	} {
-		for _, killed := range []bool{false, true} {
-			t.Run(fmt.Sprintf("%s, the app died before: %v", name, killed), func(t *testing.T) {
-				a := startOfflineDirectApp(t)
-				a.savedOverOpen()
-				if killed {
-					a.dies()
-					a.uploads(false)
+		t.Run(name, func(t *testing.T) {
+			a := tc.start(t)
+			a.savedOverOpen()
+			t.Cleanup(func() { betweenLookAndRename = nil })
+			closed := make(chan uint32, 1)
+			var looks, inside atomic.Int32
+			betweenLookAndRename = func(metadata.FileNow) {
+				if looks.Add(1) != 1 {
+					return
 				}
-				t.Cleanup(func() { betweenLookAndRename = nil })
-				var looks atomic.Int32
-				betweenLookAndRename = func(metadata.FileNow) {
-					if looks.Add(1) == 1 {
-						for _, step := range tc.moment {
-							step(a)
-						}
+				if tc.teammate {
+					a.cl.mu.Lock()
+					ino, _ := a.cl.resolveInoLocked("x")
+					attr := a.cl.attrs[ino]
+					attr.Ctime = time.Now().UnixNano()
+					a.cl.attrs[ino], a.cl.data[ino] = attr, bytes.Clone(theirs)
+					a.cl.mu.Unlock()
+				}
+				go func() { closed <- a.c.remove("/" + macHidden) }()
+				for end := time.Now().Add(150 * time.Millisecond); time.Now().Before(end); time.Sleep(5 * time.Millisecond) { // less than drainFinishWait
+					if !slices.Contains(a.serverNames(""), macHidden) {
+						inside.Add(1)
+						break
 					}
 				}
-				a.uploads(true)
-				if tc.theirs {
-					a.beside("x", theirs, stayNew)
-				} else {
-					a.ends(map[string][]byte{"x": stayNew})
+			}
+			a.uploads(true)
+			a.send()
+			select {
+			case st := <-closed:
+				if st != stOK {
+					t.Errorf("the close of the old file: %d", st)
 				}
-				if looks.Load() == 0 {
-					t.Error("no rename compared the file that it replaces")
-				}
-			})
-		}
+			case <-time.After(20 * time.Second):
+				t.Fatal("the close of the old file does not end")
+			}
+			if tc.teammate {
+				a.beside("x", theirs, stayNew)
+			} else {
+				a.ends(map[string][]byte{"x": stayNew})
+			}
+			if inside.Load() != 0 {
+				t.Error("the close changed the file between the look and the rename")
+			}
+			if n := looks.Load(); n == 0 || !tc.teammate && a.cl != nil && n != 1 {
+				t.Errorf("%d renames over a file that was looked at", n)
+			}
+			if names := a.holdRecords(); len(names) != 0 {
+				t.Errorf("records are left of %q", names)
+			}
+		})
 	}
+}
+
+// The other way round: the upload comes while the close has the name. It goes back, and
+// is tried again after the close.
+func TestTheUploadWaitsForTheCloseOfTheOldFile(t *testing.T) {
+	eachEngine(t, func(t *testing.T, a *offlineApp) {
+		a.savedOverOpen()
+		was := tellUnlink
+		t.Cleanup(func() { tellUnlink = was })
+		var asked atomic.Int32
+		tellUnlink = func(h *JuiceMountHandler, what byte, parent uint64, name string, fields ...uint64) error {
+			if name == macHidden && asked.Add(1) == 1 {
+				a.uploads(true)
+				for end := time.Now().Add(150 * time.Millisecond); time.Now().Before(end); time.Sleep(10 * time.Millisecond) {
+					a.send()
+				}
+				if !bytes.Equal(a.onServerNow("x"), stayOld) {
+					t.Error("the upload took the name while the close changed the file")
+				}
+			}
+			return was(h, what, parent, name, fields...)
+		}
+		a.closesOld()
+		if asked.Load() == 0 {
+			t.Error("the close did not ask juicefs")
+		}
+		a.ends(map[string][]byte{"x": stayNew})
+	})
 }
 
 // A file is deleted while it is open, the link goes, and something new gets its name on

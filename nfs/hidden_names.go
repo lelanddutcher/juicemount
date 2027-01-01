@@ -1234,14 +1234,46 @@ func (h *JuiceMountHandler) ownFileFirst(hidden string) error {
 
 // removeHiddenName removes the hidden name of a file that the server can have under its
 // own name too: the program has closed it. done is false when the usual way is right.
+//
+// It moves the change time of the file, which is still at its own name. The upload of
+// the save that takes that name looks at the file, and juicefs compares the very same
+// change time inside the rename (replaceAtName). A close between the two made the save
+// a conflict copy of this Mac's own close. So the close has the name for itself
+// meanwhile, as that step of the upload has (beginFinishLease): it waits a moment for
+// the upload, or the client is told to come back, and an upload that comes meanwhile
+// goes back and is tried again. Nothing is compared less exactly for that.
 func (h *JuiceMountHandler) removeHiddenName(hidden string) (done bool, _ error) {
 	k, name := h.sharedFile(hidden)
-	d := h.drainer.Load()
-	if k == nil || d == nil || pin.IsOffline() {
+	if k == nil || h.drainer.Load() == nil || pin.IsOffline() {
 		return false, nil
 	}
 	if h.isHeld(k) {
 		return true, errFUSETimeout // hold has not settled yet; never remove .nfs... and drop k
+	}
+	var began atomic.Bool
+	done, err := runNamespaceOperation(h, []string{name}, func(*namespaceOperation) (bool, error) {
+		began.Store(true)
+		if now, at := h.sharedFile(hidden); now != k || at != name {
+			return true, errFUSETimeout // it ended meanwhile: the client comes back, and finds what is right then
+		}
+		return h.removeHiddenNameOf(k, hidden, name)
+	}, nil)
+	switch {
+	case err == nil:
+		return done, nil
+	case began.Load() || errors.Is(err, errFUSETimeout):
+		return true, err // the name is not free yet: nothing is removed another way meanwhile
+	}
+	// The name is refused for good (an operation on it failed, and nobody knows its
+	// outcome). No upload takes it then, and the program's close is not lost for that.
+	return h.removeHiddenNameOf(k, hidden, name)
+}
+
+// removeHiddenNameOf is removeHiddenName inside an operation that has name.
+func (h *JuiceMountHandler) removeHiddenNameOf(k *hiddenHold, hidden, name string) (done bool, _ error) {
+	d := h.drainer.Load()
+	if d == nil {
+		return true, errNotSent
 	}
 	rt := d.nsRoute()
 	for range drainLooksLimit {
