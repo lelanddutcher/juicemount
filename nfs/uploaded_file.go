@@ -12,6 +12,7 @@ import (
 	"golang.org/x/sys/unix"
 
 	"github.com/lelanddutcher/juicemount/internal/cache/pin"
+	"github.com/lelanddutcher/juicemount/internal/enginehost"
 	"github.com/lelanddutcher/juicemount/internal/jmlog"
 	"github.com/lelanddutcher/juicemount/metadata"
 )
@@ -138,16 +139,18 @@ func (u *uploadedAtName) look(name string) (unix.Stat_t, error) {
 // calls it after the look at the new name). The rows have moved since the first look,
 // and a teammate can have changed or replaced the file meanwhile, also while a try had
 // no answer. Such a file is not the save's to move: errTheirs, and the save goes beside
-// it. A look without an answer counts as a change: the save's own file, if it was, is
-// removed later when its bytes say so (sent_files.go). No rename of JuiceFS compares the
-// version of the file that it moves, so about one trip to the server stays open.
+// it. A look without the server's answer counts as a change, also the kernel's answer
+// alone (errServerRefuses), which can be old: the save's own file, if it was, is removed
+// later when its bytes say so (sent_files.go). No free place in the helper is waited for
+// (whenFree). No rename of JuiceFS compares the version of the file that it moves, so
+// about one trip to the server stays open.
 func (u *uploadedAtName) verify(name string) error {
 	if hook := uploadedBeforeMoveHook.Load(); hook != nil {
 		(*hook)()
 	}
 	st, err := u.look(name)
-	if errors.Is(err, errServerRefuses) || errors.Is(err, metadata.ErrMirrorConflict) {
-		err = nil // as in uploadedAt: st is the kernel's answer
+	if errors.Is(err, enginehost.ErrNoPlace) {
+		return err
 	}
 	if u.same = err == nil && sameFile(&st, &u.st); !u.same {
 		return errTheirs

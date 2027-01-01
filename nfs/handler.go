@@ -6339,12 +6339,7 @@ func (jfs *juiceFS) rename(oldpath, newpath string, op *namespaceOperation) erro
 			// stays, and the save becomes a conflict copy beside it.
 			move = func(from, to string) error {
 				asked()
-				if guess.check != nil {
-					if err := guess.check(); err != nil {
-						return err
-					}
-				}
-				err := d.nsRename(d.nsRoute(), from, to, wire.RenameFlagNoReplace)
+				err := d.nsRenameChecked(d.nsRoute(), from, to, wire.RenameFlagNoReplace, guess.check)
 				if errors.Is(err, os.ErrExist) {
 					if uploaded != nil {
 						// The file under the old name is the one that the upload of this
@@ -6382,10 +6377,10 @@ func (jfs *juiceFS) rename(oldpath, newpath string, op *namespaceOperation) erro
 			if link == nil {
 				return plain(from, to)
 			}
-			if guess.check != nil {
-				if err := guess.check(); err != nil {
-					return err
-				}
+			if err := checked(guess.check); err != nil {
+				jfs.handler.dropRecord(link) // no second name was asked for
+				link = nil
+				return err
 			}
 			err := jfs.handler.linkHidden(link)
 			if errors.Is(err, errNotThatFile) {

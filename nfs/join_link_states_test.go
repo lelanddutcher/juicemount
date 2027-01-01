@@ -229,12 +229,16 @@ func TestARenameOrDeleteWhileAStoppedUploadBeginsAgain(t *testing.T) {
 		over  bool
 	}
 	edited, replaced, again := "rename after a teammate's change", "rename as a teammate replaces it", "rename tried again after a teammate's change"
-	for _, n := range []next{{"rename", false}, {"rename", true}, {"delete", false}, {"delete", true}, {edited, true}, {replaced, true}, {again, true}} {
+	busy := "rename that waits for the helper during a teammate's change"
+	for _, n := range []next{{"rename", false}, {"rename", true}, {"delete", false}, {"delete", true}, {edited, true}, {replaced, true}, {again, true}, {busy, true}} {
 		event, over := n.event, n.over
 		t.Run(fmt.Sprintf("%s/over %v", event, over), func(t *testing.T) {
 			soonLooksForStages(t)
 			noUploadSteps(t)
 			askingApps(t, func(t *testing.T, a *offlineApp) {
+				if event == busy && a.cl == nil {
+					t.Skip("only the engine without a mount waits for a free place")
+				}
 				var fh []byte
 				if over {
 					fh = a.firstPart(old, first)
@@ -298,6 +302,15 @@ func TestARenameOrDeleteWhileAStoppedUploadBeginsAgain(t *testing.T) {
 						swap := func() { once.Do(func() { a.teammateChanges(stateName, theirs, false) }) }
 						uploadedBeforeMoveHook.Store(&swap)
 						t.Cleanup(func() { uploadedBeforeMoveHook.Store(nil) })
+					}
+					if event == busy { // the rename waits, and the teammate changes the file meanwhile
+						var once sync.Once
+						full := func() error {
+							once.Do(func() { a.teammateChanges(stateName, theirs, true); a.busy.Store(1) })
+							return nil
+						}
+						a.atRename.Store(&full)
+						t.Cleanup(func() { a.atRename.Store(nil) })
 					}
 					if event == again { // the first try has no answer, and the app tries again
 						var once sync.Once
