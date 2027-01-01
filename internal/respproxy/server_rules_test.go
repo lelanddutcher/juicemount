@@ -189,3 +189,53 @@ func TestHistoryPromotionFence(t *testing.T) {
 		t.Fatalf("old number after promotion: %v", d)
 	}
 }
+
+// CleanupTrashBefore unlinks files directly in the hourly directory and
+// recursively under trashed folders. Those folders have ordinary inode
+// numbers: their HDEL and the new trash entry both reach Decide.
+func TestHistoryCleanupSharesFence(t *testing.T) {
+	hour := uint64(TrashInode + 1)
+	for _, tc := range []struct {
+		name   string
+		kind   Kind
+		parent uint64
+		cmds   [][]string
+	}{
+		{"hourly", KindBG, hour, [][]string{{"HDEL", "d" + inoStr(hour), "6-9-file"}, {"DEL", "i9"}}},
+		{"nested", KindBG, 8, [][]string{{"HDEL", "d8", "file"}, {"HSET", "d" + inoStr(hour+1), "8-9-file", mkEntry(typeFile, 9)}, {"SET", "i9", mkAttr(typeFile, hour+1)}}},
+		{"admin", KindAdmin, 8, [][]string{{"HDEL", "d8", "file"}, {"DEL", "i9"}}},
+		{"unrelated name", KindMac, 6, [][]string{{"HDEL", "d6", "history"}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e, side := ruleEngine(2)
+			side.kv["d2 history"] = mkEntry(typeDir, 7)
+			side.kv["i8"] = mkAttr(typeDir, hour)
+			side.kv["i9"] = mkAttr(typeFile, tc.parent)
+			side.kv[tc.cmds[0][1]+" "+tc.cmds[0][2]] = mkEntry(typeFile, 9)
+			dirs, err := e.historyDirs()
+			if err != nil {
+				t.Fatal(err)
+			}
+			u := scopeUnit(UnitTxn, 0, nil, tc.cmds...)
+			u.Mode = ModePassthrough
+			p := Principal{Name: "p", Kind: tc.kind}
+			if d, _ := NewGuard(nil, nil).Check(p, u); d != nil {
+				t.Fatal(d)
+			}
+			v := e.Decide(p, u)
+			if v.Deny != nil {
+				v.Done(Outcome{})
+				t.Fatal(v.Deny)
+			}
+			if e.topo.TryRLock() {
+				e.topo.RUnlock()
+			} else {
+				t.Error("removal blocks unrelated writes")
+			}
+			v.Done(Outcome{Committed: true})
+			if e.history.Load() != dirs {
+				t.Error("unrelated removal evicted history")
+			}
+		})
+	}
+}

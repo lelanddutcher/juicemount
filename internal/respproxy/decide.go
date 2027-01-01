@@ -28,6 +28,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -296,15 +297,24 @@ func (e *LeaseEngine) Decide(p Principal, u *Unit) Verdict {
 		return UpstreamName(p.Name, connID)
 	}
 
-	// A promotion moves a *file*. Order server entry changes against
-	// client writes through their replies, even for an open file whose
-	// old parent was cached before the promotion.
-	pathWrite := writesHistoryPath(u)
-	topoW := f.topology || pathWrite || (p.Kind == KindBG || p.Kind == KindAdmin) && len(f.dentries) != 0
+	// A server promotion can move an open file into history. Only a
+	// placement outside the trash can do that. Recursive trash cleanup
+	// removes names from ordinary directories and may add trash entries.
+	serverPlacement := (p.Kind == KindBG || p.Kind == KindAdmin) &&
+		slices.ContainsFunc(f.edges, func(edge unitEdge) bool { return !isTrashIno(edge.parent) })
+	topoW := f.topology || serverPlacement
 	if topoW {
 		e.topo.Lock()
 	} else {
 		e.topo.RLock()
+	}
+	// Inspect the cached parent under topology custody. If we need to
+	// switch locks, all placement and authorization still happen below.
+	pathWrite := e.writesHistoryPath(u)
+	if pathWrite && !topoW {
+		e.topo.RUnlock()
+		e.topo.Lock()
+		topoW = true
 	}
 	var fences []*sync.RWMutex
 	epochs := map[uint64]uint64{}

@@ -12,16 +12,17 @@ type historyDirs struct{ system, root uint64 }
 
 var historyName = path.Base(historypath.Dir)
 
-// Decide holds topology exclusively until a possible path change is final
-// and the cache is invalidated. Check the raw commands, including whole
-// hashes and malformed entries that have no decoded dentryOp.
-func writesHistoryPath(u *Unit) bool {
+// With topology locked, only the current system directory can hold
+// history. On a cold cache any parent is possible. Check the raw commands
+// for whole hashes and malformed entries with no decoded dentryOp.
+func (e *LeaseEngine) writesHistoryPath(u *Unit) bool {
+	dirs := e.history.Load()
 	for _, w := range u.Project {
-		if w.Key.Shape != ShapeDentry {
+		if w.Key.Shape != ShapeDentry || w.Key.Trash {
 			continue
 		}
 		c := u.Cmds[w.Cmd]
-		if writesField(c.Info.Name, c.Args, historyName) ||
+		if (dirs == nil || w.Key.Ino == dirs.system) && writesField(c.Info.Name, c.Args, historyName) ||
 			w.Key.Ino == rootIno && writesField(c.Info.Name, c.Args, systemDir[1:]) {
 			return true
 		}
