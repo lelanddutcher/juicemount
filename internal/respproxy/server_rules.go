@@ -1,8 +1,8 @@
 package respproxy
 
-// server_rules.go: two rules that keep a client login out of the work of the
+// server_rules.go: rules that keep a client login out of the work of the
 // server. The lease engine asks serverRules once for each project write unit,
-// before the lease rules. Like person grants, both hold in every proxy mode:
+// before the lease rules. Like person grants, they hold in every proxy mode:
 // passthrough and observe relax only the project leases.
 //
 // 1. The backup turn (SERVER_ONLY). Every juicefs mount can run a backup job.
@@ -32,6 +32,9 @@ package respproxy
 //     the checks above ask which inodes are folders.
 //
 // The farm, manager, bg and admin logins are not limited by the second rule.
+//
+// 3. Version history (SERVER_ONLY). Only bg and admin may write kept
+// versions or change the path to them (history.go).
 
 import (
 	"strconv"
@@ -44,7 +47,7 @@ const (
 	derivativesDir  = systemDir + "/derivatives"
 )
 
-// serverRules refuses a unit that breaks one of the two rules. The topology
+// serverRules refuses a unit that breaks one of the rules. The topology
 // lock is held.
 func (e *LeaseEngine) serverRules(p Principal, u *Unit, f *unitFacts) *Denial {
 	if p.Kind == KindAdmin || p.Kind == KindBG {
@@ -57,9 +60,11 @@ func (e *LeaseEngine) serverRules(p Principal, u *Unit, f *unitFacts) *Denial {
 		if d := e.keepsKind(u, f); d != nil {
 			return d
 		}
-		return e.derivativeFolders(f)
+		if d := e.derivativeFolders(f); d != nil {
+			return d
+		}
 	}
-	return nil
+	return e.historyRule(u, f)
 }
 
 // backupTurn refuses a write to the record of the last backup.

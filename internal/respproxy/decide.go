@@ -6,7 +6,7 @@ package respproxy
 // Per unit:
 //  1. analyse it (txnunit.go): anchors, edges, directory moves;
 //  2. take the proxy-wide topology lock (write side for a unit that moves a
-//     directory between parents, read side otherwise);
+//     directory, changes the history path or publishes a kept file);
 //  3. resolve every anchor to a namespace (ancestry.go);
 //  4. apply the namespace rules (ns:root, ns:trash, ns:derivatives);
 //  5. for project anchors, take each project's fence (read side, sorted
@@ -65,8 +65,9 @@ type LeaseEngine struct {
 
 	topo sync.RWMutex
 
-	grants grantCache // person grant paths -> directories (grants.go)
-	tree   treeCache  // where the derivative tree is (server_rules.go)
+	grants  grantCache // person grant paths -> directories (grants.go)
+	tree    treeCache  // where the derivative tree is (server_rules.go)
+	history atomic.Pointer[historyDirs]
 
 	mu       sync.Mutex
 	leases   map[uint64]*lease
@@ -295,7 +296,11 @@ func (e *LeaseEngine) Decide(p Principal, u *Unit) Verdict {
 		return UpstreamName(p.Name, connID)
 	}
 
-	topoW := f.topology
+	// A promotion moves a *file*. Order server entry changes against
+	// client writes through their replies, even for an open file whose
+	// old parent was cached before the promotion.
+	pathWrite := writesHistoryPath(u)
+	topoW := f.topology || pathWrite || (p.Kind == KindBG || p.Kind == KindAdmin) && len(f.dentries) != 0
 	if topoW {
 		e.topo.Lock()
 	} else {
@@ -318,6 +323,9 @@ func (e *LeaseEngine) Decide(p Principal, u *Unit) Verdict {
 			fences[i].RUnlock()
 		}
 		fences = nil
+		if pathWrite {
+			e.history.Store(nil) // includes lost replies and fence timeouts
+		}
 		if topoW {
 			e.topo.Unlock()
 		} else {

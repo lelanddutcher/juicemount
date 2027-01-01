@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/lelanddutcher/juicemount/internal/historypath"
 	"github.com/lelanddutcher/juicemount/internal/respproxy"
 )
 
@@ -235,6 +236,46 @@ func TestLiveServerBackupBesideClientJob(t *testing.T) {
 			if made != dumps || refused == 0 || count(clientLog, "backup metadata succeed") != 0 {
 				t.Errorf("want %d dumps by the server, none by the client, and refusals of the client's job", dumps)
 			}
+		})
+	}
+}
+
+// TestLiveHistoryReadOnly verifies a Mac mount can read the kept bytes and
+// cannot change them, even when the proxy is in passthrough.
+func TestLiveHistoryReadOnly(t *testing.T) {
+	for _, jfs := range juicefsPrograms(t) {
+		t.Run(filepath.Base(jfs), func(t *testing.T) {
+			e := newEnv(t, respproxy.ModePassthrough, nil)
+			mount := func(who string) string {
+				mnt, _ := e.mount(jfs, who, "--no-bgjob", "--backup-meta", "0")
+				return mnt
+			}
+			server := mount("bg1")
+			file := filepath.Join(historypath.Dir, "2", "edit", "123-456")
+			saved := filepath.Join(server, file)
+			if err := os.MkdirAll(filepath.Dir(saved), 0755); err != nil {
+				t.Fatal(err)
+			}
+			data := bytes.Repeat([]byte("kept"), 4096)
+			if err := os.WriteFile(saved, data, 0644); err != nil {
+				t.Fatal(err)
+			}
+			client := mount("mac-john")
+			visible := filepath.Join(client, file)
+			check := func(name string) {
+				t.Helper()
+				if got, err := os.ReadFile(name); err != nil || !bytes.Equal(got, data) {
+					t.Fatalf("read %d bytes: %v", len(got), err)
+				}
+			}
+			check(visible)
+			for i := range 100 {
+				if err := os.Truncate(visible, 0); !errors.Is(err, syscall.EROFS) {
+					t.Fatalf("truncate %d: %v (last refusal %+v)", i, err, e.lastRefusal())
+				}
+			}
+			check(saved)
+			check(visible)
 		})
 	}
 }
