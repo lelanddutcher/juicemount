@@ -6,6 +6,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -57,7 +58,7 @@ func TestPinFolderWalksAgainThroughTheMount(t *testing.T) {
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
-	if r.Root != root || r.TotalFiles != 1 || r.UnreadableFolders != 1 || r.WalkError == "" {
+	if r.Root != root || r.TotalFiles != 1 || r.UnreadableFolders != 1 || !strings.Contains(r.WalkError, root+"/day2") || strings.Contains(r.WalkError, fuse) {
 		t.Fatalf("root after pinning past an unreadable folder = %+v", r)
 	}
 
@@ -67,7 +68,12 @@ func TestPinFolderWalksAgainThroughTheMount(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(reel, "day1", "new.mov"), []byte("clip!"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if rep := pf.SyncPinRoots(context.Background(), pinRootWalker); rep.Added != 2 || rep.Failed != 0 {
+	// No FUSE mount (JM_ENGINE=direct) or no mount path: nothing is walked,
+	// never the user-facing mount itself.
+	if pinRootWalkerFor(mount, "") != nil || pinRootWalkerFor("", fuse) != nil {
+		t.Fatal("a walker without both mount paths would walk the NFS mount")
+	}
+	if rep := pf.SyncPinRoots(context.Background(), pinRootWalkerFor(mount, fuse)); rep.Added != 2 || rep.Failed != 0 {
 		t.Fatalf("walk again = %+v; want the new clip and day2 pinned", rep)
 	}
 	if e, ok := ps.Get(root + "/day1/new.mov"); !ok || e.Size != 5 || e.PinRoot != root {

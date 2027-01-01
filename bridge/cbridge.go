@@ -2403,7 +2403,10 @@ func nfsServerStartSerialized(configJSON *C.char, recovery *servingDesiredRecord
 				pf.Go(func() { pf.PullPending(pinCtx, 100) })
 				// C-H6: each pinned folder is walked again, so files added
 				// to it later are pinned and unreadable subfolders show.
-				pf.Go(func() { pf.RootSyncLoop(pinCtx, pin.RootSyncInterval(), pinRootWalker) })
+				// Not in JM_ENGINE=direct: there is no FUSE mount to walk.
+				if walk := pinRootWalkerFor(cfg.MountPoint, cfg.FUSEPath); walk != nil {
+					pf.Go(func() { pf.RootSyncLoop(pinCtx, pin.RootSyncInterval(), walk) })
+				}
 				// Failed pins are retried with backoff (30 s doubling to 30 min).
 				pf.Go(func() { pf.RetryFailedLoop(pinCtx, 15*time.Second) })
 				pf.Go(func() { pf.ReWarmupLoop(pinCtx, 6*time.Hour, 50) })
@@ -5657,7 +5660,7 @@ func schedulePinWalkWithStore(pf *pin.Prefetcher, ps *pin.Store, rc *metadata.Re
 	return schedulePinWalkWith(pf, root, walkPath, mountPath, fusePath,
 		func(p string) ([]pin.Entry, error) {
 			entries, err := pin.CountFilesUnder(p)
-			walked = pin.WalkResult(err, time.Now())
+			walked = pin.WalkResult(pinWalkErrToMount(err, fusePath, mountPath), time.Now())
 			return entries, err
 		},
 		func(entries []pin.Entry) error {
@@ -5698,7 +5701,10 @@ func schedulePinWalkWith(pf *pin.Prefetcher, root, walkPath, mountPath, fusePath
 		entries, err := countFiles(walkPath)
 		var partial *pin.WalkError
 		if errors.As(err, &partial) {
-			// Pin what was read; the root shows the rest as unreadable.
+			// Pin what was read; the root shows the rest as unreadable. When
+			// nothing was readable no root is made, so the log line is all:
+			// a root exists only while it has a pinned file, which keeps
+			// an unpin by 0.5.2 (files table only) final after a downgrade.
 			jmlog.Warn("pin walk could not read every folder", "root", root, "unreadable", partial.Count, "error", err.Error())
 		} else if err != nil {
 			jmlog.Warn("pin walk failed", "root", root, "error", err.Error())

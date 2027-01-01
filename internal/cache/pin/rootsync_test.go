@@ -38,8 +38,8 @@ func rootSummary(t *testing.T, s *Store, root string) RootSummary {
 	return RootSummary{}
 }
 
-func fsWalker(root string, needSize func(string) bool) ([]Entry, error) {
-	return WalkPinRoot(root, needSize)
+func fsWalker(ctx context.Context, root string, needSize func(string) bool) ([]Entry, error) {
+	return WalkPinRoot(ctx, root, needSize)
 }
 
 // A pinned folder gets the files that arrive later, shows the subfolders it
@@ -211,5 +211,58 @@ func TestRootWalkColumnsMigrate(t *testing.T) {
 	roots, _ := s.TrackedRoots()
 	if r := rootSummary(t, s, "/Volumes/zpool/r"); r.UnreadableFolders != 3 || len(roots) != 1 || roots[0].RootInode != 7 {
 		t.Fatalf("migrated root = %+v, tracked %+v", r, roots)
+	}
+}
+
+// A walk that ends as the app stops, or after the FUSE mount dropped, changes
+// nothing: no unpin, no walk report, no "first missed" time.
+func TestRootSyncDropsAWalkThatEndedStale(t *testing.T) {
+	old, oldProbe := rootPruneAfter, statfsIdentityProbe
+	rootPruneAfter = 0 // one clean walk unpins
+	mountUp := true
+	statfsIdentityProbe = func(string) (bool, string) { return mountUp, "probe" }
+	SetFUSEIdentityPath(t.TempDir())
+	t.Cleanup(func() { rootPruneAfter, statfsIdentityProbe = old, oldProbe; ResetFUSEIdentityForTest() })
+	root := filepath.Join(t.TempDir(), "Reel")
+	writeTree(t, root, "A/a.mov", "B/b.mov")
+	entries, _ := CountFilesUnder(root)
+	s := newTestStore(t)
+	if err := s.PinMany(entries); err != nil {
+		t.Fatal(err)
+	}
+	pf := NewPrefetcher(s, "", "", 1)
+	t.Cleanup(func() { pf.StopWithin(time.Second) })
+	if err := os.RemoveAll(filepath.Join(root, "B")); err != nil {
+		t.Fatal(err)
+	}
+	for _, stop := range []bool{true, false} {
+		ctx, cancel := context.WithCancel(context.Background())
+		rep := pf.SyncPinRoots(ctx, func(ctx context.Context, root string, need func(string) bool) ([]Entry, error) {
+			defer func() {
+				if stop {
+					cancel()
+				} else {
+					mountUp = false
+				}
+			}()
+			return WalkPinRoot(ctx, root, need)
+		})
+		cancel()
+		if r := rootSummary(t, s, root); rep.Removed != 0 || r.TotalFiles != 2 || r.LastWalkAt != 0 || len(pf.rootMissing) != 0 {
+			t.Fatalf("stop=%v: sync = %+v, root %+v, missing %v; want nothing changed", stop, rep, r, pf.rootMissing)
+		}
+		mountUp = true
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	if _, err := WalkPinRoot(ctx, root, nil); err != nil {
+		t.Fatal(err)
+	}
+	cancel()
+	if got, err := WalkPinRoot(ctx, root, nil); got != nil || !errors.Is(err, context.Canceled) {
+		t.Fatalf("walk after stop = %v, %v; want it to end at once", got, err)
+	}
+	SetFUSEIdentityPath(t.TempDir()) // drop the cached "mount down"
+	if rep := pf.SyncPinRoots(context.Background(), fsWalker); rep.Removed != 1 {
+		t.Fatalf("control: a current walk = %+v; want B/b.mov unpinned", rep)
 	}
 }

@@ -65,8 +65,8 @@ func skipPinFile(base string) bool {
 //
 // A folder that cannot be read is reported in a *WalkError returned with the
 // files that were read. A file that vanishes during the walk is not an error.
-// When rootPath itself cannot be read, the entries are nil.
-func WalkPinRoot(rootPath string, needSize func(path string) bool) ([]Entry, error) {
+// When rootPath itself cannot be read, or ctx ends, the entries are nil.
+func WalkPinRoot(ctx context.Context, rootPath string, needSize func(path string) bool) ([]Entry, error) {
 	var out []Entry
 	var werr *WalkError
 	fail := func(path string, err error) {
@@ -79,6 +79,9 @@ func WalkPinRoot(rootPath string, needSize func(path string) bool) ([]Entry, err
 		}
 	}
 	err := filepath.WalkDir(rootPath, func(path string, d fs.DirEntry, err error) error {
+		if cerr := ctx.Err(); cerr != nil {
+			return cerr // stop: the app is shutting down
+		}
 		if err != nil {
 			if path == rootPath {
 				return err
@@ -192,6 +195,9 @@ type sqlExec interface {
 }
 
 func recordRootWalk(db sqlExec, root string, w RootWalk) error {
+	if w.At.IsZero() {
+		w.At = time.Now()
+	}
 	_, err := db.Exec(`UPDATE pinned_roots SET walk_error = ?, walk_unreadable = ?, walked_at = ? WHERE root_path = ?`,
 		w.Err, w.UnreadableFolders, w.At.UnixMilli(), root)
 	return err
@@ -201,7 +207,7 @@ func recordRootWalk(db sqlExec, root string, w RootWalk) error {
 func (s *Store) rootWalks() (map[string]RootWalk, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	rows, err := s.db.Query(`SELECT root_path, walk_error, walk_unreadable, walked_at FROM pinned_roots WHERE walked_at != 0`)
+	rows, err := s.db.Query(`SELECT root_path, walk_error, walk_unreadable, walked_at FROM pinned_roots WHERE walked_at > 0`)
 	if err != nil {
 		return nil, err
 	}
@@ -268,7 +274,7 @@ func (s *Store) ApplyRootSync(root string, add []Entry, remove []string, w RootW
 	if have == 0 {
 		return 0, 0, nil
 	}
-	recount := len(add) >= totalsBatch
+	recount := len(add)+len(remove) >= totalsBatch
 	if recount {
 		if _, err := tx.Exec(totalsTriggersOff); err != nil {
 			return 0, 0, fmt.Errorf("pin totals: %w", err)
@@ -322,8 +328,8 @@ func (s *Store) ApplyRootSync(root string, add []Entry, remove []string, w RootW
 
 // RootWalker walks one pinned root, given as its pin store path, and returns
 // entries keyed by pin store paths. needSize is passed to WalkPinRoot (after
-// translating its path to a pin store path).
-type RootWalker func(root string, needSize func(path string) bool) ([]Entry, error)
+// translating its path to a pin store path); ctx ends the walk.
+type RootWalker func(ctx context.Context, root string, needSize func(path string) bool) ([]Entry, error)
 
 // RootSyncReport sums one pass over every pinned root.
 type RootSyncReport struct {
@@ -364,7 +370,7 @@ func (p *Prefetcher) SyncPinRoots(ctx context.Context, walk RootWalker) RootSync
 		if scanning[r.RootPath] {
 			continue
 		}
-		added, removed, err := p.syncPinRoot(r.RootPath, walk)
+		added, removed, err := p.syncPinRoot(ctx, r.RootPath, walk)
 		rep.Walked++
 		rep.Added += added
 		rep.Removed += removed
@@ -385,17 +391,29 @@ func (p *Prefetcher) SyncPinRoots(ctx context.Context, walk RootWalker) RootSync
 	return rep
 }
 
-func (p *Prefetcher) syncPinRoot(root string, walk RootWalker) (added, removed int, err error) {
+// errRootSyncStale: the walk ended while the app stopped, went offline or lost
+// its FUSE mount, so what it saw (or missed) proves nothing.
+var errRootSyncStale = errors.New("pin root walk no longer current")
+
+func (p *Prefetcher) syncPinRoot(ctx context.Context, root string, walk RootWalker) (added, removed int, err error) {
 	known, err := p.store.rootPaths(root)
 	if err != nil {
 		return 0, 0, err
 	}
-	found, walkErr := walk(root, func(path string) bool {
+	found, walkErr := walk(ctx, root, func(path string) bool {
 		if _, ok := known[path]; ok {
 			return false
 		}
 		return !p.store.hasPath(path)
 	})
+	// A mount that dropped mid-walk answers "no such file" for the folders
+	// after the drop, which looks like a clean walk that missed them.
+	if ctx.Err() != nil || IsOffline() {
+		return 0, 0, errRootSyncStale
+	}
+	if ok, _ := FUSEIdentityFresh(); !ok {
+		return 0, 0, errRootSyncStale
+	}
 	now := time.Now()
 	state := WalkResult(walkErr, now)
 	var werr *WalkError

@@ -565,6 +565,7 @@ func (p *Prefetcher) reconcileRenamedPins(ctx context.Context) int {
 	requeued := rec.ReconcileRenamedPins(ctx)
 	if requeued > 0 {
 		p.Wake()
+		p.KickRootSync() // walk the moved roots at their new paths
 	}
 	return requeued
 }

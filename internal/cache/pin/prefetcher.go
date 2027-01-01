@@ -966,5 +966,5 @@ func stripVolumePrefix(path string) string {
 // A *WalkError comes with the files of a walk that could not read every
 // folder (rootsync.go).
 func CountFilesUnder(rootPath string) ([]Entry, error) {
-	return WalkPinRoot(rootPath, nil)
+	return WalkPinRoot(context.Background(), rootPath, nil)
 }
