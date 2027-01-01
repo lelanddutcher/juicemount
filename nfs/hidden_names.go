@@ -1253,8 +1253,11 @@ func (h *JuiceMountHandler) removeHiddenName(hidden string) (done bool, _ error)
 	var began atomic.Bool
 	done, err := runNamespaceOperation(h, []string{name}, func(*namespaceOperation) (bool, error) {
 		began.Store(true)
-		if now, at := h.sharedFile(hidden); now != k || at != name {
-			return true, errFUSETimeout // it ended meanwhile: the client comes back, and finds what is right then
+		switch now, at := h.sharedFile(hidden); {
+		case now == nil:
+			return false, nil // the upload took the name meanwhile: the file has the hidden name alone
+		case now != k || at != name:
+			return true, busyNamespace{msg: "the file of the hidden name " + hidden + " changed its name while its close waited"}
 		}
 		return h.removeHiddenNameOf(k, hidden, name)
 	}, nil)
@@ -1263,6 +1266,10 @@ func (h *JuiceMountHandler) removeHiddenName(hidden string) (done bool, _ error)
 		return done, nil
 	case began.Load() || errors.Is(err, errFUSETimeout):
 		return true, err // the name is not free yet: nothing is removed another way meanwhile
+	case pin.IsOffline():
+		return false, nil // the link went meanwhile: the close waits for it, as above
+	case !errors.Is(err, syscall.EIO):
+		return true, err
 	}
 	// The name is refused for good (an operation on it failed, and nobody knows its
 	// outcome). No upload takes it then, and the program's close is not lost for that.

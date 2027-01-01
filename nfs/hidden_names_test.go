@@ -389,8 +389,8 @@ func TestTheCloseOfTheOldFileWaitsForTheInstall(t *testing.T) {
 			a.send()
 			select {
 			case st := <-closed:
-				if st != stOK {
-					t.Errorf("the close of the old file: %d", st)
+				if later := strings.Count(strings.Join(a.c.log, "\n"), fmt.Sprintf("-> %d ", stJukebox)); st != stOK || later != 0 {
+					t.Errorf("the close of the old file: %d, and %d times \"try later\"", st, later)
 				}
 			case <-time.After(20 * time.Second):
 				t.Fatal("the close of the old file does not end")
@@ -411,6 +411,37 @@ func TestTheCloseOfTheOldFileWaitsForTheInstall(t *testing.T) {
 			}
 		})
 	}
+}
+
+// An operation on the name failed, and nobody knows its outcome: the name is refused for
+// good. The close of the old file is done all the same.
+func TestTheCloseOfTheOldFileAtARefusedName(t *testing.T) {
+	eachEngine(t, func(t *testing.T, a *offlineApp) {
+		a.savedOverOpen()
+		c := &a.srv.Handler().namespace
+		op := c.begin([]string{"x"})
+		if op == nil {
+			t.Fatal("the name is not free")
+		}
+		op.poison, op.settle = true, func() error { return errors.New("the server does not answer") }
+		op.finish(errors.New("the answer of the server was lost"))
+		op.fails(2 * settleGrace)
+		if err := c.refusal("x"); !errors.Is(err, syscall.EIO) {
+			t.Fatalf("the name is refused with %v", err)
+		}
+		a.c.log = nil
+		a.closesOld()
+		if names := a.serverNames(""); slices.Contains(names, macHidden) || strings.Contains(strings.Join(a.c.log, "\n"), fmt.Sprintf("-> %d ", stJukebox)) {
+			t.Errorf("the server has %q after the close: %s", names, a.c.log)
+		}
+		a.serverAt("after the close", "x", stayOld)
+		c.mu.Lock()
+		delete(c.active, op)
+		c.signalLocked()
+		c.mu.Unlock()
+		a.uploads(true)
+		a.ends(map[string][]byte{"x": stayNew})
+	})
 }
 
 // The other way round: the upload comes while the close has the name. It goes back, and
