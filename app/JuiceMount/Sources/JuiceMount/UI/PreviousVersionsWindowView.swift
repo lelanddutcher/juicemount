@@ -19,8 +19,14 @@ final class PreviousVersionsModel {
     }
 
     struct Banner: Equatable {
+        enum Kind: Equatable {
+            case success
+            case inProgress
+            case error
+        }
+
         let message: String
-        let isError: Bool
+        let kind: Kind
         let revealURL: URL?
     }
 
@@ -262,11 +268,11 @@ final class PreviousVersionsModel {
                             destMount: effectiveDest
                         )
                         : nil
-                    self.banner = Banner(message: text, isError: false, revealURL: localURL)
+                    self.banner = Banner(message: text, kind: .success, revealURL: localURL)
                 case .inProgress:
                     self.banner = Banner(
                         message: "Restore is still running on the server. Check the folder shortly.",
-                        isError: false,
+                        kind: .inProgress,
                         revealURL: nil
                     )
                 }
@@ -278,12 +284,12 @@ final class PreviousVersionsModel {
                     self.authErrorText = "The Manager rejected the admin key. Enter it again."
                     self.phase = .authRequired
                 } else {
-                    self.banner = Banner(message: "Restore failed: \(PreviousVersions.userMessage(for: err))", isError: true, revealURL: nil)
+                    self.banner = Banner(message: "Restore failed: \(PreviousVersions.userMessage(for: err))", kind: .error, revealURL: nil)
                 }
             } catch {
                 guard let self else { return }
                 self.restoringVersionID = nil
-                self.banner = Banner(message: "Restore failed: \(PreviousVersions.cleanText(error.localizedDescription))", isError: true, revealURL: nil)
+                self.banner = Banner(message: "Restore failed: \(PreviousVersions.cleanText(error.localizedDescription))", kind: .error, revealURL: nil)
             }
         }
     }
@@ -512,9 +518,26 @@ struct PreviousVersionsWindowView: View {
     // MARK: - Banner
 
     private func bannerBar(_ banner: PreviousVersionsModel.Banner) -> some View {
-        HStack(alignment: .center, spacing: 8) {
-            Image(systemName: banner.isError ? "exclamationmark.triangle.fill" : "checkmark.circle.fill")
-                .foregroundStyle(banner.isError ? Color.red : Color.green)
+        let iconName: String
+        let iconColor: Color
+        let tintColor: Color
+        switch banner.kind {
+        case .success:
+            iconName = "checkmark.circle.fill"
+            iconColor = .green
+            tintColor = .green
+        case .inProgress:
+            iconName = "clock.arrow.circlepath"
+            iconColor = .secondary
+            tintColor = .accentColor
+        case .error:
+            iconName = "exclamationmark.triangle.fill"
+            iconColor = .red
+            tintColor = .red
+        }
+        return HStack(alignment: .center, spacing: 8) {
+            Image(systemName: iconName)
+                .foregroundStyle(iconColor)
             Text(banner.message)
                 .font(.callout)
                 .fixedSize(horizontal: false, vertical: true)
@@ -537,7 +560,7 @@ struct PreviousVersionsWindowView: View {
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 8)
-        .background(banner.isError ? Color.red.opacity(0.08) : Color.green.opacity(0.08))
+        .background(tintColor.opacity(0.08))
     }
 
     // MARK: - Main content states

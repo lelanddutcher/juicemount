@@ -221,7 +221,8 @@ struct PreviewConfigProbe {
 
         let summary = try await client.fetchStatus()
         precondition(summary.available && summary.folders.first?.name == "Proj1", "status decode/cleanText failed")
-        precondition(await client.fetchDestMount() == "/jfs", "fetchDestMount failed")
+        let fetchedDestMount = await client.fetchDestMount()
+        precondition(fetchedDestMount == "/jfs", "fetchDestMount failed")
         let list = try await client.fetchList(folderIno: "3")
         precondition(list.files.count == 1 && list.files[0].canInspect, "list decode failed")
         precondition(!PreviousVersions.isHistorySwitchedOff(summary: summary, rootList: list), "enabled history flagged off")

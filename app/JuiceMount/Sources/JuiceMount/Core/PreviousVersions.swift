@@ -655,8 +655,8 @@ enum PreviousVersions {
     /// Strips ONE leading Manager `destMount` prefix (matching Manager's
     /// `userPath(p) = strings.TrimSuffix(a.destMount, "/") + p`) from a raw
     /// `restored_at` path, preserving raw Unicode bytes (including ZWJ/emoji).
-    /// Pass `destMount: ""` when the Manager uses no mount prefix; pass `nil`
-    /// only when `/api/sources` could not be fetched (falls back to `"/jfs"`).
+    /// Pass `destMount: ""` or `nil` to skip prefix stripping; omit the
+    /// parameter (or pass `fallbackDestMount`) to strip `"/jfs"`.
     static func volumeRelativePath(fromRestoredAt raw: String, destMount: String? = fallbackDestMount) -> String {
         var s = raw
         if let mount = destMount {
