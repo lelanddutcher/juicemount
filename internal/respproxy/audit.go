@@ -355,8 +355,9 @@ type auditSink struct {
 }
 
 type aggKey struct {
-	principal string
-	ino       uint64
+	agent, agentName, person string
+	principal                string
+	ino                      uint64
 }
 
 type aggEnt struct {
@@ -515,7 +516,7 @@ func (s *auditSink) noteData(base auditlog.Record, inodes []uint64, o Outcome) {
 	full := false
 	s.mu.Lock()
 	for _, ino := range inodes {
-		k := aggKey{principal: base.Principal, ino: ino}
+		k := aggKey{agent: base.Agent, agentName: base.AgentName, person: base.Person, principal: base.Principal, ino: ino}
 		e := s.agg[k]
 		if e == nil {
 			e = &aggEnt{rec: base}
@@ -553,7 +554,7 @@ func outcomeOf(o Outcome) string {
 // baseRecord carries who wrote a unit.
 func (c *conn) baseRecord(u *Unit) auditlog.Record {
 	pr := c.principal
-	r := auditlog.Record{Principal: pr.Name, Kind: string(pr.Kind), Host: pr.Host}
+	r := auditlog.Record{Agent: pr.Agent, AgentName: pr.AgentName, Principal: pr.Name, Kind: string(pr.Kind), Host: pr.Host}
 	if u.Person != nil {
 		r.Person, r.PersonName = u.Person.ID, u.Person.Name
 	}
@@ -572,6 +573,9 @@ func (c *conn) unitDescription(u *Unit) *unitAudit {
 // the intent and grants are in force (the unit is then not forwarded).
 func (c *conn) auditStart(u *Unit, next func(Outcome)) (func(Outcome), *Denial) {
 	s := c.p.auditOn()
+	if s == nil && c.principal.Kind == KindAgent && len(u.Project) > 0 {
+		return nil, deny(ReasonAuditUnavailable, "agent writes require audit logging")
+	}
 	if s == nil || len(u.Project) == 0 {
 		return next, nil
 	}
@@ -579,7 +583,7 @@ func (c *conn) auditStart(u *Unit, next func(Outcome)) (func(Outcome), *Denial) 
 	if cls == auditNone {
 		return next, nil
 	}
-	failClosed := c.principal.Kind == KindMac && c.p.Auth.table.Load().GrantsInForce()
+	failClosed := c.principal.Kind == KindAgent || c.principal.Kind == KindMac && c.p.Auth.table.Load().GrantsInForce()
 	unavailable := func(err error) *Denial {
 		return &Denial{Reason: ReasonAuditUnavailable, Detail: "audit log unavailable while grants are in force: " + err.Error()}
 	}
@@ -652,7 +656,7 @@ func (c *conn) auditStart(u *Unit, next func(Outcome)) (func(Outcome), *Denial) 
 }
 
 func (c *conn) baseOutcome(base auditlog.Record, seq uint64, o Outcome) *auditlog.Record {
-	r := auditlog.Record{Type: auditlog.TypeOutcome, Unit: seq, Principal: base.Principal, Person: base.Person,
+	r := auditlog.Record{Type: auditlog.TypeOutcome, Unit: seq, Agent: base.Agent, AgentName: base.AgentName, Principal: base.Principal, Person: base.Person,
 		Outcome: outcomeOf(o)}
 	switch {
 	case r.Outcome == auditlog.OutcomeRefused && !o.Forwarded:

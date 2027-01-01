@@ -27,11 +27,17 @@ import (
 // The hash is a PHC string (RawStdEncoding base64), as produced by
 // HashPassword or `jm-respproxy hash`.
 type PrincipalEntry struct {
-	Name     string `json:"name"`
-	Kind     Kind   `json:"kind"`
-	Host     string `json:"host,omitempty"`
-	Argon2id string `json:"argon2id"`
-	Disabled bool   `json:"disabled,omitempty"`
+	// Agent logins use the Manager token ID, display name and owning person ID.
+	Agent            string   `json:"agent,omitempty"`
+	AgentName        string   `json:"agent_name,omitempty"`
+	Person           string   `json:"person,omitempty"`
+	Projects         []string `json:"projects,omitempty"`
+	WriteBudgetBytes int64    `json:"write_budget_bytes,omitempty"`
+	Name             string   `json:"name"`
+	Kind             Kind     `json:"kind"`
+	Host             string   `json:"host,omitempty"`
+	Argon2id         string   `json:"argon2id"`
+	Disabled         bool     `json:"disabled,omitempty"`
 }
 
 type principalsFile struct {
@@ -178,6 +184,9 @@ func ParsePrincipals(data []byte) (*Principals, error) {
 	}
 	ps := &Principals{byName: map[string]principalRec{}}
 	for i, e := range f.Principals {
+		if e.Kind == KindAgent {
+			continue
+		} // bind independently after the owner table is validated
 		if e.Name == "" || strings.ContainsAny(e.Name, " \t\r\n@") {
 			return nil, fmt.Errorf("principals[%d]: bad name %q", i, e.Name)
 		}
@@ -185,6 +194,9 @@ func ParsePrincipals(data []byte) (*Principals, error) {
 		case KindMac, KindFarm, KindManager, KindBG, KindWebDAV, KindAdmin:
 		default:
 			return nil, fmt.Errorf("principals[%d] %s: unknown kind %q", i, e.Name, e.Kind)
+		}
+		if e.Agent != "" || e.AgentName != "" || e.Person != "" || e.Projects != nil || e.WriteBudgetBytes != 0 {
+			return nil, fmt.Errorf("principals[%d]: agent fields require agent kind", i)
 		}
 		if _, dup := ps.byName[e.Name]; dup {
 			return nil, fmt.Errorf("principals[%d]: duplicate name %q", i, e.Name)

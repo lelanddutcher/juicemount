@@ -56,7 +56,7 @@ func (e *LeaseEngine) serverRules(p Principal, u *Unit, f *unitFacts) *Denial {
 	if d := backupTurn(u); d != nil {
 		return d
 	}
-	if p.Kind == KindMac {
+	if p.Kind == KindMac || p.Kind == KindAgent {
 		if d := e.keepsKind(u, f); d != nil {
 			return d
 		}

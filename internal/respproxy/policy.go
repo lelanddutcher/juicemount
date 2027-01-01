@@ -26,8 +26,9 @@ import (
 type Kind string
 
 const (
-	KindMac  Kind = "mac"  // an editor's Mac (JuiceMount app + its juicefs child)
-	KindFarm Kind = "farm" // derivative farm workers
+	KindAgent Kind = "agent" // one scoped login per agent token
+	KindMac   Kind = "mac"   // an editor's Mac (JuiceMount app + its juicefs child)
+	KindFarm  Kind = "farm"  // derivative farm workers
 	// KindManager is the server manager's own principal: farm keys and farm
 	// scripts. Its maintenance jobs do NOT run under it (decision
 	// 2026-10-06, for L5): scheduled gc / compact / fsck connect with the
@@ -45,9 +46,11 @@ const (
 // anonymous principal: an unauthenticated connection is refused before any
 // unit is built (AUTH_REQUIRED).
 type Principal struct {
-	Name string // unique, from the principals file
-	Kind Kind
-	Host string // the machine's hostname; owns jum:presence:<Host>. Empty means Name.
+	Agent, AgentName string
+	WriteBudgetBytes int64
+	Name             string // unique, from the principals file
+	Kind             Kind
+	Host             string // the machine's hostname; owns jum:presence:<Host>. Empty means Name.
 }
 
 func (p Principal) host() string {
@@ -166,6 +169,7 @@ const (
 	ReasonXProject          Reason = "XPROJECT"           // L2: a unit spanning projects the principal cannot hold together
 	ReasonAuthRequired      Reason = "AUTH_REQUIRED"      // the connection has not authenticated
 	ReasonProxyFenced       Reason = "PROXY_FENCED"       // this proxy lost its singleton lease; no writes
+	ReasonWriteBudget       Reason = "WRITE_BUDGET"
 	// ReasonNotGranted: the writer's person may write only inside its
 	// grants, and the unit touches a place they do not cover. Enforced in
 	// every mode.
@@ -185,14 +189,14 @@ const (
 var AllReasons = []Reason{
 	ReasonLeaseHeld, ReasonAdminOnly, ReasonBGOnly, ReasonFarmOnly,
 	ReasonUnknownKey, ReasonPrincipalReadonly, ReasonXProject, ReasonAuthRequired, ReasonProxyFenced,
-	ReasonNotGranted, ReasonAuditUnavailable, ReasonServerOnly, ReasonFilesOnly,
+	ReasonNotGranted, ReasonWriteBudget, ReasonAuditUnavailable, ReasonServerOnly, ReasonFilesOnly,
 }
 
 // enforcedInEveryMode: refusals that passthrough and observe do not relax
 // (the modes relax only the project-lease decision).
 func enforcedInEveryMode(r Reason) bool {
 	switch r {
-	case ReasonNotGranted, ReasonAuditUnavailable, ReasonServerOnly, ReasonFilesOnly:
+	case ReasonNotGranted, ReasonWriteBudget, ReasonAuditUnavailable, ReasonServerOnly, ReasonFilesOnly:
 		return true
 	}
 	return false

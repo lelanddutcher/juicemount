@@ -1774,7 +1774,7 @@ func (c *conn) newUnit(kind UnitKind, cmds []Cmd) *Unit {
 			prName := c.principal.Name
 			u.ownsPendingDel = func(n uint64) bool { return c.p.Guard.ownsPendingDel(prName, n) }
 		}
-		if c.principal.Kind == KindMac {
+		if c.principal.Kind == KindMac || c.principal.Kind == KindAgent {
 			// The current table, not the one of the AUTH: a grant change
 			// applies to the next unit without a reconnect.
 			t := c.p.Auth.table.Load()
@@ -1843,7 +1843,7 @@ func (c *conn) decide(u *Unit) (*Denial, Verdict, []guardEffect) {
 	if d == nil {
 		d = accountingValueDenial(pr, u) // also every mode (accounting.go)
 	}
-	if e, ok := c.p.policy.(*LeaseEngine); ok && d == nil && c.p.Auth.table.Load().GrantsInForce() {
+	if e, ok := c.p.policy.(*LeaseEngine); ok && d == nil && (pr.Kind == KindAgent || c.p.Auth.table.Load().GrantsInForce()) {
 		d = e.quotaScopeDenial(pr, u)
 	}
 	if d != nil {
@@ -1852,6 +1852,11 @@ func (c *conn) decide(u *Unit) (*Denial, Verdict, []guardEffect) {
 	}
 	var v Verdict
 	_, leaseEngine := c.p.policy.(*LeaseEngine)
+	if pr.Kind == KindAgent && (!leaseEngine || u.Mode != ModeEnforce || u.DB != c.p.cfg.VolumeDB) {
+		d = deny(ReasonNotGranted, "agent writes require the volume lease engine in enforce mode")
+		c.p.Stats.recordDecision(DecDeny, d, pr, u)
+		return d, Verdict{}, nil
+	}
 	if !leaseEngine {
 		if d := clientCloneMarker(pr, u); d != nil {
 			c.p.Stats.recordDecision(DecDeny, d, pr, u)
@@ -1877,6 +1882,11 @@ func (c *conn) decide(u *Unit) (*Denial, Verdict, []guardEffect) {
 	if d == nil {
 		d = c.checkReplacements(u)
 		if d != nil {
+			c.p.Stats.recordDecision(DecDeny, d, pr, u)
+		}
+	}
+	if d == nil && pr.Kind == KindAgent {
+		if d = c.p.reserveAgentBytes(pr, u, effects, &v); d != nil {
 			c.p.Stats.recordDecision(DecDeny, d, pr, u)
 		}
 	}
@@ -2845,6 +2855,12 @@ func (sp *SidePool) DoTimeout(db int, timeout time.Duration, args ...[]byte) (Va
 // RPC, the active operation is cancelled immediately so shutdown does not wait
 // for a slow-Redis renewal deadline.
 func (sp *SidePool) DoTimeoutCancel(db int, timeout time.Duration, cancel <-chan struct{}, args ...[]byte) (Value, error) {
+	return sp.doWithRetry(db, timeout, cancel, true, args...)
+}
+
+// A transport error can mean Redis committed but the reply was lost.
+// Non-idempotent budget adjustments must never be replayed.
+func (sp *SidePool) doWithRetry(db int, timeout time.Duration, cancel <-chan struct{}, retry bool, args ...[]byte) (Value, error) {
 	if timeout <= 0 {
 		timeout = sideTimeout
 	}
@@ -2902,7 +2918,7 @@ func (sp *SidePool) DoTimeoutCancel(db int, timeout time.Duration, cancel <-chan
 	if transportErr && sp.onTransportErr != nil {
 		sp.onTransportErr()
 	}
-	if ctx.Err() != nil || !transportErr || !fromIdle || time.Until(deadline) <= 0 {
+	if !retry || ctx.Err() != nil || !transportErr || !fromIdle || time.Until(deadline) <= 0 {
 		return Value{}, err
 	}
 	sp.drainIdle()

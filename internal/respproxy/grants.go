@@ -130,21 +130,24 @@ func (ps *Principals) parsePeople(people []PersonEntry, entries []PrincipalEntry
 	}
 	kinds := map[string]Kind{}
 	for _, e := range entries {
-		kinds[e.Name] = e.Kind
+		if e.Kind != KindAgent {
+			kinds[e.Name] = e.Kind
+		}
 	}
-	ids := map[string]bool{}
+	ids := map[string]*Person{}
 	for i, pe := range people {
 		if !personIDRe.MatchString(pe.ID) {
 			return fmt.Errorf("people[%d]: bad id %q", i, pe.ID)
 		}
-		if ids[pe.ID] {
+		if ids[pe.ID] != nil {
 			return fmt.Errorf("people[%d]: duplicate id %q", i, pe.ID)
 		}
-		ids[pe.ID] = true
+
 		if len(pe.Name) > 256 || strings.ContainsAny(pe.Name, "\r\n\x00") {
 			return fmt.Errorf("people[%d] %s: bad name", i, pe.ID)
 		}
 		p := &Person{ID: pe.ID, Name: pe.Name}
+		ids[pe.ID] = p
 		switch pe.Access {
 		case AccessAll:
 		case AccessGranted:
@@ -183,6 +186,7 @@ func (ps *Principals) parsePeople(people []PersonEntry, entries []PrincipalEntry
 		ps.scoped = ps.scoped || p.Scoped
 		ps.nPeople++
 	}
+	ps.bindAgents(entries, ids)
 	return nil
 }
 
@@ -208,7 +212,7 @@ func (ps *Principals) HasPeople() bool { return ps != nil && ps.nPeople > 0 }
 // scoped person), or refused outright (a Mac with no person while grants
 // are in force).
 func grantsApply(p Principal, u *Unit) bool {
-	return p.Kind == KindMac && ((u.Person != nil && u.Person.Scoped) || u.unassigned)
+	return p.Kind == KindAgent || p.Kind == KindMac && ((u.Person != nil && u.Person.Scoped) || u.unassigned)
 }
 
 // grantCache maps grant paths to directory inodes. It is valid for one
@@ -302,6 +306,9 @@ func (e *LeaseEngine) covered(d uint64, granted map[uint64]bool) (bool, error) {
 // the lease rules, in every mode.
 func (e *LeaseEngine) grantCheck(p Principal, u *Unit, f *unitFacts) *Denial {
 	person := u.Person
+	if p.Kind == KindAgent && (person == nil || !person.Scoped || len(person.Grants) == 0) {
+		return deny(ReasonNotGranted, "agent has no effective project grants")
+	}
 	if person == nil {
 		return &Denial{Reason: ReasonNotGranted,
 			Detail: "Mac " + p.Name + " belongs to no person; while grants are in force such a Mac may read but not write (assign it to a person in the Manager)"}
@@ -336,6 +343,9 @@ func (e *LeaseEngine) grantCheck(p Principal, u *Unit, f *unitFacts) *Denial {
 	scope := func(loc location) *Denial {
 		switch loc.kind {
 		case nsDerivatives:
+			if p.Kind == KindAgent {
+				return deny(0, "agent cannot write derivatives")
+			}
 			return nil
 		case nsTrash:
 			// Inside a trashed directory: no Mac writes there (the
