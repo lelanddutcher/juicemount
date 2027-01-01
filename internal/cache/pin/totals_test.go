@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"path/filepath"
 	"testing"
+	"time"
 )
 
 // The counters follow every kind of write, also a large batch that is counted
@@ -76,4 +77,99 @@ func TestPinTotalsFollowTheTable(t *testing.T) {
 		t.Fatal(err)
 	}
 	check("reopen")
+}
+
+// A report is of one moment. A file that becomes ready, or is pinned again,
+// while the report is made is never counted both as it was and as it is.
+func TestPinReportIsOfOneMoment(t *testing.T) {
+	s, err := Open(filepath.Join(t.TempDir(), "pins.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	var change func()
+	if err := s.SetReadyValidator(func(Entry) bool {
+		if f := change; f != nil {
+			change = nil
+			f()
+		}
+		return true
+	}); err != nil {
+		t.Fatal(err)
+	}
+	pinned := func(path string) Entry {
+		if err := s.Pin(path, 100, "/r"); err != nil {
+			t.Fatal(err)
+		}
+		e, ok := s.Get(path)
+		if !ok {
+			t.Fatal("no row")
+		}
+		claimed, ok, err := s.ClaimPrefetch(*e)
+		if err != nil || !ok {
+			t.Fatal(ok, err)
+		}
+		if _, err := s.UpdateProgress(claimed, 90); err != nil {
+			t.Fatal(err)
+		}
+		return claimed
+	}
+	finish := func(e Entry) {
+		e.Authority, e.BytesCached = []byte("w"), e.Size
+		if ok, err := s.CompleteReady(e, e.Authority); err != nil || !ok {
+			t.Error(ok, err)
+		}
+		if ok, err := s.AdmitReady(e); err != nil || !ok {
+			t.Error(ok, err)
+		}
+	}
+
+	// A file with 90 of 100 bytes becomes ready between the two reads. The
+	// writer has to wait for the snapshot; the pause lets one that does not.
+	for _, report := range []func() (int, int64){
+		func() (int, int64) {
+			a, err := s.AggregateStats()
+			if err != nil {
+				t.Fatal(err)
+			}
+			return a.ReadyFiles, a.CachedBytes
+		},
+		func() (int, int64) {
+			roots, err := s.PinRoots()
+			if err != nil || len(roots) != 1 {
+				t.Fatal(roots, err)
+			}
+			return roots[0].ReadyFiles, roots[0].CachedBytes
+		},
+	} {
+		e := pinned("/r/f")
+		done := make(chan struct{})
+		s.afterCounters = func() {
+			s.afterCounters = nil
+			go func() {
+				defer close(done)
+				finish(e)
+			}()
+			select {
+			case <-done:
+			case <-time.After(100 * time.Millisecond):
+			}
+		}
+		ready, cached := report()
+		<-done
+		if ready != 0 || cached != 90 {
+			t.Fatalf("completion during the report: %d ready, %d bytes cached", ready, cached)
+		}
+		if ready, cached = report(); ready != 1 || cached != 100 {
+			t.Fatalf("after it: %d ready, %d bytes cached", ready, cached)
+		}
+	}
+
+	// Pinned again between the snapshot and the validation: not ready, and
+	// not the new row's admission on the old row's count.
+	finish(pinned("/r/f"))
+	change = func() { finish(pinned("/r/f")) }
+	if a, err := s.AggregateStats(); err != nil || a.ReadyFiles != 0 || a.PendingFiles != 1 || a.CachedBytes != 0 {
+		t.Fatalf("repinned during the report: %+v %v", a, err)
+	}
 }

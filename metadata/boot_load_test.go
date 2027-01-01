@@ -6,6 +6,8 @@ import (
 	"slices"
 	"testing"
 	"time"
+
+	"github.com/lelanddutcher/juicemount/internal/cache/pin"
 )
 
 // A library above the RAM bound opens with exactly the directories, the pinned
@@ -56,14 +58,59 @@ func TestOpenReadsOnlyWhatFitsInRAM(t *testing.T) {
 		t.Fatalf("listing has %d of 10 files: %v", len(kids), err)
 	}
 
-	// A pinned file that is older than the cut takes one of the places.
-	var got []string
-	partial, err := s.residentEntries(map[string]struct{}{"d/f0": {}}, false, func(e *Entry) { got = append(got, e.Path) })
-	if err != nil || !partial {
-		t.Fatalf("partial=%v err=%v", partial, err)
+}
+
+// The order of the app: Open knows no pins, and the pin store, whose paths are
+// below the mount point, is wired afterwards. Pinned files end up in RAM within
+// the bound, also the newest one and one of several with the same time.
+func TestPinnedFilesReturnToRAMWhenThePinStoreIsWired(t *testing.T) {
+	dir := t.TempDir()
+	db := filepath.Join(dir, "mirror.db")
+	s, err := Open(db)
+	if err != nil {
+		t.Fatal(err)
 	}
-	slices.Sort(got)
-	if len(got) != 9 || !slices.Contains(got, "d/f0") || !slices.Contains(got, "d/f4") || len(slices.Compact(got)) != 9 {
-		t.Fatalf("with a pin: %v", got)
+	// old0..old2 share the oldest time; new is the newest.
+	entries := []*Entry{MakeEntry("d", true, 0, time.Unix(1, 0), 2)}
+	for i, name := range []string{"old0", "old1", "old2", "mid0", "mid1", "new"} {
+		at := time.Unix(1_700_000_000+int64(max(i, 2)), 0)
+		entries = append(entries, MakeEntry("d/"+name, false, 7, at, uint64(10+i)))
+	}
+	if err := s.BulkInsert(entries, len(entries)); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	pins, err := pin.Open(filepath.Join(dir, "pins.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pins.Close()
+	for _, name := range []string{"new", "old1", "gone"} {
+		if err := pins.Pin("/Volumes/x/d/"+name, 7, "/Volumes/x/d"); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	s, err = OpenWithMaxCacheSize(db, 5) // the folder and 4 files
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	s.SetPinChecker(MirrorPins(pins, "/Volumes/x"))
+
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	var resident []string
+	for p := range s.pathCache {
+		resident = append(resident, p)
+	}
+	slices.Sort(resident)
+	if want := []string{"d", "d/mid0", "d/mid1", "d/new", "d/old1"}; !slices.Equal(resident, want) {
+		t.Fatalf("resident %v, want %v", resident, want)
+	}
+	if bytes, files := s.subtreeBytes["d"], s.subtreeFiles["d"]; s.subtreeOn && (files != 4 || bytes != 28) {
+		t.Fatalf("folder totals %d files, %d bytes", files, bytes)
 	}
 }

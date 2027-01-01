@@ -8,14 +8,16 @@ package metadata
 import (
 	"cmp"
 	"database/sql"
+	"log"
 	"slices"
+	"strings"
 )
 
 // residentEntries hands to add the rows that the RAM shadow holds after an
-// Open: all of them when they fit. Otherwise, as evictOldest chooses them, every
-// directory, every pinned file, and the files with the newest modification
-// time up to the bound; partial is then true. all asks for every row.
-func (s *Store) residentEntries(pinned map[string]struct{}, all bool, add func(*Entry)) (partial bool, err error) {
+// Open: all of them when they fit. Otherwise every directory and the files with
+// the newest modification time up to the bound; partial is then true. Pins are
+// not known yet; recallPinned adds them.
+func (s *Store) residentEntries(add func(*Entry)) (partial bool, err error) {
 	tx, err := s.db.Begin()
 	if err != nil {
 		return false, err
@@ -43,16 +45,10 @@ func (s *Store) residentEntries(pinned map[string]struct{}, all bool, add func(*
 		return rows.Err()
 	}
 	// Without the SQLite fallback an unread row could not be served at all.
-	if all || s.maxCacheSize <= 0 || total <= s.maxCacheSize || !durableServeFallbackEnabled() {
+	if s.maxCacheSize <= 0 || total <= s.maxCacheSize || !durableServeFallbackEnabled() {
 		return false, each(``, nil)
 	}
-	budget := s.maxCacheSize - dirs
-	for p := range pinned {
-		if err := each(`WHERE path = ? AND is_dir = 0`, func(*Entry) bool { budget--; return true }, p); err != nil {
-			return false, err
-		}
-	}
-	cut, ties, err := newestCut(tx, max(budget, 0))
+	cut, ties, err := newestCut(tx, max(s.maxCacheSize-dirs, 0))
 	if err != nil {
 		return false, err
 	}
@@ -61,9 +57,6 @@ func (s *Store) residentEntries(pinned map[string]struct{}, all bool, add func(*
 	return true, each(`WHERE is_dir != 0 OR (mtime, COALESCE(mtime_nsec, 0)) >= (?, ?)`, func(e *Entry) bool {
 		if e.IsDir {
 			return true
-		}
-		if isPinned(pinned, e.Path) { // added above
-			return false
 		}
 		switch (fileTime{e.Mtime.Unix(), int64(e.Mtime.Nanosecond())}).compare(cut) {
 		case 1:
@@ -74,6 +67,102 @@ func (s *Store) residentEntries(pinned map[string]struct{}, all bool, add func(*
 		}
 		return false
 	}, cut.sec, cut.nsec)
+}
+
+// MirrorPins makes a pin registry whose paths are below mountPoint answer with
+// mirror paths, which are relative to the volume. Without it no pin matches a
+// row, and eviction treats pinned files like any other.
+func MirrorPins(pc PinChecker, mountPoint string) PinChecker {
+	return mirrorPins{pc, strings.TrimRight(mountPoint, "/") + "/"}
+}
+
+type mirrorPins struct {
+	pins   PinChecker
+	prefix string
+}
+
+func (m mirrorPins) PinnedPaths() (map[string]struct{}, error) {
+	paths, err := m.pins.PinnedPaths()
+	if err != nil {
+		return nil, err
+	}
+	out := make(map[string]struct{}, len(paths))
+	for p := range paths {
+		out[strings.TrimPrefix(p, m.prefix)] = struct{}{}
+	}
+	return out, nil
+}
+
+// recallPinned brings the pinned files that are only in SQLite into RAM, and
+// then trims the other files back to the bound.
+func (s *Store) recallPinned() {
+	if !s.cacheEvicted.Load() {
+		return
+	}
+	pinned, err := s.pinnedSetPublic()
+	if err != nil {
+		log.Printf("metadata: cannot read the pins; pinned files stay in SQLite: %v", err)
+		return
+	}
+	var missing []string
+	s.mu.RLock()
+	for p := range pinned {
+		if s.pathCache[p] == nil {
+			missing = append(missing, p)
+		}
+	}
+	s.mu.RUnlock()
+	// In chunks, so that a large pin set does not hold the writers up.
+	for chunk := range slices.Chunk(missing, scanMutationChunk) {
+		if err := s.recallRows(chunk); err != nil {
+			log.Printf("metadata: recall of pinned files: %v", err)
+			return
+		}
+	}
+	s.evictWithPinnedSet()
+}
+
+func (s *Store) recallRows(paths []string) error {
+	s.writeMu.Lock() // a delete cannot pass between the read and the insert
+	defer s.writeMu.Unlock()
+	s.cachePublicationMu.Lock()
+	defer s.cachePublicationMu.Unlock()
+	args := make([]any, len(paths))
+	for i, p := range paths {
+		args[i] = p
+	}
+	// A pinned path that the mirror does not have gives no row.
+	rows, err := s.db.Query(`SELECT `+serveColumns+` FROM entries WHERE path IN (?`+
+		strings.Repeat(`,?`, len(paths)-1)+`)`, args...)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	var found []*Entry
+	for rows.Next() {
+		e, err := scanEntry(rows)
+		if err != nil {
+			return err
+		}
+		found = append(found, e)
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, e := range found {
+		// A row that RAM has, by name or by number, is newer than this one.
+		if s.pathCache[e.Path] == nil && s.inodeCache[e.Inode] == nil && !s.recentlyEvicted[e.Inode].Deleted {
+			s.inodeCache[e.Inode] = e
+			s.pathCache[e.Path] = e
+			s.addToChildrenIdx(e)
+			s.markCachePublicationLocked(e)
+			s.subtreeUpsertLocked(nil, e)
+			delete(s.recentlyEvicted, e.Inode)
+		}
+	}
+	return nil
 }
 
 type fileTime struct{ sec, nsec int64 }

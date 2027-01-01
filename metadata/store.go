@@ -819,6 +819,9 @@ func (s *Store) RecoverShadow(rec evictedShadow, inode uint64) *Entry {
 // (and tests) may pass nil, in which case the metadata layer falls back to
 // "no pinned files" — same behavior as before QA-30.
 //
+// The checker arrives after Open, so pinned files that Open left in SQLite are
+// brought into RAM here. Its paths are mirror paths (MirrorPins).
+//
 // Concurrency (QA-30 code review HIGH-1): takes s.mu.Lock so we don't race
 // with concurrent readers. The bridge wires this on the start path which
 // runs after RedisClient.Start has already launched its reconcile goroutine,
@@ -827,6 +830,7 @@ func (s *Store) SetPinChecker(pc PinChecker) {
 	s.mu.Lock()
 	s.pinChecker = pc
 	s.mu.Unlock()
+	s.recallPinned()
 }
 
 // SetSpoolStore wires the sibling SpoolStore (over the SAME *sql.DB) that
@@ -4263,17 +4267,10 @@ func (s *Store) evictOldest() {
 // rebuildCaches loads the entries that fit the RAM bound from SQLite into the
 // in-memory caches (boot_load.go).
 func (s *Store) rebuildCaches() error {
-	// QA-30 Layer B HIGH-2: pre-fetch pinned set outside the lock.
-	s.stagePinnedForEviction()
-	s.mu.RLock()
-	pinned := s.pinnedSetForEviction
-	pinErr := s.pinnedSetErr
-	s.mu.RUnlock()
-
 	iCache := make(map[uint64]*Entry)
 	pCache := make(map[string]*Entry)
 	cIdx := make(map[string]map[string]*Entry)
-	add := func(e *Entry) {
+	partial, err := s.residentEntries(func(e *Entry) {
 		iCache[e.Inode] = e
 		pCache[e.Path] = e
 		children, ok := cIdx[e.ParentPath]
@@ -4282,10 +4279,7 @@ func (s *Store) rebuildCaches() error {
 			cIdx[e.ParentPath] = children
 		}
 		children[e.Path] = e
-	}
-	// Which files are pinned can be unknown; then all are read, and
-	// evictOldest keeps all.
-	partial, err := s.residentEntries(pinned, pinErr != nil, add)
+	})
 	if err != nil {
 		return err
 	}

@@ -73,23 +73,35 @@ type totalRow struct {
 	bytes, cached int64
 }
 
-func (s *Store) totals() ([]totalRow, error) {
+// snapshot reads the counters and the admission index as of one moment. Every
+// writer of the table holds mu until it has revoked the admissions that its
+// change ends, so each entry here belongs to one of the Ready rows counted.
+func (s *Store) snapshot() ([]totalRow, []Entry, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	rows, err := s.db.Query(`SELECT pin_root, status, files, bytes, cached FROM pin_totals ORDER BY pin_root`)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	defer rows.Close()
 	var out []totalRow
 	for rows.Next() {
 		var t totalRow
 		if err := rows.Scan(&t.root, &t.status, &t.files, &t.bytes, &t.cached); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		out = append(out, t)
 	}
-	return out, rows.Err()
+	if s.afterCounters != nil {
+		s.afterCounters()
+	}
+	s.readyMu.RLock()
+	defer s.readyMu.RUnlock()
+	ready := make([]Entry, 0, len(s.ready))
+	for _, e := range s.ready {
+		ready = append(ready, e)
+	}
+	return out, ready, rows.Err()
 }
 
 type admittedCount struct {
@@ -97,19 +109,13 @@ type admittedCount struct {
 	cached int64
 }
 
-// admitted counts, per pin root, the Ready files that this process can serve
-// now. Every mutation of a row revokes its admission, so the RAM index is a
-// subset of the Ready rows. The validator runs without any lock held.
-func (s *Store) admitted() map[string]admittedCount {
-	s.readyMu.RLock()
-	paths := make([]string, 0, len(s.ready))
-	for p := range s.ready {
-		paths = append(paths, p)
-	}
-	s.readyMu.RUnlock()
+// admitted counts, per pin root, the entries of a snapshot that this process
+// can serve now. The validator runs without any lock held. An entry that was
+// revoked or pinned again since the snapshot does not count.
+func (s *Store) admitted(ready []Entry) map[string]admittedCount {
 	out := make(map[string]admittedCount)
-	for _, p := range paths {
-		if e, ok := s.ReadyAdmission(p); ok {
+	for _, e := range ready {
+		if now, ok := s.ReadyAdmission(e.Path); ok && now.Generation == e.Generation {
 			n := out[e.PinRoot]
 			n.files++
 			n.cached += e.BytesCached

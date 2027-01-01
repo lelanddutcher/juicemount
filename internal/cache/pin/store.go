@@ -107,6 +107,8 @@ type Store struct {
 	ready          map[string]Entry     // admitted generation and witness, never a raw SQL Ready row
 	readyValidator func(Entry) bool     // immutable once installed; RAM-only and no Redis/SQL
 	readyRevoker   func(string, string) // exact-generation provider cleanup, after readyMu unlock
+
+	afterCounters func() // tests: between the two reads of a report's snapshot
 }
 
 // Open creates or opens the pin store at the given path. Use ":memory:" for
@@ -729,7 +731,8 @@ func (s *Store) AdmitReady(e Entry) (bool, error) {
 	var status int
 	var authority []byte
 	var cached int64
-	err := s.db.QueryRow(`SELECT status,authority,bytes_cached FROM pinned_files WHERE path=? AND pin_generation=?`, e.Path, e.Generation).Scan(&status, &authority, &cached)
+	var root string
+	err := s.db.QueryRow(`SELECT status,authority,bytes_cached,pin_root FROM pinned_files WHERE path=? AND pin_generation=?`, e.Path, e.Generation).Scan(&status, &authority, &cached, &root)
 	if err == sql.ErrNoRows {
 		return false, nil
 	}
@@ -739,7 +742,7 @@ func (s *Store) AdmitReady(e Entry) (bool, error) {
 	if Status(status) != StatusReady || !bytes.Equal(authority, e.Authority) {
 		return false, nil
 	}
-	e.BytesCached = cached // what a status report counts for this file
+	e.BytesCached, e.PinRoot = cached, root // what a status report counts
 	s.readyMu.Lock()
 	if s.ready == nil {
 		s.ready = make(map[string]Entry)
@@ -1000,11 +1003,11 @@ type RootSummary struct {
 }
 
 func (s *Store) PinRoots() ([]RootSummary, error) {
-	totals, err := s.totals()
+	totals, ready, err := s.snapshot()
 	if err != nil {
 		return nil, err
 	}
-	admitted := s.admitted()
+	admitted := s.admitted(ready)
 	var out []RootSummary
 	for _, t := range totals {
 		if t.root == "" {
@@ -1020,9 +1023,8 @@ func (s *Store) PinRoots() ([]RootSummary, error) {
 		case StatusReady:
 			// A Ready row that this process has not admitted shows as pending.
 			n := admitted[t.root]
-			ready := min(n.files, t.files)
-			r.ReadyFiles += ready
-			r.PendingFiles += t.files - ready
+			r.ReadyFiles += n.files
+			r.PendingFiles += t.files - n.files
 			r.CachedBytes += n.cached
 		case StatusPending:
 			r.PendingFiles += t.files
@@ -1050,7 +1052,7 @@ type AggregateStats struct {
 
 func (s *Store) AggregateStats() (AggregateStats, error) {
 	var a AggregateStats
-	totals, err := s.totals()
+	totals, ready, err := s.snapshot()
 	if err != nil {
 		return a, err
 	}
@@ -1063,13 +1065,13 @@ func (s *Store) AggregateStats() (AggregateStats, error) {
 		a.TotalBytes += t.bytes
 	}
 	var admitted admittedCount
-	for _, n := range s.admitted() {
+	for _, n := range s.admitted(ready) {
 		admitted.files += n.files
 		admitted.cached += n.cached
 	}
 	// A Ready row that this process has not admitted shows as pending, with
 	// nothing cached. Failed rows count as nothing cached too.
-	a.ReadyFiles = min(admitted.files, byStatus[StatusReady].files)
+	a.ReadyFiles = admitted.files
 	a.PendingFiles = byStatus[StatusPending].files + byStatus[StatusReady].files - a.ReadyFiles
 	a.PrefetchingFiles = byStatus[StatusPrefetching].files
 	a.FailedFiles = byStatus[StatusFailed].files
