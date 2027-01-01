@@ -488,9 +488,22 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        id: go
         with:
           go-version-file: go.mod
-          cache: true
+          # setup-go's built-in cache writes one shared key with no custom key
+          # or restore-keys, so mac-app and mac-nfs (1..3) race to save the
+          # same entry. mac-app owns the shared cache below; mac-nfs only reads.
+          cache: false
+      - name: Restore Go module and build cache (read-only)
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ${{ steps.go.outputs.GOMODCACHE }}
+            ${{ steps.go.outputs.GOCACHE }}
+          key: go-cache-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('go.mod', 'go.sum', 'third_party/juicefs/go.mod', 'third_party/juicefs/go.sum') }}
+          restore-keys: |
+            go-cache-v1-${{ runner.os }}-${{ runner.arch }}-
       - name: File server tests
         run: scripts/go-test-shard.sh ./nfs ${{ matrix.part }} -timeout=30m
 
@@ -501,9 +514,21 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        id: go
         with:
           go-version-file: go.mod
-          cache: true
+          # Shared cache is handled below with restore-keys; only this job
+          # writes it, so concurrent macOS jobs cannot collide on the key.
+          cache: false
+      - name: Go module and build cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ${{ steps.go.outputs.GOMODCACHE }}
+            ${{ steps.go.outputs.GOCACHE }}
+          key: go-cache-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('go.mod', 'go.sum', 'third_party/juicefs/go.mod', 'third_party/juicefs/go.sum') }}
+          restore-keys: |
+            go-cache-v1-${{ runner.os }}-${{ runner.arch }}-
       - name: Fetch upstream JuiceFS archive for patch replay
         run: bash scripts/fetch-upstream-juicefs-archive.sh
       - name: Media-tool cancellation and cleanup controls
