@@ -6,11 +6,13 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"golang.org/x/sys/unix"
 
 	"github.com/lelanddutcher/juicemount/internal/cache/pin"
+	"github.com/lelanddutcher/juicemount/internal/enginehost"
 	"github.com/lelanddutcher/juicemount/internal/jmlog"
 	"github.com/lelanddutcher/juicemount/metadata"
 )
@@ -86,7 +88,13 @@ func (h *JuiceMountHandler) uploadedAt(name string, before func()) (*uploadedAtN
 		return nil, nil //nolint:nilerr // no waiting save
 	}
 	base, _ := d.rowDrainBase(row)
-	if base.Kind != metadata.SpoolBaseClaimed {
+	// The next upload of a save can take the file of its first one as the file that it
+	// replaces (ReplaceOwnUpload). The mirror still shows the file from before that first
+	// upload, and without this the rename would take the save's own file for a teammate's
+	// (rowOfAnother) and leave it under the old name. A file that the mirror shows is
+	// moved as the one that the save replaces (overAFile), as before.
+	ownReplaced := base.Kind == metadata.SpoolBaseReplace && mirrorIsAnother(h.store, base, h.store.LookupByPath(name))
+	if base.Kind != metadata.SpoolBaseClaimed && !ownReplaced {
 		return nil, nil
 	}
 	u := &uploadedAtName{d: d, rt: d.nsRoute(), ino: base.Ino, base: base}
@@ -98,7 +106,7 @@ func (h *JuiceMountHandler) uploadedAt(name string, before func()) (*uploadedAtN
 	}
 	u.st, err = u.look(name)
 	if errors.Is(err, errServerRefuses) || errors.Is(err, metadata.ErrMirrorConflict) {
-		err = nil // trying again does not help; u.st is the kernel's answer, and the record stays behind (beforeMove)
+		err = nil // trying again does not help; u.st is the kernel's answer, and the record stays behind (verify)
 	}
 	switch {
 	case errors.Is(err, os.ErrNotExist):
@@ -107,6 +115,8 @@ func (h *JuiceMountHandler) uploadedAt(name string, before func()) (*uploadedAtN
 		return nil, errFUSETimeout
 	case uint64(u.st.Ino) != base.Ino || u.st.Mode&unix.S_IFMT != unix.S_IFREG:
 		return nil, nil // another client's
+	case ownReplaced && !expectOf(base).matches(&u.st):
+		return nil, nil // a teammate changed the file since the upload took it
 	}
 	return u, nil
 }
@@ -125,12 +135,30 @@ func (u *uploadedAtName) look(name string) (unix.Stat_t, error) {
 	return u.d.askServer(name, st)
 }
 
-// beforeMove looks again directly before the rename on the volume. The rows have
-// moved since the first look, and a teammate can have changed the file meanwhile.
-func (u *uploadedAtName) beforeMove(name string) {
+// verify looks again directly before each try of the rename on the volume (renameEnds
+// calls it after the look at the new name). The rows have moved since the first look,
+// and a teammate can have changed or replaced the file meanwhile, also while a try had
+// no answer. Such a file is not the save's to move: errTheirs, and the save goes beside
+// it. A look without the server's answer counts as a change, also the kernel's answer
+// alone (errServerRefuses), which can be old: the save's own file, if it was, is removed
+// later when its bytes say so (sent_files.go). No free place in the helper is waited for
+// (whenFree). No rename of JuiceFS compares the version of the file that it moves, so
+// about one trip to the server stays open.
+func (u *uploadedAtName) verify(name string) error {
+	if hook := uploadedBeforeMoveHook.Load(); hook != nil {
+		(*hook)()
+	}
 	st, err := u.look(name)
-	u.same = err == nil && sameFile(&st, &u.st)
+	if errors.Is(err, enginehost.ErrNoPlace) {
+		return err
+	}
+	if u.same = err == nil && sameFile(&st, &u.st); !u.same {
+		return errTheirs
+	}
+	return nil
 }
+
+var uploadedBeforeMoveHook atomic.Pointer[func()] // tests only
 
 // moved follows this Mac's own rename to name, which gave the file another
 // change time. The record goes with it only if the file was as recorded before.

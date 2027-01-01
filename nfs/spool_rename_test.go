@@ -65,7 +65,7 @@ func newSpoolWiredHandlerNoDrain(t *testing.T) (*juiceFS, *SpoolStore, *Drainer,
 	}
 	handler.SetSpool(spool, nil)
 	drainer.SetOnDrainCommit(store.DrainComplete)
-	drainer.SetOnDrainAdmission(func(name string) *namespaceOperation { return handler.namespace.begin([]string{name}) })
+	drainer.SetOnDrainAdmission(func(name string) *namespaceOperation { return handler.namespace.beginDrain([]string{name}) })
 	drainer.SetOnDrainEffects(handler.applyLegacyDrainEffects)
 	t.Cleanup(func() {
 		if !handler.StopHandler() {

@@ -14,13 +14,10 @@ package manager
 // Manager from before scopes, which drops the projects from the store, refuses
 // the token instead of honoring it without them.
 //
-// The limit of this: it is the Manager's API. An agent reads and writes file
-// contents through the mount of the Mac it runs on, with that Mac's login, and
-// jm-respproxy knows nothing of agent tokens. Until it does, a project scope
-// does not limit what the agent does to files, and a write budget is recorded
-// but not enforced (nothing in the Manager sees a byte written).
+// Proxy writes using the agent login are scoped and budgeted. Proxy reads
+// and operations using the Mac's own login are outside these limits.
 //
-// Narrowing. POST /api/agent-tokens/{id}/scope {projects?, write_budget_bytes?}
+// Narrowing. PATCH or POST /api/agent-tokens/{id}/scope {projects?, write_budget_bytes?}
 // by the person (from a Mac) or the admin takes rights away, never adds any:
 // the new projects lie inside the present ones and a budget only goes down.
 
@@ -179,7 +176,7 @@ func (s *PrincipalStore) narrowAgentToken(id, personID string, in agentScope) (A
 		next.WriteBudgetBytes = b
 	}
 	s.agentTokens[id] = &next
-	if err := s.saveStoreLocked(); err != nil {
+	if err := s.commitLocked(next.scoped()); err != nil {
 		s.agentTokens[id] = t
 		return AgentToken{}, err
 	}
@@ -193,7 +190,7 @@ func (s agentScope) describe() string {
 		out += ", projects " + strings.Join(s.Projects, " ")
 	}
 	if s.WriteBudgetBytes != 0 {
-		out += fmt.Sprintf(", write budget %d bytes (not enforced)", s.WriteBudgetBytes)
+		out += fmt.Sprintf(", proxy write budget %d bytes", s.WriteBudgetBytes)
 	}
 	return out
 }
@@ -236,6 +233,9 @@ func (h *collectionsAPI) narrowAgentToken(w http.ResponseWriter, r *http.Request
 	}
 	if err != nil {
 		return err
+	}
+	if !h.people.awaitAgentReload(r, t) {
+		return failf(http.StatusServiceUnavailable, "scope saved in Manager, proxy reload still pending")
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"agent_token": h.people.viewOf(t)})
 	return nil

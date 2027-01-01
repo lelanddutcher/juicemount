@@ -131,7 +131,7 @@ func wireDrainerForTest(d *Drainer, jfs *juiceFS) {
 	h := jfs.handler
 	d.ns = h
 	d.SetOnDrainCommit(h.store.DrainComplete)
-	d.SetOnDrainAdmission(func(name string) *namespaceOperation { return h.namespace.begin([]string{name}) })
+	d.SetOnDrainAdmission(func(name string) *namespaceOperation { return h.namespace.beginDrain([]string{name}) })
 	d.SetOnDrainEffects(h.applyLegacyDrainEffects)
 }
 

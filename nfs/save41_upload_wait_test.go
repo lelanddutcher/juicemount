@@ -776,3 +776,132 @@ func TestSave41TeammateEditDuringUploadWaitPreserved(t *testing.T) {
 		a.keeps(map[string][]byte{"doc.txt": teammateBody}, v2)
 	})
 }
+
+// SAVE-41 regression: drainer admission callbacks must tag the lease as a drain
+// lease atomically under namespaceCoordinator.mu. Pausing via a channel barrier
+// immediately after the underlying admission callback returns (before any
+// post-hoc markDrain could run) must still let concurrent foreground mutations
+// observe waitDrain=true and park in SAVE-41 wait instead of receiving an
+// immediate JUKEBOX refusal.
+func TestSave41DrainLeaseMarkedAtomicallyAtAdmission(t *testing.T) {
+	runCase := func(t *testing.T, name string, acquire func(*Drainer, string) *namespaceOperation, wrapDir bool) {
+		t.Helper()
+		jfs, spool, d, _ := newSpoolWiredHandlerNoDrain(t)
+		reattachSpoolForTest(t, jfs.handler, spool, d)
+		h := jfs.handler
+
+		admitted := make(chan struct{})
+		release := make(chan struct{})
+		wrap := func(orig func(string) *namespaceOperation) func(string) *namespaceOperation {
+			return func(p string) *namespaceOperation {
+				op := orig(p)
+				if op != nil {
+					close(admitted)
+					<-release
+				}
+				return op
+			}
+		}
+		if wrapDir {
+			d.SetOnDirAdmission(wrap(d.onDirAdmission))
+		} else {
+			d.SetOnDrainAdmission(wrap(d.onDrainAdmission))
+		}
+
+		drainDone := make(chan *namespaceOperation, 1)
+		go func() {
+			drainDone <- acquire(d, name)
+		}()
+
+		select {
+		case <-admitted:
+		case <-time.After(5 * time.Second):
+			t.Fatal("drainer admission hook was never reached")
+		}
+
+		// 1. Direct coordinator check at the exact post-admission boundary.
+		if op2, waitDrain, changed, quit := h.namespace.beginOrWaitDrain([]string{name}); op2 != nil || !waitDrain || changed == nil || quit == nil {
+			close(release)
+			if op := <-drainDone; op != nil {
+				op.finish(nil)
+			}
+			if op2 != nil {
+				op2.finish(nil)
+			}
+			t.Fatalf("beginOrWaitDrain(%q) during admission gap = (op=%v, waitDrain=%v, changed=%v, quit=%v), want (nil, true, non-nil, non-nil)",
+				name, op2 != nil, waitDrain, changed != nil, quit != nil)
+		}
+
+		// 2. Concurrent foreground mutation must park in SAVE-41 drain wait
+		//    instead of bouncing immediately with errFUSETimeout (JUKEBOX).
+		fgDone := make(chan error, 1)
+		go func() {
+			_, err := runNamespaceOperation(h, []string{name}, func(_ *namespaceOperation) (struct{}, error) {
+				return struct{}{}, nil
+			}, nil)
+			fgDone <- err
+		}()
+
+		untilTrue(t, "foreground op parks in SAVE-41 wait (or fails early)", func() bool {
+			if drainWaiters.Load() > 0 {
+				return true
+			}
+			select {
+			case err := <-fgDone:
+				fgDone <- err
+				return true
+			default:
+				return false
+			}
+		})
+
+		select {
+		case err := <-fgDone:
+			close(release)
+			if op := <-drainDone; op != nil {
+				op.finish(nil)
+			}
+			t.Fatalf("foreground op returned early during drain admission gap: err=%v (want parked in SAVE-41 wait)", err)
+		default:
+		}
+
+		// Release the drain lease and verify the parked foreground op completes.
+		close(release)
+		op := <-drainDone
+		if op == nil {
+			t.Fatal("drainer admission returned nil")
+		}
+		op.finish(nil)
+
+		select {
+		case err := <-fgDone:
+			if err != nil {
+				t.Fatalf("foreground op after drain lease release failed: %v", err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("foreground op never woke after drain lease release")
+		}
+	}
+
+	t.Run("install_lease", func(t *testing.T) {
+		runCase(t, "doc.txt", func(d *Drainer, name string) *namespaceOperation {
+			op, ok := d.beginInstallLease(&metadata.SpoolRow{ID: 1, NFSPath: name})
+			if !ok {
+				return nil
+			}
+			return op
+		}, false)
+	})
+
+	t.Run("completion_admit", func(t *testing.T) {
+		runCase(t, "doc.txt", func(d *Drainer, name string) *namespaceOperation {
+			return d.admit(name)
+		}, false)
+	})
+
+	t.Run("dir_admission", func(t *testing.T) {
+		runCase(t, "dir", func(d *Drainer, name string) *namespaceOperation {
+			return d.onDirAdmission(name)
+		}, true)
+	})
+}

@@ -1578,7 +1578,7 @@ func (h *JuiceMountHandler) SetSpool(spool *SpoolStore, drainer *Drainer) {
 		// FUSE yet. Without this, Stat reports the Create-time size 0 until
 		// the next Redis reconcile.
 		drainer.SetOnDrainAdmission(func(name string) *namespaceOperation {
-			return h.namespace.begin([]string{name})
+			return h.namespace.beginDrain([]string{name})
 		})
 		drainer.SetOnDirAdmission(func(name string) *namespaceOperation {
 			return h.namespace.beginDrainShallow([]string{name})
@@ -6170,7 +6170,7 @@ func (jfs *juiceFS) rename(oldpath, newpath string, op *namespaceOperation) erro
 		absent := metadata.SpoolBase{Kind: metadata.SpoolBaseAbsent}
 		known = &knownFile{base: absent, epoch: save.epoch, waits: true, own: &absent}
 	}
-	if save.waits && oldEntry != nil && oldpath != newpath && mirrorIsAnother(jfs.handler.store, save.base, oldEntry) {
+	if save.waits && oldEntry != nil && oldpath != newpath && uploaded == nil && mirrorIsAnother(jfs.handler.store, save.base, oldEntry) {
 		if known == nil {
 			known = &knownFile{offline: offline}
 		}
@@ -6339,7 +6339,7 @@ func (jfs *juiceFS) rename(oldpath, newpath string, op *namespaceOperation) erro
 			// stays, and the save becomes a conflict copy beside it.
 			move = func(from, to string) error {
 				asked()
-				err := d.nsRename(d.nsRoute(), from, to, wire.RenameFlagNoReplace)
+				err := d.nsRenameChecked(d.nsRoute(), from, to, wire.RenameFlagNoReplace, guess.check)
 				if errors.Is(err, os.ErrExist) {
 					if uploaded != nil {
 						// The file under the old name is the one that the upload of this
@@ -6376,6 +6376,11 @@ func (jfs *juiceFS) rename(oldpath, newpath string, op *namespaceOperation) erro
 			}
 			if link == nil {
 				return plain(from, to)
+			}
+			if err := checked(guess.check); err != nil {
+				jfs.handler.dropRecord(link) // no second name was asked for
+				link = nil
+				return err
 			}
 			err := jfs.handler.linkHidden(link)
 			if errors.Is(err, errNotThatFile) {
@@ -6423,7 +6428,7 @@ func (jfs *juiceFS) rename(oldpath, newpath string, op *namespaceOperation) erro
 		// below (metadata/mtime_span.go; review N2 of #99).
 		jfs.handler.store.NoteOwnWrite(oldpath)
 		if uploaded != nil && migrated > 0 {
-			uploaded.beforeMove(oldpath)
+			guess.check = func() error { return uploaded.verify(oldpath) } // each try
 		}
 		if oldEntry != nil && oldEntry.Mode.IsRegular() && destEntry == nil {
 			shown := shownFile{entry: oldEntry, save: save}

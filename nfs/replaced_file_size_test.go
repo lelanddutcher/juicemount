@@ -516,6 +516,9 @@ func TestReplacedFileCanBeAppendedTo(t *testing.T) {
 		t.Fatal(err)
 	}
 	a.uploaded("/mine.mov")
+	// uploaded waits only for the spool row and its completion hold; wait for
+	// the drainer's namespace lease to retire before injecting a feed update.
+	awaitNamespaceIdle(t, &a.srv.Handler().namespace)
 	theirs := a.store.LookupByPath("mine.mov")
 	theirs.Version, theirs.Size, theirs.Mtime = metadata.MirrorToken{}, 700, theirs.Mtime.Add(3*time.Second)
 	if applied, err := a.store.InsertFromFeed(theirs); err != nil || !applied {
