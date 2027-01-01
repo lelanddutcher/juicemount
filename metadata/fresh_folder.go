@@ -87,25 +87,52 @@ func (c *inodeCoalescer) wantLocked(inode uint64) {
 // whole time is not read each time somebody looks at a small one. The others
 // keep their pause.
 func (c *inodeCoalescer) takeLocked(now time.Time) (batch, told map[uint64]struct{}) {
-	if c.quietAt.IsZero() || !now.Before(c.quietAt) {
-		batch, told = c.dirty, c.told
-		c.dirty, c.told = make(map[uint64]struct{}), nil
-		c.batchStart, c.quietAt, c.due = time.Time{}, time.Time{}, time.Time{}
+	if len(c.slowQuiet) == 0 {
+		if c.quietAt.IsZero() || !now.Before(c.quietAt) {
+			batch, told = c.dirty, c.told
+			c.dirty, c.told = make(map[uint64]struct{}), nil
+			c.batchStart, c.quietAt, c.due = time.Time{}, time.Time{}, time.Time{}
+			return batch, told
+		}
+		if !c.due.IsZero() && !now.Before(c.due) {
+			c.due = time.Time{}
+			batch, told = make(map[uint64]struct{}), make(map[uint64]struct{})
+			for inode := range c.wanted {
+				c.moveLocked(inode, batch, told)
+			}
+		}
+		if len(c.dirty) > 0 {
+			if next := c.earliestDueLocked(); !next.IsZero() {
+				c.armLocked(max(0, next.Sub(now)))
+			}
+		}
 		return batch, told
+	}
+
+	batch, told = make(map[uint64]struct{}), make(map[uint64]struct{})
+	if !c.quietAt.IsZero() && !now.Before(c.quietAt) {
+		c.batchStart, c.quietAt = time.Time{}, time.Time{}
+		for inode := range c.dirty {
+			if _, slow := c.slowQuiet[inode]; !slow {
+				c.moveLocked(inode, batch, told)
+			}
+		}
 	}
 	if !c.due.IsZero() && !now.Before(c.due) {
 		c.due = time.Time{}
-		batch, told = make(map[uint64]struct{}), make(map[uint64]struct{})
 		for inode := range c.wanted {
 			c.moveLocked(inode, batch, told)
 		}
 	}
-	if len(c.dirty) > 0 {
-		next := c.quietAt
-		if !c.due.IsZero() && c.due.Before(next) {
-			next = c.due
+	for inode, at := range c.slowQuiet {
+		if !now.Before(at) {
+			c.moveLocked(inode, batch, told)
 		}
-		c.armLocked(time.Until(next))
+	}
+	if len(c.dirty) > 0 {
+		if next := c.earliestDueLocked(); !next.IsZero() {
+			c.armLocked(max(0, next.Sub(now)))
+		}
 	}
 	return batch, told
 }
@@ -116,12 +143,14 @@ func (c *inodeCoalescer) moveLocked(inode uint64, batch, told map[uint64]struct{
 		return false
 	}
 	delete(c.dirty, inode)
+	delete(c.slowStart, inode)
+	delete(c.slowQuiet, inode)
 	batch[inode] = struct{}{}
 	if _, ok := c.told[inode]; ok {
 		delete(c.told, inode)
 		told[inode] = struct{}{}
 	}
-	if len(c.dirty) == 0 {
+	if len(c.dirty) == len(c.slowQuiet) {
 		c.batchStart, c.quietAt = time.Time{}, time.Time{}
 	}
 	return true
@@ -154,8 +183,18 @@ func (c *inodeCoalescer) jumpTheQueue(queue []uint64) ([]uint64, int) {
 			rest = append(rest, inode)
 		}
 	}
-	over := !c.quietAt.IsZero() && !time.Now().Before(c.quietAt)
-	if over && len(queue)+len(c.dirty) > c.tuning().burstCeiling {
+	now := time.Now()
+	over := !c.quietAt.IsZero() && !now.Before(c.quietAt)
+	readyExtra := 0
+	if over {
+		readyExtra += len(c.dirty) - len(c.slowQuiet)
+	}
+	for _, at := range c.slowQuiet {
+		if !now.Before(at) {
+			readyExtra++
+		}
+	}
+	if readyExtra > 0 && len(queue)+readyExtra > c.tuning().burstCeiling {
 		return append(first, rest...), len(first)
 	}
 	for inode := range c.wanted {
@@ -167,10 +206,22 @@ func (c *inodeCoalescer) jumpTheQueue(queue []uint64) ([]uint64, int) {
 	}
 	if over {
 		for inode := range c.dirty {
+			if _, slow := c.slowQuiet[inode]; slow {
+				continue
+			}
 			_, queued := c.running[inode]
 			if c.moveLocked(inode, c.running, c.toldRunning) && !queued {
 				rest = append(rest, inode)
 			}
+		}
+	}
+	for inode, at := range c.slowQuiet {
+		if now.Before(at) {
+			continue
+		}
+		_, queued := c.running[inode]
+		if c.moveLocked(inode, c.running, c.toldRunning) && !queued {
+			rest = append(rest, inode)
 		}
 	}
 	c.due = time.Time{} // the flush that it stood for is this one

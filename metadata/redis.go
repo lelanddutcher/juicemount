@@ -388,6 +388,16 @@ type RedisClient struct {
 	scanOwed       atomic.Bool  // the start went without one: it comes with the first change
 	scanReadTook   atomic.Int64 // ns that the last whole read of a far server took; 0: used
 	noAttrFeed     atomic.Bool  // a session is up that does not report file changes
+	// fullAttrDirs records directory inodes whose next reconcileDir must fetch
+	// attrs for every child even when selective MGET would otherwise apply
+	// (e.g., coalesced ended-save bursts or no-attr-push fallbacks).
+	fullAttrDirsMu sync.Mutex
+	fullAttrDirs   map[uint64]struct{}
+	// largeDirSizes caches the latest observed entry count for large folders
+	// (>= largeDirPacingThreshold) so coalescer pacing works even when rows
+	// are evicted from RAM or served from SQLite.
+	largeDirSizesMu sync.Mutex
+	largeDirSizes   map[uint64]int
 	// peerGate holds another client's later content changes of a file
 	// until its interval ends (finding R1, peer_refresh_gate.go).
 	peerGate peerRefreshGate
@@ -1997,6 +2007,20 @@ func (rc *RedisClient) reconcileShrunkEntry(evt MetadataEvent, cachedSize int64)
 		return
 	}
 	if fnp := rc.keyspaceRequeue.Load(); fnp != nil {
+		// On large directories where selective MGET skips unchanged-inode
+		// children, also queue the specific file inode to the attr feed when
+		// live (1-key MGET) or force full attrs on the parent reconcile.
+		attrInode := evt.Inode
+		if attrInode == 0 {
+			if e := rc.store.LookupByPath(evt.Path); e != nil && !e.IsDir {
+				attrInode = e.Inode
+			}
+		}
+		if attrFn := rc.attrRequeue.Load(); attrFn != nil && attrInode != 0 {
+			(*attrFn)(attrInode)
+		} else {
+			rc.markDirNeedsFullAttrs(pe.Inode)
+		}
 		(*fnp)(pe.Inode)
 		jmlog.Debug("keyspace: shrinking event dropped, parent requeued for reconcile",
 			"path", evt.Path, "event_size", evt.Size, "cached_size", cachedSize,

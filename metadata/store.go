@@ -2193,6 +2193,106 @@ func (s *Store) listChildrenRAM(parentPath string) ([]*Entry, error) {
 	return entries, nil
 }
 
+// listAbsentChildren returns snapshot copies of children of parentPath whose
+// Name is not in freshNames. In RAM mode this avoids snapshotting all N present
+// children (e.g., 50,000 unchanged entries) when checking for deletions.
+func (s *Store) listAbsentChildren(parentPath string, freshNames map[string]struct{}) ([]*Entry, error) {
+	if serveFromSQLite() {
+		all, err := s.listChildrenSQLite(parentPath)
+		if err != nil {
+			return nil, err
+		}
+		var absent []*Entry
+		for _, ch := range all {
+			if _, present := freshNames[ch.Name]; !present {
+				absent = append(absent, ch)
+			}
+		}
+		return absent, nil
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	children := s.childrenIdx[parentPath]
+	if len(children) == 0 {
+		return nil, nil
+	}
+	var absent []*Entry
+	for _, e := range children {
+		if _, present := freshNames[e.Name]; !present {
+			absent = append(absent, e.snapshot())
+		}
+	}
+	return absent, nil
+}
+
+// DirChildCount returns the number of direct children currently indexed in RAM
+// for dirInode (0 if unknown or serving without the RAM index). O(1), no I/O.
+func (s *Store) DirChildCount(dirInode uint64) int {
+	if s == nil || dirInode == 0 {
+		return 0
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	var parentPath string
+	if dirInode == 1 {
+		parentPath = "."
+	} else {
+		e := s.inodeCache[dirInode]
+		if e == nil || !e.IsDir || e.Inode != dirInode {
+			return 0
+		}
+		parentPath = e.Path
+	}
+	return len(s.childrenIdx[parentPath])
+}
+
+// childrenHeldElsewhere returns the subset of non-directory candidates whose
+// volume inode is held by another path (a hard link, saved-over file, or
+// remapped file identity) so reconcileDirOnce must still fetch their attrs.
+// Checks the common RAM path under a single RLock to avoid O(N) lock churn on
+// large directories.
+func (s *Store) childrenHeldElsewhere(candidates []dirChild) []dirChild {
+	if len(candidates) == 0 {
+		return nil
+	}
+	evictedOrSQLite := s.cacheEvicted.Load() || serveFromSQLite()
+	var held, needSlow []dirChild
+	s.mu.RLock()
+	for _, c := range candidates {
+		if c.isDir || c.inode <= 1 || syntheticInode(c.inode) {
+			continue
+		}
+		if now, _ := s.fileInodes.onVolume(c.inode); now != c.inode {
+			held = append(held, c)
+			continue
+		}
+		holder := s.inodeCache[c.inode]
+		if holder == nil {
+			if evictedOrSQLite {
+				needSlow = append(needSlow, c)
+			} else {
+				held = append(held, c)
+			}
+			continue
+		}
+		if holder.Inode == c.inode && !holder.IsDir && holder.Path != c.childPath {
+			held = append(held, c)
+			continue
+		}
+		if evictedOrSQLite {
+			needSlow = append(needSlow, c)
+		}
+	}
+	s.mu.RUnlock()
+	for _, c := range needSlow {
+		if s.saveHolds(c.inode, c.childPath) {
+			held = append(held, c)
+		}
+	}
+	return held
+}
+
 // BulkInsert inserts entries in batches within transactions.
 // batchSize controls how many entries per batch. Defaults to 500 if <= 0.
 //

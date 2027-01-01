@@ -700,7 +700,7 @@ func (rc *RedisClient) settleByFolders(token scanBaselineToken, differ []*Entry,
 		if rc.folderInode(f.key) != f.inode {
 			continue // the read of the folder above moved or removed it
 		}
-		if err := rc.reconcileDirWithBackend(f.inode, token.backend); err != nil {
+		if err := rc.reconcileDirFullAttrsWithBackend(f.inode, token.backend); err != nil {
 			if errors.Is(err, errScanPublicationInvalidated) {
 				return errScanOutdated // overtaken too: that says nothing about the link
 			}
@@ -1246,9 +1246,11 @@ func (rc *RedisClient) leaveUnsentSavesObserved(entries []*Entry, unsentBefore m
 		rc.deferOwnedFile(ino)
 	}
 	if needDir {
+		rc.markDirNeedsFullAttrs(dirInode)
 		rc.deferOwnedDir(dirInode)
 	}
 	for parent := range endedDirs {
+		rc.markParentNeedsFullAttrs(parent)
 		rc.deferOwnedParent(parent)
 	}
 	return kept
