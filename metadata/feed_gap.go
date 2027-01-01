@@ -1300,6 +1300,7 @@ const unsentSaveLook = time.Second
 // unsentRows are the files that leaveUnsentSaves left alone.
 type unsentRows struct {
 	mu          sync.Mutex
+	count       atomic.Int32
 	paths       map[string]struct{}
 	targets     map[string]map[string]struct{} // pending file path -> extra paths to defer when done
 	alsoDirs    map[string]map[uint64]struct{} // owner save path -> extra dir inodes to re-read when owner finishes
@@ -1307,6 +1308,27 @@ type unsentRows struct {
 	next        *time.Timer                    // the next look; nil when none is due
 	every       time.Duration                  // a test's unsentSaveLook; set before the client starts
 	over        bool                           // the client has stopped: no more looks
+}
+
+// snapshotTracked returns the paths currently tracked as unsent saves (and
+// their extra targets), or nil when none are tracked.
+func (u *unsentRows) snapshotTracked() map[string]struct{} {
+	if u.count.Load() == 0 {
+		return nil
+	}
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	if len(u.paths) == 0 {
+		return nil
+	}
+	out := make(map[string]struct{}, len(u.paths))
+	for p := range u.paths {
+		out[p] = struct{}{}
+		for t := range u.targets[p] {
+			out[t] = struct{}{}
+		}
+	}
+	return out
 }
 
 // stop ends the looks. One that has begun is over when stop returns.
@@ -1332,6 +1354,7 @@ func (rc *RedisClient) readAfterSaveTarget(pendingPath, deferTarget string) {
 		u.paths = make(map[string]struct{})
 	}
 	u.paths[pendingPath] = struct{}{}
+	u.count.Store(int32(len(u.paths)))
 	if deferTarget != "" && deferTarget != pendingPath {
 		if u.targets == nil {
 			u.targets = make(map[string]map[string]struct{})
@@ -1363,6 +1386,7 @@ func (rc *RedisClient) readAfterSaveAlso(owner, droppedPath string, droppedDirIn
 		u.paths = make(map[string]struct{})
 	}
 	u.paths[owner] = struct{}{}
+	u.count.Store(int32(len(u.paths)))
 	if droppedDirInode != 0 {
 		if u.alsoDirs == nil {
 			u.alsoDirs = make(map[string]map[uint64]struct{})
@@ -1389,33 +1413,72 @@ func (rc *RedisClient) armUnsentRowsLocked() {
 	}
 }
 
+func (rc *RedisClient) refreshEndedUnsentPath(p string) {
+	if rc.attrRequeue.Load() != nil {
+		if at := rc.store.LookupByPath(p); at != nil && !at.IsDir && at.Inode > 1 && !syntheticInode(at.Inode) && !at.LocalOnly {
+			// Attr push is live and the row holds a real server inode: refresh
+			// its attrs via a 1-key MGET, and still defer the parent folder so
+			// a server-side delete or inode replacement is also observed.
+			rc.deferOwnedFile(at.Inode)
+			rc.deferOwnedPath(p)
+			return
+		}
+	}
+	rc.markParentNeedsFullAttrs(path.Dir(p))
+	rc.deferOwnedPath(p)
+}
+
 func (rc *RedisClient) lookAtUnsentRows() {
 	uploads := rc.loadUploadProbe()
+	type endedUnsent struct {
+		path        string
+		targets     []string
+		alsoDirs    []uint64
+		alsoParents []string
+	}
+	var ended []endedUnsent
 	u := &rc.unsentRows
 	u.mu.Lock()
-	defer u.mu.Unlock()
 	if u.over {
+		u.mu.Unlock()
 		return
 	}
 	u.next = nil
 	for p := range u.paths {
 		if uploads == nil || !uploads(p) {
 			delete(u.paths, p)
-			extra := u.targets[p]
-			delete(u.targets, p)
-			rc.deferOwnedPath(p)
-			for t := range extra {
-				rc.deferOwnedPath(t)
+			item := endedUnsent{path: p}
+			for t := range u.targets[p] {
+				item.targets = append(item.targets, t)
 			}
+			delete(u.targets, p)
 			for d := range u.alsoDirs[p] {
-				rc.deferOwnedDir(d)
+				item.alsoDirs = append(item.alsoDirs, d)
 			}
 			delete(u.alsoDirs, p)
 			for parent := range u.alsoParents[p] {
-				rc.deferOwnedParent(parent)
+				item.alsoParents = append(item.alsoParents, parent)
 			}
 			delete(u.alsoParents, p)
+			ended = append(ended, item)
 		}
 	}
+	u.count.Store(int32(len(u.paths)))
 	rc.armUnsentRowsLocked()
+	u.mu.Unlock()
+
+	for _, item := range ended {
+		rc.refreshEndedUnsentPath(item.path)
+		for _, t := range item.targets {
+			rc.refreshEndedUnsentPath(t)
+		}
+		for _, d := range item.alsoDirs {
+			rc.markDirNeedsFullAttrs(d)
+			rc.deferOwnedDir(d)
+		}
+		for _, parent := range item.alsoParents {
+			rc.markParentNeedsFullAttrs(parent)
+			rc.deferOwnedParent(parent)
+		}
+	}
 }

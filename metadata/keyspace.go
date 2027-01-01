@@ -369,9 +369,9 @@ type coalescerTuning struct {
 // so unit tests can exercise large-dir pacing without creating 5,000 rows.
 var largeDirPacingThreshold = 5000
 
-// largeDirTuningForClass scales the coalescer debounce and maxWait with folder
-// size for directories at or above largeDirPacingThreshold. Linear from 1x at
-// threshold up to 10x at 50k+ children, capped per link class:
+// largeDirTuningForClass smoothly scales coalescer debounce and maxWait
+// linearly from 1x at largeDirPacingThreshold (5k) to 10x (50k+), capped per
+// link class:
 //   - LAN:    1s..2s debounce, 5s..10s maxWait
 //   - WiFi:   2s..4s debounce, 8s..20s maxWait
 //   - Tunnel: 4s..8s debounce, 12s..30s maxWait
@@ -380,15 +380,16 @@ func largeDirTuningForClass(c linkClass, count int) (debounce, maxWait time.Dura
 	if thresh <= 0 {
 		thresh = 1
 	}
-	scale := count / thresh
-	if scale < 1 {
-		scale = 1
+	span := 9 * thresh
+	num := count - thresh
+	if num < 0 {
+		num = 0
 	}
-	if scale > 10 {
-		scale = 10
+	if num > span {
+		num = span
 	}
 	lerp := func(lo, hi time.Duration) time.Duration {
-		return lo + (hi-lo)*time.Duration(scale-1)/9
+		return lo + (hi-lo)*time.Duration(num)/time.Duration(span)
 	}
 	switch c {
 	case classLAN:
@@ -1195,6 +1196,15 @@ func (c *inodeCoalescer) earliestDueLocked() time.Time {
 }
 
 func (c *inodeCoalescer) addFor(inode uint64, event bool) {
+	// Compute folder size before taking c.mu to keep c.mu strictly outside
+	// store.mu / largeDirSizesMu. Only external Redis events (event == true)
+	// receive large-folder pacing; internal self-reads (deferOwnedDir,
+	// requeueAfterPublicationRace, readFolderLater, new-subdir requeues)
+	// cannot be hurried via HurryFolder and must flush on the normal cadence.
+	count := 0
+	if event && c.apply == nil {
+		count = c.dirChildCount(inode)
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.stopped {
@@ -1211,7 +1221,7 @@ func (c *inodeCoalescer) addFor(inode uint64, event bool) {
 
 	now := time.Now()
 	if c.apply == nil {
-		if count := c.dirChildCount(inode); count >= largeDirPacingThreshold {
+		if event && count >= largeDirPacingThreshold {
 			if c.slowStart == nil {
 				c.slowStart = make(map[uint64]time.Time)
 				c.slowQuiet = make(map[uint64]time.Time)
@@ -1759,17 +1769,21 @@ func (rc *RedisClient) reconcileDirWithBackendMode(dirInode, generation uint64, 
 	fullAttrs := forceFullAttrs || rc.consumeDirNeedsFullAttrs(dirInode)
 	alone, release := rc.takeTurn(dirInode)
 	defer release()
-	var err error
+	var (
+		completed bool
+		err       error
+	)
 	for try := 0; try < folderReadTries; try++ {
-		if err = rc.reconcileDirOnce(dirInode, generation, true, alone, fullAttrs); !errors.Is(err, errFolderChanged) {
-			if err != nil && fullAttrs {
+		completed, err = rc.reconcileDirOnce(dirInode, generation, true, alone, fullAttrs)
+		if !errors.Is(err, errFolderChanged) {
+			if fullAttrs && !completed {
 				rc.markDirNeedsFullAttrs(dirInode)
 			}
 			return err
 		}
 	}
-	err = rc.reconcileDirOnce(dirInode, generation, false, alone, fullAttrs)
-	if err != nil && fullAttrs {
+	completed, err = rc.reconcileDirOnce(dirInode, generation, false, alone, fullAttrs)
+	if fullAttrs && !completed {
 		rc.markDirNeedsFullAttrs(dirInode)
 	}
 	return err
@@ -1785,13 +1799,16 @@ const folderReadTries = 3
 
 // reconcileDirOnce reads the folder once. With strict it returns
 // errFolderChanged instead of publishing a listing the mirror has outrun.
-func (rc *RedisClient) reconcileDirOnce(dirInode, generation uint64, strict, alone, fullAttrs bool) error {
+// completed is true only when the read published cleanly without attr fetch
+// failures or deferred/requeued exits, so callers preserve a one-shot fullAttrs
+// request across every retry path.
+func (rc *RedisClient) reconcileDirOnce(dirInode, generation uint64, strict, alone, fullAttrs bool) (completed bool, err error) {
 	// The parent lookup below is part of the Redis observation's authority: a
 	// SCAN that replaces that row must invalidate this whole reconcile too.
 	token := rc.scanToken()
 	token.alone = alone
 	if token.backend != generation || !rc.scanTokenValid(token) {
-		return ErrBackendUnqualified
+		return false, ErrBackendUnqualified
 	}
 	// Resolve two distinct path values:
 	//
@@ -1834,7 +1851,7 @@ func (rc *RedisClient) reconcileDirOnce(dirInode, generation uint64, strict, alo
 			// PARENT is known, and the parent's own d-key event mirrors the
 			// child.
 			rc.noteUnknownAncestor(dirInode)
-			return nil
+			return false, nil
 		}
 		parentPath = ent.Path
 		storeParent = ent.Path // non-root: path.Dir(parent+"/"+name) == parent
@@ -1849,13 +1866,13 @@ func (rc *RedisClient) reconcileDirOnce(dirInode, generation uint64, strict, alo
 	// per event for rows we'd refuse to mirror anyway.
 	if parentPath != "" && scanFilteredPath(parentPath) {
 		noteScanFilteredSkip("reconcileDir", parentPath, 1)
-		return nil
+		return true, nil
 	}
 	// A folder rename is moving this folder's rows: read it after that, or
 	// every row that has not moved yet is written a second time.
 	if rc.folderMoves.busy(storeParent) {
 		rc.deferOwnedDir(dirInode)
-		return nil
+		return false, nil
 	}
 
 	// Capture the store epoch, per-directory mutation generation, and deletion
@@ -1865,7 +1882,7 @@ func (rc *RedisClient) reconcileDirOnce(dirInode, generation uint64, strict, alo
 	fence, err := rc.store.CaptureDirFence(storeParent)
 	if err != nil {
 		rc.scheduleAttrRetryWithBackend(dirInode, token.backend)
-		return err
+		return false, err
 	}
 	var dirFence *dirFenceCheck
 	if strict {
@@ -1879,7 +1896,7 @@ func (rc *RedisClient) reconcileDirOnce(dirInode, generation uint64, strict, alo
 	// The rows' versions and unsent saves before the read (Entry.overtaken).
 	rows, err := rc.store.ListChildren(storeParent)
 	if err != nil {
-		return err
+		return false, err
 	}
 	from := make(map[string]MirrorToken, len(rows))
 	byInode := make(map[uint64]*Entry, len(rows))
@@ -1904,7 +1921,7 @@ func (rc *RedisClient) reconcileDirOnce(dirInode, generation uint64, strict, alo
 		raw, err = rc.redisDB().HGetAll(ctx, "d"+strconv.FormatUint(dirInode, 10)).Result()
 	}
 	if err != nil {
-		return err
+		return false, err
 	}
 	rc.noteDirSize(dirInode, len(raw))
 
@@ -1993,6 +2010,7 @@ func (rc *RedisClient) reconcileDirOnce(dirInode, generation uint64, strict, alo
 			inodeCount[c.inode]++
 		}
 		evictedRAM := rc.store.cacheEvicted.Load() && !serveFromSQLite()
+		trackedUnsent := rc.unsentRows.snapshotTracked()
 		fetchChildren = make([]dirChild, 0, min(len(children), 64))
 		skipCandidates := make([]dirChild, 0, len(children))
 		for _, c := range children {
@@ -2000,7 +2018,10 @@ func (rc *RedisClient) reconcileDirOnce(dirInode, generation uint64, strict, alo
 			if existing == nil && evictedRAM {
 				existing = rc.store.LookupByPath(c.childPath)
 			}
-			needsFetch := existing == nil ||
+			// Always fetch child directories because keyspace_attr.go ignores
+			// folder mtime events by design.
+			needsFetch := c.isDir ||
+				existing == nil ||
 				existing.Inode != c.inode ||
 				existing.IsDir != c.isDir ||
 				existing.Mode.Type() != c.mode.Type() ||
@@ -2012,9 +2033,12 @@ func (rc *RedisClient) reconcileDirOnce(dirInode, generation uint64, strict, alo
 			if !needsFetch && unsentBefore != nil {
 				_, needsFetch = unsentBefore[c.childPath]
 			}
+			if !needsFetch && trackedUnsent != nil {
+				_, needsFetch = trackedUnsent[c.childPath]
+			}
 			if needsFetch {
 				fetchChildren = append(fetchChildren, c)
-			} else if !c.isDir {
+			} else {
 				skipCandidates = append(skipCandidates, c)
 			}
 		}
@@ -2113,19 +2137,21 @@ func (rc *RedisClient) reconcileDirOnce(dirInode, generation uint64, strict, alo
 	defer rc.followMovedFolders(folders)
 	if len(folders) > 0 {
 		if dirFence != nil && rc.store.DirMutationGen(storeParent) != dirFence.gen {
-			return errFolderChanged
+			return false, errFolderChanged
 		}
 		inParent := rc.announceMovedFolders(folders, &token, storeParent)
 		if dirFence != nil && inParent > 0 {
 			want := DirMutationGen{epoch: dirFence.gen.epoch, count: dirFence.gen.count + uint64(inParent)}
 			if rc.store.DirMutationGen(storeParent) != want {
-				return errFolderChanged
+				return false, errFolderChanged
 			}
 			dirFence.gen = want
 		}
 	}
+	attrDecodeMiss := false
 	for _, c := range fetchChildren {
 		if _, _, ok := decodeInodeAttr(attrByInode[c.inode]); !ok {
+			attrDecodeMiss = true
 			rc.scheduleAttrRetryWithBackend(dirInode, token.backend)
 			break
 		}
@@ -2141,7 +2167,7 @@ func (rc *RedisClient) reconcileDirOnce(dirInode, generation uint64, strict, alo
 
 	owned, err := rc.applyReconcileUpsertsOwnedDir(toUpsert, &token, dirFence)
 	if errors.Is(err, ErrMirrorConflict) && dirFence != nil && rc.store.DirMutationGen(storeParent) != dirFence.gen {
-		return errFolderChanged
+		return false, errFolderChanged
 	}
 	if errors.Is(err, ErrMirrorConflict) {
 		// While a save of this Mac is being accepted, the Store takes no change
@@ -2159,20 +2185,20 @@ func (rc *RedisClient) reconcileDirOnce(dirInode, generation uint64, strict, alo
 		if len(later) > 0 {
 			owned, err = rc.applyReconcileUpsertsOwnedDir(rest, &token, dirFence)
 			if errors.Is(err, ErrMirrorConflict) && dirFence != nil && rc.store.DirMutationGen(storeParent) != dirFence.gen {
-				return errFolderChanged
+				return false, errFolderChanged
 			}
 			owned = append(owned, later...)
 		}
 	}
 	if err != nil {
 		if strict && errors.Is(err, errScanPublicationInvalidated) && rc.onlyPublicationMoved(token) {
-			return errFolderChanged
+			return false, errFolderChanged
 		}
 		if rc.requeueAfterPublicationRace(dirInode, parentPath, token, err) {
-			return nil
+			return false, nil
 		}
 		rc.scheduleAttrRetryWithBackend(dirInode, token.backend)
-		return err
+		return false, err
 	}
 	// Rows of which only the rights differ. One that was just written has a new
 	// version, and the right mode already. Applied after scopedPruneOwned so it
@@ -2229,7 +2255,7 @@ func (rc *RedisClient) reconcileDirOnce(dirInode, generation uint64, strict, alo
 	}
 
 	if dirFence != nil && rc.store.DirMutationGen(storeParent) != dirFence.gen {
-		return errFolderChanged
+		return false, errFolderChanged
 	}
 
 	// Scoped prune: any store child of storeParent whose name is NOT in the
@@ -2240,13 +2266,13 @@ func (rc *RedisClient) reconcileDirOnce(dirInode, generation uint64, strict, alo
 	ownedSpared, pruned, err := rc.scopedPruneOwned(storeParent, freshNames, &token, from)
 	if err != nil {
 		if strict && errors.Is(err, errScanPublicationInvalidated) && rc.onlyPublicationMoved(token) {
-			return errFolderChanged
+			return false, errFolderChanged
 		}
 		if rc.requeueAfterPublicationRace(dirInode, parentPath, token, err) {
-			return nil
+			return false, nil
 		}
 		rc.scheduleAttrRetryWithBackend(dirInode, token.backend)
-		return err
+		return false, err
 	}
 	rc.takeRights(rights)
 	if deferred || ownedSpared {
@@ -2279,13 +2305,13 @@ func (rc *RedisClient) reconcileDirOnce(dirInode, generation uint64, strict, alo
 	} else {
 		rc.lifecycleMu.Unlock()
 		if strict && rc.onlyPublicationMoved(token) {
-			return errFolderChanged
+			return false, errFolderChanged
 		}
 		if rc.requeueAfterPublicationRace(dirInode, parentPath, token, errScanPublicationInvalidated) {
-			return nil
+			return false, nil
 		}
 		rc.scheduleAttrRetryWithBackend(dirInode, token.backend)
-		return errScanPublicationInvalidated
+		return false, errScanPublicationInvalidated
 	}
 	rc.lifecycleMu.Unlock()
 	rc.ownedDeferrals.clearRace(dirInode)
@@ -2296,7 +2322,7 @@ func (rc *RedisClient) reconcileDirOnce(dirInode, generation uint64, strict, alo
 
 	jmlog.Info("metadata keyspace push: reconcileDir",
 		"inode", dirInode, "parent", parentPath, "children", len(raw), "upserted", len(toUpsert))
-	return nil
+	return !attrFetchErr && !attrDecodeMiss && !deferred && !ownedSpared, nil
 }
 
 func (rc *RedisClient) applyReconcileUpserts(entries []*Entry) error {
