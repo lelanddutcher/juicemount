@@ -819,6 +819,9 @@ func (s *Store) RecoverShadow(rec evictedShadow, inode uint64) *Entry {
 // (and tests) may pass nil, in which case the metadata layer falls back to
 // "no pinned files" — same behavior as before QA-30.
 //
+// The checker arrives after Open, so pinned files that Open left in SQLite are
+// brought into RAM here. Its paths are mirror paths (MirrorPins).
+//
 // Concurrency (QA-30 code review HIGH-1): takes s.mu.Lock so we don't race
 // with concurrent readers. The bridge wires this on the start path which
 // runs after RedisClient.Start has already launched its reconcile goroutine,
@@ -827,6 +830,7 @@ func (s *Store) SetPinChecker(pc PinChecker) {
 	s.mu.Lock()
 	s.pinChecker = pc
 	s.mu.Unlock()
+	s.recallPinned()
 }
 
 // SetSpoolStore wires the sibling SpoolStore (over the SAME *sql.DB) that
@@ -4260,24 +4264,13 @@ func (s *Store) evictOldest() {
 	s.childrenIdx = newChildrenIdx
 }
 
-// rebuildCaches loads all entries from SQLite into the in-memory caches.
+// rebuildCaches loads the entries that fit the RAM bound from SQLite into the
+// in-memory caches (boot_load.go).
 func (s *Store) rebuildCaches() error {
-	rows, err := s.db.Query(
-		`SELECT ` + serveColumns + ` FROM entries`)
-	if err != nil {
-		return err
-	}
-	defer rows.Close()
-
 	iCache := make(map[uint64]*Entry)
 	pCache := make(map[string]*Entry)
 	cIdx := make(map[string]map[string]*Entry)
-
-	for rows.Next() {
-		e, err := scanEntry(rows)
-		if err != nil {
-			return err
-		}
+	partial, err := s.residentEntries(func(e *Entry) {
 		iCache[e.Inode] = e
 		pCache[e.Path] = e
 		children, ok := cIdx[e.ParentPath]
@@ -4286,15 +4279,20 @@ func (s *Store) rebuildCaches() error {
 			cIdx[e.ParentPath] = children
 		}
 		children[e.Path] = e
+	})
+	if err != nil {
+		return err
 	}
 
-	// QA-30 Layer B HIGH-2: pre-fetch pinned set outside the lock.
-	s.stagePinnedForEviction()
-
 	s.mu.Lock()
+	defer s.mu.Unlock()
 	s.inodeCache = iCache
 	s.pathCache = pCache
 	s.childrenIdx = cIdx
+	if partial {
+		s.cacheEvicted.Store(true) // before anyone sees the partial index
+		log.Printf("metadata: RAM shadow holds %d entries; the others are served from the local SQLite mirror", len(pCache))
+	}
 	s.evictOldest()
 	// Recalled metadata is a fresh RAM publication. This identity is process-local;
 	// cached bytes still require a new complete read and descriptor validation.
@@ -4307,9 +4305,7 @@ func (s *Store) rebuildCaches() error {
 	// exactly the serving state. (evictOldest's own per-drop subtractions
 	// above ran against the superseded maps; this recompute replaces them.)
 	s.recomputeSubtreeAggregatesLocked()
-	s.mu.Unlock()
-
-	return rows.Err()
+	return nil
 }
 
 // MakeEntry is a convenience constructor.

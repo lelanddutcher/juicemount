@@ -4,6 +4,13 @@
 
 ### App
 
+- A library with more entries than the memory limit (500,000) needs less memory while the app
+  opens its local file list: only the entries that stay in memory are built. In a synthetic
+  test with 1,000,000 files this step took half as long.
+- Pinned files are now kept in memory as intended. The two parts of the app wrote paths
+  differently, so no pinned file was ever recognised.
+- A large pin set no longer reads the whole pin list once for each file it fetches; the app
+  keeps running totals.
 - Deleting a folder that contains macOS metadata sidecars (`._*`) no longer fails partway
   through with "No such file or directory" during recursive deletes (`rm -rf`, Python
   `shutil.rmtree`) across user accounts. Directory listings now place each `._` companion

@@ -107,6 +107,8 @@ type Store struct {
 	ready          map[string]Entry     // admitted generation and witness, never a raw SQL Ready row
 	readyValidator func(Entry) bool     // immutable once installed; RAM-only and no Redis/SQL
 	readyRevoker   func(string, string) // exact-generation provider cleanup, after readyMu unlock
+
+	afterCounters func() // tests: between the two reads of a report's snapshot
 }
 
 // Open creates or opens the pin store at the given path. Use ":memory:" for
@@ -138,7 +140,12 @@ func Open(dbPath string) (*Store, error) {
 		db.Close()
 		return nil, err
 	}
-	return &Store{db: db}, nil
+	s := &Store{db: db}
+	if err := s.initTotals(); err != nil {
+		db.Close()
+		return nil, err
+	}
+	return s, nil
 }
 
 func newPinGeneration() (string, error) {
@@ -277,8 +284,15 @@ func (s *Store) Pin(path string, size int64, root string) error {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	// One transaction: a row that was replaced while its admission stays
+	// would be reported, and counted, as the old one.
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
 	now := time.Now().UnixMilli()
-	_, err = s.db.Exec(`
+	_, err = tx.Exec(`
 		INSERT INTO pinned_files (path, size, status, pinned_at, pin_root, pin_generation)
 		VALUES (?, ?, ?, ?, ?, ?)
 		ON CONFLICT(path) DO UPDATE SET
@@ -295,9 +309,12 @@ func (s *Store) Pin(path string, size int64, root string) error {
 		return fmt.Errorf("pin %q: %w", path, err)
 	}
 	if root != "" {
-		if _, err := s.db.Exec(`INSERT OR IGNORE INTO pinned_roots (root_path, root_inode, created_at) VALUES (?, 0, ?)`, root, now); err != nil {
+		if _, err := tx.Exec(`INSERT OR IGNORE INTO pinned_roots (root_path, root_inode, created_at) VALUES (?, 0, ?)`, root, now); err != nil {
 			return fmt.Errorf("pin root %q: %w", root, err)
 		}
+	}
+	if err := tx.Commit(); err != nil {
+		return err
 	}
 	s.RevokeReady(path)
 	return nil
@@ -314,6 +331,15 @@ func (s *Store) PinMany(entries []Entry) error {
 	tx, err := s.db.Begin()
 	if err != nil {
 		return err
+	}
+	// Both statements are part of the transaction: a failed batch leaves the
+	// triggers and the counters as they were.
+	recount := len(entries) >= totalsBatch
+	if recount {
+		if _, err := tx.Exec(totalsTriggersOff); err != nil {
+			tx.Rollback()
+			return fmt.Errorf("pin totals: %w", err)
+		}
 	}
 	stmt, err := tx.Prepare(`
 		INSERT INTO pinned_files (path, size, status, pinned_at, pin_root, pin_generation)
@@ -355,6 +381,12 @@ func (s *Store) PinMany(entries []Entry) error {
 		if _, err := tx.Exec(`INSERT OR IGNORE INTO pinned_roots (root_path, root_inode, created_at) VALUES (?, 0, ?)`, root, now); err != nil {
 			tx.Rollback()
 			return fmt.Errorf("pin root %q: %w", root, err)
+		}
+	}
+	if recount {
+		if _, err := tx.Exec(totalsSchema); err != nil {
+			tx.Rollback()
+			return fmt.Errorf("pin totals: %w", err)
 		}
 	}
 	if err := tx.Commit(); err != nil {
@@ -708,7 +740,9 @@ func (s *Store) AdmitReady(e Entry) (bool, error) {
 	defer s.mu.Unlock()
 	var status int
 	var authority []byte
-	err := s.db.QueryRow(`SELECT status,authority FROM pinned_files WHERE path=? AND pin_generation=?`, e.Path, e.Generation).Scan(&status, &authority)
+	var cached int64
+	var root string
+	err := s.db.QueryRow(`SELECT status,authority,bytes_cached,pin_root FROM pinned_files WHERE path=? AND pin_generation=?`, e.Path, e.Generation).Scan(&status, &authority, &cached, &root)
 	if err == sql.ErrNoRows {
 		return false, nil
 	}
@@ -718,6 +752,7 @@ func (s *Store) AdmitReady(e Entry) (bool, error) {
 	if Status(status) != StatusReady || !bytes.Equal(authority, e.Authority) {
 		return false, nil
 	}
+	e.BytesCached, e.PinRoot = cached, root // what a status report counts
 	s.readyMu.Lock()
 	if s.ready == nil {
 		s.ready = make(map[string]Entry)
@@ -978,34 +1013,37 @@ type RootSummary struct {
 }
 
 func (s *Store) PinRoots() ([]RootSummary, error) {
-	// All closes SQL rows and releases Store.mu before the per-use validator is
-	// called. Reporting cannot turn a durable witness into RAM admission.
-	entries, err := s.All()
+	totals, ready, err := s.snapshot()
 	if err != nil {
 		return nil, err
 	}
+	admitted := s.admitted(ready)
 	var out []RootSummary
-	for _, e := range entries {
-		if e.PinRoot == "" {
+	for _, t := range totals {
+		if t.root == "" {
 			continue
 		}
-		if len(out) == 0 || out[len(out)-1].Root != e.PinRoot {
-			out = append(out, RootSummary{Root: e.PinRoot})
+		if len(out) == 0 || out[len(out)-1].Root != t.root {
+			out = append(out, RootSummary{Root: t.root})
 		}
 		r := &out[len(out)-1]
-		r.TotalFiles++
-		r.TotalBytes += e.Size
-		status, cached := s.reportedStatus(e)
-		r.CachedBytes += cached
-		switch status {
+		r.TotalFiles += t.files
+		r.TotalBytes += t.bytes
+		switch t.status {
 		case StatusReady:
-			r.ReadyFiles++
+			// A Ready row that this process has not admitted shows as pending.
+			n := admitted[t.root]
+			r.ReadyFiles += n.files
+			r.PendingFiles += t.files - n.files
+			r.CachedBytes += n.cached
 		case StatusPending:
-			r.PendingFiles++
+			r.PendingFiles += t.files
+			r.CachedBytes += t.cached
 		case StatusPrefetching:
-			r.PrefetchingFiles++
+			r.PrefetchingFiles += t.files
+			r.CachedBytes += t.cached
 		case StatusFailed:
-			r.FailedFiles++
+			r.FailedFiles += t.files
 		}
 	}
 	return out, nil
@@ -1024,44 +1062,31 @@ type AggregateStats struct {
 
 func (s *Store) AggregateStats() (AggregateStats, error) {
 	var a AggregateStats
-	entries, err := s.All()
+	totals, ready, err := s.snapshot()
 	if err != nil {
 		return a, err
 	}
-	for _, e := range entries {
-		a.TotalFiles++
-		a.TotalBytes += e.Size
-		status, cached := s.reportedStatus(e)
-		a.CachedBytes += cached
-		switch status {
-		case StatusReady:
-			a.ReadyFiles++
-		case StatusPending:
-			a.PendingFiles++
-		case StatusPrefetching:
-			a.PrefetchingFiles++
-		case StatusFailed:
-			a.FailedFiles++
-		}
+	byStatus := make(map[Status]totalRow)
+	for _, t := range totals {
+		sum := byStatus[t.status]
+		sum.files, sum.bytes, sum.cached = sum.files+t.files, sum.bytes+t.bytes, sum.cached+t.cached
+		byStatus[t.status] = sum
+		a.TotalFiles += t.files
+		a.TotalBytes += t.bytes
 	}
+	var admitted admittedCount
+	for _, n := range s.admitted(ready) {
+		admitted.files += n.files
+		admitted.cached += n.cached
+	}
+	// A Ready row that this process has not admitted shows as pending, with
+	// nothing cached. Failed rows count as nothing cached too.
+	a.ReadyFiles = admitted.files
+	a.PendingFiles = byStatus[StatusPending].files + byStatus[StatusReady].files - a.ReadyFiles
+	a.PrefetchingFiles = byStatus[StatusPrefetching].files
+	a.FailedFiles = byStatus[StatusFailed].files
+	a.CachedBytes = admitted.cached + byStatus[StatusPending].cached + byStatus[StatusPrefetching].cached
 	return a, nil
-}
-
-// reportedStatus projects durable scheduler state through this process's
-// exact-generation local admission. It never changes the row or its witness.
-func (s *Store) reportedStatus(e Entry) (Status, int64) {
-	if e.Status == StatusFailed {
-		return StatusFailed, 0
-	}
-	if e.Status != StatusReady {
-		return e.Status, e.BytesCached // Preserve active prefetch progress.
-	}
-	admitted, ok := s.ReadyAdmission(e.Path)
-	if !ok || admitted.Generation != e.Generation || admitted.Size != e.Size ||
-		!bytes.Equal(admitted.Authority, e.Authority) {
-		return StatusPending, 0
-	}
-	return StatusReady, e.BytesCached
 }
 
 func scanEntries(rows *sql.Rows) ([]Entry, error) {

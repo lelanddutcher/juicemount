@@ -2328,7 +2328,7 @@ func nfsServerStartSerialized(configJSON *C.char, recovery *servingDesiredRecord
 		// keep kernel-cached NFS handles valid. Without this, transient
 		// Redis SCAN gaps trigger ESTALE on still-cached files mid-edit
 		// (observed: DaVinci treating fully-cached media as offline).
-		store.SetPinChecker(ps)
+		store.SetPinChecker(metadata.MirrorPins(ps, cfg.MountPoint))
 		srv.Handler().SetPinStore(ps, cfg.MountPoint)
 		provider := jmnfs.NewOwnedPinProvider(srv.Handler(), ps)
 		if err := ps.SetReadyValidator(provider.Current); err != nil {

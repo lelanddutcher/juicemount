@@ -253,8 +253,8 @@ func ComputeCapacity(store *Store, cacheBaseDir string) CapacityVerdict {
 
 	pinnedUnknown := false
 	if store != nil {
-		if agg, err := store.AggregateStats(); err == nil {
-			v.PinnedBytes = agg.TotalBytes
+		if bytes, err := store.PinnedBytes(); err == nil {
+			v.PinnedBytes = bytes
 		} else {
 			v.PolicyKnown = false // unknown total demand cannot admit downloads
 			pinnedUnknown = true
