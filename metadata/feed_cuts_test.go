@@ -845,17 +845,17 @@ func TestReachabilityIsAskedWithoutTheLock(t *testing.T) {
 // The read of a folder asks for records in pieces of 1,000.
 func TestFolderReadAsksForManyRecordsAtOnce(t *testing.T) {
 	l := newFeedLab(t)
+	l.start()
 	for i := range 1500 {
 		l.tree.put(10, fmt.Sprintf("f%04d.mov", i), feedChild{inode: uint64(1000 + i), size: 1})
 	}
-	l.start()
 	asked := 0
 	l.rc.testReadAttrs = func(keys []string) ([]interface{}, error) { asked++; return l.tree.readAttrs(keys) }
 	if err := l.rc.reconcileDir(10); err != nil {
 		t.Fatal(err)
 	}
 	if asked != 2 {
-		t.Errorf("1,501 records in %d questions", asked)
+		t.Errorf("1,500 new records in %d questions", asked)
 	}
 }
 

@@ -362,6 +362,45 @@ type coalescerTuning struct {
 	burstCeiling int           // distinct dirs above which we promote to one full SCAN
 }
 
+// largeDirPacingThreshold is the direct-child count at or above which
+// inodeCoalescer gives a directory its own wider debounce/maxWait window so
+// sustained renders into a 50,000-file folder coalesce into fewer HGETALLs
+// without delaying small folders or urgent requests (HurryFolder). Package var
+// so unit tests can exercise large-dir pacing without creating 5,000 rows.
+var largeDirPacingThreshold = 5000
+
+// largeDirTuningForClass smoothly scales coalescer debounce and maxWait
+// linearly from 1x at largeDirPacingThreshold (5k) to 10x (50k+), capped per
+// link class:
+//   - LAN:    1s..2s debounce, 5s..10s maxWait
+//   - WiFi:   2s..4s debounce, 8s..20s maxWait
+//   - Tunnel: 4s..8s debounce, 12s..30s maxWait
+func largeDirTuningForClass(c linkClass, count int) (debounce, maxWait time.Duration) {
+	thresh := largeDirPacingThreshold
+	if thresh <= 0 {
+		thresh = 1
+	}
+	span := 9 * thresh
+	num := count - thresh
+	if num < 0 {
+		num = 0
+	}
+	if num > span {
+		num = span
+	}
+	lerp := func(lo, hi time.Duration) time.Duration {
+		return lo + (hi-lo)*time.Duration(num)/time.Duration(span)
+	}
+	switch c {
+	case classLAN:
+		return lerp(time.Second, 2*time.Second), lerp(5*time.Second, 10*time.Second)
+	case classWiFi:
+		return lerp(2*time.Second, 4*time.Second), lerp(8*time.Second, 20*time.Second)
+	default: // tunnel / cellular
+		return lerp(4*time.Second, 8*time.Second), lerp(12*time.Second, 30*time.Second)
+	}
+}
+
 // tuningForClass returns the coalescer parameters for a link class: tighter on
 // LAN (snappier UX), looser on tunnel/cellular (fewer, larger batches to spare
 // the metered link).
@@ -1074,6 +1113,12 @@ type inodeCoalescer struct {
 	due     time.Time
 	wanted  map[uint64]struct{}
 	asked   map[uint64]time.Time
+	// slowStart and slowQuiet track per-folder batchStart and quietAt for large
+	// directories (>= largeDirPacingThreshold children) so background renders
+	// into a 50k-file folder do not pull HGETALL every 1.5-5s while leaving
+	// small folders and urgent requests (wanted/hurry) unthrottled.
+	slowStart map[uint64]time.Time
+	slowQuiet map[uint64]time.Time
 	// The folders of the flush that runs now, until each one is read
 	// (fresh_folder.go). read is closed and made anew when one of them is.
 	running map[uint64]struct{}
@@ -1128,13 +1173,45 @@ func (c *inodeCoalescer) event(inode uint64) {
 	c.addFor(inode, true)
 }
 
+func (c *inodeCoalescer) dirChildCount(inode uint64) int {
+	if c.rc == nil {
+		return 0
+	}
+	return c.rc.dirChildCount(inode)
+}
+
+func (c *inodeCoalescer) earliestDueLocked() time.Time {
+	var next time.Time
+	pick := func(t time.Time) {
+		if !t.IsZero() && (next.IsZero() || t.Before(next)) {
+			next = t
+		}
+	}
+	pick(c.quietAt)
+	pick(c.due)
+	for _, at := range c.slowQuiet {
+		pick(at)
+	}
+	return next
+}
+
 func (c *inodeCoalescer) addFor(inode uint64, event bool) {
+	// Compute folder size before taking c.mu to keep c.mu strictly outside
+	// store.mu / largeDirSizesMu. Only external Redis events (event == true)
+	// receive large-folder pacing; internal self-reads (deferOwnedDir,
+	// requeueAfterPublicationRace, readFolderLater, new-subdir requeues)
+	// cannot be hurried via HurryFolder and must flush on the normal cadence.
+	count := 0
+	if event && c.apply == nil {
+		count = c.dirChildCount(inode)
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.stopped {
 		return
 	}
-	wasEmpty := len(c.dirty) == 0
+	_, alreadyDirty := c.dirty[inode]
+	_, alreadySlow := c.slowQuiet[inode]
 	c.dirty[inode] = struct{}{}
 	if event {
 		if c.told == nil {
@@ -1143,14 +1220,49 @@ func (c *inodeCoalescer) addFor(inode uint64, event bool) {
 		c.told[inode] = struct{}{}
 	}
 	c.countLocked()
-	if wasEmpty {
-		c.batchStart = time.Now()
+
+	now := time.Now()
+	if c.apply == nil {
+		// Once an inode is already on the normal (non-slow) batch path, a
+		// subsequent Redis event must keep it there rather than demoting it
+		// back into slowStart/slowQuiet (which would starve under alternating
+		// co.add and co.event).
+		if event && count >= largeDirPacingThreshold && (!alreadyDirty || alreadySlow) {
+			if c.slowStart == nil {
+				c.slowStart = make(map[uint64]time.Time)
+				c.slowQuiet = make(map[uint64]time.Time)
+			}
+			start, exists := c.slowStart[inode]
+			if !exists {
+				start = now
+				c.slowStart[inode] = start
+			}
+			debounce, maxWait := largeDirTuningForClass(currentLinkClass(), count)
+			delay := debounce
+			remaining := maxWait - now.Sub(start)
+			if remaining < 0 {
+				remaining = 0
+			}
+			if remaining < delay {
+				delay = remaining
+			}
+			c.slowQuiet[inode] = now.Add(delay)
+			if next := c.earliestDueLocked(); !next.IsZero() {
+				c.armLocked(max(0, next.Sub(now)))
+			}
+			return
+		}
+		delete(c.slowStart, inode)
+		delete(c.slowQuiet, inode)
 	}
 
+	if c.batchStart.IsZero() {
+		c.batchStart = now
+	}
 	tuning := c.tuning()
 	// Compute the next fire delay: min(debounce, remaining-until-maxWait).
 	delay := tuning.debounce
-	elapsed := time.Since(c.batchStart)
+	elapsed := now.Sub(c.batchStart)
 	remaining := tuning.maxWait - elapsed
 	if remaining < 0 {
 		remaining = 0
@@ -1158,11 +1270,10 @@ func (c *inodeCoalescer) addFor(inode uint64, event bool) {
 	if remaining < delay {
 		delay = remaining
 	}
-	c.quietAt = time.Now().Add(delay)
-	if left := time.Until(c.due); !c.due.IsZero() && left < delay {
-		delay = left
+	c.quietAt = now.Add(delay)
+	if next := c.earliestDueLocked(); !next.IsZero() {
+		c.armLocked(max(0, next.Sub(now)))
 	}
-	c.armLocked(delay)
 }
 
 func (c *inodeCoalescer) armLocked(delay time.Duration) {
@@ -1205,7 +1316,9 @@ func (c *inodeCoalescer) addNow(inode uint64) {
 	if c.due.IsZero() {
 		c.due = now.Add(urgentDelay)
 	}
-	c.armLocked(time.Until(c.due))
+	if next := c.earliestDueLocked(); !next.IsZero() {
+		c.armLocked(max(0, next.Sub(now)))
+	}
 }
 
 // flush swaps out the dirty set and reconciles each unique inode (or promotes
@@ -1316,6 +1429,7 @@ func (c *inodeCoalescer) stop() {
 	}
 	c.dirty = make(map[uint64]struct{})
 	c.told, c.toldRunning, c.begun, c.wanted = nil, nil, nil, nil
+	c.slowStart, c.slowQuiet = nil, nil
 	c.countLocked()
 	c.wakeLocked() // nobody reads what a request waits for
 	c.mu.Unlock()
@@ -1423,6 +1537,13 @@ func (rc *RedisClient) readAttrs(ctx context.Context, keys []string) ([]interfac
 
 // dirAttrChunk is how many records the read of a folder asks for at once.
 const dirAttrChunk = 1000
+
+// dirSelectiveAttrThreshold is the child count above which reconcileDirOnce
+// skips MGET for already-mirrored children whose (path, inode, type) is
+// unchanged, relying on the live i* attribute push for in-place file edits.
+// Folders at or below this threshold fit in a single MGET round trip and keep
+// full-folder attr refreshes. Package var so unit tests can lower it.
+var dirSelectiveAttrThreshold = dirAttrChunk
 
 // dirChild is one decoded, mirrorable child of a reconciling directory
 // (reconcileDir PASS 1 output).
@@ -1569,15 +1690,109 @@ func (rc *RedisClient) reconcileDir(dirInode uint64) error {
 	return rc.reconcileDirWithBackend(dirInode, generation)
 }
 
+func (rc *RedisClient) markDirNeedsFullAttrs(dirInode uint64) {
+	if rc == nil || dirInode == 0 {
+		return
+	}
+	rc.fullAttrDirsMu.Lock()
+	if rc.fullAttrDirs == nil {
+		rc.fullAttrDirs = make(map[uint64]struct{})
+	}
+	rc.fullAttrDirs[dirInode] = struct{}{}
+	rc.fullAttrDirsMu.Unlock()
+}
+
+func (rc *RedisClient) markParentNeedsFullAttrs(parent string) {
+	if rc == nil || rc.store == nil {
+		return
+	}
+	if parent == "." || parent == "/" || parent == "" {
+		rc.markDirNeedsFullAttrs(1)
+		return
+	}
+	if e := rc.store.LookupByPath(parent); e != nil && e.IsDir && e.Inode != 0 {
+		rc.markDirNeedsFullAttrs(e.Inode)
+	}
+}
+
+func (rc *RedisClient) consumeDirNeedsFullAttrs(dirInode uint64) bool {
+	if rc == nil || dirInode == 0 {
+		return false
+	}
+	rc.fullAttrDirsMu.Lock()
+	_, ok := rc.fullAttrDirs[dirInode]
+	if ok {
+		delete(rc.fullAttrDirs, dirInode)
+	}
+	rc.fullAttrDirsMu.Unlock()
+	return ok
+}
+
+const maxTrackedLargeDirs = 4096
+
+func (rc *RedisClient) noteDirSize(dirInode uint64, count int) {
+	if rc == nil || dirInode == 0 {
+		return
+	}
+	rc.largeDirSizesMu.Lock()
+	if count >= largeDirPacingThreshold {
+		if rc.largeDirSizes == nil || len(rc.largeDirSizes) >= maxTrackedLargeDirs {
+			rc.largeDirSizes = make(map[uint64]int)
+		}
+		rc.largeDirSizes[dirInode] = count
+	} else if rc.largeDirSizes != nil {
+		delete(rc.largeDirSizes, dirInode)
+	}
+	rc.largeDirSizesMu.Unlock()
+}
+
+func (rc *RedisClient) dirChildCount(dirInode uint64) int {
+	if rc == nil || dirInode == 0 {
+		return 0
+	}
+	count := 0
+	if rc.store != nil {
+		count = rc.store.DirChildCount(dirInode)
+	}
+	rc.largeDirSizesMu.Lock()
+	recorded := rc.largeDirSizes[dirInode]
+	rc.largeDirSizesMu.Unlock()
+	if recorded > count {
+		count = recorded
+	}
+	return count
+}
+
 func (rc *RedisClient) reconcileDirWithBackend(dirInode, generation uint64) error {
+	return rc.reconcileDirWithBackendMode(dirInode, generation, false)
+}
+
+func (rc *RedisClient) reconcileDirFullAttrsWithBackend(dirInode, generation uint64) error {
+	return rc.reconcileDirWithBackendMode(dirInode, generation, true)
+}
+
+func (rc *RedisClient) reconcileDirWithBackendMode(dirInode, generation uint64, forceFullAttrs bool) error {
+	fullAttrs := forceFullAttrs || rc.consumeDirNeedsFullAttrs(dirInode)
 	alone, release := rc.takeTurn(dirInode)
 	defer release()
+	var (
+		completed bool
+		err       error
+	)
 	for try := 0; try < folderReadTries; try++ {
-		if err := rc.reconcileDirOnce(dirInode, generation, true, alone); !errors.Is(err, errFolderChanged) {
+		completed, err = rc.reconcileDirOnce(dirInode, generation, true, alone, fullAttrs)
+		if !errors.Is(err, errFolderChanged) {
+			if fullAttrs && !completed {
+				rc.markDirNeedsFullAttrs(dirInode)
+			}
 			return err
 		}
 	}
-	return rc.reconcileDirOnce(dirInode, generation, false, alone)
+	completed, err = rc.reconcileDirOnce(dirInode, generation, false, alone, fullAttrs)
+	if fullAttrs && !completed {
+		rc.markDirNeedsFullAttrs(dirInode)
+	}
+	return err
 }
 
 // errFolderChanged: an event or a local operation changed the folder's rows
@@ -1590,13 +1805,16 @@ const folderReadTries = 3
 
 // reconcileDirOnce reads the folder once. With strict it returns
 // errFolderChanged instead of publishing a listing the mirror has outrun.
-func (rc *RedisClient) reconcileDirOnce(dirInode, generation uint64, strict, alone bool) error {
+// completed is true only when the read published cleanly without attr fetch
+// failures or deferred/requeued exits, so callers preserve a one-shot fullAttrs
+// request across every retry path.
+func (rc *RedisClient) reconcileDirOnce(dirInode, generation uint64, strict, alone, fullAttrs bool) (completed bool, err error) {
 	// The parent lookup below is part of the Redis observation's authority: a
 	// SCAN that replaces that row must invalidate this whole reconcile too.
 	token := rc.scanToken()
 	token.alone = alone
 	if token.backend != generation || !rc.scanTokenValid(token) {
-		return ErrBackendUnqualified
+		return false, ErrBackendUnqualified
 	}
 	// Resolve two distinct path values:
 	//
@@ -1639,7 +1857,7 @@ func (rc *RedisClient) reconcileDirOnce(dirInode, generation uint64, strict, alo
 			// PARENT is known, and the parent's own d-key event mirrors the
 			// child.
 			rc.noteUnknownAncestor(dirInode)
-			return nil
+			return false, nil
 		}
 		parentPath = ent.Path
 		storeParent = ent.Path // non-root: path.Dir(parent+"/"+name) == parent
@@ -1654,13 +1872,13 @@ func (rc *RedisClient) reconcileDirOnce(dirInode, generation uint64, strict, alo
 	// per event for rows we'd refuse to mirror anyway.
 	if parentPath != "" && scanFilteredPath(parentPath) {
 		noteScanFilteredSkip("reconcileDir", parentPath, 1)
-		return nil
+		return true, nil
 	}
 	// A folder rename is moving this folder's rows: read it after that, or
 	// every row that has not moved yet is written a second time.
 	if rc.folderMoves.busy(storeParent) {
 		rc.deferOwnedDir(dirInode)
-		return nil
+		return false, nil
 	}
 
 	// Capture the store epoch, per-directory mutation generation, and deletion
@@ -1670,7 +1888,7 @@ func (rc *RedisClient) reconcileDirOnce(dirInode, generation uint64, strict, alo
 	fence, err := rc.store.CaptureDirFence(storeParent)
 	if err != nil {
 		rc.scheduleAttrRetryWithBackend(dirInode, token.backend)
-		return err
+		return false, err
 	}
 	var dirFence *dirFenceCheck
 	if strict {
@@ -1684,14 +1902,15 @@ func (rc *RedisClient) reconcileDirOnce(dirInode, generation uint64, strict, alo
 	// The rows' versions and unsent saves before the read (Entry.overtaken).
 	rows, err := rc.store.ListChildren(storeParent)
 	if err != nil {
-		return err
+		return false, err
 	}
 	from := make(map[string]MirrorToken, len(rows))
 	byInode := make(map[uint64]*Entry, len(rows))
+	byPath := make(map[string]*Entry, len(rows))
 	var unsentBefore map[string]struct{}
 	uploads := rc.loadUploadProbe()
 	for _, e := range rows {
-		from[e.Path], byInode[e.Inode] = e.Version, e
+		from[e.Path], byInode[e.Inode], byPath[e.Path] = e.Version, e, e
 		if uploads != nil && !e.IsDir && uploads(e.Path) {
 			if unsentBefore == nil {
 				unsentBefore = make(map[string]struct{})
@@ -1708,8 +1927,9 @@ func (rc *RedisClient) reconcileDirOnce(dirInode, generation uint64, strict, alo
 		raw, err = rc.redisDB().HGetAll(ctx, "d"+strconv.FormatUint(dirInode, 10)).Result()
 	}
 	if err != nil {
-		return err
+		return false, err
 	}
+	rc.noteDirSize(dirInode, len(raw))
 
 	// Build the fresh child set and the entries to upsert.
 	freshNames := make(map[string]struct{}, len(raw))
@@ -1779,16 +1999,83 @@ func (rc *RedisClient) reconcileDirOnce(dirInode, generation uint64, strict, alo
 	}
 
 	// PASS 2: bulk attr fetch (mtime/size) via chunked MGET.
-	attrByInode := make(map[uint64][]byte, len(children))
+	//
+	// For large folders (> dirSelectiveAttrThreshold children) when the i*
+	// attribute push is enabled (the default), skip MGET for children whose
+	// (path, inode, type) is already confirmed in the mirror and has no hard
+	// link, pending upload, local mutation, or external inode holder. Adding 1
+	// new frame to a 50,000-file folder then issues 1 single-key MGET instead
+	// of 50+ chunked MGETs for all 50,000 unchanged children. When attr push
+	// is disabled or fullAttrs is requested (e.g., overtaken SCAN catch-up or
+	// coalesced ended-save burst), fetch attrs for every child.
+	fetchChildren := children
+	selectiveAttrs := !fullAttrs && len(children) > dirSelectiveAttrThreshold && AttrPushEnabled() && !rc.noAttrFeed.Load()
+	if selectiveAttrs {
+		inodeCount := make(map[uint64]int, len(children))
+		for _, c := range children {
+			inodeCount[c.inode]++
+		}
+		evictedRAM := rc.store.cacheEvicted.Load() && !serveFromSQLite()
+		trackedUnsent := rc.unsentRows.snapshotTracked()
+		fetchChildren = make([]dirChild, 0, min(len(children), 64))
+		skipCandidates := make([]dirChild, 0, len(children))
+		for _, c := range children {
+			existing := byPath[c.childPath]
+			if existing == nil && evictedRAM {
+				existing = rc.store.LookupByPath(c.childPath)
+			}
+			// Always fetch child directories because keyspace_attr.go ignores
+			// folder mtime events by design.
+			needsFetch := c.isDir ||
+				existing == nil ||
+				existing.Inode != c.inode ||
+				existing.IsDir != c.isDir ||
+				existing.Mode.Type() != c.mode.Type() ||
+				existing.LocalOnly ||
+				!existing.MtimeNsecKnown ||
+				inodeCount[c.inode] > 1 ||
+				rc.store.ForegroundOwned(c.childPath) ||
+				rc.store.rightsWait(c.inode)
+			if !needsFetch && unsentBefore != nil {
+				_, needsFetch = unsentBefore[c.childPath]
+			}
+			if !needsFetch && trackedUnsent != nil {
+				_, needsFetch = trackedUnsent[c.childPath]
+			}
+			if needsFetch {
+				fetchChildren = append(fetchChildren, c)
+			} else {
+				skipCandidates = append(skipCandidates, c)
+			}
+		}
+		if held := rc.store.childrenHeldElsewhere(skipCandidates); len(held) > 0 {
+			fetchChildren = append(fetchChildren, held...)
+		}
+	}
+
+	// Deduplicate inodes before MGET so hard-linked children sharing an inode
+	// in fetchChildren only fetch i<inode> once.
+	fetchInodes := make([]uint64, 0, len(fetchChildren))
+	if len(fetchChildren) > 0 {
+		seenInode := make(map[uint64]struct{}, len(fetchChildren))
+		for _, c := range fetchChildren {
+			if _, dup := seenInode[c.inode]; !dup {
+				seenInode[c.inode] = struct{}{}
+				fetchInodes = append(fetchInodes, c.inode)
+			}
+		}
+	}
+
+	attrByInode := make(map[uint64][]byte, len(fetchInodes))
 	attrFetchErr := false
-	for start := 0; start < len(children); start += dirAttrChunk {
+	for start := 0; start < len(fetchInodes); start += dirAttrChunk {
 		end := start + dirAttrChunk
-		if end > len(children) {
-			end = len(children)
+		if end > len(fetchInodes) {
+			end = len(fetchInodes)
 		}
 		keys := make([]string, 0, end-start)
-		for _, c := range children[start:end] {
-			keys = append(keys, "i"+strconv.FormatUint(c.inode, 10))
+		for _, ino := range fetchInodes[start:end] {
+			keys = append(keys, "i"+strconv.FormatUint(ino, 10))
 		}
 		vals, merr := rc.readAttrs(ctx, keys)
 		if merr != nil {
@@ -1797,7 +2084,7 @@ func (rc *RedisClient) reconcileDirOnce(dirInode, generation uint64, strict, alo
 		}
 		for i, v := range vals {
 			if str, okS := v.(string); okS {
-				attrByInode[children[start+i].inode] = []byte(str)
+				attrByInode[fetchInodes[start+i]] = []byte(str)
 			}
 		}
 	}
@@ -1807,12 +2094,12 @@ func (rc *RedisClient) reconcileDirOnce(dirInode, generation uint64, strict, alo
 	// one (saved_names.go).
 	named := make(map[uint64]bool)
 	links := make(map[string]uint64) // the names here of files with several
-	for _, c := range children {
+	for _, c := range fetchChildren {
 		if !c.isDir && decodeInodeNlink(attrByInode[c.inode]) > 1 {
 			links[c.childPath] = c.inode
 		}
 	}
-	for i, c := range children {
+	for i, c := range fetchChildren {
 		linked := links[c.childPath] != 0
 		second := linked && named[c.inode]
 		if at := rc.store.linkHolder(c.inode, c.childPath); linked && at != nil {
@@ -1823,13 +2110,13 @@ func (rc *RedisClient) reconcileDirOnce(dirInode, generation uint64, strict, alo
 			named[c.inode] = true
 		}
 		if !c.isDir && (second || rc.store.saveHolds(c.inode, c.childPath)) {
-			children[i].inode = rc.store.temporaryInodeOf(&Entry{Path: c.childPath, Inode: c.inode})
+			fetchChildren[i].inode = rc.store.temporaryInodeOf(&Entry{Path: c.childPath, Inode: c.inode})
 			if attr, ok := attrByInode[c.inode]; ok {
-				attrByInode[children[i].inode] = attr
+				attrByInode[fetchChildren[i].inode] = attr
 			}
 		}
 	}
-	toUpsert, newDirs = buildReconcileChildEntries(children, attrByInode, rc.store.LookupByPath)
+	toUpsert, newDirs = buildReconcileChildEntries(fetchChildren, attrByInode, rc.store.LookupByPath)
 	for _, e := range toUpsert {
 		if rc.store.rightsWait(e.Inode) {
 			e.Mode = keepRights(e.Mode, rc.store.LookupByInode(e.Inode))
@@ -1856,26 +2143,28 @@ func (rc *RedisClient) reconcileDirOnce(dirInode, generation uint64, strict, alo
 	defer rc.followMovedFolders(folders)
 	if len(folders) > 0 {
 		if dirFence != nil && rc.store.DirMutationGen(storeParent) != dirFence.gen {
-			return errFolderChanged
+			return false, errFolderChanged
 		}
 		inParent := rc.announceMovedFolders(folders, &token, storeParent)
 		if dirFence != nil && inParent > 0 {
 			want := DirMutationGen{epoch: dirFence.gen.epoch, count: dirFence.gen.count + uint64(inParent)}
 			if rc.store.DirMutationGen(storeParent) != want {
-				return errFolderChanged
+				return false, errFolderChanged
 			}
 			dirFence.gen = want
 		}
 	}
-	for _, c := range children {
+	attrDecodeMiss := false
+	for _, c := range fetchChildren {
 		if _, _, ok := decodeInodeAttr(attrByInode[c.inode]); !ok {
+			attrDecodeMiss = true
 			rc.scheduleAttrRetryWithBackend(dirInode, token.backend)
 			break
 		}
 	}
 	if attrFetchErr {
 		jmlog.Warn("reconcileDir: attr MGET failed; unreadable children deferred for retry",
-			"dir_inode", dirInode, "children", len(children))
+			"dir_inode", dirInode, "children", len(children), "fetched", len(fetchInodes))
 	}
 
 	if skippedFiltered > 0 {
@@ -1884,7 +2173,7 @@ func (rc *RedisClient) reconcileDirOnce(dirInode, generation uint64, strict, alo
 
 	owned, err := rc.applyReconcileUpsertsOwnedDir(toUpsert, &token, dirFence)
 	if errors.Is(err, ErrMirrorConflict) && dirFence != nil && rc.store.DirMutationGen(storeParent) != dirFence.gen {
-		return errFolderChanged
+		return false, errFolderChanged
 	}
 	if errors.Is(err, ErrMirrorConflict) {
 		// While a save of this Mac is being accepted, the Store takes no change
@@ -1902,26 +2191,26 @@ func (rc *RedisClient) reconcileDirOnce(dirInode, generation uint64, strict, alo
 		if len(later) > 0 {
 			owned, err = rc.applyReconcileUpsertsOwnedDir(rest, &token, dirFence)
 			if errors.Is(err, ErrMirrorConflict) && dirFence != nil && rc.store.DirMutationGen(storeParent) != dirFence.gen {
-				return errFolderChanged
+				return false, errFolderChanged
 			}
 			owned = append(owned, later...)
 		}
 	}
 	if err != nil {
 		if strict && errors.Is(err, errScanPublicationInvalidated) && rc.onlyPublicationMoved(token) {
-			return errFolderChanged
+			return false, errFolderChanged
 		}
 		if rc.requeueAfterPublicationRace(dirInode, parentPath, token, err) {
-			return nil
+			return false, nil
 		}
 		rc.scheduleAttrRetryWithBackend(dirInode, token.backend)
-		return err
+		return false, err
 	}
 	// Rows of which only the rights differ. One that was just written has a new
 	// version, and the right mode already. Applied after scopedPruneOwned so it
 	// does not bump dirMutGen ahead of our own dirFence check.
 	var rights []seenRights
-	for _, c := range children {
+	for _, c := range fetchChildren {
 		if e := byInode[c.inode]; e != nil && e.Path == c.childPath {
 			rights = sawRights(rights, e, attrByInode[c.inode])
 		}
@@ -1972,7 +2261,7 @@ func (rc *RedisClient) reconcileDirOnce(dirInode, generation uint64, strict, alo
 	}
 
 	if dirFence != nil && rc.store.DirMutationGen(storeParent) != dirFence.gen {
-		return errFolderChanged
+		return false, errFolderChanged
 	}
 
 	// Scoped prune: any store child of storeParent whose name is NOT in the
@@ -1983,13 +2272,13 @@ func (rc *RedisClient) reconcileDirOnce(dirInode, generation uint64, strict, alo
 	ownedSpared, pruned, err := rc.scopedPruneOwned(storeParent, freshNames, &token, from)
 	if err != nil {
 		if strict && errors.Is(err, errScanPublicationInvalidated) && rc.onlyPublicationMoved(token) {
-			return errFolderChanged
+			return false, errFolderChanged
 		}
 		if rc.requeueAfterPublicationRace(dirInode, parentPath, token, err) {
-			return nil
+			return false, nil
 		}
 		rc.scheduleAttrRetryWithBackend(dirInode, token.backend)
-		return err
+		return false, err
 	}
 	rc.takeRights(rights)
 	if deferred || ownedSpared {
@@ -2022,13 +2311,13 @@ func (rc *RedisClient) reconcileDirOnce(dirInode, generation uint64, strict, alo
 	} else {
 		rc.lifecycleMu.Unlock()
 		if strict && rc.onlyPublicationMoved(token) {
-			return errFolderChanged
+			return false, errFolderChanged
 		}
 		if rc.requeueAfterPublicationRace(dirInode, parentPath, token, errScanPublicationInvalidated) {
-			return nil
+			return false, nil
 		}
 		rc.scheduleAttrRetryWithBackend(dirInode, token.backend)
-		return errScanPublicationInvalidated
+		return false, errScanPublicationInvalidated
 	}
 	rc.lifecycleMu.Unlock()
 	rc.ownedDeferrals.clearRace(dirInode)
@@ -2039,7 +2328,7 @@ func (rc *RedisClient) reconcileDirOnce(dirInode, generation uint64, strict, alo
 
 	jmlog.Info("metadata keyspace push: reconcileDir",
 		"inode", dirInode, "parent", parentPath, "children", len(raw), "upserted", len(toUpsert))
-	return nil
+	return !attrFetchErr && !attrDecodeMiss && !deferred && !ownedSpared, nil
 }
 
 func (rc *RedisClient) applyReconcileUpserts(entries []*Entry) error {
@@ -2125,8 +2414,11 @@ func (rc *RedisClient) scopedPruneWithToken(parentPath string, freshNames map[st
 // the rows' versions from before the listing was asked for: a "._" row that is
 // not among them stays.
 func (rc *RedisClient) scopedPruneOwned(parentPath string, freshNames map[string]struct{}, token *scanBaselineToken, from map[string]MirrorToken) (ownedSpared bool, pruned int, err error) {
-	children, err := rc.store.ListChildren(parentPath)
+	children, err := rc.store.listAbsentChildren(parentPath, freshNames)
 	if err != nil || len(children) == 0 {
+		if err == nil {
+			rc.folderDecided(rc.folderInode(parentPath))
+		}
 		return ownedSpared, 0, nil
 	}
 

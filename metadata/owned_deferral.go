@@ -331,8 +331,10 @@ func (q *ownedDeferralQueue) fire(rc *RedisClient) {
 		if e := rc.store.LookupByInode(inode); e != nil {
 			parent := path.Dir(e.Path)
 			if parent == "." {
+				rc.markDirNeedsFullAttrs(1)
 				dirs[1] = struct{}{}
 			} else if p := rc.store.LookupByPath(parent); p != nil && p.IsDir {
+				rc.markDirNeedsFullAttrs(p.Inode)
 				dirs[p.Inode] = struct{}{}
 			}
 		}
