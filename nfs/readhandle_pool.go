@@ -3,6 +3,7 @@ package nfs
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io/fs"
 	"os"
 	"path"
@@ -11,6 +12,8 @@ import (
 	"sync/atomic"
 	"syscall"
 	"time"
+
+	"github.com/lelanddutcher/juicemount/internal/cache/pin"
 )
 
 // readHandleLease is a refcounted handle lease; each instance tracks its own
@@ -120,6 +123,117 @@ type rhEntry struct {
 	refs     int
 	lastUsed time.Time
 	unmapped bool
+	// For an engine that asks about names (DirectEngine): the path last found
+	// to lead to ino, when that was asked, and the question now under way.
+	named    string
+	namedAt  time.Time
+	checking *nameCheck
+}
+
+type nameCheck struct {
+	rel   string
+	asked time.Time
+	done  chan struct{}
+	err   error // set before done closes
+}
+
+// errHandleDropped: the pool let go of the handle while its name was in question.
+var errHandleDropped = fmt.Errorf("%w: the read handle was dropped", syscall.ESTALE)
+
+// nameRecheck bounds how old the last look at a pooled handle's name can be
+// for a read inside the file, as the mount's kernel trusts a name for its entry
+// timeout. A read from the start asks anew (confirmName). From half that age the
+// next look is made ahead, so that a stream of reads never waits for one.
+const nameRecheck = time.Second
+
+// nameChecker is the engine whose pooled handles must be asked about their name.
+func (p *readHandlePool) nameChecker() *DirectEngine {
+	eng := p.eng
+	if w, ok := eng.(noEpochEngine); ok {
+		eng = w.Engine
+	}
+	d, _ := eng.(*DirectEngine)
+	return d
+}
+
+// checkLocked is the question about e's name that is under way, or a new one.
+func (p *readHandlePool) checkLocked(d *DirectEngine, ref NodeRef, rel string, e *rhEntry) *nameCheck {
+	if e.checking != nil {
+		return e.checking
+	}
+	c := &nameCheck{rel: rel, asked: p.nowFn(), done: make(chan struct{})}
+	e.checking = c
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), readOpenTimeout())
+		defer cancel()
+		go func() {
+			select {
+			case <-p.stopCh:
+				cancel()
+			case <-ctx.Done():
+			}
+		}()
+		c.err = d.checkName(ctx, ref)
+		var toClose []ReadHandle
+		p.mu.Lock()
+		e.checking = nil
+		if c.err == nil {
+			e.named, e.namedAt = rel, c.asked
+		} else if errors.Is(c.err, syscall.ESTALE) && p.entries[e.ino] == e { // never a newer handle
+			for fl := range p.activeFlights {
+				fl.poisoned = fl.poisoned || fl.ino == e.ino
+			}
+			p.unmapLocked(e, &toClose)
+		}
+		p.mu.Unlock()
+		closeHandles(toClose)
+		close(c.done)
+	}()
+	return c
+}
+
+// confirm returns nil once e's handle was found to be at rel by a question asked
+// at since or later. ESTALE: another file has the name, or none. Every other
+// error is retryable: the handle is not served unverified.
+func (p *readHandlePool) confirm(ctx context.Context, d *DirectEngine, ref NodeRef, rel string, e *rhEntry, since time.Time) error {
+	for {
+		p.mu.Lock()
+		if e.named == rel && !e.namedAt.Before(since) {
+			p.mu.Unlock()
+			return nil
+		}
+		if p.stopped {
+			p.mu.Unlock()
+			return os.ErrClosed
+		}
+		if e.unmapped {
+			p.mu.Unlock()
+			return errHandleDropped
+		}
+		c := p.checkLocked(d, ref, rel, e)
+		p.mu.Unlock()
+		select {
+		case <-c.done:
+		case <-ctx.Done():
+			return errNameUnchecked
+		}
+		// The answer itself counts: a reader of a second name of the file may
+		// have the entry's name by now.
+		if c.rel == rel && (c.err != nil || !c.asked.Before(since)) {
+			return c.err
+		}
+	}
+}
+
+// confirmName is for a reader that starts on a file, at since: the pooled handle
+// its lease holds serves it only after a look at its name made for it, even when
+// the pool let go of that handle meanwhile. A lease of no entry just opened.
+func (p *readHandlePool) confirmName(ctx context.Context, l *readHandleLease, ref NodeRef, since time.Time) error {
+	d, rel := p.nameChecker(), normRel(ref.RelPath)
+	if d == nil || ref.Ino == 0 || rel == "" || pin.IsOffline() || l == nil || l.entry == nil {
+		return nil
+	}
+	return p.confirm(ctx, d, ref, rel, l.entry, since)
 }
 
 // readHandlePool caches Engine ReadHandles by inode with a strict 1:1 secondary
@@ -201,8 +315,28 @@ func (p *readHandlePool) acquireCtx(ctx context.Context, ref NodeRef) (*readHand
 			e = p.byRel[rel]
 		}
 		if e != nil {
-			lease := p.useEntryLocked(e, p.nowFn())
+			now := p.nowFn()
+			lease := p.useEntryLocked(e, now)
+			d := p.nameChecker()
+			if d == nil || ref.Ino == 0 || rel == "" || pin.IsOffline() {
+				p.mu.Unlock()
+				return lease, nil
+			}
+			if age := now.Sub(e.namedAt); e.named == rel && age < nameRecheck {
+				if age >= nameRecheck/2 {
+					p.checkLocked(d, ref, rel, e)
+				}
+				p.mu.Unlock()
+				return lease, nil
+			}
 			p.mu.Unlock()
+			if err := p.confirm(ctx, d, ref, rel, e, now.Add(-nameRecheck)); err != nil {
+				lease.Release()
+				if errors.Is(err, errHandleDropped) {
+					continue // open anew
+				}
+				return nil, err
+			}
 			return lease, nil
 		}
 		if lead := p.flights[fk]; fk != (flightKey{}) && !ownOpen && lead != nil && !lead.poisoned && p.nowFn().Sub(lead.started) < p.joinMax {
@@ -282,10 +416,13 @@ func (p *readHandlePool) openLocked(ctx context.Context, ref NodeRef, rel string
 	if existing := p.entries[ino]; existing != nil && h.Epoch() <= existing.h.Epoch() {
 		toClose = append(toClose, h)
 		lease = p.useEntryLocked(existing, now)
+		if ref.Ino != 0 && fl.started.After(existing.namedAt) { // this open looked
+			existing.named, existing.namedAt = rel, fl.started
+		}
 	} else {
 		p.unmapLocked(existing, &toClose)
 		p.lruSeq++
-		e := &rhEntry{ino: ino, seq: p.lruSeq, h: h, refs: 1, lastUsed: now}
+		e := &rhEntry{ino: ino, seq: p.lruSeq, h: h, refs: 1, lastUsed: now, named: rel, namedAt: fl.started}
 		p.entries[ino], p.touched[ino] = e, now
 		lease = &readHandleLease{pool: p, entry: e, h: h}
 	}

@@ -381,3 +381,16 @@ func TestMetadataProducerSourceRefusesChangedIdentity(t *testing.T) {
 		})
 	}
 }
+
+func TestDirectMetadataPreparationFetchesThroughTheEngine(t *testing.T) {
+	_, j := metadataSourceFixture(t, false)
+	cl := directOver(t, j.h)
+	j.h.fusePath = "" // as without a mount
+	if !j.readSource() {
+		t.Fatal("source read without a mount did nothing")
+	}
+	want := hPrefetchCall{ino: j.hint.Identity.Inode, length: uint32(j.hint.Identity.Size)}
+	if len(cl.prefetches) != 1 || cl.prefetches[0] != want {
+		t.Fatalf("prefetches = %+v, want %+v", cl.prefetches, want)
+	}
+}

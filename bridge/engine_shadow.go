@@ -101,6 +101,10 @@ func admitEngineLevel(cfg ServerConfig, ownerMode bool) (enginehost.Level, error
 		return level, fmt.Errorf("%w; to go back: %s", err, goBack)
 	case ownerMode && level.NeedsDoor():
 		return level, fmt.Errorf("engine level %q does not work in the installed app (use fuse, shadow or direct); to go back: %s", level, goBack)
+	case level == enginehost.LevelDirect && !cfg.spoolConfigured(os.Getenv("JM_SPOOL_ENABLE") == "1"):
+		// Without a mount the spool is the only way to make a new file: every
+		// save would fail with an I/O error.
+		return level, fmt.Errorf("engine level direct needs the write spool, which is off: turn it on in Preferences, or to go back: %s", goBack)
 	}
 	return level, nil
 }

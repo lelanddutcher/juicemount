@@ -150,6 +150,10 @@ func main() {
 		jmlog.Error("refusing to start", "error", levelErr.Error())
 		os.Exit(1)
 	}
+	if engineLevel == enginehost.LevelDirect.String() && !spoolEnabled {
+		jmlog.Error("refusing to start", "error", "engine level direct needs the write spool: set JM_SPOOL_ENABLE=1")
+		os.Exit(1)
+	}
 
 	effectiveSourceRoots := *managerSourceRoots
 	if effectiveSourceRoots == "" {

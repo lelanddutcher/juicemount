@@ -76,7 +76,15 @@ func (rc *RedisClient) OnVolume(ctx context.Context, inode uint64) (exists bool,
 		return false, 0, ErrMirrorConflict
 	}
 	parent = be64(raw, 63) // meta.Attr.Marshal
-	return decodeInodeNlink(raw) > 0 && parent < juicefsTrash, parent, nil
+	exists = decodeInodeNlink(raw) > 0 && parent < juicefsTrash
+	if exists && parent == 0 { // hard links: every one of them can be in the trash
+		st, serr := rc.InodeState(ctx, inode)
+		if serr != nil {
+			return false, 0, serr
+		}
+		exists = st.Exists && st.Nlink > 0 && st.TrashDir == 0
+	}
+	return exists, parent, nil
 }
 
 // InodeState describes an inode as Redis stores it at this moment. TrashDir is

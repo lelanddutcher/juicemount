@@ -223,3 +223,17 @@ func TestInodeStateAgainstRedis(t *testing.T) {
 		t.Fatalf("unreachable redis: got %v", err)
 	}
 }
+
+// A hard-linked file whose last name goes between the two looks (trash off,
+// held open) is not on the volume.
+func TestOnVolumeOfAHardLinkedFileWithNoNameLeft(t *testing.T) {
+	links := []byte{1, 0}
+	rc := &RedisClient{testReadAttrs: func([]string) ([]interface{}, error) {
+		attr := make([]byte, 71)
+		attr[42], attr[50], links = 1, links[0], links[1:]
+		return []interface{}{string(attr)}, nil
+	}}
+	if there, _, err := rc.OnVolume(context.Background(), 7); there || err != nil {
+		t.Fatalf("there %v, error %v; want gone and no error", there, err)
+	}
+}

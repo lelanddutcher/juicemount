@@ -80,6 +80,10 @@ func (h *JuiceMountHandler) tryReopen(inode uint64, name string, cause *error, w
 			}
 			row = h.rowOf(inode, name)
 			gone = row == nil
+		} else if h.volumeHas(inode, name, wait) == fileGone {
+			// ESTALE of a deleted file: the engine refuses its number, and
+			// no file has taken the name.
+			return nil, nil, os.ErrNotExist
 		}
 	default:
 		switch h.volumeHas(inode, name, wait) {
@@ -745,6 +749,7 @@ func (f *cachedFile) successorFile(cause error) (*cachedFile, error) {
 		return nil, errFileReplaced
 	}
 	s.leavePlace, s.farArrived = f.leavePlace, f.farArrived // the same READ
+	s.arrived = f.arrived
 	s.isSuccessor = true
 	f.successor.Store(s)
 	return s, nil

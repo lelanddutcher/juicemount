@@ -423,6 +423,12 @@ func (h *JuiceMountHandler) runNativePreview(job previewJob) {
 		if !h.previewCurrent(job, ticket) || !h.previewPathEligible(job) {
 			return
 		}
+		if h.mountless() { // no file to read: the engine fetches the block by number
+			if !h.warmThroughEngine(ctx, job.key.identity.Inode, off, int64(length)) {
+				return
+			}
+			continue
+		}
 		if fd == nil {
 			// Share the hardened no-symlink, nonblocking regular-file open.
 			// Admission is opportunistic and never occupies foreground slots.

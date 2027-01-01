@@ -227,7 +227,7 @@ func TestBridgeReuseAndShadowDoorMutualExclusion(t *testing.T) {
 	_ = os.Unsetenv("JM_APP_ISOLATION_ROOT")
 	t.Setenv("JM_ENGINE", "")
 
-	base := ServerConfig{FUSEPath: "/retained", DBPath: filepath.Join(t.TempDir(), "metadata.db"), RedisURL: "redis://fixture.invalid:6379/1"}
+	base := ServerConfig{FUSEPath: "/retained", DBPath: filepath.Join(t.TempDir(), "metadata.db"), RedisURL: "redis://fixture.invalid:6379/1", SpoolEnable: true}
 	manager := health.NewFUSEManager(health.FUSEConfig{MountPoint: base.FUSEPath, RedisURL: base.RedisURL, JuiceFSBin: "/unused"})
 	door := enginehost.NewDoor(enginehost.DoorConfig{SocketBase: t.TempDir()})
 	defer door.Close()

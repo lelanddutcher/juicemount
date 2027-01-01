@@ -249,11 +249,6 @@ func runDirectE2E(t *testing.T, root string) {
 	if _, err := (&juiceFS{handler: bare}).OpenFile("x", os.O_WRONLY, 0); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("OpenFile of a name that nobody has = %v", err)
 	}
-	// The FUSE source-read preparation never starts on a mount-less engine.
-	h.StartMetadataPreparation(make(chan metadata.CacheCandidate))
-	if h.metadataPrepareDone != nil {
-		t.Fatal("metadata preparation started on a DirectEngine handler")
-	}
 	// The offline replacement publish is FUSE-only.
 	if _, _, err := openReplacementFUSE("", metadata.SpoolReplacementWitness{}); !errors.Is(err, syscall.EIO) {
 		t.Fatalf("openReplacementFUSE with no root = %v, want EIO", err)

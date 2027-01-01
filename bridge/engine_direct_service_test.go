@@ -219,7 +219,7 @@ case "$1" in "") echo '{"version":1,"boot_id":"test-boot","entries":[]}' ;; *) e
 	}
 	cfg := ServerConfig{RedisURL: "redis://" + volumeRedis(t) + "/1", DBPath: filepath.Join(root, "s", "metadata.db"),
 		FUSEPath: filepath.Join(root, "never", "fuse"), ListenAddr: port(), MetricsAddr: port(), FUSEMetricsAddr: port(),
-		LogFile: filepath.Join(root, "app.log"), LogLevel: "info", CacheSize: "1024"}
+		LogFile: filepath.Join(root, "app.log"), LogLevel: "info", CacheSize: "1024", SpoolEnable: true}
 	start := func(level string) string {
 		c := cfg
 		c.EngineLevel = level
