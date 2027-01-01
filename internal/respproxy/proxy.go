@@ -1852,7 +1852,13 @@ func (c *conn) decide(u *Unit) (*Denial, Verdict, []guardEffect) {
 	}
 	var v Verdict
 	_, leaseEngine := c.p.policy.(*LeaseEngine)
-	if len(u.Project) > 0 && (u.Mode != ModePassthrough || leaseEngine) {
+	if !leaseEngine {
+		if d := clientCloneMarker(pr, u); d != nil {
+			c.p.Stats.recordDecision(DecDeny, d, pr, u)
+			return d, Verdict{}, nil
+		}
+	}
+	if (len(u.Project) > 0 && (u.Mode != ModePassthrough || leaseEngine)) || (leaseEngine && changesDetached(u)) {
 		if !c.revoked.Load() {
 			c.uw.Flush() // Decide may wait on an earlier unit's Done
 		}

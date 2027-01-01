@@ -674,6 +674,15 @@ func (e *LeaseEngine) placeUnit(p Principal, u *Unit, f *unitFacts, mode placeMo
 				continue
 			}
 			if len(newHere) == 0 {
+				at := f.setAttr[n]
+				if at.typ == typeDir && at.parent != 0 && at.parent != n && !isTrashIno(at.parent) && len(f.dentries) == 0 && len(f.setAttr) == 1 && cloneMarker(p, u, "ZADD", n) {
+					l, err := a.childLocP(at.parent, n, true, true)
+					if err != nil {
+						return nil, unknown("unresolved clone parent " + inoStr(at.parent))
+					}
+					locs = append(locs, l)
+					continue
+				}
 				if len(placed[n]) == 0 && len(f.why[n]) == 0 {
 					continue // a removed entry that points nowhere
 				}
@@ -836,7 +845,10 @@ func (e *LeaseEngine) placeUnit(p Principal, u *Unit, f *unitFacts, mode placeMo
 		if len(newHere) > 0 {
 			moved := len(removed[n]) > 0
 			if !moved {
-				if pl.isDir {
+				if pl.isDir && !a.attachesClone(p, u, f, n, pl.parent) {
+					if p.Kind != KindBG && p.Kind != KindAdmin {
+						return nil, deny(ReasonServerOnly, "cannot attach an existing directory without a move")
+					}
 					if d := unknown("directory " + inoStr(n) + " placed in a second directory without leaving the first"); d != nil {
 						return nil, d
 					}

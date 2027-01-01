@@ -64,7 +64,13 @@ func (e *LeaseEngine) serverRules(p Principal, u *Unit, f *unitFacts) *Denial {
 			return d
 		}
 	}
-	return e.historyRule(u, f)
+	if d := e.historyRule(u, f); d != nil {
+		return d
+	}
+	if d := clientCloneMarker(p, u); d != nil {
+		return d
+	}
+	return e.clientDirectories(u, f)
 }
 
 // backupTurn refuses a write to the record of the last backup.
