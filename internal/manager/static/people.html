@@ -47,11 +47,11 @@ Refused writes fail on the Mac as a read-only error. Reading is not limited.</p>
 <div id="agentSection" style="display:none">
 <h2>Agent tokens</h2>
 <p class="note">A person mints an agent token on their own Mac for an AI agent (the JuiceMount MCP server). It finds files
-and edits collections as that person, within their grants, and never reads file contents. It stops working when it
+and edits collections through the Manager within that person’s grants. It stops working when it
 expires, is revoked, or its Mac is revoked or given to someone else, or its person is removed: from then on every new
 request is refused and no change it has not yet made is applied (a read already running may finish).</p>
-<p class="note-bad">Projects limit what an agent finds and edits through this Manager. They do not yet limit the files it
-reads or writes through its Mac's mount, and a write budget is only recorded, not enforced.</p>
+<p class="note-bad">Projects limit what an agent finds and edits through this Manager. When the agent uses its own proxy login,
+projects and byte budgets limit writes. They do not limit proxy reads or access through the Mac’s own login.</p>
 <table>
   <thead><tr><th>Token</th><th>Person</th><th>Minted on</th><th>Limits</th><th>Created</th><th>Expires</th><th></th></tr></thead>
   <tbody id="agentTokens"></tbody>
@@ -180,7 +180,8 @@ summarized per file and 10-second window.</p>
 
   function limits(t) {
     var out = t.scoped ? (t.projects || []).map(function (x) { return '<code>' + esc(x) + '</code>'; }).join(' ') || 'nothing' : 'as the person';
-    if (t.write_budget_bytes) out += '<br>' + mb(t.write_budget_bytes) + ' (not enforced)';
+    if (t.proxy_login) out += '<br>Proxy login <code>' + esc(t.proxy_login) + '</code>';
+    if (t.write_budget_bytes) out += '<br>' + mb(t.write_budget_bytes) + (t.write_budget_enforced ? ' (proxy writes)' : ' (enforcement unconfirmed)');
     return out;
   }
   var shown = '', query = '';

@@ -150,7 +150,7 @@ type Proxy struct {
 
 	// inodeOwners is Guard.inodes; inodeMark caches InodeMarkKey once read
 	// (it is set once and never changes).
-	inodeOwners *redisRanges
+	inodeOwners    *redisRanges
 	inodeMarkMu    sync.Mutex
 	inodeMarkV     uint64
 	inodeMarkOK    bool
@@ -763,6 +763,8 @@ type conn struct {
 	preAuthIP       string
 	preAuthSlot     bool
 	preAuthWriteErr bool
+	expiryTimer     *time.Timer // protected by authOwner.mu
+	expires         time.Time   // command goroutine only, refreshed on successful AUTH
 	principal       *Principal
 	authOwner       *Authenticator // fixed at first successful AUTH; handle defer unbinds
 	resp3           bool
@@ -1510,7 +1512,7 @@ func (c *conn) classify(args [][]byte) Command {
 }
 
 func (c *conn) command(args [][]byte) error {
-	if c.revoked.Load() {
+	if c.revoked.Load() || (!c.expires.IsZero() && !c.authOwner.Now().Before(c.expires)) {
 		return errClose
 	}
 	p := c.p
