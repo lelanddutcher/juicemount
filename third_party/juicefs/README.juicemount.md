@@ -502,3 +502,9 @@ In the pinned `github.com/juicedata/go-fuse/v2` fork, `Server.Shutdown` does not
 - **Why.** When a teammate edits a file before this Mac starts an in-place write, relying on a fresh `Open` alone can self-certify the teammate's version as already seen. Recording seen states in `jmOwnRuns` and exposing the `Seen` bit lets JuiceMount verify positive ctime proof before treating an in-place save as safe.
 - **Gates.** `pkg/meta/jm_own_run_test.go`, `pkg/vfs/jm_own_changes_test.go`.
 - **Version.** The build suffix moved to `-jm45`.
+
+## Engine door: no removed file for a new read
+
+`cmd/jm_engine_door.go` (a file of this repository, no patch) answers `ESTALE` to a read open by number of a file that no folder outside the trash names, or whose number is gone, and `EAGAIN` when the folders of a hard-linked file cannot be read.
+- **Gates.** `cmd/jm_engine_door_test.go` (`TestJMDoorOpenRefusesRemovedFile`).
+- **Version.** The build suffix moved to `-jm46`.

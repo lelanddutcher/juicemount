@@ -70,7 +70,11 @@ func (f *engineWriteFile) WriteAt(p []byte, off int64) (int, error) {
 func (f *engineWriteFile) ReadAt(p []byte, off int64) (int, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), doorWriteCloseTimeout)
 	defer cancel()
-	rh, _, err := f.rt.eng.OpenRead(ctx, f.ref)
+	ref := f.ref
+	if ref.Ino != 0 {
+		ref.RelPath = "" // the file that is held open, whatever has its name by now
+	}
+	rh, _, err := f.rt.eng.OpenRead(ctx, ref)
 	if err != nil {
 		return 0, err
 	}

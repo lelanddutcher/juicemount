@@ -264,10 +264,12 @@ type dirRedis struct {
 	mu   sync.Mutex
 	dirs map[string]map[string]uint64 // "d<inode>" -> name -> inode
 	// The folder of each file that still exists; a former one is absent.
-	files  map[uint64]uint64
-	gets   int           // GETs so far
-	silent bool          // no answer about files
-	slow   time.Duration // the round trip of an answer about a file
+	files map[uint64]uint64
+	// The trash folder of a hard-linked file (files[inode] == 0) with no other.
+	trashed map[uint64]uint64
+	gets    int           // GETs so far
+	silent  bool          // no answer about files
+	slow    time.Duration // the round trip of an answer about a file
 }
 
 func (d *dirRedis) file(inode, folder uint64) {
@@ -305,7 +307,17 @@ func (d *dirRedis) reply(args []string) string {
 		attr := make([]byte, 71) // meta.Attr: one link, and its folder
 		attr[50] = 1
 		binary.BigEndian.PutUint64(attr[63:], folder)
+		if folder == 0 {
+			attr[1], attr[42] = 0x10, 1 // a regular file with a ctime
+		}
 		return fmt.Sprintf("$%d\r\n%s\r\n", len(attr), attr)
+	case "HGETALL":
+		d.mu.Lock()
+		defer d.mu.Unlock()
+		var inode uint64
+		_, _ = fmt.Sscanf(args[1], "p%d", &inode)
+		dir := fmt.Sprint(d.trashed[inode])
+		return fmt.Sprintf("*2\r\n$%d\r\n%s\r\n$1\r\n1\r\n", len(dir), dir)
 	case "HELLO":
 		return "-ERR unknown command\r\n"
 	default:

@@ -11,6 +11,8 @@ import (
 	"sync/atomic"
 	"syscall"
 	"time"
+
+	"github.com/lelanddutcher/juicemount/internal/cache/pin"
 )
 
 // readHandleLease is a refcounted handle lease; each instance tracks its own
@@ -120,6 +122,40 @@ type rhEntry struct {
 	refs     int
 	lastUsed time.Time
 	unmapped bool
+	// For an engine that asks about names (DirectEngine): the path last
+	// checked to lead to ino, and when.
+	named   string
+	namedAt time.Time
+}
+
+// A pooled handle answers for its name without another question this long, as
+// the mount's kernel does for its entry timeout.
+var nameRecheck = time.Second
+
+const nameRecheckTimeout = 2 * time.Second
+
+// nameChecker is the engine whose pooled handles must be asked about their name.
+func (p *readHandlePool) nameChecker() *DirectEngine {
+	eng := p.eng
+	if w, ok := eng.(noEpochEngine); ok {
+		eng = w.Engine
+	}
+	d, _ := eng.(*DirectEngine)
+	return d
+}
+
+// recheck drops lease when another file has taken ref's name since the handle
+// was opened: ESTALE, as a new open says. No answer keeps the handle. One
+// caller asks; the others read on meanwhile.
+func (p *readHandlePool) recheck(ctx context.Context, d *DirectEngine, ref NodeRef, lease *readHandleLease) (*readHandleLease, error) {
+	cctx, cancel := context.WithTimeout(ctx, nameRecheckTimeout)
+	defer cancel()
+	if err := d.checkName(cctx, ref); errors.Is(err, syscall.ESTALE) {
+		p.invalidateInode(ref.Ino)
+		lease.Release()
+		return nil, err
+	}
+	return lease, nil
 }
 
 // readHandlePool caches Engine ReadHandles by inode with a strict 1:1 secondary
@@ -201,8 +237,18 @@ func (p *readHandlePool) acquireCtx(ctx context.Context, ref NodeRef) (*readHand
 			e = p.byRel[rel]
 		}
 		if e != nil {
-			lease := p.useEntryLocked(e, p.nowFn())
+			now := p.nowFn()
+			lease := p.useEntryLocked(e, now)
+			d := p.nameChecker()
+			ask := d != nil && ref.Ino != 0 && rel != "" && !pin.IsOffline() &&
+				(e.named != rel || now.Sub(e.namedAt) >= nameRecheck)
+			if ask {
+				e.named, e.namedAt = rel, now
+			}
 			p.mu.Unlock()
+			if ask {
+				return p.recheck(ctx, d, ref, lease)
+			}
 			return lease, nil
 		}
 		if lead := p.flights[fk]; fk != (flightKey{}) && !ownOpen && lead != nil && !lead.poisoned && p.nowFn().Sub(lead.started) < p.joinMax {
@@ -285,7 +331,7 @@ func (p *readHandlePool) openLocked(ctx context.Context, ref NodeRef, rel string
 	} else {
 		p.unmapLocked(existing, &toClose)
 		p.lruSeq++
-		e := &rhEntry{ino: ino, seq: p.lruSeq, h: h, refs: 1, lastUsed: now}
+		e := &rhEntry{ino: ino, seq: p.lruSeq, h: h, refs: 1, lastUsed: now, named: rel, namedAt: now}
 		p.entries[ino], p.touched[ino] = e, now
 		lease = &readHandleLease{pool: p, entry: e, h: h}
 	}

@@ -2015,6 +2015,11 @@ func TestJMDoorWritesInsideATeammatesFile(t *testing.T) {
 	}
 }
 
+// noParents is a metadata engine whose lookup of a file's folders fails.
+type noParents struct{ meta.Meta }
+
+func (noParents) GetParents(meta.Context, meta.Ino) map[meta.Ino]int { return nil }
+
 // A new read open never gets the bytes of a file that was replaced or deleted:
 // it is in the trash, has no name left, or its number is gone (all: ESTALE).
 func TestJMDoorOpenRefusesRemovedFile(t *testing.T) {
@@ -2051,6 +2056,10 @@ func TestJMDoorOpenRefusesRemovedFile(t *testing.T) {
 				t.Fatalf("unlink: %s", st)
 			}
 			open(linked, 0, "a file with one of two names removed")
+			engine := v.Meta
+			v.Meta = noParents{engine}
+			open(linked, syscall.EAGAIN, "a hard-linked file whose folders cannot be read")
+			v.Meta = engine
 			if st := v.Unlink(vctx, 1, "second"); st != 0 {
 				t.Fatalf("unlink: %s", st)
 			}

@@ -284,13 +284,47 @@ func (e *DirectEngine) directDone(ctx context.Context, refs []NodeRef, bad bool,
 }
 func (e *DirectEngine) OpenRead(ctx context.Context, ref NodeRef) (ReadHandle, EngineAttr, error) {
 	gen := e.epoch.Load()
+	// The number can live on under another name while the caller's name has
+	// another file. Asked beside the open, so it costs no round trip of its own.
+	named := make(chan error, 1)
+	go func() { named <- e.checkName(ctx, ref) }()
 	r, err := readWhenFree(ctx, func() (directPair[ReadHandle, EngineAttr], error) {
 		return directCall(ctx, e, hybridClient.SupportsReads, []NodeRef{ref}, false, nil, func(cl hybridClient, inos []uint64) (directPair[ReadHandle, EngineAttr], error) {
 			fh, a, err := cl.Open(ctx, inos[0], syscall.O_RDONLY)
 			return directPair[ReadHandle, EngineAttr]{&doorReadHandle{cl: cl, ino: inos[0], fh: fh, epoch: gen}, wireAttrToEngineAttr(a)}, err
 		})
 	})
+	if nameErr := <-named; err == nil && nameErr != nil {
+		_ = r.a.Close()
+		return nil, EngineAttr{}, nameErr
+	}
 	return r.a, r.b, err
+}
+
+// checkName is ESTALE when another file than ref.Ino has the name ref.RelPath,
+// as an open by path says on the mount. A name with nothing on it proves
+// nothing: a rename of this Mac can still wait for its upload.
+func (e *DirectEngine) checkName(ctx context.Context, ref NodeRef) error {
+	rel := normRel(ref.RelPath)
+	if ref.Ino == 0 || rel == "" {
+		return nil
+	}
+	a, err := e.ResolvePath(ctx, rel)
+	now := a.Ino
+	if errors.Is(err, errWalk) {
+		now, err = readWhenFree(ctx, func() (uint64, error) {
+			return directCall(ctx, e, hybridClient.SupportsMeta, []NodeRef{{RelPath: rel}}, false, nil, func(_ hybridClient, inos []uint64) (uint64, error) { return inos[0], nil })
+		})
+	}
+	switch {
+	case errors.Is(err, syscall.ENOENT), errors.Is(err, syscall.ENOTDIR), errors.Is(err, syscall.ENOSYS):
+		return nil
+	case err != nil:
+		return err
+	case now != ref.Ino:
+		return syscall.ESTALE
+	}
+	return nil
 }
 func (e *DirectEngine) Prefetch(ctx context.Context, ref NodeRef, off, length int64) error {
 	if err := checkWrite(ctx, liveWrite(&e.closed, ctx), []NodeRef{ref}, off < 0 || length < 0); err != nil || length == 0 {

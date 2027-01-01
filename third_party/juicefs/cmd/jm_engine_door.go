@@ -255,9 +255,11 @@ func (e *jmDoorVFS) openFile(ctx context.Context, ino uint64, oflags uint32, tru
 		return 0, wire.Attr{}, jmDoorNotFile(entry.Attr)
 	}
 	// The old bytes of a replaced file are never served to a new read open.
-	if oflags == syscall.O_RDONLY && e.jmRemoved(mctx, meta.Ino(ino), entry.Attr) {
-		e.Release(ino, fh)
-		return 0, wire.Attr{}, jmDoorErrno(ctx, syscall.ESTALE)
+	if oflags == syscall.O_RDONLY {
+		if st := e.jmRemoved(mctx, meta.Ino(ino), entry.Attr); st != 0 {
+			e.Release(ino, fh)
+			return 0, wire.Attr{}, jmDoorErrno(ctx, st)
+		}
 	}
 	if oflags != syscall.O_RDONLY {
 		if entry.Attr.Flags&(meta.FlagImmutable|meta.FlagAppend) != 0 || entry.Attr.Parent > meta.TrashInode {
@@ -282,23 +284,27 @@ func (e *jmDoorVFS) openFile(ctx context.Context, ino uint64, oflags uint32, tru
 	return fh, jmWireAttr(entry.Inode, entry.Attr), 0
 }
 
-// jmRemoved reports that no folder outside the trash names the file: it is in
+// jmRemoved is ESTALE when no folder outside the trash names the file: it is in
 // the trash, or it has no name left (trash off, held open by some session).
-func (e *jmDoorVFS) jmRemoved(ctx meta.Context, ino meta.Ino, a *meta.Attr) bool {
+// EAGAIN: its folders could not be read, so nobody can tell.
+func (e *jmDoorVFS) jmRemoved(ctx meta.Context, ino meta.Ino, a *meta.Attr) syscall.Errno {
 	if a.Nlink == 0 || a.Parent > meta.TrashInode {
-		return true
+		return syscall.ESTALE
 	}
 	if a.Parent != 0 {
-		return false
+		return 0
 	}
 	// A file with hard links keeps its folders apart.
 	parents := e.v.Meta.GetParents(ctx, ino)
+	if len(parents) == 0 { // nil is also the answer of a lookup that failed
+		return syscall.EAGAIN
+	}
 	for p := range parents {
 		if p < meta.TrashInode {
-			return false
+			return 0
 		}
 	}
-	return len(parents) > 0
+	return syscall.ESTALE
 }
 
 // Read fills buf from off until it is full or the file ends.

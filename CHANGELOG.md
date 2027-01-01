@@ -5,7 +5,9 @@
 ### App
 
 - Engine level `direct` (off by default): a new read of a file that a teammate replaced or
-  deleted no longer gets the old bytes from the trash. Preview warming and the preparation of
+  deleted no longer gets the old bytes, from the trash or from the name the old file moved to.
+  A file already being read is asked about again within a second; blocks this Mac has cached
+  are still served until the change arrives. Preview warming and the preparation of
   small metadata files now work without a mount. The app refuses to start at `direct` while the
   write spool is off, and says so, where every save used to fail with an I/O error.
 - A library with more entries than the memory limit (500,000) needs less memory while the app
