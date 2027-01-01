@@ -545,7 +545,15 @@ public final class Preferences {
     /// so relaunches honor the once-per-day cadence).
     public var lastUpdateCheckAt: Date? {
         get {
-            let ts = Self.defaults.double(forKey: Key.lastUpdateCheckAt.rawValue)
+            let raw = Self.defaults.object(forKey: Key.lastUpdateCheckAt.rawValue)
+            let ts: Double
+            if let d = raw as? Double {
+                ts = d
+            } else if let n = raw as? NSNumber {
+                ts = n.doubleValue
+            } else {
+                ts = 0
+            }
             return ts > 0 ? Date(timeIntervalSince1970: ts) : nil
         }
         set {
