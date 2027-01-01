@@ -287,7 +287,7 @@ func TestARenameOrDeleteWhileAStoppedUploadBeginsAgain(t *testing.T) {
 					}
 					removed := make(chan uint32, 1)
 					go func() { removed <- c.remove("/" + stateName) }()
-					time.Sleep(200 * time.Millisecond) // the REMOVE waits for the upload
+					untilTrue(t, "the REMOVE waits for the upload", func() bool { return drainWaiters.Load() > 0 })
 					close(goOn)
 					if st := <-removed; st != stOK {
 						t.Fatalf("the delete: %d", st)
