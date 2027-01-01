@@ -447,7 +447,7 @@ The Swift app exposes a hidden `engineLevel` preference (and the Go config has
 - **Direct helper lifecycle** — `DirectHelperConfig` launches the helper with
   the same credential/settings path a FUSE mount would receive, supplies the
   metadata password over the private start channel, and pauses restarts while
-  offline or unreachable. `health.DirectHelperEvidence` and metrics adapters
+  offline or unreachable. `serve.DirectHelperEvidence` and metrics adapters
   report the helper where a FUSE mount's health would normally appear.
 - **Drainer support** — with `engine=direct`, the spool drainer publishes
   through the helper instead of a FUSE path.
@@ -475,10 +475,10 @@ The Swift app exposes a hidden `engineLevel` preference (and the Go config has
   files through the engine/FUSE and guarantees JuiceFS caches the blocks. It
   runs queue-drain and periodic re-warm loops (`PullPending`, `ReWarmupLoop`)
   and `VerifyAndRepair` for transient failures or missing coverage.
-- **Pinned block coverage / path proofs** (`blockpin.go`, `pathproof.go`,
-  `mapping_renew.go`, `mapping_trim.go`) renew slice mappings, bound mapping
-  memory, and prove that a pinned path still names the same inode/content after
-  renames or peer changes.
+- **Pinned block coverage / path proofs** (`internal/cache/pin/blockpin.go`,
+  `pathproof.go`, plus `cache/mapping_renew.go` and `cache/mapping_trim.go`)
+  renew slice mappings, bound mapping memory, and prove that a pinned path still
+  names the same inode/content after renames or peer changes.
 - **Offline gate** — `pin.IsOffline()` is a lock-free switch checked at open
   and read time. Un-pinned reads fail fast (milliseconds) instead of waiting
   for a dead NFS retry timeout; pinned files are served from local cache.
@@ -497,10 +497,15 @@ The Swift app exposes a hidden `engineLevel` preference (and the Go config has
 
 - **`health.FUSEManager` / generation manager** launches the bundled JuiceFS
   mount with `--no-usage-report`, writeback enabled, configured cache size and
-  `--free-space-ratio` (default `0.01`, so JuiceFS does not silently stop
-  caching at 10% free), and a generation-owned mount path. It monitors the
-  child, verifies mount identity, remounts after crashes when safe, and
-  reports mount/FUSE health.
+  a dynamically derived `--free-space-ratio` (`health/cachesize.go`,
+  `health/volume_settings.go`). The ratio keeps JuiceFS's eviction floor above
+  the write spool's 20 GiB admission floor: preferred 30 GiB (20 GiB spool floor
+  + 10 GiB headroom), adaptive fallback on constrained disks preserving a
+  512 MiB gap and 512 MiB usable cache window, clamped to `[0.01, 0.25]`, with
+  a 10 GiB hard free floor; `0.01` is only the lower bound on large disks, and
+  an already-stricter configured ratio is never weakened. Mounts use a
+  generation-owned path. It monitors the child, verifies mount identity,
+  remounts after crashes when safe, and reports mount/FUSE health.
 - **`health.HealthMonitor`** periodically checks Redis (PING), the object store
   health endpoint, the engine/FUSE mount, and the NFS mount point, with
   connection-state transitions and a grace period after network changes.
@@ -579,8 +584,8 @@ loopback binding; the control listener is not a remote API.
   only update check is the explicit **Check for Updates…** action.
 
 `internal/appisolation` provides the isolated test mode that keeps scratch
-config/state/ports away from a real install; `bridge/appisolation`-related
-tests and `test/mac-isolated/run.sh` exercise it.
+config/state/ports away from a real install; `bridge/*isolation*_test.go` and
+`test/mac-isolated/run.sh` exercise it.
 
 ---
 
@@ -592,21 +597,23 @@ tests and `test/mac-isolated/run.sh` exercise it.
 |---|---|---|
 | `redis` | JuiceFS metadata authority, AOF persistence | internal only |
 | `respproxy` | Authenticated RESP gateway for named principals | 30179 |
-| `minio` (S3-compatible) | Object store for JuiceFS chunks | 30151 (S3), 30152 (console) |
-| `minio-keys` / `minio-keyd` | Per-Mac object key provisioning and reconciliation | internal |
+| `minio` (S3-compatible) | Object store for JuiceFS chunks | 30151 (S3); 30152 console loopback-only by default (`JM_MINIO_CONSOLE_BIND`) |
+| `minio-keys` / `minio-keyd` | Per-Mac object key provisioning and reconciliation (`minio-keyd` optional under the `per-mac` profile) | internal |
 | `juicefs-init` | One-shot preflight and first-time volume format | — |
 | `juicefs` | Server-side JuiceFS mount / maintenance / loopback WebDAV | 127.0.0.1:30180 (loopback) |
 | `juicemount-manager` | Manager web UI/API, enrollment, principals, backup, maintenance, trash/history, smart folders/continuity, farm view | 30190 |
 | `juicefarm` | CPU derivative worker | internal |
-| optional `juicefarm-gpu` | GPU derivative worker profile | internal |
 | optional `juicemount-link` + Headscale (`docker-compose.link.yml`) | Self-hosted Link control/relay node container | 30193 + WireGuard UDP |
+
+A standalone GPU worker image lives in `server/juicefarm-gpu/`; it is not a
+Compose service or profile in the base `server/docker-compose.yml`.
 
 `server/scripts/juicemount-setup.sh` generates secrets into a mode-0600 `.env`,
 starts the stack, and prints the Manager URL and sign-in key. Upgrades from
 0.5.1+ use `--upgrade` with downgrade/Redis-ACL guards and automatic rollback of
 config/images; data is never touched. `server/INSTALL-TrueNAS.md`,
 `server/README.md`, and `server/RESTORE.md` are the operational references;
-`release.env.example` is the settings template.
+`server/release.env.example` is the settings template.
 
 ### Volume layout highlights
 
@@ -617,9 +624,11 @@ config/images; data is never touched. `server/INSTALL-TrueNAS.md`,
 - Internal subtree: `/.juicemount/derivatives/<inode>/...` for generated
   derivative blobs and sidecars; `/.juicemount/history/...` for version history
   (§14). Clients omit `/.juicemount` from normal listings.
-- Metadata backups: `dump-YYYY-MM-DD-HHMMSS.json.gz` under the bucket's
-  `.juicemount-metadata/` prefix; Manager backup destinations copy these plus
-  the object store.
+- JuiceFS metadata dumps: with `--backup-meta 6h`, JuiceFS writes
+  `<volume>/meta/dump-YYYY-MM-DD-HHMMSS.json.gz` to the volume's own bucket.
+  Manager whole-volume backups copy the newest readable dump to
+  `<destination>/.juicemount-metadata/` on the backup destination (along with
+  the object-store data).
 - Derived sidecars (`ai.logger.json`, assertions, etc.) are handled with
   byte-preserving merges so unknown keys are not dropped.
 
@@ -739,9 +748,11 @@ trash retention. The history mover takes versions of project files out of the
 trash into a protected folder before the trash expires them:
 
 ```
-/.juicemount/history/<top-level folder inode>/<file name>/<timestamp>-<file inode>[-n]
+/.juicemount/history/<containing folder inode>/<file name>/<timestamp>-<file inode>[-n]
 ```
 
+- The storage directory is keyed by the file's parent/containing folder inode
+  (`w.Folder`); the opt-in rules are configured per top-level folder.
 - Moving into history is a metadata **rename**; no file bytes are copied.
 - History rules are opt-in per top-level folder through the Manager
   (`GET/PUT /api/history`), off by default. Defaults keep project-style file
@@ -806,7 +817,7 @@ Durability boundary:
 - **Replacement recovery** — optional lease-backed custody path for accepted
   atomic replacements; when enabled, a pending replacement is settled against
   server state and leases so an interrupted publish cannot lose either side.
-- **Recovery/takeout/set-aside machinery** — crates a safe path for files that
+- **Recovery/takeout/set-aside machinery** — creates a safe path for files that
   cannot be uploaded, keeps them in a user-accessible folder with names/sizes,
   and never deletes the only copy automatically.
 
@@ -863,8 +874,9 @@ Each claimed row ends in one disposition:
   evidence recoverable.
 
 Integrity is checked at the hops: streaming SHA-256 on write, re-hash while
-reading the spool file for drain, and (when enabled/sequential) re-hash after
-the copy through the engine/FUSE at rest. Adaptive flush checkpoints
+reading the spool file for drain, and an optional at-rest re-hash after the copy
+through the engine/FUSE (`JM_DRAIN_ATREST_VERIFY=1`; **off by default for all
+writes, including sequential writes**). Adaptive flush checkpoints
 (`JM_DRAIN_SYNC_BYTES`, small-file lane) keep large uploads responsive without
 flooding JuiceFS.
 
@@ -900,7 +912,7 @@ App config comes from the Swift `ServerConfig` JSON; CLI env vars are read by
 | `JM_DRAIN_SYNC_BYTES` | adaptive/metered default | Bytes between durable flushes of a drained file |
 | `JM_DRAIN_SMALL_WORKERS`, `JM_DRAIN_SMALL_BYTES` | 4 workers, 1 MiB | Small-file lane |
 | `JM_WAN_MODE` / `JM_MAX_UPLOADS` | off / unset | Raise JuiceFS max-uploads for WAN drain |
-| `JM_DRAIN_ATREST_VERIFY` | off (`1` enables) | Extra at-rest re-hash (also enabled by default for sequential writes where supported) |
+| `JM_DRAIN_ATREST_VERIFY` | off (`1` enables) | Extra at-rest re-hash after the copy through the engine/FUSE; off by default for all writes, including sequential ones |
 | `replacement_recovery` / `--replacement-recovery` | off | Opt-in lease-backed accepted replacement recovery (requires spool and enforcing proxy) |
 
 HTTP control-plane surfaces: `GET /spool` reports enabled state, counts, bytes,
@@ -1052,7 +1064,7 @@ shrinks debt after fixes.
 - `scripts/build-app.sh` + `scripts/verify-build.sh` verify the built app's
   version/commit, linked identity, plists, signatures/notarization (release
   mode), and optional running-process identity. `release/builds.tsv` is the
-  ledgers of issued build numbers and channels; `scripts/test_build_number_ledger.py`
+  ledger of issued build numbers and channels; `scripts/test_build_number_ledger.py`
   guards it.
 
 ---
@@ -1098,7 +1110,7 @@ go test -race ./nfs ./metadata ./internal/enginehost ./internal/respproxy
 scripts/go-test-shard.sh ./nfs 1/3 -timeout=25m
 
 # Tagged tests
-python3 scripts/tagged-tests.py list
+python3 scripts/tagged-tests.py check
 python3 scripts/tagged-tests.py run --tags <tag> ./...
 
 # Hygiene and CI gates locally
