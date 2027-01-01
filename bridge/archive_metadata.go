@@ -16,6 +16,7 @@ import (
 
 	"github.com/lelanddutcher/juicemount/internal/appisolation"
 	"github.com/lelanddutcher/juicemount/internal/jmlog"
+	"github.com/lelanddutcher/juicemount/metadata"
 	"golang.org/x/sys/unix"
 )
 
@@ -31,17 +32,6 @@ type ArchiveMetadataResult struct {
 	PendingSpool  int      `json:"pending_spool,omitempty"`
 	FailedSpool   int      `json:"failed_spool,omitempty"`
 	PendingOther  int      `json:"pending_other,omitempty"`
-}
-
-const (
-	archiveIntentLeaf  = "metadata.db.archive-in-progress"
-	archiveIntentLimit = 4096
-)
-
-type archiveIntentRecord struct {
-	Version   int      `json:"version"`
-	BackupDir string   `json:"backup_dir"`
-	Files     []string `json:"files"`
 }
 
 // Test seams for clock and crash/fault injection around rename & fsync boundaries.
@@ -172,9 +162,9 @@ func archiveMetadataDB(rawPath string) ArchiveMetadataResult {
 
 	euid := os.Geteuid()
 
-	// 4b. Complete or clean up any prior crash-interrupted archive transaction
-	// before inspecting active files.
-	if rec, rolledForward, err := recoverArchiveIntentLocked(dirFD, canonicalDir, euid); err != nil {
+	// 4b. Reconcile any prior crash-interrupted archive journal strictly under
+	// the shared store flock before inspecting active files.
+	if rec, rolledForward, err := metadata.RecoverArchiveIntentLocked(dirFD, canonicalDir, euid, archiveRenameat, archiveFsync); err != nil {
 		return ArchiveMetadataResult{Code: "error", Error: "recover interrupted metadata archive: " + err.Error()}
 	} else if rolledForward {
 		return ArchiveMetadataResult{
@@ -245,11 +235,10 @@ func archiveMetadataDB(rawPath string) ArchiveMetadataResult {
 
 	// 7. Journaled, crash-recoverable archive transaction.
 	// Move metadata.db FIRST, then -wal, then -shm, while holding an fsynced
-	// intent journal. On rollback, move in reverse so metadata.db is restored
-	// LAST. Consequently, the active directory can NEVER hold metadata.db
-	// without its committed -wal at any interruption point; a crash after
-	// metadata.db moves is deterministically rolled forward by
-	// recoverInterruptedMetadataArchive before the next Start or archive.
+	// intent journal. On rollback, move in reverse and STOP on the first
+	// failure so metadata.db is NEVER restored without its committed WAL.
+	// Every opener (via metadata.Open under the shared store flock) reconciles
+	// ArchiveIntentLeaf before opening SQLite.
 	moveOrder := []string{"metadata.db"}
 	if hasWAL {
 		moveOrder = append(moveOrder, "metadata.db-wal")
@@ -264,41 +253,43 @@ func archiveMetadataDB(rawPath string) ArchiveMetadataResult {
 	}
 	defer unix.Close(backupFD)
 
-	intent := archiveIntentRecord{Version: 1, BackupDir: backupName, Files: moveOrder}
+	intent := metadata.ArchiveIntentRecord{Version: 1, BackupDir: backupName, Files: moveOrder}
 	if err := writeArchiveIntentLocked(dirFD, intent); err != nil {
 		_ = unix.Unlinkat(dirFD, backupName, unix.AT_REMOVEDIR)
 		return ArchiveMetadataResult{Code: "error", Error: "persist archive intent: " + err.Error()}
 	}
 
 	rollbackMoved := func(moved []string, cause error) ArchiveMetadataResult {
-		var rbErrs []error
-		// Reverse order: restore -shm, then -wal, then metadata.db LAST so the
-		// active directory never exposes metadata.db without its WAL.
+		var rbErr error
+		// Reverse order: restore -shm, then -wal, then metadata.db LAST.
+		// Stop immediately on the first failure so metadata.db is never
+		// restored to the active directory while its WAL stayed in backupDir.
 		for i := len(moved) - 1; i >= 0; i-- {
 			if err := archiveRenameat(backupFD, moved[i], dirFD, moved[i]); err != nil {
-				rbErrs = append(rbErrs, fmt.Errorf("rollback %s: %w", moved[i], err))
+				rbErr = fmt.Errorf("rollback %s: %w", moved[i], err)
+				break
 			}
 		}
-		if len(rbErrs) == 0 {
+		if rbErr == nil {
 			if err := archiveFsync(dirFD); err != nil {
-				rbErrs = append(rbErrs, fmt.Errorf("rollback sync dir: %w", err))
+				rbErr = fmt.Errorf("rollback sync dir: %w", err)
 			}
 		}
-		if len(rbErrs) == 0 {
-			if err := unix.Unlinkat(dirFD, archiveIntentLeaf, 0); err != nil && !errors.Is(err, unix.ENOENT) {
-				rbErrs = append(rbErrs, fmt.Errorf("rollback remove intent: %w", err))
+		if rbErr == nil {
+			if err := unix.Unlinkat(dirFD, metadata.ArchiveIntentLeaf, 0); err != nil && !errors.Is(err, unix.ENOENT) {
+				rbErr = fmt.Errorf("rollback remove intent: %w", err)
 			}
 			_ = unix.Unlinkat(dirFD, backupName, unix.AT_REMOVEDIR)
 			if err := archiveFsync(dirFD); err != nil {
-				rbErrs = append(rbErrs, fmt.Errorf("rollback final sync: %w", err))
+				rbErr = fmt.Errorf("rollback final sync: %w", err)
 			}
 		}
-		if len(rbErrs) > 0 {
-			// Keep archiveIntentLeaf on disk so the next Start/archive
-			// deterministically recovers rather than reopening split state.
+		if rbErr != nil {
+			// Retain ArchiveIntentLeaf so the next metadata.Open or archive
+			// reconciles the remaining files under the shared store flock.
 			return ArchiveMetadataResult{
 				Code:  "error",
-				Error: fmt.Sprintf("%v (rollback incomplete; intent retained for recovery: %v)", cause, errors.Join(rbErrs...)),
+				Error: fmt.Sprintf("%v (rollback stopped; intent retained for recovery: %v)", cause, rbErr),
 			}
 		}
 		return ArchiveMetadataResult{Code: "error", Error: cause.Error()}
@@ -318,7 +309,7 @@ func archiveMetadataDB(rawPath string) ArchiveMetadataResult {
 		}
 	}
 
-	if err := unix.Unlinkat(dirFD, archiveIntentLeaf, 0); err != nil {
+	if err := unix.Unlinkat(dirFD, metadata.ArchiveIntentLeaf, 0); err != nil {
 		return ArchiveMetadataResult{
 			Code:  "error",
 			Error: fmt.Sprintf("commit archive intent removal: %v", err),
@@ -341,152 +332,7 @@ func archiveMetadataDB(rawPath string) ArchiveMetadataResult {
 	}
 }
 
-// recoverInterruptedMetadataArchive reconciles any leftover
-// metadata.db.archive-in-progress journal before metadata.Open runs at Start.
-// Fast no-op when no intent journal exists.
-func recoverInterruptedMetadataArchive(dbPath string) error {
-	if dbPath == "" || dbPath == ":memory:" || filepath.Base(dbPath) != "metadata.db" {
-		return nil
-	}
-	canonicalDir, err := filepath.EvalSymlinks(filepath.Dir(dbPath))
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return nil
-		}
-		return err
-	}
-	dirFD, err := unix.Open(filepath.Clean(canonicalDir), unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
-	if err != nil {
-		if errors.Is(err, unix.ENOENT) {
-			return nil
-		}
-		return err
-	}
-	defer unix.Close(dirFD)
-
-	// Fast path before taking the flock: if no intent file exists, return nil.
-	var st unix.Stat_t
-	if err := unix.Fstatat(dirFD, archiveIntentLeaf, &st, unix.AT_SYMLINK_NOFOLLOW); errors.Is(err, unix.ENOENT) {
-		return nil
-	} else if err != nil {
-		return err
-	}
-
-	lockFD, _, err := acquireArchiveStoreLock(dirFD)
-	if err != nil {
-		return err
-	}
-	defer releaseArchiveStoreLock(lockFD)
-	_, _, err = recoverArchiveIntentLocked(dirFD, filepath.Clean(canonicalDir), os.Geteuid())
-	return err
-}
-
-func recoverArchiveIntentLocked(dirFD int, canonicalDir string, euid int) (archiveIntentRecord, bool, error) {
-	_, exists, _, err := statPrivateArchiveFile(dirFD, archiveIntentLeaf, euid)
-	if err != nil {
-		return archiveIntentRecord{}, false, err
-	}
-	if !exists {
-		return archiveIntentRecord{}, false, nil
-	}
-	intent, err := readArchiveIntentLocked(dirFD, euid)
-	if err != nil {
-		return archiveIntentRecord{}, false, err
-	}
-
-	backupFD, err := unix.Openat(dirFD, intent.BackupDir, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
-	if err != nil {
-		if errors.Is(err, unix.ENOENT) {
-			// Crash before backup dir survived; only safe to clear intent if
-			// metadata.db is still present in dirFD.
-			if _, activeDB, _, serr := statPrivateArchiveFile(dirFD, "metadata.db", euid); serr != nil {
-				return archiveIntentRecord{}, false, serr
-			} else if !activeDB {
-				return archiveIntentRecord{}, false, errors.New("archive intent references missing backup directory and metadata.db is absent")
-			}
-			if err := unix.Unlinkat(dirFD, archiveIntentLeaf, 0); err != nil {
-				return archiveIntentRecord{}, false, err
-			}
-			return intent, false, archiveFsync(dirFD)
-		}
-		return archiveIntentRecord{}, false, fmt.Errorf("open archive backup dir %q: %w", intent.BackupDir, err)
-	}
-	defer unix.Close(backupFD)
-
-	_, activeDB, _, err := statPrivateArchiveFile(dirFD, "metadata.db", euid)
-	if err != nil {
-		return archiveIntentRecord{}, false, err
-	}
-	_, backupDB, _, err := statPrivateArchiveFile(backupFD, "metadata.db", euid)
-	if err != nil {
-		return archiveIntentRecord{}, false, err
-	}
-
-	switch {
-	case backupDB && !activeDB:
-		// Roll forward: metadata.db is already durably in backupDir; finish
-		// moving any remaining sidecars so the active dir never exposes stray
-		// WAL/SHM to a fresh DB.
-		for _, leaf := range []string{"metadata.db-wal", "metadata.db-shm"} {
-			_, inActive, _, err := statPrivateArchiveFile(dirFD, leaf, euid)
-			if err != nil {
-				return archiveIntentRecord{}, false, err
-			}
-			if !inActive {
-				continue
-			}
-			if err := archiveRenameat(dirFD, leaf, backupFD, leaf); err != nil {
-				return archiveIntentRecord{}, false, fmt.Errorf("roll forward %s: %w", leaf, err)
-			}
-		}
-		if err := archiveFsync(backupFD); err != nil {
-			return archiveIntentRecord{}, false, fmt.Errorf("sync recovered backup dir: %w", err)
-		}
-		if err := archiveFsync(dirFD); err != nil {
-			return archiveIntentRecord{}, false, fmt.Errorf("sync metadata dir during roll-forward: %w", err)
-		}
-		if err := unix.Unlinkat(dirFD, archiveIntentLeaf, 0); err != nil {
-			return archiveIntentRecord{}, false, err
-		}
-		if err := archiveFsync(dirFD); err != nil {
-			return archiveIntentRecord{}, false, err
-		}
-		jmlog.Info("completed recovery of interrupted metadata archive", "backup_dir", filepath.Join(canonicalDir, intent.BackupDir))
-		return intent, true, nil
-
-	case activeDB && !backupDB:
-		// Roll back uncommitted intent: metadata.db never left active dir (or
-		// rollback already restored it). Restore any stray sidecars first.
-		for _, leaf := range []string{"metadata.db-shm", "metadata.db-wal"} {
-			_, inBackup, _, err := statPrivateArchiveFile(backupFD, leaf, euid)
-			if err != nil {
-				return archiveIntentRecord{}, false, err
-			}
-			if !inBackup {
-				continue
-			}
-			if err := archiveRenameat(backupFD, leaf, dirFD, leaf); err != nil {
-				return archiveIntentRecord{}, false, fmt.Errorf("restore %s: %w", leaf, err)
-			}
-		}
-		if err := archiveFsync(dirFD); err != nil {
-			return archiveIntentRecord{}, false, err
-		}
-		if err := unix.Unlinkat(dirFD, archiveIntentLeaf, 0); err != nil {
-			return archiveIntentRecord{}, false, err
-		}
-		_ = unix.Unlinkat(dirFD, intent.BackupDir, unix.AT_REMOVEDIR)
-		if err := archiveFsync(dirFD); err != nil {
-			return archiveIntentRecord{}, false, err
-		}
-		return intent, false, nil
-
-	default:
-		return archiveIntentRecord{}, false, fmt.Errorf("inconsistent archive recovery state (active_db=%t backup_db=%t)", activeDB, backupDB)
-	}
-}
-
-func writeArchiveIntentLocked(dirFD int, intent archiveIntentRecord) error {
+func writeArchiveIntentLocked(dirFD int, intent metadata.ArchiveIntentRecord) error {
 	raw, err := json.Marshal(intent)
 	if err != nil {
 		return err
@@ -514,40 +360,11 @@ func writeArchiveIntentLocked(dirFD int, intent archiveIntentRecord) error {
 		_ = unix.Unlinkat(dirFD, tmpLeaf, 0)
 		return writeErr
 	}
-	if err := unix.Renameat(dirFD, tmpLeaf, dirFD, archiveIntentLeaf); err != nil {
+	if err := unix.Renameat(dirFD, tmpLeaf, dirFD, metadata.ArchiveIntentLeaf); err != nil {
 		_ = unix.Unlinkat(dirFD, tmpLeaf, 0)
 		return err
 	}
 	return archiveFsync(dirFD)
-}
-
-func readArchiveIntentLocked(dirFD, euid int) (archiveIntentRecord, error) {
-	fd, err := unix.Openat(dirFD, archiveIntentLeaf, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
-	if err != nil {
-		return archiveIntentRecord{}, err
-	}
-	f := os.NewFile(uintptr(fd), archiveIntentLeaf)
-	defer f.Close()
-	var st unix.Stat_t
-	if err := unix.Fstat(fd, &st); err != nil {
-		return archiveIntentRecord{}, err
-	}
-	if st.Mode&unix.S_IFMT != unix.S_IFREG || int(st.Uid) != euid || st.Nlink != 1 || st.Size <= 0 || st.Size > archiveIntentLimit {
-		return archiveIntentRecord{}, errors.New("archive intent record has unsafe metadata or size")
-	}
-	data, err := io.ReadAll(io.LimitReader(f, archiveIntentLimit+1))
-	if err != nil || len(data) > archiveIntentLimit {
-		return archiveIntentRecord{}, errors.New("archive intent record unreadable")
-	}
-	var intent archiveIntentRecord
-	if err := json.Unmarshal(data, &intent); err != nil {
-		return archiveIntentRecord{}, fmt.Errorf("parse archive intent: %w", err)
-	}
-	if intent.Version != 1 || intent.BackupDir == "" || !strings.HasPrefix(intent.BackupDir, "metadata-backup-") ||
-		filepath.Base(intent.BackupDir) != intent.BackupDir || strings.ContainsAny(intent.BackupDir, "/\\") {
-		return archiveIntentRecord{}, errors.New("archive intent record has invalid backup directory")
-	}
-	return intent, nil
 }
 
 func acquireArchiveStoreLock(dirFD int) (int, string, error) {
@@ -661,8 +478,11 @@ func inspectUnfinishedSpoolReadOnly(canonicalDB string, expectedStat unix.Stat_t
 	}
 
 	// Refuse whenever any offline mutation, set-aside save, or unresolved
-	// crash-recovery journal (online_mutations, prepared_creates, hidden_holds,
-	// active bindings/fronts/completion effects) still exists.
+	// crash-recovery journal still exists. Terminal phases ('completed'/
+	// 'retired' for spool_bindings, 'retired' for bound_completion_effects,
+	// 'published'/'canceled' for spool_custody, 'cleaned'/'superseded' for
+	// spool_replacement_publications) represent finished uploads and never
+	// block archiving.
 	otherQueries := []struct {
 		table string
 		query string
@@ -676,7 +496,7 @@ func inspectUnfinishedSpoolReadOnly(canonicalDB string, expectedStat unix.Stat_t
 		{"prepared_creates", `SELECT COUNT(*) FROM prepared_creates`},
 		{"hidden_holds", `SELECT COUNT(*) FROM hidden_holds`},
 		{"spool_fronts", `SELECT COUNT(*) FROM spool_fronts`},
-		{"spool_bindings", `SELECT COUNT(*) FROM spool_bindings WHERE phase != 'retired'`},
+		{"spool_bindings", `SELECT COUNT(*) FROM spool_bindings WHERE phase NOT IN ('completed','retired')`},
 		{"bound_completion_effects", `SELECT COUNT(*) FROM bound_completion_effects WHERE phase != 'retired'`},
 		{"spool_completion_holds", `SELECT COUNT(*) FROM spool_completion_holds`},
 		{"spool_takeouts", `SELECT COUNT(*) FROM spool_takeouts`},

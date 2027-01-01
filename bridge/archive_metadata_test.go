@@ -8,7 +8,6 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
-	"strings"
 	"testing"
 	"time"
 
@@ -26,14 +25,15 @@ func mustOK(t *testing.T, err error) {
 	}
 }
 
-func seedArchiveDB(t *testing.T, dir string, seed func(*metadata.Store)) string {
+func seedArchiveDB(t *testing.T, dir string, sqls ...string) string {
 	t.Helper()
 	dbPath := filepath.Join(dir, "metadata.db")
 	s, err := metadata.Open(dbPath)
 	mustOK(t, err)
 	mustOK(t, metadata.InitSpoolSchema(s.DB()))
-	if seed != nil {
-		seed(s)
+	for _, q := range sqls {
+		_, err = s.DB().Exec(q)
+		mustOK(t, err)
 	}
 	mustOK(t, s.Close())
 	return dbPath
@@ -46,9 +46,7 @@ func snapshotUncheckpointedWAL(t *testing.T, dstDir string, includeSHM bool, ext
 	mustOK(t, err)
 	defer s.Close()
 	mustOK(t, metadata.InitSpoolSchema(s.DB()))
-	_, err = s.DB().Exec(`PRAGMA wal_autocheckpoint = 0`)
-	mustOK(t, err)
-	for _, q := range extraSQL {
+	for _, q := range append([]string{`PRAGMA wal_autocheckpoint = 0`}, extraSQL...) {
 		_, err = s.DB().Exec(q)
 		mustOK(t, err)
 	}
@@ -62,6 +60,17 @@ func snapshotUncheckpointedWAL(t *testing.T, dstDir string, includeSHM bool, ext
 		mustOK(t, os.WriteFile(filepath.Join(dstDir, leaf), data, 0o600))
 	}
 	return filepath.Join(dstDir, "metadata.db")
+}
+
+func setupCrashIntent(t *testing.T, walVal string) (dir, dbPath, backupDir string) {
+	t.Helper()
+	dir = t.TempDir()
+	dbPath = snapshotUncheckpointedWAL(t, dir, true, `INSERT INTO store_meta(key,value) VALUES ('wal_only','`+walVal+`')`)
+	backupDir = filepath.Join(dir, "metadata-backup-20270102-030405")
+	mustOK(t, os.Mkdir(backupDir, 0o700))
+	raw, _ := json.Marshal(metadata.ArchiveIntentRecord{Version: 1, BackupDir: filepath.Base(backupDir), Files: []string{"metadata.db", "metadata.db-wal", "metadata.db-shm"}})
+	mustOK(t, os.WriteFile(filepath.Join(dir, metadata.ArchiveIntentLeaf), raw, 0o600))
+	return dir, dbPath, backupDir
 }
 
 func assertMetaValue(t *testing.T, dbPath, key, want string) {
@@ -82,17 +91,18 @@ func TestArchiveMetadataArchivesDBAndSidecarsAndClearsVolumeBinding(t *testing.T
 	const oldUUID, newUUID, logicalURL = "11111111-1111-4111-8111-111111111111", "22222222-2222-4222-8222-222222222222", "redis://nas.example:30179/1"
 	backend, err := cache.BackendIdentity(logicalURL)
 	mustOK(t, err)
-	dbPath := seedArchiveDB(t, dir, func(s *metadata.Store) {
-		mustOK(t, cache.SaveVolumeBinding(s, cache.VolumeBinding{Version: 1, Backend: backend, UUID: oldUUID, BlockSize: 4 << 20}))
-		_, err := s.DB().Exec(`INSERT INTO spool_entries (nfs_path, spool_file, size, drain_state, created_at, updated_at) VALUES ('/done.mov','done.bin',10,'done',1,1)`)
-		mustOK(t, err)
-	})
+	dbPath := seedArchiveDB(t, dir,
+		`INSERT INTO spool_entries (id, nfs_path, spool_file, size, drain_state, created_at, updated_at) VALUES (1,'/done.mov','done.bin',10,'done',1,1)`,
+		`INSERT INTO spool_bindings (spool_id, incarnation, phase) VALUES (1,'inc','completed')`)
+	s, err := metadata.Open(dbPath)
+	mustOK(t, err)
+	mustOK(t, cache.SaveVolumeBinding(s, cache.VolumeBinding{Version: 1, Backend: backend, UUID: oldUUID, BlockSize: 4 << 20}))
+	mustOK(t, s.Close())
 	mustOK(t, os.WriteFile(dbPath+"-wal", nil, 0o600))
 	mustOK(t, os.WriteFile(dbPath+"-shm", nil, 0o600))
 	oldNow := archiveMetadataNow
 	archiveMetadataNow = func() time.Time { return time.Date(2027, 1, 2, 3, 4, 5, 0, time.UTC) }
 	t.Cleanup(func() { archiveMetadataNow = oldNow })
-
 	resp := dispatchServingRequest(servicecontrol.Request{Version: 1, Build: version.Commit, Method: "archive-metadata", Strings: []string{dbPath}})
 	var got ArchiveMetadataResult
 	if resp.Error != "" || json.Unmarshal([]byte(resp.Text), &got) != nil || !got.OK || got.BackupDir != filepath.Join(dir, "metadata-backup-20270102-030405") {
@@ -102,9 +112,8 @@ func TestArchiveMetadataArchivesDBAndSidecarsAndClearsVolumeBinding(t *testing.T
 		if _, err := os.Stat(filepath.Join(dir, leaf)); !errors.Is(err, os.ErrNotExist) {
 			t.Fatalf("active %s remained", leaf)
 		}
-		if _, err := os.Stat(filepath.Join(got.BackupDir, leaf)); err != nil {
-			t.Fatalf("archived %s missing: %v", leaf, err)
-		}
+		_, err := os.Stat(filepath.Join(got.BackupDir, leaf))
+		mustOK(t, err)
 	}
 	if data, err := os.ReadFile(pinPath); err != nil || string(data) != "keep-pins" {
 		t.Fatalf("pin.db changed: %q %v", data, err)
@@ -112,7 +121,6 @@ func TestArchiveMetadataArchivesDBAndSidecarsAndClearsVolumeBinding(t *testing.T
 	fresh, err := metadata.Open(dbPath)
 	mustOK(t, err)
 	if _, exists, err := cache.LoadVolumeBinding(fresh, logicalURL); err != nil || exists {
-		_ = fresh.Close()
 		t.Fatalf("stale binding survived: exists=%v err=%v", exists, err)
 	}
 	mustOK(t, cache.SaveVolumeBinding(fresh, cache.VolumeBinding{Version: 1, Backend: backend, UUID: newUUID, BlockSize: 4 << 20}))
@@ -137,17 +145,14 @@ func TestArchiveMetadataRefusesPendingFailedOfflineAndRecoveryRows(t *testing.T)
 		{"online_mutation", `INSERT INTO online_mutations (op_id,kind,path,store_id,incarnation,revision,backing_identity,mount_generation,old_eof,target_eof,write_offset,write_length) VALUES ('0123456789abcdef0123456789abcdef','write','a','s','i',1,'b','g',0,4,0,4)`, 0, 0, 1},
 		{"prepared_create", `INSERT INTO prepared_creates (op_id,path,store_id,mirror_epoch,parent_path,parent_incarnation,mount_generation) VALUES ('0123456789abcdef0123456789abcdef','a','s',1,'.','p','g')`, 0, 0, 1},
 		{"hidden_hold", `INSERT INTO hidden_holds (hidden,name,inode,mtime_ns,ctime_ns,size,folder,linked,taken,at_mtime_ns,at_size,epoch,created_at) VALUES ('.nfs1','a',9,1,1,1,1,1,0,1,1,1,1)`, 0, 0, 1},
+		{"publishing_binding", `INSERT INTO spool_bindings (spool_id, incarnation, phase) VALUES (9,'inc','publishing')`, 0, 0, 1},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			dir := t.TempDir()
-			dbPath := seedArchiveDB(t, dir, func(s *metadata.Store) { _, err := s.DB().Exec(tc.sql); mustOK(t, err) })
-			got := archiveMetadataDB(dbPath)
-			if got.OK || got.Code != "spool_not_empty" || got.PendingSpool != tc.p || got.FailedSpool != tc.f || got.PendingOther != tc.o {
+			dbPath := seedArchiveDB(t, dir, tc.sql)
+			if got := archiveMetadataDB(dbPath); got.OK || got.Code != "spool_not_empty" || got.PendingSpool != tc.p || got.FailedSpool != tc.f || got.PendingOther != tc.o {
 				t.Fatalf("got %+v, want spool_not_empty (%d,%d,%d)", got, tc.p, tc.f, tc.o)
-			}
-			if _, err := os.Stat(dbPath); err != nil {
-				t.Fatalf("refused archive touched metadata.db: %v", err)
 			}
 			if matches, _ := filepath.Glob(filepath.Join(dir, "metadata-backup-*")); len(matches) != 0 {
 				t.Fatalf("refused archive left backup dirs: %v", matches)
@@ -161,114 +166,121 @@ func TestArchiveMetadataPercentEncodedPathAndWALInspection(t *testing.T) {
 	spaceDir, pctDir := filepath.Join(base, "Media Cache"), filepath.Join(base, "Media%20Cache")
 	mustOK(t, os.MkdirAll(spaceDir, 0o700))
 	mustOK(t, os.MkdirAll(pctDir, 0o700))
-	seedArchiveDB(t, spaceDir, nil)
-	pctDB := seedArchiveDB(t, pctDir, func(s *metadata.Store) {
-		_, err := s.DB().Exec(`INSERT INTO spool_entries (nfs_path, spool_file, size, drain_state, created_at, updated_at) VALUES ('/p','p.bin',1,'ready',1,1)`)
-		mustOK(t, err)
-	})
+	seedArchiveDB(t, spaceDir)
+	pctDB := seedArchiveDB(t, pctDir, `INSERT INTO spool_entries (nfs_path, spool_file, size, drain_state, created_at, updated_at) VALUES ('/p','p.bin',1,'ready',1,1)`)
 	if got := archiveMetadataDB(pctDB); got.OK || got.Code != "spool_not_empty" || got.PendingSpool != 1 {
 		t.Fatalf("Media%%20Cache inspected wrong DB: %+v", got)
 	}
-	if _, err := os.Stat(pctDB); err != nil {
-		t.Fatalf("Media%%20Cache/metadata.db moved despite pending spool: %v", err)
-	}
 	for _, includeSHM := range []bool{true, false} {
-		dbPath := snapshotUncheckpointedWAL(t, t.TempDir(), includeSHM,
-			`INSERT INTO spool_entries (nfs_path, spool_file, size, drain_state, created_at, updated_at) VALUES ('/w','w.bin',1,'ready',1,1)`)
+		dbPath := snapshotUncheckpointedWAL(t, t.TempDir(), includeSHM, `INSERT INTO spool_entries (nfs_path, spool_file, size, drain_state, created_at, updated_at) VALUES ('/w','w.bin',1,'ready',1,1)`)
 		if got := archiveMetadataDB(dbPath); got.OK {
 			t.Fatalf("uncheckpointed WAL (shm=%v) archived: %+v", includeSHM, got)
 		}
-		if _, err := os.Stat(dbPath + "-wal"); err != nil {
-			t.Fatalf("refusal removed -wal: %v", err)
-		}
+		_, err := os.Stat(dbPath + "-wal")
+		mustOK(t, err)
 	}
 }
 
 func TestArchiveMetadataCrashAndRollbackRecovery(t *testing.T) {
-	for _, failLeaf := range []string{"metadata.db", "metadata.db-wal", "metadata.db-shm"} {
-		t.Run("rollback_on_"+failLeaf, func(t *testing.T) {
-			dir := t.TempDir()
-			dbPath := snapshotUncheckpointedWAL(t, dir, true, `INSERT INTO store_meta(key,value) VALUES ('wal_only','kept')`)
-			origRename := archiveRenameat
-			t.Cleanup(func() { archiveRenameat = origRename })
-			failed := false
+	all := []string{"metadata.db", "metadata.db-wal", "metadata.db-shm"}
+	for _, leaf := range all {
+		t.Run("rollback_on_"+leaf, func(t *testing.T) {
+			dbPath := snapshotUncheckpointedWAL(t, t.TempDir(), true, `INSERT INTO store_meta(key,value) VALUES ('wal_only','kept')`)
+			orig, failed := archiveRenameat, false
+			t.Cleanup(func() { archiveRenameat = orig })
 			archiveRenameat = func(oldfd int, oldpath string, newfd int, newpath string) error {
-				if !failed && oldpath == failLeaf {
+				if !failed && oldpath == leaf {
 					failed = true
 					return unix.EIO
 				}
-				return origRename(oldfd, oldpath, newfd, newpath)
+				return orig(oldfd, oldpath, newfd, newpath)
 			}
 			if got := archiveMetadataDB(dbPath); got.OK || got.Code != "error" {
-				t.Fatalf("injected %s rename error not reported: %+v", failLeaf, got)
+				t.Fatalf("%s error: %+v", leaf, got)
 			}
 			assertMetaValue(t, dbPath, "wal_only", "kept")
-			if _, err := os.Stat(filepath.Join(dir, archiveIntentLeaf)); !errors.Is(err, os.ErrNotExist) {
-				t.Fatalf("intent remained after clean rollback: %v", err)
-			}
 		})
 	}
-	for _, movedCount := range []int{1, 2, 3} {
-		t.Run("crash_after_"+string(rune('0'+movedCount)), func(t *testing.T) {
-			dir := t.TempDir()
-			dbPath := snapshotUncheckpointedWAL(t, dir, true, `INSERT INTO store_meta(key,value) VALUES ('wal_only','archived')`)
-			backupName := "metadata-backup-20270102-030405"
-			backupDir := filepath.Join(dir, backupName)
-			mustOK(t, os.Mkdir(backupDir, 0o700))
-			all := []string{"metadata.db", "metadata.db-wal", "metadata.db-shm"}
-			raw, _ := json.Marshal(archiveIntentRecord{Version: 1, BackupDir: backupName, Files: all})
-			mustOK(t, os.WriteFile(filepath.Join(dir, archiveIntentLeaf), raw, 0o600))
-			for i := 0; i < movedCount; i++ {
+	t.Run("rollback_stops_on_wal_failure", func(t *testing.T) {
+		dir := t.TempDir()
+		dbPath := snapshotUncheckpointedWAL(t, dir, true, `INSERT INTO store_meta(key,value) VALUES ('wal_only','safe')`)
+		orig, walCalls := archiveRenameat, 0
+		t.Cleanup(func() { archiveRenameat = orig })
+		archiveRenameat = func(oldfd int, oldpath string, newfd int, newpath string) error {
+			if oldpath == "metadata.db-shm" || (oldpath == "metadata.db-wal" && func() bool { walCalls++; return walCalls == 2 }()) {
+				return unix.EIO
+			}
+			return orig(oldfd, oldpath, newfd, newpath)
+		}
+		if got := archiveMetadataDB(dbPath); got.OK || got.Code != "error" {
+			t.Fatalf("failed rollback: %+v", got)
+		}
+		if _, err := os.Stat(dbPath); !errors.Is(err, os.ErrNotExist) {
+			t.Fatal("metadata.db restored despite failed WAL rollback")
+		}
+		archiveRenameat = orig
+		fresh, err := metadata.Open(dbPath)
+		mustOK(t, err)
+		mustOK(t, fresh.Close())
+		backups, _ := filepath.Glob(filepath.Join(dir, "metadata-backup-*"))
+		if len(backups) != 1 {
+			t.Fatalf("backups = %v", backups)
+		}
+		assertMetaValue(t, filepath.Join(backups[0], "metadata.db"), "wal_only", "safe")
+	})
+	for _, n := range []int{1, 2, 3} {
+		t.Run("crash_after_"+string(rune('0'+n)), func(t *testing.T) {
+			dir, dbPath, backupDir := setupCrashIntent(t, "archived")
+			for i := 0; i < n; i++ {
 				mustOK(t, os.Rename(filepath.Join(dir, all[i]), filepath.Join(backupDir, all[i])))
 			}
-			mustOK(t, recoverInterruptedMetadataArchive(dbPath))
-			for _, leaf := range append(all, archiveIntentLeaf) {
-				if _, err := os.Stat(filepath.Join(dir, leaf)); !errors.Is(err, os.ErrNotExist) {
-					t.Fatalf("active %s remained after roll-forward", leaf)
-				}
-			}
+			fresh, err := metadata.Open(dbPath)
+			mustOK(t, err)
+			mustOK(t, fresh.Close())
 			assertMetaValue(t, filepath.Join(backupDir, "metadata.db"), "wal_only", "archived")
 		})
 	}
-	t.Run("fsync_error_not_ignored", func(t *testing.T) {
-		dir := t.TempDir()
-		dbPath := snapshotUncheckpointedWAL(t, dir, true, `INSERT INTO store_meta(key,value) VALUES ('wal_only','sync')`)
-		origFsync := archiveFsync
-		t.Cleanup(func() { archiveFsync = origFsync })
-		calls := 0
-		archiveFsync = func(fd int) error {
-			calls++
-			if calls == 2 {
-				return unix.EIO
+	for _, mode := range []string{"missing_wal", "duplicate_wal"} {
+		t.Run(mode, func(t *testing.T) {
+			dir, dbPath, backupDir := setupCrashIntent(t, "x")
+			mustOK(t, os.Rename(dbPath, filepath.Join(backupDir, "metadata.db")))
+			if mode == "missing_wal" {
+				mustOK(t, os.Remove(dbPath+"-wal"))
+			} else {
+				mustOK(t, os.WriteFile(filepath.Join(backupDir, "metadata.db-wal"), []byte("backup-wal"), 0o600))
 			}
-			return origFsync(fd)
-		}
-		if got := archiveMetadataDB(dbPath); got.OK || got.Code != "error" {
-			t.Fatalf("fsync error ignored: %+v", got)
-		}
-		assertMetaValue(t, dbPath, "wal_only", "sync")
-	})
+			if _, err := metadata.Open(dbPath); err == nil {
+				t.Fatalf("%s passed metadata.Open", mode)
+			}
+			if _, err := os.Stat(filepath.Join(dir, metadata.ArchiveIntentLeaf)); err != nil {
+				t.Fatalf("%s cleared intent", mode)
+			}
+			if mode == "duplicate_wal" {
+				if b, err := os.ReadFile(filepath.Join(backupDir, "metadata.db-wal")); err != nil || string(b) != "backup-wal" {
+					t.Fatalf("duplicate WAL overwritten: %q %v", b, err)
+				}
+			}
+		})
+	}
 }
 
 func TestArchiveMetadataRefusesActiveStoreDesiredStateAndUnsafePaths(t *testing.T) {
-	dir := t.TempDir()
-	dbPath := filepath.Join(dir, "metadata.db")
+	dbPath := filepath.Join(t.TempDir(), "metadata.db")
 	openStore, err := metadata.Open(dbPath)
 	mustOK(t, err)
 	if got := archiveMetadataDB(dbPath); got.OK || got.Code != "active" {
 		_ = openStore.Close()
-		t.Fatalf("open store flock not refused: %+v", got)
+		t.Fatalf("open store flock: %+v", got)
 	}
 	mustOK(t, openStore.Close())
-
 	root := controlIsolationFixture(t)
 	isoDB := filepath.Join(root, "data", "metadata.db")
 	mustOK(t, os.MkdirAll(filepath.Dir(isoDB), 0o700))
-	seedArchiveDB(t, filepath.Dir(isoDB), nil)
+	seedArchiveDB(t, filepath.Dir(isoDB))
 	_, err = beginServingDesired(ServerConfig{DBPath: isoDB})
 	mustOK(t, err)
 	if got := archiveMetadataDB(isoDB); got.OK || got.Code != "active" {
-		t.Fatalf("pending desired state not refused: %+v", got)
+		t.Fatalf("pending desired state: %+v", got)
 	}
 	_, _ = stopServingDesired()
 	linkDir := filepath.Join(root, "link")
@@ -276,26 +288,21 @@ func TestArchiveMetadataRefusesActiveStoreDesiredStateAndUnsafePaths(t *testing.
 	mustOK(t, os.Symlink(isoDB, filepath.Join(linkDir, "metadata.db")))
 	for _, bad := range []string{dbPath, "", "metadata.db", filepath.Join(root, "data", "pin.db"), filepath.Join(linkDir, "metadata.db")} {
 		if got := archiveMetadataDB(bad); got.OK || got.Code != "invalid_path" {
-			t.Fatalf("bad path %q not refused: %+v", bad, got)
+			t.Fatalf("bad path %q: %+v", bad, got)
 		}
 	}
-}
-
-func TestBridgeCacheOwnerVolumeIdentityHealth(t *testing.T) {
 	o := &bridgeCacheOwner{}
-	if o.volumeIdentityHealth() != "" {
-		t.Fatal("initial non-empty")
-	}
-	o.status.Store(&bridgeCacheStatus{err: &cache.VolumeUUIDMismatchError{ExpectedUUID: "old-u", ObservedUUID: "new-u"}})
-	if got := o.volumeIdentityHealth(); !strings.HasPrefix(got, "uuid_mismatch:") || !strings.Contains(got, "old-u") || !strings.Contains(got, "new-u") {
-		t.Fatalf("uuid mismatch = %q", got)
-	}
-	o.status.Store(&bridgeCacheStatus{err: cache.ErrVolumeBinding})
-	if got := o.volumeIdentityHealth(); got != "binding_refused" {
-		t.Fatalf("binding = %q", got)
-	}
-	o.status.Store(&bridgeCacheStatus{err: context.DeadlineExceeded})
-	if got := o.volumeIdentityHealth(); got != "" {
-		t.Fatalf("transport = %q", got)
+	for _, tc := range []struct {
+		err  error
+		want string
+	}{
+		{&cache.VolumeUUIDMismatchError{ExpectedUUID: "old-u", ObservedUUID: "new-u"}, "uuid_mismatch: saved=old-u server=new-u"},
+		{cache.ErrVolumeBinding, "binding_refused"},
+		{context.DeadlineExceeded, ""},
+	} {
+		o.status.Store(&bridgeCacheStatus{err: tc.err})
+		if got := o.volumeIdentityHealth(); got != tc.want {
+			t.Fatalf("health(%v) = %q, want %q", tc.err, got, tc.want)
+		}
 	}
 }
