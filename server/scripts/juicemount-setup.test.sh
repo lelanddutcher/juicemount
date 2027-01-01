@@ -262,7 +262,8 @@ mkdir -p "$PLAIN"
 for t in curl docker modinfo df; do ln -sf "$WORK/bin/$t" "$PLAIN/$t"; done
 
 # run: TrueNAS fakes on PATH. run_plain: a plain Docker host.
-save_fakes() { export -p | grep -E '^declare -x FAKE_' > "$WORK/fake.env" || true; }
+# %q, not `export -p`: bash 3.2 writes a multi-line value that no shell reads back.
+save_fakes() { local v; for v in $(compgen -e FAKE_); do printf 'export %s=%q\n' "$v" "${!v}"; done > "$WORK/fake.env"; }
 run() {
   save_fakes
   set +e
@@ -1084,7 +1085,7 @@ ok "version downgrades are refused unless --allow-downgrade is passed"
 #     changes live on tmpfs. JM_SETUP_ALLOW_SMALL_DISK does not let one past.
 WREAL="$(cd -P "$WORK" && pwd -P)"
 mounts() { printf '/dev/sda1 / ext4 rw 0 0\n%s\n' "$@" > "$WORK/proc/mounts"; }
-for m in "tmpfs $WREAL tmpfs rw 0 0:tmpfs" "none $WREAL ramfs rw 0 0:ramfs" "/dev/ram0 $WREAL ext2 rw 0 0:/dev/ram0 (ext2)" \
+for m in "tmpfs $WREAL tmpfs rw 0 0:tmpfs" "none $WREAL ramfs rw 0 0:ramfs" "/dev/ram0 $WREAL ext2 rw 0 0:/dev/ram0 (ext2)" "/dev/ram $WREAL ext2 rw 0 0:/dev/ram (ext2)" \
   "/dev/zram1 $WREAL ext4 rw 0 0:/dev/zram1 (ext4)"; do
   reset; mounts "${m%%:*}"
   JM_SETUP_ALLOW_SMALL_DISK=1 run_plain --yes --dir "$D"
@@ -1094,6 +1095,12 @@ done
 reset; mounts "tmpfs /cow tmpfs rw 0 0" "overlay $WREAL overlay rw,lowerdir=/ro,upperdir=/cow/upper,workdir=/cow/work 0 0"
 run_plain --yes --dir "$D"
 [ "$rc" = 1 ] && grep -q "is on a RAM disk (an overlay whose changes live on tmpfs, mounted at $WREAL)" "$WORK/err" && nothing_written "$D" || fail "overlay over tmpfs refused"
+reset; mounts "/dev/ram0 /c\\040w ext2 rw 0 0" "overlay $WREAL overlay rw,upperdir=/c\\040w/up,workdir=/c\\040w/wk 0 0"
+run_plain --yes --dir "$D"
+[ "$rc" = 1 ] && grep -q "RAM disk (an overlay whose changes live on /dev/ram0 (ext2), mounted at $WREAL)" "$WORK/err" || fail "overlay over /dev/ram0 (escaped space) refused"
+reset; echo "/dev/sdb1 $WREAL/elsewhere ext4 rw 0 0" > "$WORK/proc/mounts"
+run_plain --yes --dir "$D"
+[ "$rc" = 1 ] && grep -q "mounts names no disk that holds $WREAL, so juicemount-setup cannot check" "$WORK/err" && nothing_written "$D" || fail "no mount for the folder: refused"
 reset; mounts "/dev/sdb1 /cow ext4 rw 0 0" "overlay $WREAL overlay rw,lowerdir=/ro,upperdir=/cow/upper,workdir=/cow/work 0 0" "tmpfs $WREAL/elsewhere tmpfs rw 0 0"
 run_plain --dry-run --dir "$D"
 [ "$rc" = 0 ] || fail "overlay on a real disk, beside a tmpfs at a longer path, accepted (rc=$rc)"
@@ -1118,6 +1125,8 @@ run_plain --yes --dir "$D"
 [ "$rc" = 0 ] || fail "install on a large disk (rc=$rc)"
 FAKE_DF="2400000 1000000 1400000" run_plain --dir "$D"
 [ "$rc" = 0 ] && grep -q 'Sign-in key:' "$WORK/out" || fail "a started install on a small disk is not refused"
+FAKE_DF="2400000 1000000 1400000" FAKE_REDIS_RUNNING=true FAKE_RENDERED_ACL="$NEW_ACL" run_plain --upgrade --yes --dir "$D"
+[ "$rc" = 0 ] && grep -q 'Sign-in key:' "$WORK/out" || fail "--upgrade on a small disk is not refused (rc=$rc)"
 ok "the boot pool and a small or full disk are refused for a new install, with the size; a started install is not"
 
 # 34. /dev/fuse: checked on every run, with what to do.
@@ -1130,6 +1139,9 @@ JM_SETUP_FUSE_DEV="$WORK/nofuse" run_plain --yes --dir "$D"
 : > "$WORK/nofuse"
 JM_SETUP_FUSE_DEV="$WORK/nofuse" run_plain --yes --dir "$D"
 [ "$rc" = 1 ] && grep -q 'exists but is not a device' "$WORK/err" || fail "a plain file is not /dev/fuse"
+rm "$WORK/nofuse"; ln -s "$WORK/gone" "$WORK/nofuse"
+JM_SETUP_FUSE_DEV="$WORK/nofuse" run_plain --yes --dir "$D"
+[ "$rc" = 1 ] && grep -q 'exists but is not a device' "$WORK/err" || fail "a broken link is not /dev/fuse"
 printf 'nodev\tfuse\n' > "$WORK/proc/filesystems"; rm "$WORK/nofuse"
 ok "a missing /dev/fuse stops setup before it writes, saying to load FUSE or create the device"
 
@@ -1149,10 +1161,50 @@ run_plain --yes --dir "$D"
 echo 'MemTotal:       67108864 kB' > "$WORK/proc/meminfo"
 ok "a new install sizes the media worker's memory to the machine (3/8, at least 512 MB; reserve a quarter, at most 2 GB)"
 
-# 36. Bash 3.2 (QNAP, older Synology) has none of these; the offline suite
-#     a real bash 3.2 run of this suite is the proof for the rest.
-if grep -nE '\b(mapfile|readarray|coproc)\b|(declare|local|typeset) -[a-zA-Z]*[An]|\$\{[A-Za-z_][A-Za-z0-9_]*(\[[^]]*\])?(,,?|\^\^?)\}|\|&|&>>|\$\{[A-Za-z_][A-Za-z0-9_]*@[QEPAaUuLK]\}|\bwait -n\b|EPOCH(REAL)?SECONDS|shopt -s (globstar|lastpipe)' \
+# 36. No bash 4 construct in setup or lib/: QNAP's shell is bash 3.2. The
+#     whole suite also runs under it (docker run bash:3.2).
+if grep -nE '\b(mapfile|readarray|coproc)\b|(declare|local|typeset) -[a-zA-Z]*[An]|\$\{[A-Za-z_][A-Za-z0-9_]*(\[[^]]*\])?(,,?|\^\^?)\}|\|&|&>>|\$\{[A-Za-z_][A-Za-z0-9_]*@[QEPAaUuLK]\}|\bwait -n\b|EPOCH(SECONDS|REALTIME)|shopt -s (globstar|lastpipe)' \
   "$SCRIPT" "$HERE"/lib/*.sh | grep -vE '^[^:]+:[0-9]+:[[:space:]]*#' > "$WORK/bash4"; then fail "bash 4 only: $(cat "$WORK/bash4")"; fi
 ok "juicemount-setup.sh and lib/ use no bash 4 construct"
+
+# 37. BusyBox (QNAP): realpath without -m, or none, and find without -quit.
+eval "$(sed -n '/^real_sh()/,/^}/p' "$SCRIPT")"
+mkdir -p "$WORK/rp/a/b"; ln -s "$WREAL/rp/a/b" "$WORK/rp/ln"; ln -s .. "$WORK/rp/a/b/up"; ln -s /nonexistent/x "$WORK/rp/dang"
+for c in "$WREAL/rp/ln/c/../d:$WREAL/rp/a/b/d" "$WREAL/rp/ln/up/b/./x:$WREAL/rp/a/b/x" "$WREAL/rp/dang/y:/nonexistent/x/y" \
+  "rp/ln/..:$WREAL/rp/a" "/../..:/" "$WREAL/rp//a///b/:$WREAL/rp/a/b" "$WREAL/rp/ln/../../rp:$WREAL/rp/rp"; do
+  got="$(cd "$WREAL" && real_sh "${c%%:*}")"
+  [ "$got" = "${c#*:}" ] || fail "real_sh ${c%%:*} is '$got', want '${c#*:}'"
+  if realpath -m / >/dev/null 2>&1; then [ "$(cd "$WREAL" && realpath -m -- "${c%%:*}")" = "$got" ] || fail "real_sh ${c%%:*} differs from GNU realpath -m"; fi
+done
+real_find="$(command -v find)"; real_rp="$(command -v realpath || true)"
+mkdir -p "$WORK/bin-bb" "$WORK/share-real/full/x"; ln -s "$WREAL/share-real" "$WORK/share"; : > "$WORK/share-real/full/x/y"
+cat > "$WORK/bin-bb/find" <<SH
+#!/bin/sh
+for a; do [ "\$a" != -quit ] || { echo "find: unrecognized: -quit" >&2; exit 1; }; done
+exec $real_find "\$@"
+SH
+for rp in busybox missing; do
+  # BusyBox 1.38 takes -m and -- for paths: it fails, yet prints each one that exists.
+  if [ "$rp" = busybox ]; then cat <<SH
+#!/bin/sh
+[ "\$1" = -m ] || exec $real_rp "\$@"
+for a; do if [ -e "\$a" ]; then $real_rp "\$a"; else echo "realpath: \$a: No such file or directory" >&2; fi; done; exit 1
+SH
+  else printf '#!/bin/sh\necho "realpath: not found" >&2; exit 127\n'; fi > "$WORK/bin-bb/realpath"
+  chmod +x "$WORK/bin-bb/"*
+  reset; save_fakes; rm -rf "$WORK/share-real/jm"
+  set +e
+  (cd "$WORK" && PATH="$WORK/bin-bb:$PLAIN:$PATH" setsid bash "$SCRIPT" --host nas.example --yes --dir share/jm/../jm > "$WORK/out" 2> "$WORK/err" < /dev/null); rc=$?
+  set -e
+  [ "$rc" = 0 ] && [ -f "$WREAL/share-real/jm/compose/.env" ] && grep -q -- "- $WREAL/share-real/jm/redis:/data" "$WREAL/share-real/jm/compose/docker-compose.yml" ||
+    fail "$rp realpath: --dir through a link installs at the real folder (rc=$rc)"
+  reset; save_fakes
+  set +e
+  PATH="$WORK/bin-bb:$PLAIN:$PATH" setsid bash "$SCRIPT" --host nas.example --yes --dir "$WORK/share/full" > "$WORK/out" 2> "$WORK/err" < /dev/null; rc=$?
+  set -e
+  [ "$rc" = 1 ] && grep -q 'already holds files but no JuiceMount settings' "$WORK/err" && [ ! -e "$WORK/share-real/full/compose" ] ||
+    fail "$rp realpath, find without -quit: a folder with files refused"
+done
+ok "without GNU realpath -m or find -quit: --dir resolves links and .., and a folder with files is still refused"
 
 echo "juicemount-setup tests: $pass passed"

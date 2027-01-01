@@ -4,8 +4,8 @@
 #   curl -fsSL https://raw.githubusercontent.com/lelanddutcher/juicemount/main/server/scripts/juicemount-setup.sh | sudo bash
 #
 # Runs in the TrueNAS SCALE shell or on any Linux host with Docker Compose v2.
-# Needs only bash 3.2 or newer (the shell of QNAP and older NAS systems), GNU
-# coreutils, curl, docker and /dev/fuse. It refuses to install onto a RAM disk, the TrueNAS
+# Needs only bash 3.2 or newer (the shell of QNAP and older NAS systems),
+# coreutils (GNU or BusyBox), curl, docker and /dev/fuse. It refuses to install onto a RAM disk, the TrueNAS
 # boot pool or a small system disk. The person running it types no
 # secret, digest or path:
 #
@@ -177,11 +177,36 @@ cleanup() {
 }
 
 real() { # path -> absolute, .. and symlinks resolved
-  realpath -m -- "$1" 2>/dev/null && return 0
-  # BusyBox realpath (QNAP, some Synology tools) has no -m.
-  realpath -m -- / >/dev/null 2>&1 ||
-    die "this system's realpath has no -m option (it is BusyBox, not GNU coreutils). Install GNU coreutils (on QNAP: Entware, opkg install coreutils-realpath) and run this command again. Nothing was changed."
-  die "cannot resolve the path $1"
+  local out
+  # BusyBox realpath (QNAP) has no -m: it fails, yet prints each argument
+  # that exists. Its output counts only when it succeeds.
+  if out="$(realpath -m -- "$1" 2>/dev/null)" && [ -n "$out" ]; then printf '%s\n' "$out"; return 0; fi
+  real_sh "$1" || die "cannot resolve the path $1"
+}
+
+# realpath -m in the shell: each existing link is followed as it is met, so
+# the path built so far is always physical and ".." can simply drop its last
+# part; parts that do not exist are kept as written.
+real_sh() {
+  local todo="$1" out=/ part link hops=0
+  case "$todo" in /*) ;; *) todo="$PWD/$todo" ;; esac
+  while [ -n "$todo" ]; do
+    part="${todo%%/*}"
+    if [ "$part" = "$todo" ]; then todo=""; else todo="${todo#*/}"; fi
+    case "$part" in
+      ''|.) continue ;;
+      ..) out="${out%/*}"; [ -n "$out" ] || out=/; continue ;;
+    esac
+    if [ -L "${out%/}/$part" ]; then
+      hops=$((hops + 1)); [ "$hops" -le 40 ] || return 1
+      link="$(readlink -- "${out%/}/$part")" || return 1
+      case "$link" in /*) out=/ ;; esac
+      todo="$link${todo:+/$todo}"
+    else
+      out="${out%/}/$part"
+    fi
+  done
+  printf '%s\n' "$out"
 }
 
 refuse_system_dir() { # path label
@@ -259,7 +284,7 @@ preflight() {
   need docker "Docker is not installed. On TrueNAS, open Apps and choose a pool for apps first."
   need curl "curl is not installed."
   local t
-  for t in od realpath sha256sum; do need "$t" "$t (coreutils) is not installed."; done
+  for t in od sha256sum; do need "$t" "$t (coreutils) is not installed."; done
   docker info >/dev/null 2>&1 || die "Docker is not running, or this user may not use it: run this command as root. On TrueNAS, open Apps and choose a pool for apps first."
   docker compose version >/dev/null 2>&1 || die "Docker Compose v2 (docker compose) is not installed."
   [ -r /dev/urandom ] || die "/dev/urandom is not readable."
@@ -270,7 +295,7 @@ preflight() {
 # start a container whose device is missing, after setup wrote the install.
 check_fuse() {
   [ ! -c "$FUSE_DEV" ] || return 0
-  [ ! -e "$FUSE_DEV" ] || die "$FUSE_DEV exists but is not a device, so JuiceMount cannot mount its storage. Remove it, run 'modprobe fuse' as root and run this command again. Nothing was changed."
+  [ ! -e "$FUSE_DEV" ] && [ ! -L "$FUSE_DEV" ] || die "$FUSE_DEV exists but is not a device, so JuiceMount cannot mount its storage. Remove it, run 'modprobe fuse' as root and run this command again. Nothing was changed."
   if grep -qw fuse "$PROC/filesystems" 2>/dev/null; then
     die "$FUSE_DEV is missing although this kernel has FUSE, so JuiceMount cannot mount its storage. Create it as root with 'mknod -m 666 $FUSE_DEV c 10 229' and run this command again. Nothing was changed."
   fi
@@ -396,24 +421,27 @@ gb() { awk -v k="$1" 'BEGIN { printf "%.1f", k / 1048576 }'; } # KiB -> GB
 # disk (QNAP's system folders, tmpfs, zram: gone at the next restart), the
 # TrueNAS boot pool, and a disk too small to be a data disk.
 check_target_disk() {
-  local p dev="" fstype="" mp="" opts="" up size="" avail="" what="" pick
+  local p dev="" fstype="" mp="" opts="" up size="" avail="" over="" ram="" pick
   pick="pick a folder on a data pool or volume with --dir, for example --dir /volume1/juicemount on Synology or --dir /share/CACHEDEV1_DATA/juicemount on QNAP"
   p="$ROOT"
   while [ ! -d "$p" ]; do p="$(dirname "$p")"; done
   p="$(cd -P "$p" 2>/dev/null && pwd -P)" || die "cannot enter $p to check its disk."
   [ -r "$PROC/mounts" ] || die "cannot read $PROC/mounts, so juicemount-setup cannot check that $ROOT is on a real disk. Nothing was changed."
   IFS='|' read -r dev fstype mp opts < <(mount_of "$p") || true
+  [ -n "$fstype" ] && [ -n "$mp" ] || die "$PROC/mounts names no disk that holds $p, so juicemount-setup cannot check that $ROOT is on a real disk. Nothing was changed."
   # An overlay keeps its changes in its upper folder: judge that one's disk.
   if [ "$fstype" = overlay ]; then
-    up="$(printf '%s\n' "$opts" | tr ',' '\n' | sed -n 's/^upperdir=//p' | sed -n 1p)"
+    up="$(printf '%s\n' "$opts" | tr ',' '\n' | sed -n 's/^upperdir=//p' | sed -n 1p | sed 's/\\040/ /g')"
     if [ -n "$up" ]; then
       IFS='|' read -r dev fstype _ _ < <(mount_of "$up") || true
-      what="an overlay whose changes live on "
+      [ -n "$fstype" ] || die "$PROC/mounts names no disk that holds $up, the changes of the overlay at $mp, so juicemount-setup cannot check that $ROOT is on a real disk. Nothing was changed."
+      over="an overlay whose changes live on "
     fi
   fi
-  case "$fstype" in tmpfs|ramfs|rootfs|devtmpfs) what="${what}$fstype" ;; *) what="" ;; esac
-  case "$dev" in /dev/ram[0-9]*|/dev/zram[0-9]*) what="$dev ($fstype)" ;; esac
-  [ -z "$what" ] || die "$ROOT is on a RAM disk ($what, mounted at $mp), which loses everything at the next restart; $pick. Nothing was changed."
+  case "$fstype" in tmpfs|ramfs|rootfs|devtmpfs) ram="$fstype" ;; esac
+  # QNAP mounts its system folders from /dev/ram (no number) or /dev/ramN.
+  case "$dev" in /dev/ram|/dev/ram[0-9]*|/dev/zram[0-9]*) ram="$dev ($fstype)" ;; esac
+  [ -z "$ram" ] || die "$ROOT is on a RAM disk ($over$ram, mounted at $mp), which loses everything at the next restart; $pick. Nothing was changed."
   case "$dev" in boot-pool|boot-pool/*|freenas-boot|freenas-boot/*)
     die "$ROOT is on the TrueNAS boot pool ($dev), the system disk; pass --pool with a data pool, or --dir with a folder under /mnt/<pool>. Nothing was changed." ;;
   esac
