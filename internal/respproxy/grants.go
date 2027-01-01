@@ -130,7 +130,9 @@ func (ps *Principals) parsePeople(people []PersonEntry, entries []PrincipalEntry
 	}
 	kinds := map[string]Kind{}
 	for _, e := range entries {
-		kinds[e.Name] = e.Kind
+		if e.Kind != KindAgent {
+			kinds[e.Name] = e.Kind
+		}
 	}
 	ids := map[string]*Person{}
 	for i, pe := range people {
@@ -184,7 +186,8 @@ func (ps *Principals) parsePeople(people []PersonEntry, entries []PrincipalEntry
 		ps.scoped = ps.scoped || p.Scoped
 		ps.nPeople++
 	}
-	return ps.bindAgents(entries, ids)
+	ps.bindAgents(entries, ids)
+	return nil
 }
 
 // PersonOf returns the person a principal belongs to (nil: none).

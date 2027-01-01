@@ -184,15 +184,18 @@ func ParsePrincipals(data []byte) (*Principals, error) {
 	}
 	ps := &Principals{byName: map[string]principalRec{}}
 	for i, e := range f.Principals {
+		if e.Kind == KindAgent {
+			continue
+		} // bind independently after the owner table is validated
 		if e.Name == "" || strings.ContainsAny(e.Name, " \t\r\n@") {
 			return nil, fmt.Errorf("principals[%d]: bad name %q", i, e.Name)
 		}
 		switch e.Kind {
-		case KindAgent, KindMac, KindFarm, KindManager, KindBG, KindWebDAV, KindAdmin:
+		case KindMac, KindFarm, KindManager, KindBG, KindWebDAV, KindAdmin:
 		default:
 			return nil, fmt.Errorf("principals[%d] %s: unknown kind %q", i, e.Name, e.Kind)
 		}
-		if e.Kind != KindAgent && (e.Agent != "" || e.AgentName != "" || e.Person != "" || e.Projects != nil || e.WriteBudgetBytes != 0) {
+		if e.Agent != "" || e.AgentName != "" || e.Person != "" || e.Projects != nil || e.WriteBudgetBytes != 0 {
 			return nil, fmt.Errorf("principals[%d]: agent fields require agent kind", i)
 		}
 		if _, dup := ps.byName[e.Name]; dup {
@@ -205,7 +208,7 @@ func ParsePrincipals(data []byte) (*Principals, error) {
 		if e.Disabled {
 			continue
 		}
-		ps.byName[e.Name] = principalRec{p: Principal{Name: e.Name, Kind: e.Kind, Host: e.Host, Agent: e.Agent, AgentName: e.AgentName, WriteBudgetBytes: e.WriteBudgetBytes}, hash: h}
+		ps.byName[e.Name] = principalRec{p: Principal{Name: e.Name, Kind: e.Kind, Host: e.Host}, hash: h}
 	}
 	if err := ps.parsePeople(f.People, f.Principals); err != nil {
 		return nil, err

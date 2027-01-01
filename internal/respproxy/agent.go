@@ -1,7 +1,7 @@
 package respproxy
 
 import (
-	"fmt"
+	"log"
 	"sort"
 	"strconv"
 	"strings"
@@ -9,25 +9,39 @@ import (
 
 // Rebuild the intersection on every principals reload. Two folder trees
 // overlap only when one is rooted inside the other; keep the narrower root.
-func (ps *Principals) bindAgents(entries []PrincipalEntry, owners map[string]*Person) error {
-	seen := map[string]bool{}
+func (ps *Principals) bindAgents(entries []PrincipalEntry, owners map[string]*Person) {
+	names, ids := map[string]int{}, map[string]int{}
 	for _, a := range entries {
+		names[a.Name]++
+		if a.Kind == KindAgent {
+			ids[a.Agent]++
+		}
+	}
+agents:
+	for i, a := range entries {
 		if a.Kind != KindAgent || a.Disabled {
 			continue
 		}
 		owner := owners[a.Person]
-		if owner == nil || !personIDRe.MatchString(a.Agent) || seen[a.Agent] ||
+		if owner == nil || names[a.Name] != 1 || a.Name == "" || strings.ContainsAny(a.Name, " \t\r\n@") ||
+			ps.people[a.Name] != nil || !personIDRe.MatchString(a.Agent) || ids[a.Agent] != 1 ||
 			strings.TrimSpace(a.AgentName) == "" || len(a.AgentName) > 256 || strings.ContainsAny(a.AgentName, "\r\n\x00") ||
 			a.WriteBudgetBytes < 0 || len(a.Projects) == 0 || len(a.Projects) > 16 {
-			return fmt.Errorf("agent %q: invalid identity, owner, projects or budget", a.Name)
+			log.Printf("respproxy: skipping agent principals[%d]: invalid or duplicate identity, owner, scope or budget", i)
+			continue
 		}
-		seen[a.Agent] = true
+		hash, err := parseArgon2id(a.Argon2id)
+		if err != nil {
+			log.Printf("respproxy: skipping agent principals[%d]: invalid password hash", i)
+			continue
+		}
 		p := &Person{ID: owner.ID, Name: owner.Name, Scoped: true}
 		covered := map[string]bool{}
 		for _, project := range a.Projects {
 			path, err := CleanGrantPath(project)
 			if err != nil {
-				return err
+				log.Printf("respproxy: skipping agent principals[%d]: invalid project", i)
+				continue agents
 			}
 			if !owner.Scoped {
 				covered[path] = true
@@ -50,9 +64,8 @@ func (ps *Principals) bindAgents(entries []PrincipalEntry, owners map[string]*Pe
 			ps.people = map[string]*Person{}
 		}
 		ps.people[a.Name] = p
-
+		ps.byName[a.Name] = principalRec{p: Principal{Name: a.Name, Kind: KindAgent, Host: a.Host, Agent: a.Agent, AgentName: a.AgentName, WriteBudgetBytes: a.WriteBudgetBytes}, hash: hash}
 	}
-	return nil
 }
 
 // Compare canonical decimal strings so limits above Lua's exact integer
@@ -64,13 +77,19 @@ if not string.match(used,'^%d+$') or #used > #max or (#used == #max and used > m
 redis.call('INCRBY',KEYS[1],ARGV[2])
 return 1`
 
-// Charge each new chunk mapping by allocated or logical bytes, whichever
-// is larger. A zero budget means no limit was configured. Reservations
+// Charge a new allocation once, then only the bytes mapped by each reuse.
+// Holes allocate nothing. Zero means no limit was configured. Reservations
 // survive reconnects and uncertain outcomes; only definite aborts refund.
-func (proxy *Proxy) reserveAgentBytes(p Principal, u *Unit, v *Verdict) *Denial {
+func (proxy *Proxy) reserveAgentBytes(p Principal, u *Unit, effects []guardEffect, v *Verdict) *Denial {
 	limit := p.WriteBudgetBytes
 	if limit == 0 {
 		return nil
+	}
+	first := map[uint64]bool{}
+	for _, effect := range effects {
+		for _, id := range effect.sliceUsed {
+			first[id] = true
+		}
 	}
 	var n int64
 	for _, w := range u.Writes {
@@ -85,7 +104,14 @@ func (proxy *Proxy) reserveAgentBytes(p Principal, u *Unit, v *Verdict) *Denial 
 				if !ok {
 					return deny(ReasonWriteBudget, "invalid slice")
 				}
-				charge := int64(max(s.size, be32u(raw[20:])))
+				if s.id == 0 {
+					continue
+				}
+				charge := int64(be32u(raw[20:]))
+				if first[s.id] {
+					charge = int64(s.size)
+					delete(first, s.id)
+				}
 				if charge > limit-n {
 					return deny(ReasonWriteBudget, "agent write budget exceeded")
 				}
@@ -110,13 +136,13 @@ func (proxy *Proxy) reserveAgentBytes(p Principal, u *Unit, v *Verdict) *Denial 
 	}
 	next := v.Done
 	v.Done = func(o Outcome) {
+		if next != nil {
+			next(o)
+		} // release the topology and lease fences before the refund RPC
 		if !o.Committed && !o.Lost {
 			if reply, err := adjust("DECRBY", key, amount); err != nil || reply.Type != ':' {
 				proxy.cfg.Logf("agent budget refund failed for %s", p.Agent)
 			}
-		}
-		if next != nil {
-			next(o)
 		}
 	}
 	return nil

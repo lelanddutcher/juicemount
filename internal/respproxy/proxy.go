@@ -1886,7 +1886,7 @@ func (c *conn) decide(u *Unit) (*Denial, Verdict, []guardEffect) {
 		}
 	}
 	if d == nil && pr.Kind == KindAgent {
-		if d = c.p.reserveAgentBytes(pr, u, &v); d != nil {
+		if d = c.p.reserveAgentBytes(pr, u, effects, &v); d != nil {
 			c.p.Stats.recordDecision(DecDeny, d, pr, u)
 		}
 	}
