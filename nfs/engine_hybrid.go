@@ -408,7 +408,7 @@ func (e *HybridEngine) OpenRead(ctx context.Context, ref NodeRef) (ReadHandle, E
 	}
 	fh, attr, err := cl.Open(ctx, ref.Ino, syscall.O_RDONLY)
 	if err == nil {
-		return &doorReadHandle{cl: cl, ino: ref.Ino, fh: fh, epoch: gen, stop: &e.closed}, wireAttrToEngineAttr(attr), nil
+		return &doorReadHandle{cl: cl, ino: ref.Ino, fh: fh, epoch: gen}, wireAttrToEngineAttr(attr), nil
 	}
 	if out, done := answered(ctx, err); done {
 		return nil, EngineAttr{}, out
@@ -476,7 +476,6 @@ type doorReadHandle struct {
 	cl             hybridClient
 	ino, fh, epoch uint64
 	closed         atomic.Bool
-	stop           *atomic.Bool // the engine's: once closed, a release that waits ends
 }
 
 func (h *doorReadHandle) Ino() uint64   { return h.ino }
@@ -600,9 +599,10 @@ func releaseGone(err error) bool {
 
 // The releases that found no place wait in a line of their client, and its own worker
 // sends them as places free, taking turns. So a client whose lane stays full holds up
-// no other. A release ends when the helper answers, when its client is closed (a helper
-// that went away, or the next one came: the handle has gone with it), or when its engine
-// is closed. The worker ends when its line is empty. A release that fails is told.
+// no other. A release ends when the helper answers or its client is closed (a helper
+// that went away, or the next one came: the handle has gone with it). A closed engine
+// does not close its helper, so its releases still go. The worker ends when its line is
+// empty. A release that fails is told.
 var (
 	releaseLinesMu sync.Mutex
 	releaseLines   = map[hybridClient][]*doorReadHandle{}
@@ -642,9 +642,6 @@ func releaseInLine(cl hybridClient) {
 			return
 		}
 		again = nil
-		if h.stop != nil && h.stop.Load() {
-			continue
-		}
 		switch err := h.release(context.Background()); {
 		case errors.Is(err, enginehost.ErrNoPlace):
 			again = h

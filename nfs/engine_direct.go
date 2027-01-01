@@ -287,7 +287,7 @@ func (e *DirectEngine) OpenRead(ctx context.Context, ref NodeRef) (ReadHandle, E
 	r, err := readWhenFree(ctx, func() (directPair[ReadHandle, EngineAttr], error) {
 		return directCall(ctx, e, hybridClient.SupportsReads, []NodeRef{ref}, false, nil, func(cl hybridClient, inos []uint64) (directPair[ReadHandle, EngineAttr], error) {
 			fh, a, err := cl.Open(ctx, inos[0], syscall.O_RDONLY)
-			return directPair[ReadHandle, EngineAttr]{&doorReadHandle{cl: cl, ino: inos[0], fh: fh, epoch: gen, stop: &e.closed}, wireAttrToEngineAttr(a)}, err
+			return directPair[ReadHandle, EngineAttr]{&doorReadHandle{cl: cl, ino: inos[0], fh: fh, epoch: gen}, wireAttrToEngineAttr(a)}, err
 		})
 	})
 	return r.a, r.b, err

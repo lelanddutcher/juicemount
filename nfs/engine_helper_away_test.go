@@ -254,24 +254,38 @@ func TestReadHandlesAreReleasedWhenPlacesFree(t *testing.T) {
 	closeAll(3) // the next helper has f too; it never says "no place" (full is false)
 	waitOpened(t, helperOfEngine(eng), 0)
 
-	// A client whose lane stays full holds up the releases of no other, and the worker
-	// of its line ends with its engine.
-	c2, eng2 := newFolderHelper(t, root)
-	stuck := func(op string) error {
-		if op == "release" {
-			return enginehost.ErrNoPlace
+	// A client whose lane stays full holds up the releases of no other. A closed engine
+	// does not close its helper: its releases still go when places free. The worker of a
+	// line ends when the line is empty, or its client is closed.
+	stuckOn := func(c *folderHelper) {
+		f := func(op string) error {
+			if op == "release" && !c.dead.Load() {
+				return enginehost.ErrNoPlace
+			}
+			return nil
 		}
-		return nil
+		c.onCall.Store(&f)
 	}
-	c2.onCall.Store(&stuck)
+	queued := func(eng *DirectEngine) {
+		r, _, err := eng.OpenRead(t.Context(), NodeRef{Ino: a.Ino})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := r.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	workersEnd := func(base int) {
+		for end := time.Now().Add(5 * time.Second); runtime.NumGoroutine() > base; time.Sleep(5 * time.Millisecond) {
+			if time.Now().After(end) {
+				t.Fatalf("%d goroutines more after the releases ended", runtime.NumGoroutine()-base)
+			}
+		}
+	}
+	c2, eng2 := newFolderHelper(t, root)
+	stuckOn(c2)
 	base := runtime.NumGoroutine()
-	r2, _, err := eng2.OpenRead(t.Context(), NodeRef{Ino: a.Ino})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := r2.Close(); err != nil {
-		t.Fatal(err)
-	}
+	queued(eng2)
 	cur := helperOfEngine(eng)
 	var refused atomic.Int64
 	busy := func(op string) error {
@@ -286,11 +300,15 @@ func TestReadHandlesAreReleasedWhenPlacesFree(t *testing.T) {
 	if err := eng2.Close(); err != nil {
 		t.Fatal(err)
 	}
-	for end := time.Now().Add(5 * time.Second); runtime.NumGoroutine() > base; time.Sleep(5 * time.Millisecond) {
-		if time.Now().After(end) {
-			t.Fatalf("%d goroutines more after the engine closed", runtime.NumGoroutine()-base)
-		}
-	}
+	c2.onCall.Store(nil)
+	waitOpened(t, c2, 0)
+	workersEnd(base)
+	c3, eng3 := newFolderHelper(t, root)
+	stuckOn(c3)
+	base = runtime.NumGoroutine()
+	queued(eng3)
+	c3.die() // its client is closed, and the lane never frees
+	workersEnd(base)
 }
 
 func helperOfEngine(e *DirectEngine) *folderHelper { return e.src.(*dSource).Client().(*folderHelper) }
