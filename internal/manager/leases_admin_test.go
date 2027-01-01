@@ -525,3 +525,56 @@ func TestH8BCheckoutLossStopsTheWrite(t *testing.T) {
 		t.Fatal("the sync context was not cancelled when the checkout was lost")
 	}
 }
+
+// Two operations share A. A third rolls back A when B is already held.
+func TestCheckoutOverlap(t *testing.T) {
+	f := &fakeLeaseClient{held: map[string]string{"B": "other"}}
+	l := NewProjectLeaser(f)
+	first, _, err := l.Checkout(t.Context(), []string{"A"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer first()
+	ready := make(chan error, 1)
+	finish := make(chan struct{})
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		release, _, err := l.Checkout(t.Context(), []string{"A"})
+		ready <- err
+		if err == nil {
+			<-finish
+			release()
+		}
+	}()
+	defer func() {
+		if finish != nil {
+			close(finish)
+			<-done
+		}
+	}()
+	if err := <-ready; err != nil {
+		t.Fatal(err)
+	}
+	check := func(want int) {
+		t.Helper()
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		if len(f.released) != want || want == 1 && f.released[0] != "A" {
+			t.Errorf("releases = %v, want %d of A", f.released, want)
+		}
+	}
+	_, _, err = l.Checkout(t.Context(), []string{"B", "A"})
+	var busy *ProjectLeasedError
+	if !errors.As(err, &busy) || busy.Project != "B" {
+		t.Fatalf("expected B conflict, got %v", err)
+	}
+	check(0)
+	first()
+	first()
+	check(0)
+	close(finish)
+	<-done
+	finish = nil
+	check(1)
+}

@@ -224,9 +224,7 @@ func (a *API) handleBranches(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	rec := branchRecord{ID: rand.Text(), From: from, To: to, Status: branchRunning, Started: time.Now().UnixMilli(), Client: r.RemoteAddr}
-	// The slot is taken before the checkout. Every checkout of the Manager has
-	// the same lease: one that is refused afterwards would give back the
-	// lease of the branch that runs.
+	// Reserve the exclusive branch slot before taking a shared project checkout.
 	if !k.begin(rec) {
 		http.Error(w, "Another branch is being made. Try again when it has ended.", http.StatusConflict)
 		return
