@@ -210,6 +210,18 @@ func TestVolumeCacheRefusesChangedFormatWithIdenticalSlices(t *testing.T) {
 	if _, err := r.ReadBlock(ctx, 3, 0, make([]byte, 4096)); !errors.Is(err, ErrVolumeBinding) || !errors.Is(err, ErrVolumeUUIDMismatch) {
 		t.Fatalf("different format classification = %v", err)
 	}
+	// Malformed formats with a different UUID must classify as ErrVolumeBinding only, not ErrVolumeUUIDMismatch.
+	for _, bad := range []string{`{"UUID":"` + foreignTestUUID + `","BlockSize":65}`, `{"UUID":"` + foreignTestUUID + `","BlockSize":"4096"}`} {
+		if err := rdb.Set(ctx, "setting", bad, 0).Err(); err != nil {
+			t.Fatal(err)
+		}
+		if err := r.ValidateVolume(ctx); !errors.Is(err, ErrVolumeBinding) || errors.Is(err, ErrVolumeUUIDMismatch) {
+			t.Fatalf("malformed %s ValidateVolume = %v", bad, err)
+		}
+		if _, err := r.ReadBlock(ctx, 3, 0, make([]byte, 4096)); !errors.Is(err, ErrVolumeBinding) || errors.Is(err, ErrVolumeUUIDMismatch) {
+			t.Fatalf("malformed %s ReadBlock = %v", bad, err)
+		}
+	}
 	if len(r.sliceCache) != 0 {
 		t.Fatal("foreign mappings published")
 	}

@@ -1777,6 +1777,14 @@ func nfsServerStartSerialized(configJSON *C.char, recovery *servingDesiredRecord
 	// overlaps them. (Link node startup moved above the probe — T2.2.)
 	var unfinishedSpoolRows int
 	openStore := func() (*metadata.Store, error) {
+		// Finish or roll back any crash-interrupted metadata archive before
+		// opening SQLite so a subsequent Start can never reopen stale or
+		// WAL-separated state.
+		if cfg.DBPath != "" && cfg.DBPath != ":memory:" {
+			if err := recoverInterruptedMetadataArchive(cfg.DBPath); err != nil {
+				return nil, fmt.Errorf("recover interrupted metadata archive: %w", err)
+			}
+		}
 		// Open metadata store. If this fails, leave FUSE mounted — the next
 		// Start can pick it up. Tearing FUSE down here would force an admin
 		// password prompt on the next attempt, which is hostile.

@@ -326,9 +326,14 @@ local ok, f = pcall(cjson.decode, redis.call('GET', KEYS[1]))
 if not ok or type(f) ~= 'table' or type(f.UUID) ~= 'string' or #f.UUID == 0 or #f.UUID > 128 or not string.match(f.UUID, '^[A-Za-z0-9%-]+$') then
   return redis.error_reply('JM_CACHE_FORMAT_INVALID')
 end
-local bs = tonumber(f.BlockSize)
-if not bs or bs < 64 or bs > 16384 or math.floor(bs) ~= bs then
+local bs = f.BlockSize
+if type(bs) ~= 'number' or bs < 64 or bs > 16384 or math.floor(bs) ~= bs then
   return redis.error_reply('JM_CACHE_FORMAT_INVALID')
+end
+local p = bs
+while p > 1 do
+  if p % 2 ~= 0 then return redis.error_reply('JM_CACHE_FORMAT_INVALID') end
+  p = p / 2
 end
 if f.UUID ~= ARGV[1] then
   return redis.error_reply('JM_CACHE_UUID_MISMATCH')
