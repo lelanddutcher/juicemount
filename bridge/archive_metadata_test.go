@@ -103,7 +103,8 @@ func assertLeaves(t *testing.T, dir string, wantExist bool) {
 }
 
 func TestArchiveMetadataArchivesDBAndSidecarsAndClearsVolumeBinding(t *testing.T) {
-	dir := t.TempDir()
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	mustOK(t, err)
 	pinPath := filepath.Join(dir, "pin.db")
 	mustOK(t, os.WriteFile(pinPath, []byte("keep-pins"), 0o600))
 	const oldUUID, newUUID, logicalURL = "11111111-1111-4111-8111-111111111111", "22222222-2222-4222-8222-222222222222", "redis://nas.example:30179/1"

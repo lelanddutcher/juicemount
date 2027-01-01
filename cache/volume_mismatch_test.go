@@ -42,16 +42,12 @@ func TestVolumeUUIDMismatchClassification(t *testing.T) {
 			t.Fatalf("non-mismatch = %v", got)
 		}
 	}
-	got := classifyVolumeErrorFor(testRedisErr("JM_CACHE_UUID_MISMATCH"), oldUUID)
-	if !errors.Is(got, ErrVolumeUUIDMismatch) || !errors.Is(got, ErrVolumeBinding) || !errors.As(got, &m) || m.ExpectedUUID != oldUUID {
-		t.Fatalf("JM_CACHE_UUID_MISMATCH = %v (%+v)", got, m)
-	}
 	for _, raw := range []string{"JM_CACHE_FORMAT_INVALID", "JM_CACHE_VOLUME_MISMATCH"} {
-		if g := classifyVolumeErrorFor(testRedisErr(raw), oldUUID); !errors.Is(g, ErrVolumeBinding) || errors.Is(g, ErrVolumeUUIDMismatch) {
+		if g := classifyVolumeError(testRedisErr(raw)); !errors.Is(g, ErrVolumeBinding) || errors.Is(g, ErrVolumeUUIDMismatch) {
 			t.Fatalf("%s = %v", raw, g)
 		}
 	}
-	if g := classifyVolumeErrorFor(context.DeadlineExceeded, oldUUID); errors.Is(g, ErrVolumeBinding) || !errors.Is(g, context.DeadlineExceeded) {
+	if g := classifyVolumeError(context.DeadlineExceeded); errors.Is(g, ErrVolumeBinding) || !errors.Is(g, context.DeadlineExceeded) {
 		t.Fatalf("transport = %v", g)
 	}
 }

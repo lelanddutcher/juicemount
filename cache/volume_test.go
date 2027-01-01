@@ -204,14 +204,15 @@ func TestVolumeCacheRefusesChangedFormatWithIdenticalSlices(t *testing.T) {
 	if err := rdb.Set(ctx, "setting", `{"UUID":"`+foreignTestUUID+`","BlockSize":4096}`, 0).Err(); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := r.RevalidateMappings(ctx); !errors.Is(err, ErrVolumeBinding) || !errors.Is(err, ErrVolumeUUIDMismatch) {
-		t.Fatalf("empty mappings identity classification = %v", err)
+	var mismatch *VolumeUUIDMismatchError
+	if _, _, err := r.RevalidateMappings(ctx); !errors.Is(err, ErrVolumeBinding) || !errors.Is(err, ErrVolumeUUIDMismatch) || !errors.As(err, &mismatch) || mismatch.ExpectedUUID != activeTestUUID || mismatch.ObservedUUID != foreignTestUUID {
+		t.Fatalf("empty mappings identity classification = %v (%+v)", err, mismatch)
 	}
 	if _, err := r.ReadBlock(ctx, 3, 0, make([]byte, 4096)); !errors.Is(err, ErrVolumeBinding) || !errors.Is(err, ErrVolumeUUIDMismatch) {
 		t.Fatalf("different format classification = %v", err)
 	}
-	// Malformed formats with a different UUID must classify as ErrVolumeBinding only, not ErrVolumeUUIDMismatch.
-	for _, bad := range []string{`{"UUID":"` + foreignTestUUID + `","BlockSize":65}`, `{"UUID":"` + foreignTestUUID + `","BlockSize":"4096"}`} {
+	// Malformed formats or block-size-only mismatches must classify as ErrVolumeBinding only, not ErrVolumeUUIDMismatch.
+	for _, bad := range []string{`{"UUID":"` + foreignTestUUID + `","BlockSize":65}`, `{"UUID":"` + foreignTestUUID + `","BlockSize":"4096"}`, `{"UUID":"` + activeTestUUID + `","BlockSize":1024}`} {
 		if err := rdb.Set(ctx, "setting", bad, 0).Err(); err != nil {
 			t.Fatal(err)
 		}
