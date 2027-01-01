@@ -17,6 +17,7 @@ import (
 
 	"github.com/juicedata/juicefs/pkg/jmengine/wire"
 	"github.com/lelanddutcher/juicemount/internal/enginehost"
+	"github.com/lelanddutcher/juicemount/internal/jmlog"
 	"github.com/lelanddutcher/juicemount/metadata"
 	"golang.org/x/sys/unix"
 )
@@ -573,23 +574,60 @@ func (h *doorReadHandle) Close() error {
 		return nil
 	}
 	err := h.release(context.Background())
-	if errors.Is(err, enginehost.ErrNoPlace) {
+	switch {
+	case errors.Is(err, enginehost.ErrNoPlace):
 		// A lane that is taken sent nothing: the helper would keep the file open for
-		// good. The release waits for a place, but not the open that made room in the
-		// pool of handles (closeHandles), and for doorWriteCloseTimeout at most.
-		go func() {
-			end, cancel := context.WithTimeout(context.Background(), doorWriteCloseTimeout)
-			defer cancel()
-			_, _ = onLane(end, func() (struct{}, error) { return struct{}{}, h.release(end) })
-		}()
+		// good. The release waits in line for a place, but not the open that made room
+		// in the pool of handles (closeHandles).
+		h.releaseLater()
+		return nil
+	case releaseGone(err):
 		return nil
 	}
+	return mapErr(err)
+}
+
+// releaseGone reports a release whose client is gone: so is the handle.
+func releaseGone(err error) bool {
 	for _, gone := range []error{enginehost.ErrClosed, io.EOF, io.ErrUnexpectedEOF, syscall.EPIPE, syscall.ECONNRESET, net.ErrClosed} {
 		if errors.Is(err, gone) {
-			return nil
+			return true
 		}
 	}
-	return mapErr(err)
+	return false
+}
+
+// The releases that found no place wait in one line, for the helper's number of
+// handles at most, and one worker sends them as places free. A release ends when the
+// helper answers or its client is closed (a helper that went away, or the next one
+// came): the handle has gone with it. What cannot wait, or fails, is told.
+const releaseLineLen = 4096
+
+var (
+	releaseLine   = make(chan *doorReadHandle, releaseLineLen)
+	releaseWorker sync.Once
+)
+
+func (h *doorReadHandle) releaseLater() {
+	releaseWorker.Do(func() { go releaseInLine() })
+	select {
+	case releaseLine <- h:
+	default:
+		jmlog.Warn("engine: a read handle stays open in the helper: too many releases wait", "inode", h.ino)
+	}
+}
+
+func releaseInLine() {
+	for h := range releaseLine {
+		err := h.release(context.Background())
+		for errors.Is(err, enginehost.ErrNoPlace) {
+			time.Sleep(inPlacePause)
+			err = h.release(context.Background())
+		}
+		if err != nil && !releaseGone(err) {
+			jmlog.Warn("engine: the helper did not release a read handle", "inode", h.ino, "error", err.Error())
+		}
+	}
 }
 
 // release is one Release of the handle, in doorStatTimeout.

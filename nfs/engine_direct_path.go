@@ -78,11 +78,12 @@ func (e *DirectEngine) resolvePath(ctx context.Context, rel string) (EngineMetaA
 		return EngineMetaAttr{}, errWalk
 	}
 	a, err := pc.Resolve(ctx, directRootInode, rel)
+	err = e.heard(writeErr(ctx, err)) // an answer, a good one too, ends an absence
 	switch {
 	case errors.Is(err, syscall.ENOTSUP), errors.Is(err, syscall.ENOSYS):
 		return EngineMetaAttr{}, errWalk
 	case err != nil:
-		return EngineMetaAttr{}, e.heard(writeErr(ctx, err))
+		return EngineMetaAttr{}, err
 	case a.Inode == 0:
 		return EngineMetaAttr{}, errWalk
 	}

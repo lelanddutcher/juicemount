@@ -5,6 +5,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -149,12 +150,38 @@ func TestLooksWaitForAPlace(t *testing.T) {
 		if took := time.Since(began); took > readPlaceLimit+time.Second {
 			t.Errorf("%s with no place took %v", op, took)
 		}
+		if eng.awayAt.Load() != 0 { // a full lane is no helper that went away: no outage in 90 s
+			t.Errorf("%s with no place started the clock of a helper that is away", op)
+		}
 	}
 }
 
-// A read handle whose release finds no place is released when one frees: the helper
-// keeps no file open for good, and the one who closed it does not wait.
-func TestAReadHandleIsReleasedWhenAPlaceFrees(t *testing.T) {
+// The first answer of the next helper ends the absence of the one before: a later short
+// absence is "try later" again, not an outage.
+func TestAnAnswerEndsTheAbsenceOfTheHelper(t *testing.T) {
+	root := t.TempDir()
+	if err := os.Mkdir(filepath.Join(root, "d"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	c, eng := newFolderHelper(t, root)
+	again := c.die()
+	if _, err := eng.ResolvePath(t.Context(), "d"); !errors.Is(err, errNoHelper) {
+		t.Fatalf("no helper: %v", err)
+	}
+	again()
+	if _, err := eng.ResolvePath(t.Context(), "d"); err != nil {
+		t.Fatal(err)
+	}
+	if eng.awayAt.Load() != 0 {
+		t.Error("the helper answered, and is still away")
+	}
+}
+
+// Read handles whose release finds no place are released when places free, however long
+// that takes: the helper keeps no file open for good. Those who closed them do not wait,
+// and the releases wait in one line, not each in its own goroutine. A helper that goes
+// away ends the releases of its handles, and the line serves the next one.
+func TestReadHandlesAreReleasedWhenPlacesFree(t *testing.T) {
 	root := t.TempDir()
 	if err := os.WriteFile(filepath.Join(root, "f"), []byte("x"), 0o644); err != nil {
 		t.Fatal(err)
@@ -164,24 +191,60 @@ func TestAReadHandleIsReleasedWhenAPlaceFrees(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	r, _, err := eng.OpenRead(t.Context(), NodeRef{Ino: a.Ino})
-	if err != nil {
-		t.Fatal(err)
-	}
-	var busy atomic.Int64
+	var full atomic.Bool
 	f := func(op string) error {
-		if op == "release" && busy.Add(1) <= 3 {
+		if op == "release" && full.Load() && !c.dead.Load() {
 			return enginehost.ErrNoPlace
 		}
 		return nil
 	}
 	c.onCall.Store(&f)
-	if err := r.Close(); err != nil {
-		t.Errorf("close with the lane full: %v", err)
+	closeAll := func(n int) {
+		t.Helper()
+		var hs []ReadHandle
+		for range n {
+			r, _, err := eng.OpenRead(t.Context(), NodeRef{Ino: a.Ino})
+			if err != nil {
+				t.Fatal(err)
+			}
+			hs = append(hs, r)
+		}
+		began, before := time.Now(), runtime.NumGoroutine()
+		for _, r := range hs {
+			if err := r.Close(); err != nil {
+				t.Errorf("close with the lane full: %v", err)
+			}
+		}
+		if took := time.Since(began); took > time.Second {
+			t.Errorf("%d closes took %v", n, took)
+		}
+		if more := runtime.NumGoroutine() - before; more > n/4 {
+			t.Errorf("%d closes with the lane full left %d more goroutines", n, more)
+		}
 	}
-	for end := time.Now().Add(5 * time.Second); c.opened() != 0; time.Sleep(5 * time.Millisecond) {
+	full.Store(true)
+	closeAll(100)
+	time.Sleep(300 * time.Millisecond) // many tries without a place
+	full.Store(false)
+	waitOpened(t, c, 0)
+	full.Store(true)
+	closeAll(10)
+	again := c.die()
+	full.Store(false)
+	again()
+	c = helperOfEngine(eng)
+	c.onCall.Store(&f)
+	closeAll(3)
+	waitOpened(t, c, 0)
+}
+
+func helperOfEngine(e *DirectEngine) *folderHelper { return e.src.(*dSource).Client().(*folderHelper) }
+
+func waitOpened(t *testing.T, c *folderHelper, want int) {
+	t.Helper()
+	for end := time.Now().Add(5 * time.Second); c.opened() != want; time.Sleep(5 * time.Millisecond) {
 		if time.Now().After(end) {
-			t.Fatalf("the helper still has %d files open after %d releases", c.opened(), c.count("release"))
+			t.Fatalf("the helper has %d files open after %d releases", c.opened(), c.count("release"))
 		}
 	}
 }
