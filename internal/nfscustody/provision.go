@@ -193,8 +193,11 @@ func (c *Controller) prepareWithHelper(rec mountbroker.Record) (committed bool, 
 		return false, errors.New("no mountpoint-capable unmount helper")
 	}
 	mode, pd, pi, _, _, err := classifyProvision(c.spec.MountPath)
-	if err != nil || mode != "create" {
-		return false, fmt.Errorf("unmount helper only creates a missing /Volumes child (mode %q): %v", mode, err)
+	if err != nil {
+		return false, fmt.Errorf("unmount helper only creates a missing /Volumes child: %w", err)
+	}
+	if mode != "create" {
+		return false, errors.New("unmount helper never takes an existing /Volumes child")
 	}
 	nonce := make([]byte, 16)
 	if _, err := rand.Read(nonce); err != nil {
