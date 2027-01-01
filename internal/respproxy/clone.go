@@ -114,7 +114,7 @@ func changesDetached(u *Unit) bool {
 	return false
 }
 
-func (e *LeaseEngine) shieldDetached(f *unitFacts) *Denial {
+func (e *LeaseEngine) shieldDetached(u *Unit, f *unitFacts) *Denial {
 	roots := e.detached.Load()
 	if roots == nil {
 		e.anc.sideReads.Add(1)
@@ -165,6 +165,15 @@ func (e *LeaseEngine) shieldDetached(f *unitFacts) *Denial {
 			return deny(ReasonServerOnly, "cannot write inside a detached directory")
 		}
 	}
+	// Check every proposed parent. A later SETNX may leave an earlier SET intact.
+	for _, w := range u.Project {
+		c := u.Cmds[w.Cmd]
+		if w.Key.Shape == ShapeInode && (c.Info.Name == "SET" || c.Info.Name == "SETNX") && len(c.Args) >= 3 {
+			if at, ok := parseAttr(c.Args[2]); ok && !check(at.parent) {
+				return deny(ReasonServerOnly, "cannot place an inode inside a detached directory")
+			}
+		}
+	}
 	for _, r := range f.statRows {
 		if !check(r.dir) {
 			return deny(ReasonServerOnly, "cannot update a detached directory")
@@ -176,7 +185,7 @@ func (e *LeaseEngine) shieldDetached(f *unitFacts) *Denial {
 // Directory names must survive the complete transaction. Refuse ambiguous
 // edits even in observe mode, before an unrelated placement error can mask them.
 func (e *LeaseEngine) clientDirectories(u *Unit, f *unitFacts) *Denial {
-	if d := e.shieldDetached(f); d != nil {
+	if d := e.shieldDetached(u, f); d != nil {
 		return d
 	}
 	type field struct {
@@ -222,15 +231,13 @@ func (e *LeaseEngine) clientDirectories(u *Unit, f *unitFacts) *Denial {
 		if !ok {
 			return deny(ReasonServerOnly, "invalid inode attributes")
 		}
-		if at.typ != typeDir {
-			continue
-		}
 		n := w.Key.Ino
-		pl, err := e.placement(f, n)
-		if err != nil {
-			return deny(ReasonServerOnly, "cannot resolve directory")
+		folder := at.typ == typeDir
+		exists, d := e.sameKind(f, n, folder)
+		if d != nil {
+			return deny(ReasonServerOnly, d.Detail)
 		}
-		if pl.exists {
+		if exists || !folder {
 			continue
 		}
 		if len(names[n]) != 1 {

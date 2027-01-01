@@ -141,3 +141,53 @@ func TestCloneClientIsolation(t *testing.T) {
 		})
 	}
 }
+
+func TestCloneClientInodeRules(t *testing.T) {
+	for _, kind := range []Kind{KindManager, KindFarm, KindWebDAV, KindMac} {
+		for _, mode := range []Mode{ModePassthrough, ModeObserve, ModeEnforce} {
+			e, side := ruleEngine(2)
+			side.kv["i20"] = mkAttr(typeFile, 6)
+			side.kv["i21"] = mkAttr(typeDir, 6)
+			refuse := func(reason Reason, cmds ...[]string) {
+				t.Helper()
+				u := scopeUnit(UnitTxn, 0, nil, cmds...)
+				u.Mode = mode
+				for i, c := range u.Cmds {
+					u.Project = append(u.Project, KeyWrite{Cmd: i, Key: c.Info.Keys[0], Raw: cmds[i][1]})
+				}
+				d := e.serverRules(Principal{Kind: kind}, u, analyzeUnit(u))
+				if d == nil || d.Reason != reason {
+					t.Fatalf("%s %s %s: got %v, want %s", kind, mode, cmds[0][1], d, reason)
+				}
+			}
+			want := ReasonServerOnly
+			if kind == KindMac {
+				want = ReasonFilesOnly
+			}
+			refuse(want, []string{"SET", "i20", mkAttr(typeDir, 6)})
+			refuse(want, []string{"SET", "i21", mkAttr(typeFile, 6)})
+			side.kv["detachedNodes 9"] = "123"
+			side.kv["i22"] = mkAttr(typeDir, 9)
+			e.detached.Store(nil)
+			refuse(ReasonServerOnly, []string{"SETNX", "i23", mkAttr(typeFile, 9)})
+			refuse(ReasonServerOnly, []string{"SET", "i20", mkAttr(typeFile, 22)}, []string{"SETNX", "i20", mkAttr(typeFile, 6)})
+		}
+	}
+	e, side := ruleEngine(2)
+	side.fail = "ZRANGE"
+	if d := judge(e, []string{"SET", "i20", mkAttr(typeFile, 6)}); d == nil || d.Reason != ReasonServerOnly {
+		t.Fatalf("unreadable markers: %v", d)
+	}
+}
+
+func TestClientDirectoryRefreshesStaleKind(t *testing.T) {
+	e, side := ruleEngine(2)
+	side.kv["i20"] = mkAttr(typeFile, 6)
+	u := scopeUnit(UnitTxn, 0, nil, []string{"SET", "i20", side.kv["i20"]})
+	u.Project = []KeyWrite{{Key: u.Cmds[0].Info.Keys[0], Raw: "i20"}}
+	f := analyzeUnit(u)
+	f.placements = map[uint64]placement{20: {exists: true, isDir: true}}
+	if d := e.clientDirectories(u, f); d != nil || side.gets == 0 {
+		t.Fatalf("stale directory placement: denial %v, reads %d", d, side.gets)
+	}
+}

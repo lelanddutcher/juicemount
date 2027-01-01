@@ -13,6 +13,9 @@ type fakeSide struct {
 }
 
 func (s *fakeSide) Do(_ int, args ...[]byte) (Value, error) {
+	if string(args[0]) == s.fail {
+		return Value{}, errors.New("no answer")
+	}
 	if string(args[0]) == "ZRANGE" {
 		v := Value{Type: '*'}
 		if _, ok := s.kv["detachedNodes 9"]; ok {
@@ -26,9 +29,6 @@ func (s *fakeSide) Do(_ int, args ...[]byte) (Value, error) {
 	}
 	if string(args[0]) == "GET" {
 		s.gets++
-	}
-	if string(args[0]) == s.fail {
-		return Value{}, errors.New("no answer")
 	}
 	v, ok := s.kv[key]
 	return Value{Type: '$', Str: []byte(v), Null: !ok}, nil
