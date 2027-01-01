@@ -18,7 +18,8 @@ install for you, see [`agent-setup.md`](agent-setup.md).
 - **macOS 26 or later with Xcode command-line tools** (Swift 5.9+) to build the app. Much of the server-side
   Go code (the Manager, the Redis proxy) also builds and tests on Linux.
 - **macFUSE.** The bundled JuiceFS engine still mounts through macFUSE, so a Mac that runs the app needs it.
-  A direct engine that does not is in progress and off by default.
+  An optional direct engine that does not need macFUSE exists behind a switch and is off by default; it is
+  not the supported default yet.
 - **gitleaks** (`brew install gitleaks`) for the pre-commit hook.
 
 Enable the versioned hooks once per clone:

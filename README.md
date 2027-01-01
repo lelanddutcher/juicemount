@@ -22,7 +22,7 @@
 
 > **Status:** beta, macOS-only, self-hosted. Version 0.5.2 is the current release, with open Finder, offline, and multi-Mac acceptance work described in the [release notes](docs/release-0.5.md).
 >
-> **macFUSE is required on the Mac today.** The bundled JuiceFS engine mounts through macFUSE. A direct engine that does not need macFUSE is in progress and is off by default.
+> **macFUSE is required on the Mac today.** The bundled JuiceFS engine mounts through macFUSE. An optional direct engine that does not need macFUSE exists behind a switch and is off by default; it is not the supported default yet.
 
 ### At a glance
 
@@ -71,7 +71,7 @@ JuiceFS uses a documented format, so you can access the underlying volume with a
 
 - **Pin files before disconnecting.** Pinning brings file data into the local SSD cache, and offline mode serves available metadata and cached ranges. Check that the files you need are ready before leaving the network. The complete consumer pin and offline editing workflow remains under test.
 
-- **Track local writes.** With the write spool on, acknowledged writes stay on local storage while the background drainer publishes them to the server. Check the pending-upload count before replacing the app, disconnecting storage, or removing local data. Bounded packaged tests covered atomic publish, conflicts, cancellation, and interrupted upload; the complete outage and power-loss workflow remains open.
+- **Track local writes.** With the write spool on (the app default), acknowledged writes stay on local storage while the background drainer publishes them to the server. Check the pending-upload count before replacing the app, disconnecting storage, or removing local data. Bounded packaged tests covered atomic publish, conflicts, cancellation, and interrupted upload; the complete outage and power-loss workflow remains open.
 
 - **You drive it from the menu bar.** The icon shows healthy, uploading, degraded, or offline state, and the popover shows backend health and pending uploads. Check that upload count before assuming a save has reached the server.
 
@@ -84,7 +84,7 @@ Honest list. This is a self-hosted system, and there is a server side.
 **On the Mac (client):**
 
 - macOS 26.0 or later (the app’s minimum system version). Developed and tested on Apple Silicon; Intel builds are unverified.
-- [macFUSE](https://macfuse.github.io/), required by the JuiceFS client today. The first-run Setup Assistant preflight checks that it's installed and walks you through it if not. A direct engine that removes this requirement is in progress and off by default.
+- [macFUSE](https://macfuse.github.io/), required by the JuiceFS client today. The first-run Setup Assistant preflight checks that it's installed and walks you through it if not. An optional direct engine that removes this requirement is behind a switch and off by default; it is not the supported default yet.
 - The pinned JuiceFS engine is bundled with the app. Setup Assistant checks its signature and version; no separate JuiceFS installation is needed.
 - The bundled eject helper must be enabled and answering in **System Settings → General → Login Items & Extensions** before Start. macOS may ask for administrator approval when JuiceMount creates the mount folder; `mount_nfs` itself runs without elevation.
 - For source builds: Go 1.26.12 (the version in `go.mod`) and Xcode command-line tools (Swift 5.9+). Intel builds remain unverified. See [`docs/dev-setup.md`](docs/dev-setup.md).
