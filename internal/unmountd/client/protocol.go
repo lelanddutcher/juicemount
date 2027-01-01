@@ -42,6 +42,9 @@ import (
 	"fmt"
 	"io"
 	"regexp"
+	"strings"
+	"unicode"
+	"unicode/utf8"
 )
 
 // ProtocolVersion is the "jm.v" value of every message.
@@ -70,6 +73,11 @@ const (
 	OpRetire   = "retire"
 	OpStatus   = "status"
 	OpCancel   = "cancel"
+	// OpPrepareMountpoint (E-11) creates an empty /Volumes/<name> owned by the
+	// caller's uid, so a standard user mounts without an administrator
+	// prompt. Service listener only. A daemon older than this op answers
+	// bad_request ("unknown op"); callers fall back to their old route.
+	OpPrepareMountpoint = "prepare_mountpoint"
 )
 
 // Liveness strings (core Liveness).
@@ -110,11 +118,12 @@ func ValidOpID(id string) bool { return opIDPattern.MatchString(id) }
 
 // Request is one call. Exactly the arguments for Op may be present.
 type Request struct {
-	Op         string        `json:"op"`
-	OpID       string        `json:"op_id,omitempty"`
-	Register   *RegisterArgs `json:"register,omitempty"`
-	Retire     *RetireArgs   `json:"retire,omitempty"`
-	WaitMillis int64         `json:"wait_ms,omitempty"` // retire only, 0..MaxRetireWait
+	Op         string          `json:"op"`
+	OpID       string          `json:"op_id,omitempty"`
+	Register   *RegisterArgs   `json:"register,omitempty"`
+	Retire     *RetireArgs     `json:"retire,omitempty"`
+	Mountpoint *MountpointArgs `json:"mountpoint,omitempty"`
+	WaitMillis int64           `json:"wait_ms,omitempty"` // retire only, 0..MaxRetireWait
 }
 
 // RegisterArgs is the owner's claim about a mount it just observed. The
@@ -142,6 +151,50 @@ type Response struct {
 	Outcome   *Outcome  `json:"outcome,omitempty"`
 	Reclaimed bool      `json:"reclaimed,omitempty"`
 	Ping      *PingInfo `json:"ping,omitempty"`
+	// Mountpoint is set only in a reply to OpPrepareMountpoint, so clients
+	// that never send that op never see the field.
+	Mountpoint *MountpointResult `json:"mountpoint,omitempty"`
+}
+
+// MountpointArgs asks for one empty mountpoint directory directly under the
+// daemon's volumes directory (/Volumes). There is no uid field: the owner is
+// always the connection's euid. Nonce and Operation correlate the reply;
+// Boot and the expected parent identity bind it to what the caller saw.
+type MountpointArgs struct {
+	Name              string `json:"name"`
+	Nonce             string `json:"nonce"`     // 32 lowercase hex chars
+	Operation         string `json:"operation"` // 32 lowercase hex chars
+	Boot              string `json:"boot"`
+	GID               uint32 `json:"gid"` // must be the caller's primary group
+	ExpectedParentDev uint64 `json:"expected_parent_dev"`
+	ExpectedParentIno uint64 `json:"expected_parent_ino"`
+}
+
+// Mountpoint result states.
+const (
+	MountpointCreated   = "created"   // made, chowned, verified; the only success
+	MountpointRefused   = "refused"   // no effect on disk (NoEffects is true)
+	MountpointUncertain = "uncertain" // something may have changed; never mount on it
+)
+
+// MountpointResult is the daemon's receipt. Request echoes the arguments.
+type MountpointResult struct {
+	Request    MountpointArgs `json:"request"`
+	Path       string         `json:"path"`
+	UID        uint32         `json:"uid"`
+	State      string         `json:"state"`
+	NoEffects  bool           `json:"no_effects"`
+	ParentDev  uint64         `json:"parent_dev"`
+	ParentIno  uint64         `json:"parent_ino"`
+	LeafDev    uint64         `json:"leaf_dev"`
+	LeafIno    uint64         `json:"leaf_ino"`
+	BeforeUID  uint32         `json:"before_uid"`
+	BeforeGID  uint32         `json:"before_gid"`
+	BeforeMode uint32         `json:"before_mode"`
+	AfterUID   uint32         `json:"after_uid"`
+	AfterGID   uint32         `json:"after_gid"`
+	AfterMode  uint32         `json:"after_mode"`
+	Reason     string         `json:"reason,omitempty"`
 }
 
 // Receipt is the stored record, without the token.
@@ -302,18 +355,18 @@ func (r Request) Validate() error {
 	switch r.Op {
 	case OpPing:
 		needOpID = false
-		if r.Register != nil || r.Retire != nil || r.WaitMillis != 0 {
+		if r.Register != nil || r.Retire != nil || r.Mountpoint != nil || r.WaitMillis != 0 {
 			return framing("ping takes no arguments")
 		}
 	case OpRegister:
-		if r.Register == nil || r.Retire != nil || r.WaitMillis != 0 {
+		if r.Register == nil || r.Retire != nil || r.Mountpoint != nil || r.WaitMillis != 0 {
 			return framing("register takes register arguments only")
 		}
 		if err := r.Register.validate(); err != nil {
 			return err
 		}
 	case OpRetire:
-		if r.Retire == nil || r.Register != nil {
+		if r.Retire == nil || r.Register != nil || r.Mountpoint != nil {
 			return framing("retire takes retire arguments only")
 		}
 		switch r.Retire.Liveness {
@@ -325,8 +378,18 @@ func (r Request) Validate() error {
 			return framing("retire wait %d ms outside 0..%d", r.WaitMillis, MaxRetireWait)
 		}
 	case OpReclaim, OpStatus, OpCancel:
-		if r.Register != nil || r.Retire != nil || r.WaitMillis != 0 {
+		if r.Register != nil || r.Retire != nil || r.Mountpoint != nil || r.WaitMillis != 0 {
 			return framing("%s takes no arguments", r.Op)
+		}
+	case OpPrepareMountpoint:
+		needOpID = false
+		if r.Mountpoint == nil || r.Register != nil || r.Retire != nil || r.WaitMillis != 0 {
+			return framing("prepare_mountpoint takes mountpoint arguments only")
+		}
+		if !ValidMountpointName(r.Mountpoint.Name) || !validHex32(r.Mountpoint.Nonce) || !validHex32(r.Mountpoint.Operation) ||
+			r.Mountpoint.Boot == "" || len(r.Mountpoint.Boot) > 128 || r.Mountpoint.GID == ^uint32(0) ||
+			r.Mountpoint.ExpectedParentDev == 0 || r.Mountpoint.ExpectedParentIno == 0 {
+			return framing("prepare_mountpoint arguments")
 		}
 	default:
 		return framing("unknown op %q", r.Op)
@@ -338,6 +401,63 @@ func (r Request) Validate() error {
 		return framing("%s takes no op id", r.Op)
 	}
 	return nil
+}
+
+func validHex32(s string) bool {
+	if len(s) != 32 {
+		return false
+	}
+	for _, c := range s {
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
+			return false
+		}
+	}
+	return true
+}
+
+// reservedMountpointNames are /Volumes names macOS itself uses or may use
+// for the system volumes. Compared with Unicode case folding.
+var reservedMountpointNames = []string{
+	"Macintosh HD", "Macintosh HD - Data", "Data", "Preboot", "Recovery", "VM", "Update",
+	"xarts", "iSCPreboot", "Hardware", "System", "Volumes",
+}
+
+// hasFoldPrefix reports whether s starts with prefix under Unicode case
+// folding, comparing whole runes.
+func hasFoldPrefix(s, prefix string) bool {
+	n := utf8.RuneCountInString(prefix)
+	for i := range s {
+		if n == 0 {
+			return strings.EqualFold(s[:i], prefix)
+		}
+		n--
+	}
+	return n == 0 && strings.EqualFold(s, prefix)
+}
+
+// ValidMountpointName is the strict name rule for OpPrepareMountpoint: one
+// path component of 1..255 bytes of valid UTF-8, no "/", "\\", ":", NUL,
+// control, DEL, format or default-ignorable characters and no space other
+// than U+0020, not hidden (leading "."), not a name macOS reserves, and not
+// in Apple's "com.apple." namespace (both under case folding). The daemon
+// re-checks it.
+func ValidMountpointName(name string) bool {
+	if name == "" || len(name) > 255 || !utf8.ValidString(name) || name[0] == '.' || strings.TrimSpace(name) != name {
+		return false
+	}
+	for _, r := range name {
+		if r == '/' || r == '\\' || r == ':' || r < 0x20 || r == 0x7f || r == utf8.RuneError || (r >= 0x80 && r < 0xa0) ||
+			unicode.Is(unicode.Cf, r) || unicode.In(r, unicode.Other_Default_Ignorable_Code_Point, unicode.Variation_Selector) ||
+			(unicode.IsSpace(r) || unicode.Is(unicode.Zs, r)) && r != ' ' {
+			return false
+		}
+	}
+	for _, reserved := range reservedMountpointNames {
+		if strings.EqualFold(name, reserved) {
+			return false
+		}
+	}
+	return !hasFoldPrefix(name, "com.apple.")
 }
 
 // validate is a shape check only. The daemon's core re-validates every

@@ -135,6 +135,8 @@ type Config struct {
 	Policy  Policy
 	Clock   Clock // optional
 	Logf    func(format string, args ...any)
+	// Mountpoints enables OpPrepareMountpoint (mountpoint.go); nil refuses it.
+	Mountpoints *MountpointConfig
 }
 
 // Service is the helper's API surface for the transport lane.
@@ -145,6 +147,8 @@ type Service struct {
 	pol     Policy
 	clock   Clock
 	logf    func(string, ...any)
+
+	mountpoints *MountpointConfig
 
 	base   context.Context
 	cancel context.CancelFunc
@@ -259,7 +263,7 @@ func NewService(cfg Config) (*Service, error) {
 	ctx, cancel := context.WithCancel(context.Background())
 	return &Service{
 		store: cfg.Store, kernel: cfg.Kernel, holders: cfg.Holders, pol: cfg.Policy,
-		clock: cfg.Clock, logf: cfg.Logf, base: ctx, cancel: cancel,
+		clock: cfg.Clock, logf: cfg.Logf, mountpoints: cfg.Mountpoints, base: ctx, cancel: cancel,
 		holderIn: map[FSID]bool{},
 		inflight: map[FSID]*kcall{}, jobs: map[jobKey]*job{},
 		results: map[jobKey]Outcome{}, orphans: map[jobKey]chan struct{}{},

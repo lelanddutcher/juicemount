@@ -313,3 +313,31 @@ func TestPeerRejectedEventLosesLease(t *testing.T) {
 		t.Fatal("lease survived a daemon that failed its requirement")
 	}
 }
+
+// A preparation honors the caller's deadline over the 100 ms CallTimeout.
+func TestPrepareMountpointHonorsCallerDeadline(t *testing.T) {
+	pinging := func(prepare func(Request) (Response, error)) *fakeConn {
+		return newFakeConn(func(r Request) (Response, error) {
+			if r.Op == OpPing {
+				return Response{Code: CodeOK, Ping: &PingInfo{}}, nil
+			}
+			return prepare(r)
+		})
+	}
+	conn := pinging(func(r Request) (Response, error) {
+		<-time.After(300 * time.Millisecond) //tier0:allow test-sleep: models a daemon slower than CallTimeout
+		return Response{Code: CodeOK, Mountpoint: &MountpointResult{Request: *r.Mountpoint, State: MountpointCreated}}, nil
+	})
+	c, _ := clientWith(conn)
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	args := MountpointArgs{Name: "JM", Nonce: strings.Repeat("a", 32), Operation: strings.Repeat("b", 32), Boot: "b", ExpectedParentDev: 1, ExpectedParentIno: 1}
+	if _, err := c.PrepareMountpoint(ctx, args); err != nil {
+		t.Fatalf("slow preparation cut short: %v", err)
+	}
+	// After the send a transport error is uncertain, never its own sentinel.
+	c, _ = clientWith(pinging(func(Request) (Response, error) { return Response{}, ErrUnavailable }))
+	if _, err := c.PrepareMountpoint(ctx, args); !errors.Is(err, ErrMountpointUncertain) || errors.Is(err, ErrUnavailable) {
+		t.Fatalf("post-send unavailable: %v", err)
+	}
+}

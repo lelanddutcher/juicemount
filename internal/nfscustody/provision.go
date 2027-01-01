@@ -15,8 +15,10 @@ import (
 	"strconv"
 	"strings"
 	"syscall"
+	"time"
 
 	"github.com/lelanddutcher/juicemount/internal/mountbroker"
+	"github.com/lelanddutcher/juicemount/internal/unmountd/client"
 	"golang.org/x/sys/unix"
 )
 
@@ -166,6 +168,107 @@ const provisionAppleScript = `on run argv
  return do shell script commandText with administrator privileges with prompt promptText
 end run`
 
+// MountpointPreparer is the optional E-11 method of the unmount helper
+// client: the root eject helper makes a missing /Volumes/<name> for this
+// uid without an administrator prompt. A helper without it (tests, older
+// adapters) keeps the administrator route.
+type MountpointPreparer interface {
+	PrepareMountpoint(ctx context.Context, args client.MountpointArgs) (client.MountpointResult, error)
+}
+
+var helperPrepareTimeout = 10 * time.Second
+
+// helperOutcome is what one eject-helper preparation proved.
+type helperOutcome int
+
+const (
+	// helperNoEffect: nothing was asked, or the helper provably changed
+	// nothing (a no-effect refusal, an older helper's bad_request, a
+	// connection that never delivered the request). The administrator route
+	// may run.
+	helperNoEffect helperOutcome = iota
+	// helperCommitted: a correlated successful receipt was accepted as this
+	// operation's original provision; its settlement error is final.
+	helperCommitted
+	// helperUncertain: the request may have changed /Volumes and nothing
+	// proves how. Custody is retained (provisionAttempted with no receipt,
+	// so Stop refuses to drop it) and no second privileged route runs.
+	helperUncertain
+)
+
+// classifyForHelper is classifyProvision; tests substitute a fixed parent.
+var classifyForHelper = classifyProvision
+
+// helperNoEffectErrors are the helper answers that prove the request had no
+// effect. client.PrepareMountpoint returns transport errors unwrapped only
+// before its send (validation, dial, its read-only Ping); after the send
+// every transport or framing error arrives as ErrMountpointUncertain without
+// its transport sentinel, so it never matches here. Every other error
+// (including a reply that fails correlation or the receipt rule) is uncertain.
+var helperNoEffectErrors = []error{client.ErrMountpointRefused, client.ErrBadRequest, client.ErrNotAuthorized,
+	client.ErrBusy, client.ErrUnavailable, client.ErrUnsupported, client.ErrPeerRejected, client.ErrClosed,
+	client.ErrTimeout, client.ErrInterrupted, client.ErrFraming, context.Canceled, context.DeadlineExceeded}
+
+// prepareWithHelper asks the root eject helper (E-11) to create a missing
+// direct /Volumes child without an administrator prompt.
+func (c *Controller) prepareWithHelper(rec mountbroker.Record) (helperOutcome, error) {
+	c.mu.Lock()
+	h, _ := c.unmountd.(MountpointPreparer)
+	c.mu.Unlock()
+	if h == nil {
+		return helperNoEffect, errors.New("no mountpoint-capable unmount helper")
+	}
+	mode, pd, pi, _, _, err := classifyForHelper(c.spec.MountPath)
+	if err != nil {
+		return helperNoEffect, fmt.Errorf("unmount helper only creates a missing /Volumes child: %w", err)
+	}
+	if mode != "create" {
+		return helperNoEffect, errors.New("unmount helper never takes an existing /Volumes child")
+	}
+	nonce := make([]byte, 16)
+	if _, err := rand.Read(nonce); err != nil {
+		return helperNoEffect, err
+	}
+	req := provisionRequest{Version: 1, Mode: mode, Nonce: hex.EncodeToString(nonce), Boot: rec.BootID, Operation: rec.OperationID, Path: c.spec.MountPath, UID: c.targetUID, GID: c.targetGID, ExpectedParentDev: pd, ExpectedParentIno: pi}
+	if !req.valid() {
+		return helperNoEffect, errors.New("invalid NFS provision request")
+	}
+	if !client.ValidMountpointName(filepath.Base(req.Path)) {
+		return helperNoEffect, errors.New("volume name outside the unmount helper's name rule")
+	}
+	args := client.MountpointArgs{Name: filepath.Base(req.Path), Nonce: req.Nonce, Operation: req.Operation, Boot: req.Boot, GID: req.GID, ExpectedParentDev: pd, ExpectedParentIno: pi}
+	ctx, cancel := context.WithTimeout(context.Background(), helperPrepareTimeout)
+	res, err := h.PrepareMountpoint(ctx, args)
+	cancel()
+	if err == nil && (res.Request != args || res.Path != req.Path || res.UID != req.UID) {
+		err = errors.New("unmount helper mountpoint receipt not correlated")
+	}
+	receipt := provisionReceipt{Request: req, State: res.State, NoEffects: res.NoEffects, ParentDev: res.ParentDev, ParentIno: res.ParentIno, LeafDev: res.LeafDev, LeafIno: res.LeafIno, BeforeUID: res.BeforeUID, BeforeGID: res.BeforeGID, AfterUID: res.AfterUID, AfterGID: res.AfterGID, BeforeMode: res.BeforeMode, AfterMode: res.AfterMode}
+	if err == nil {
+		err = checkProvisionSuccess(receipt, req)
+	}
+	if err != nil {
+		for _, none := range helperNoEffectErrors {
+			if errors.Is(err, none) {
+				return helperNoEffect, err
+			}
+		}
+	}
+	done := make(chan struct{})
+	close(done)
+	c.mu.Lock()
+	c.provisionAttempted = true
+	c.provisionDone = done
+	if err == nil {
+		c.provisionReceipt = &receipt
+	}
+	c.mu.Unlock()
+	if err != nil {
+		return helperUncertain, fmt.Errorf("NFS unmount helper mountpoint outcome uncertain; original operation retained: %w", err)
+	}
+	return helperCommitted, c.settleProvision()
+}
+
 func (c *Controller) provision(rec mountbroker.Record) error {
 	mode, pd, pi, ld, li, err := classifyProvision(c.spec.MountPath)
 	if err != nil {
@@ -252,13 +355,22 @@ func parseProvisionReply(raw []byte, req provisionRequest) (provisionReceipt, bo
 		}
 		return reply, true, nil
 	}
+	return reply, false, checkProvisionSuccess(reply, req)
+}
+
+// checkProvisionSuccess is the acceptance rule of a successful receipt from
+// either privileged route (the administrator one-shot or the eject helper).
+func checkProvisionSuccess(reply provisionReceipt, req provisionRequest) error {
+	if !sameRequest(reply.Request, req) {
+		return errors.New("NFS provision receipt not correlated")
+	}
 	if reply.State != "created" && reply.State != "migrated" {
-		return reply, false, errors.New("NFS administrator helper outcome uncertain")
+		return errors.New("NFS administrator helper outcome uncertain")
 	}
 	if reply.State != map[string]string{"create": "created", "migrate": "migrated"}[req.Mode] || reply.NoEffects || reply.AfterUID != req.UID || reply.AfterGID != req.GID || reply.AfterMode&07777 != 0700 || reply.LeafDev == 0 || reply.LeafIno == 0 || reply.ParentDev != req.ExpectedParentDev || reply.ParentIno != req.ExpectedParentIno || req.Mode == "migrate" && (reply.LeafDev != req.ExpectedLeafDev || reply.LeafIno != req.ExpectedLeafIno) {
-		return reply, false, errors.New("NFS administrator helper receipt invalid")
+		return errors.New("NFS administrator helper receipt invalid")
 	}
-	return reply, false, nil
+	return nil
 }
 func (c *Controller) settleProvision() error {
 	c.mu.Lock()

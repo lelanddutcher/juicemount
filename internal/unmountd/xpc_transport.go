@@ -39,6 +39,7 @@ type xpcService interface {
 	Cancel(Caller, string) (Outcome, error)
 	Reclaim(Caller, string) (bool, error)
 	Disconnected(uid uint32, opID string, liveness Liveness) error
+	PrepareMountpoint(Caller, client.MountpointArgs) (client.MountpointResult, error)
 }
 
 type xpcListener struct {
@@ -277,6 +278,13 @@ func (t *xpcTransport) dispatch(p *xpcPeer, caller Caller, req client.Request) c
 			return resp
 		}
 		return client.Response{Code: client.CodeOK, Outcome: wireOutcome(out)}
+
+	case client.OpPrepareMountpoint:
+		res, err := t.svc.PrepareMountpoint(caller, *req.Mountpoint)
+		if err != nil {
+			return errResponse(err)
+		}
+		return client.Response{Code: client.CodeOK, Mountpoint: &res}
 
 	case client.OpRegister:
 		if !t.bindStart(p) {

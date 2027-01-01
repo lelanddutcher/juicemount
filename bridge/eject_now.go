@@ -73,6 +73,13 @@ func (a unmountdAdapter) Reclaim(ctx context.Context, opID string) (health.Unmou
 	return l, res, nil
 }
 
+// PrepareMountpoint is the optional nfscustody.MountpointPreparer (E-11).
+func (a unmountdAdapter) PrepareMountpoint(ctx context.Context, args client.MountpointArgs) (client.MountpointResult, error) {
+	return a.c.PrepareMountpoint(ctx, args)
+}
+
+var _ nfscustody.MountpointPreparer = unmountdAdapter{}
+
 func (a unmountdAdapter) Cancel(ctx context.Context, opID string) (client.Outcome, error) {
 	return a.c.Cancel(ctx, opID)
 }

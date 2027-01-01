@@ -491,3 +491,70 @@ func (l *Lease) rebind() error {
 		}
 	}
 }
+
+// ErrMountpointUncertain: the daemon may have changed the directory but did
+// not prove the result. Never mount on it without re-validating it yourself.
+var ErrMountpointUncertain = errors.New("unmountd: mountpoint preparation outcome uncertain")
+
+// ErrMountpointRefused: the daemon refused and proved it changed nothing.
+var ErrMountpointRefused = errors.New("unmountd: mountpoint preparation refused with no effect")
+
+// PrepareMountpoint asks the daemon (E-11) to create /Volumes/<args.Name>
+// as an empty 0700 directory owned by this connection's uid. It returns the
+// daemon's receipt; only a nil error means State "created". A daemon that
+// predates the op answers ErrBadRequest and changed nothing. A transport
+// error after sending (ErrTimeout, ErrInterrupted) leaves the effect
+// unknown, like ErrMountpointUncertain. It is not retried: one call, one
+// mkdir.
+//
+// Errors split at the send. Before it (validation, dial, and a read-only
+// Ping, which also finds an uninstalled or unapproved helper, since libxpc
+// connects lazily) nothing was asked, and the error is returned as is. After
+// it, only a daemon's own answer (a *DaemonError, e.g. ErrBadRequest from an
+// older daemon, ErrBusy) proves what happened; every transport or framing
+// error (ErrUnavailable, ErrInterrupted, ErrTimeout, a context error, a
+// malformed reply) is wrapped in ErrMountpointUncertain and does NOT match
+// its transport sentinel.
+func (c *Client) PrepareMountpoint(ctx context.Context, args MountpointArgs) (MountpointResult, error) {
+	req := Request{Op: OpPrepareMountpoint, Mountpoint: &args}
+	if err := req.Validate(); err != nil {
+		return MountpointResult{}, err
+	}
+	if _, err := c.Ping(ctx); err != nil {
+		return MountpointResult{}, err
+	}
+	conn, err := c.sharedConn()
+	if err != nil {
+		return MountpointResult{}, err
+	}
+	// Honor a caller deadline longer than CallTimeout: the daemon takes up to
+	// three fresh mount-table snapshots for one preparation.
+	var extra time.Duration
+	if dl, ok := ctx.Deadline(); ok {
+		if d := time.Until(dl) - c.opts.CallTimeout; d > 0 {
+			extra = d
+		}
+	}
+	resp, err := c.call(ctx, conn, req, extra)
+	if errors.Is(err, ErrUnavailable) || errors.Is(err, ErrPeerRejected) {
+		c.dropShared(conn)
+	}
+	var daemon *DaemonError
+	if err != nil && !errors.As(err, &daemon) {
+		return MountpointResult{}, fmt.Errorf("%w: after send: %v", ErrMountpointUncertain, err)
+	}
+	if err != nil {
+		return MountpointResult{}, err
+	}
+	if resp.Mountpoint == nil || resp.Mountpoint.Request != args {
+		return MountpointResult{}, fmt.Errorf("%w: reply missing or not correlated", ErrMountpointUncertain)
+	}
+	switch r := *resp.Mountpoint; {
+	case r.State == MountpointCreated && !r.NoEffects:
+		return r, nil
+	case r.State == MountpointRefused && r.NoEffects:
+		return r, fmt.Errorf("%w: %s", ErrMountpointRefused, r.Reason)
+	default:
+		return r, fmt.Errorf("%w: %s", ErrMountpointUncertain, r.Reason)
+	}
+}

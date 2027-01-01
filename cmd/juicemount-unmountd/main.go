@@ -96,6 +96,9 @@ func run(args []string, euid int, stderr io.Writer) int {
 	svc, err := unmountd.NewService(unmountd.Config{
 		Store: store, Kernel: unmountd.DarwinKernel{}, Holders: unmountd.ProcHolders{},
 		Policy: unmountd.DefaultPolicy(), Logf: logger.Printf,
+		// E-11: the one non-unmount power, mkdir of an empty /Volumes/<name>
+		// for the calling service's uid (internal/unmountd/mountpoint.go).
+		Mountpoints: unmountd.DefaultMountpointConfig(),
 	})
 	if err != nil {
 		logger.Printf("service: %v", err)
