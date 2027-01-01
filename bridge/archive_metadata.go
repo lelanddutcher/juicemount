@@ -221,7 +221,9 @@ func archiveMetadataDB(rawPath string) ArchiveMetadataResult {
 		}
 	}
 
-	// Re-verify metadata.db identity after closing SQLite and before moving.
+	// Re-verify metadata.db identity and refresh sidecar presence after
+	// closing SQLite: read-only WAL inspection can materialize a missing -shm
+	// file, which must be included in intent.Files and moved with the DB.
 	afterStat, stillThere, code, err := statPrivateArchiveFile(dirFD, "metadata.db", euid)
 	if err != nil {
 		return ArchiveMetadataResult{Code: code, Error: err.Error()}
@@ -231,6 +233,14 @@ func archiveMetadataDB(rawPath string) ArchiveMetadataResult {
 			Code:  "error",
 			Error: "metadata.db identity changed between inspection and archive",
 		}
+	}
+	_, hasWAL, code, err = statPrivateArchiveFile(dirFD, "metadata.db-wal", euid)
+	if err != nil {
+		return ArchiveMetadataResult{Code: code, Error: err.Error()}
+	}
+	_, hasSHM, code, err = statPrivateArchiveFile(dirFD, "metadata.db-shm", euid)
+	if err != nil {
+		return ArchiveMetadataResult{Code: code, Error: err.Error()}
 	}
 
 	// 7. Journaled, crash-recoverable archive transaction.

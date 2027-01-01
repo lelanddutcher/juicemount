@@ -62,14 +62,19 @@ func snapshotUncheckpointedWAL(t *testing.T, dstDir string, includeSHM bool, ext
 	return filepath.Join(dstDir, "metadata.db")
 }
 
+func writeIntent(t *testing.T, dir, backupDir string, files ...string) {
+	t.Helper()
+	raw, _ := json.Marshal(metadata.ArchiveIntentRecord{Version: 1, BackupDir: filepath.Base(backupDir), Files: files})
+	mustOK(t, os.WriteFile(filepath.Join(dir, metadata.ArchiveIntentLeaf), raw, 0o600))
+}
+
 func setupCrashIntent(t *testing.T, walVal string) (dir, dbPath, backupDir string) {
 	t.Helper()
 	dir = t.TempDir()
 	dbPath = snapshotUncheckpointedWAL(t, dir, true, `INSERT INTO store_meta(key,value) VALUES ('wal_only','`+walVal+`')`)
 	backupDir = filepath.Join(dir, "metadata-backup-20270102-030405")
 	mustOK(t, os.Mkdir(backupDir, 0o700))
-	raw, _ := json.Marshal(metadata.ArchiveIntentRecord{Version: 1, BackupDir: filepath.Base(backupDir), Files: []string{"metadata.db", "metadata.db-wal", "metadata.db-shm"}})
-	mustOK(t, os.WriteFile(filepath.Join(dir, metadata.ArchiveIntentLeaf), raw, 0o600))
+	writeIntent(t, dir, backupDir, "metadata.db", "metadata.db-wal", "metadata.db-shm")
 	return dir, dbPath, backupDir
 }
 
@@ -80,7 +85,16 @@ func assertMetaValue(t *testing.T, dbPath, key, want string) {
 	v, ok, err := s.GetMeta(key)
 	_ = s.Close()
 	if err != nil || !ok || v != want {
-		t.Fatalf("%s meta %s: v=%q ok=%v err=%v, want %q", dbPath, key, v, ok, err, want)
+		t.Fatalf("%s %s=%q(%v,%v)", dbPath, key, v, ok, err)
+	}
+}
+
+func assertActiveClear(t *testing.T, dir string) {
+	t.Helper()
+	for _, leaf := range []string{"metadata.db", "metadata.db-wal", "metadata.db-shm"} {
+		if _, err := os.Stat(filepath.Join(dir, leaf)); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("active %s remained in %s", leaf, dir)
+		}
 	}
 }
 
@@ -108,10 +122,8 @@ func TestArchiveMetadataArchivesDBAndSidecarsAndClearsVolumeBinding(t *testing.T
 	if resp.Error != "" || json.Unmarshal([]byte(resp.Text), &got) != nil || !got.OK || got.BackupDir != filepath.Join(dir, "metadata-backup-20270102-030405") {
 		t.Fatalf("dispatch=%+v parsed=%+v", resp, got)
 	}
+	assertActiveClear(t, dir)
 	for _, leaf := range []string{"metadata.db", "metadata.db-wal", "metadata.db-shm"} {
-		if _, err := os.Stat(filepath.Join(dir, leaf)); !errors.Is(err, os.ErrNotExist) {
-			t.Fatalf("active %s remained", leaf)
-		}
 		_, err := os.Stat(filepath.Join(got.BackupDir, leaf))
 		mustOK(t, err)
 	}
@@ -128,10 +140,15 @@ func TestArchiveMetadataArchivesDBAndSidecarsAndClearsVolumeBinding(t *testing.T
 	if second := archiveMetadataDB(dbPath); !second.OK || second.BackupDir != filepath.Join(dir, "metadata-backup-20270102-030405-1") {
 		t.Fatalf("second archive = %+v", second)
 	}
+	walDir := t.TempDir()
+	if r := archiveMetadataDB(snapshotUncheckpointedWAL(t, walDir, false, `INSERT INTO store_meta(key,value) VALUES ('wal_only','clean')`)); !r.OK {
+		t.Fatalf("clean WAL-without-SHM archive failed: %+v", r)
+	}
+	assertActiveClear(t, walDir)
 }
 
 func TestArchiveMetadataRefusesPendingFailedOfflineAndRecoveryRows(t *testing.T) {
-	cases := []struct {
+	for _, tc := range []struct {
 		name, sql string
 		p, f, o   int
 	}{
@@ -146,22 +163,17 @@ func TestArchiveMetadataRefusesPendingFailedOfflineAndRecoveryRows(t *testing.T)
 		{"prepared_create", `INSERT INTO prepared_creates (op_id,path,store_id,mirror_epoch,parent_path,parent_incarnation,mount_generation) VALUES ('0123456789abcdef0123456789abcdef','a','s',1,'.','p','g')`, 0, 0, 1},
 		{"hidden_hold", `INSERT INTO hidden_holds (hidden,name,inode,mtime_ns,ctime_ns,size,folder,linked,taken,at_mtime_ns,at_size,epoch,created_at) VALUES ('.nfs1','a',9,1,1,1,1,1,0,1,1,1,1)`, 0, 0, 1},
 		{"publishing_binding", `INSERT INTO spool_bindings (spool_id, incarnation, phase) VALUES (9,'inc','publishing')`, 0, 0, 1},
-	}
-	for _, tc := range cases {
+	} {
 		t.Run(tc.name, func(t *testing.T) {
 			dir := t.TempDir()
-			dbPath := seedArchiveDB(t, dir, tc.sql)
-			if got := archiveMetadataDB(dbPath); got.OK || got.Code != "spool_not_empty" || got.PendingSpool != tc.p || got.FailedSpool != tc.f || got.PendingOther != tc.o {
-				t.Fatalf("got %+v, want spool_not_empty (%d,%d,%d)", got, tc.p, tc.f, tc.o)
+			if got := archiveMetadataDB(seedArchiveDB(t, dir, tc.sql)); got.OK || got.Code != "spool_not_empty" || got.PendingSpool != tc.p || got.FailedSpool != tc.f || got.PendingOther != tc.o {
+				t.Fatalf("got %+v", got)
 			}
-			if matches, _ := filepath.Glob(filepath.Join(dir, "metadata-backup-*")); len(matches) != 0 {
-				t.Fatalf("refused archive left backup dirs: %v", matches)
+			if m, _ := filepath.Glob(filepath.Join(dir, "metadata-backup-*")); len(m) != 0 {
+				t.Fatalf("backup dirs created: %v", m)
 			}
 		})
 	}
-}
-
-func TestArchiveMetadataPercentEncodedPathAndWALInspection(t *testing.T) {
 	base := t.TempDir()
 	spaceDir, pctDir := filepath.Join(base, "Media Cache"), filepath.Join(base, "Media%20Cache")
 	mustOK(t, os.MkdirAll(spaceDir, 0o700))
@@ -169,12 +181,12 @@ func TestArchiveMetadataPercentEncodedPathAndWALInspection(t *testing.T) {
 	seedArchiveDB(t, spaceDir)
 	pctDB := seedArchiveDB(t, pctDir, `INSERT INTO spool_entries (nfs_path, spool_file, size, drain_state, created_at, updated_at) VALUES ('/p','p.bin',1,'ready',1,1)`)
 	if got := archiveMetadataDB(pctDB); got.OK || got.Code != "spool_not_empty" || got.PendingSpool != 1 {
-		t.Fatalf("Media%%20Cache inspected wrong DB: %+v", got)
+		t.Fatalf("Media%%20Cache: %+v", got)
 	}
 	for _, includeSHM := range []bool{true, false} {
 		dbPath := snapshotUncheckpointedWAL(t, t.TempDir(), includeSHM, `INSERT INTO spool_entries (nfs_path, spool_file, size, drain_state, created_at, updated_at) VALUES ('/w','w.bin',1,'ready',1,1)`)
 		if got := archiveMetadataDB(dbPath); got.OK {
-			t.Fatalf("uncheckpointed WAL (shm=%v) archived: %+v", includeSHM, got)
+			t.Fatalf("WAL shm=%v: %+v", includeSHM, got)
 		}
 		_, err := os.Stat(dbPath + "-wal")
 		mustOK(t, err)
@@ -196,7 +208,7 @@ func TestArchiveMetadataCrashAndRollbackRecovery(t *testing.T) {
 				return orig(oldfd, oldpath, newfd, newpath)
 			}
 			if got := archiveMetadataDB(dbPath); got.OK || got.Code != "error" {
-				t.Fatalf("%s error: %+v", leaf, got)
+				t.Fatalf("%s: %+v", leaf, got)
 			}
 			assertMetaValue(t, dbPath, "wal_only", "kept")
 		})
@@ -240,21 +252,27 @@ func TestArchiveMetadataCrashAndRollbackRecovery(t *testing.T) {
 			assertMetaValue(t, filepath.Join(backupDir, "metadata.db"), "wal_only", "archived")
 		})
 	}
-	for _, mode := range []string{"missing_wal", "duplicate_wal"} {
+	for _, mode := range []string{"missing_wal", "duplicate_wal", "unexpected_active_wal", "missing_backup_unexpected_wal"} {
 		t.Run(mode, func(t *testing.T) {
 			dir, dbPath, backupDir := setupCrashIntent(t, "x")
-			mustOK(t, os.Rename(dbPath, filepath.Join(backupDir, "metadata.db")))
-			if mode == "missing_wal" {
-				mustOK(t, os.Remove(dbPath+"-wal"))
+			if mode == "missing_backup_unexpected_wal" {
+				writeIntent(t, dir, backupDir, "metadata.db")
+				mustOK(t, os.Remove(backupDir))
 			} else {
-				mustOK(t, os.WriteFile(filepath.Join(backupDir, "metadata.db-wal"), []byte("backup-wal"), 0o600))
+				mustOK(t, os.Rename(dbPath, filepath.Join(backupDir, "metadata.db")))
+				if mode == "missing_wal" {
+					mustOK(t, os.Remove(dbPath+"-wal"))
+				} else if mode == "duplicate_wal" {
+					mustOK(t, os.WriteFile(filepath.Join(backupDir, "metadata.db-wal"), []byte("backup-wal"), 0o600))
+				} else {
+					writeIntent(t, dir, backupDir, "metadata.db")
+				}
 			}
 			if _, err := metadata.Open(dbPath); err == nil {
 				t.Fatalf("%s passed metadata.Open", mode)
 			}
-			if _, err := os.Stat(filepath.Join(dir, metadata.ArchiveIntentLeaf)); err != nil {
-				t.Fatalf("%s cleared intent", mode)
-			}
+			_, err := os.Stat(filepath.Join(dir, metadata.ArchiveIntentLeaf))
+			mustOK(t, err)
 			if mode == "duplicate_wal" {
 				if b, err := os.ReadFile(filepath.Join(backupDir, "metadata.db-wal")); err != nil || string(b) != "backup-wal" {
 					t.Fatalf("duplicate WAL overwritten: %q %v", b, err)
@@ -292,17 +310,16 @@ func TestArchiveMetadataRefusesActiveStoreDesiredStateAndUnsafePaths(t *testing.
 		}
 	}
 	o := &bridgeCacheOwner{}
-	for _, tc := range []struct {
-		err  error
-		want string
-	}{
-		{&cache.VolumeUUIDMismatchError{ExpectedUUID: "old-u", ObservedUUID: "new-u"}, "uuid_mismatch: saved=old-u server=new-u"},
-		{cache.ErrVolumeBinding, "binding_refused"},
-		{context.DeadlineExceeded, ""},
-	} {
-		o.status.Store(&bridgeCacheStatus{err: tc.err})
-		if got := o.volumeIdentityHealth(); got != tc.want {
-			t.Fatalf("health(%v) = %q, want %q", tc.err, got, tc.want)
-		}
+	o.status.Store(&bridgeCacheStatus{err: &cache.VolumeUUIDMismatchError{ExpectedUUID: "old-u", ObservedUUID: "new-u"}})
+	if o.volumeIdentityHealth() != "uuid_mismatch: saved=old-u server=new-u" {
+		t.Fatal("uuid health")
+	}
+	o.status.Store(&bridgeCacheStatus{err: cache.ErrVolumeBinding})
+	if o.volumeIdentityHealth() != "binding_refused" {
+		t.Fatal("binding health")
+	}
+	o.status.Store(&bridgeCacheStatus{err: context.DeadlineExceeded})
+	if o.volumeIdentityHealth() != "" {
+		t.Fatal("transport health")
 	}
 }

@@ -31,16 +31,15 @@ func TestVolumeUUIDMismatchClassification(t *testing.T) {
 		t.Fatalf("reformatted NAS = %v (%+v)", err, m)
 	}
 	for _, tc := range []struct {
-		name string
 		s    BindingStore
 		bind VolumeBinding
 	}{
-		{"backend", store, VolumeBinding{Version: 1, Backend: b, UUID: newUUID, BlockSize: 4 << 20}},
-		{"block", store, VolumeBinding{Version: 1, Backend: a, UUID: oldUUID, BlockSize: 1 << 20}},
-		{"corrupt", memBindingStore{volumeBindingKey: "{bad"}, orig},
+		{store, VolumeBinding{Version: 1, Backend: b, UUID: newUUID, BlockSize: 4 << 20}},
+		{store, VolumeBinding{Version: 1, Backend: a, UUID: oldUUID, BlockSize: 1 << 20}},
+		{memBindingStore{volumeBindingKey: "{bad"}, orig},
 	} {
 		if got := SaveVolumeBinding(tc.s, tc.bind); !errors.Is(got, ErrVolumeBinding) || errors.Is(got, ErrVolumeUUIDMismatch) {
-			t.Fatalf("%s = %v", tc.name, got)
+			t.Fatalf("non-mismatch = %v", got)
 		}
 	}
 	got := classifyVolumeErrorFor(testRedisErr("JM_CACHE_UUID_MISMATCH"), oldUUID)

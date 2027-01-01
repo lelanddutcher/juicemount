@@ -100,10 +100,14 @@ func RecoverArchiveIntentLocked(
 	if err != nil {
 		if errors.Is(err, unix.ENOENT) {
 			// Backup dir does not exist: safe to clear uncommitted intent ONLY
-			// if EVERY expected file is still present in the active directory.
-			for _, leaf := range intent.Files {
-				if !inActive[leaf] {
+			// if active files match intent.Files exactly (no missing expected
+			// files and no unexpected active sidecars).
+			for _, leaf := range allLeaves {
+				if expected[leaf] && !inActive[leaf] {
 					return ArchiveIntentRecord{}, false, fmt.Errorf("incomplete archive recovery: backup dir %q is absent and expected %s is missing", intent.BackupDir, leaf)
+				}
+				if !expected[leaf] && inActive[leaf] {
+					return ArchiveIntentRecord{}, false, fmt.Errorf("ambiguous archive recovery: unexpected %s present in active directory", leaf)
 				}
 			}
 			if err := unix.Unlinkat(dirFD, ArchiveIntentLeaf, 0); err != nil {
@@ -127,7 +131,7 @@ func RecoverArchiveIntentLocked(
 	// Strict reconciliation across both directories before touching any file:
 	// 1. Refuse duplicates (never overwrite via Renameat).
 	// 2. Refuse missing expected files (never silently lose a WAL or DB).
-	// 3. Refuse unexpected files already sitting in backupDir.
+	// 3. Refuse unexpected sidecars in EITHER active or backup directory.
 	for _, leaf := range allLeaves {
 		if inActive[leaf] && inBackup[leaf] {
 			return ArchiveIntentRecord{}, false, fmt.Errorf("ambiguous archive recovery: %s exists in both active and backup directories", leaf)
@@ -135,8 +139,8 @@ func RecoverArchiveIntentLocked(
 		if expected[leaf] && !inActive[leaf] && !inBackup[leaf] {
 			return ArchiveIntentRecord{}, false, fmt.Errorf("incomplete archive recovery: expected %s is missing from both active and backup directories", leaf)
 		}
-		if !expected[leaf] && inBackup[leaf] {
-			return ArchiveIntentRecord{}, false, fmt.Errorf("ambiguous archive recovery: unexpected %s present in backup directory", leaf)
+		if !expected[leaf] && (inActive[leaf] || inBackup[leaf]) {
+			return ArchiveIntentRecord{}, false, fmt.Errorf("ambiguous archive recovery: unexpected %s present outside archive intent", leaf)
 		}
 	}
 
