@@ -33,8 +33,12 @@ package manager
 // by name and recorded in the audit log (at most once a minute per token);
 // a token whose tombstone is gone is unknown, refused without a name.
 //
+// Scope. A token may be limited to projects and carry a write budget
+// (agentscope.go); what it did, and undoing that, is agentactivity.go.
+//
 // Lists and revokes. GET /api/agent-tokens: a person (from a Mac) lists
-// their own tokens, the admin every token. POST /api/agent-tokens/{id}/revoke
+// their own tokens, the admin every token (?ended=1: also the revoked and
+// expired ones still kept). POST /api/agent-tokens/{id}/revoke
 // or DELETE /api/agent-tokens/{id}: a person revokes their own, the admin
 // any. No agent may use these routes.
 //
@@ -59,6 +63,7 @@ import (
 	"net/http"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -113,6 +118,10 @@ type AgentToken struct {
 	ExpiresAt      int64  `json:"expires_at_ms"`
 	// RevokedAt: when it was revoked (0: it was not); kept as a tombstone.
 	RevokedAt int64 `json:"revoked_at_ms,omitempty"`
+	// Scoped, Projects, WriteBudgetBytes: agentscope.go.
+	Scoped           bool     `json:"scoped,omitempty"`
+	Projects         []string `json:"projects,omitempty"`
+	WriteBudgetBytes int64    `json:"write_budget_bytes,omitempty"`
 }
 
 // AgentTokenView is a token as the API lists it (no hash).
@@ -124,6 +133,14 @@ type AgentTokenView struct {
 	Mac        string `json:"mac"`
 	CreatedAt  int64  `json:"created_at_ms"`
 	ExpiresAt  int64  `json:"expires_at_ms"`
+	// Scoped: limited to Projects (none: it may touch nothing).
+	Scoped   bool     `json:"scoped,omitempty"`
+	Projects []string `json:"projects,omitempty"`
+	// WriteBudgetEnforced is false whenever there is a budget (agentscope.go).
+	WriteBudgetBytes    int64 `json:"write_budget_bytes,omitempty"`
+	WriteBudgetEnforced *bool `json:"write_budget_enforced,omitempty"`
+	// Ended: "revoked" or "expired", in a list that asked for those.
+	Ended string `json:"ended,omitempty"`
 }
 
 func agentTokenHash(token string) string {
@@ -221,7 +238,7 @@ func (s *PrincipalStore) agentTokensToKeepLocked() []AgentToken {
 }
 
 // mintAgentToken records a token the Mac mac of person personID mints.
-func (s *PrincipalStore) mintAgentToken(mac, personID, id, token, name string, days int) (AgentToken, error) {
+func (s *PrincipalStore) mintAgentToken(mac, personID, id, token, name string, days int, scope agentScope) (AgentToken, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	rec := s.recs[mac]
@@ -242,7 +259,12 @@ func (s *PrincipalStore) mintAgentToken(mac, personID, id, token, name string, d
 		return AgentToken{}, errors.New("agent token ID collision")
 	}
 	t := &AgentToken{ID: id, Name: name, Person: personID, Mac: mac, MacRequestedAt: rec.RequestedAt, MacDecidedAt: rec.DecidedAt,
-		SecretSHA256: agentTokenHash(token), CreatedAt: now.UnixMilli(), ExpiresAt: now.Add(time.Duration(days) * 24 * time.Hour).UnixMilli()}
+		CreatedAt: now.UnixMilli(), ExpiresAt: now.Add(time.Duration(days) * 24 * time.Hour).UnixMilli(),
+		Scoped: scope.Projects != nil, Projects: scope.Projects, WriteBudgetBytes: scope.WriteBudgetBytes}
+	if err := checkProjectsLocked(s.people[personID], t.Projects); err != nil {
+		return AgentToken{}, err
+	}
+	t.SecretSHA256 = t.secretHash(token)
 	s.agentTokens[id] = t
 	if err := s.saveStoreLocked(); err != nil {
 		delete(s.agentTokens, id)
@@ -251,14 +273,18 @@ func (s *PrincipalStore) mintAgentToken(mac, personID, id, token, name string, d
 	return *t, nil
 }
 
-// agentTokenWorks checks again that the token id still works (an agent's
-// edit, just before it is recorded).
-func (s *PrincipalStore) agentTokenWorks(id string) error {
+// agentTokenWorks checks again that the token still works, with the scope
+// the request was authorized under (an agent's edit, just before it is
+// recorded).
+func (s *PrincipalStore) agentTokenWorks(was *AgentToken) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	t := s.agentTokens[id]
+	t := s.agentTokens[was.ID]
 	if t == nil {
 		return errAgentTokenInvalid
+	}
+	if t.Scoped != was.Scoped || !slices.Equal(t.Projects, was.Projects) {
+		return errors.New("this agent token's projects changed during the request; try again")
 	}
 	return s.agentTokenProblemLocked(t, s.opts.Now())
 }
@@ -275,7 +301,7 @@ func (s *PrincipalStore) agentPerson(token string) (string, Person, AgentToken, 
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	t := s.agentTokens[m[1]]
-	if t == nil || subtle.ConstantTimeCompare([]byte(agentTokenHash(token)), []byte(t.SecretSHA256)) != 1 {
+	if t == nil || subtle.ConstantTimeCompare([]byte(t.secretHash(token)), []byte(t.SecretSHA256)) != 1 {
 		return "", Person{}, AgentToken{}, errAgentTokenInvalid
 	}
 	if err := s.agentTokenProblemLocked(t, s.opts.Now()); err != nil {
@@ -286,20 +312,44 @@ func (s *PrincipalStore) agentPerson(token string) (string, Person, AgentToken, 
 	return t.Mac, p, *t, nil
 }
 
+// viewLocked is a token as the API lists it.
+func (s *PrincipalStore) viewLocked(t *AgentToken) AgentTokenView {
+	v := AgentTokenView{ID: t.ID, Name: t.Name, Person: t.Person, Mac: t.Mac, CreatedAt: t.CreatedAt, ExpiresAt: t.ExpiresAt,
+		Scoped: t.scoped(), Projects: slices.Clone(t.Projects), WriteBudgetBytes: t.WriteBudgetBytes}
+	if v.WriteBudgetBytes != 0 {
+		v.WriteBudgetEnforced = new(bool)
+	}
+	if p := s.people[t.Person]; p != nil {
+		v.PersonName = p.Name
+	}
+	return v
+}
+
+func (s *PrincipalStore) viewOf(t AgentToken) AgentTokenView {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.viewLocked(&t)
+}
+
 // agentTokenViews lists the working tokens of a person ("" = everyone's),
-// by person, then creation.
-func (s *PrincipalStore) agentTokenViews(personID string) []AgentTokenView {
+// by person, then creation; with ended also the revoked and expired ones.
+func (s *PrincipalStore) agentTokenViews(personID string, ended bool) []AgentTokenView {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	now := s.opts.Now()
 	out := []AgentTokenView{}
 	for _, t := range s.agentTokens {
-		if personID != "" && t.Person != personID || s.agentTokenProblemLocked(t, now) != nil {
+		err := s.agentTokenProblemLocked(t, now)
+		revoked, expired := errors.Is(err, errAgentTokenRevoked), errors.Is(err, errAgentTokenExpired)
+		if personID != "" && t.Person != personID || err != nil && !(ended && (revoked || expired)) {
 			continue
 		}
-		v := AgentTokenView{ID: t.ID, Name: t.Name, Person: t.Person, Mac: t.Mac, CreatedAt: t.CreatedAt, ExpiresAt: t.ExpiresAt}
-		if p := s.people[t.Person]; p != nil {
-			v.PersonName = p.Name
+		v := s.viewLocked(t)
+		switch {
+		case revoked:
+			v.Ended = "revoked"
+		case expired:
+			v.Ended = "expired"
 		}
 		out = append(out, v)
 	}
@@ -366,6 +416,15 @@ func (a *agentAudit) writer() *auditlog.Writer {
 		a.w = w
 	}
 	return a.w
+}
+
+// catalogAudit is the Manager's one catalog audit log (it has a single
+// writer).
+func (a *API) catalogAudit(people *PrincipalStore) *agentAudit {
+	if a.agentAudit == nil {
+		a.agentAudit = &agentAudit{dir: catalogAuditDir(people)}
+	}
+	return a.agentAudit
 }
 
 // Close flushes and closes the log, if it was opened.
@@ -470,7 +529,9 @@ func (h *collectionsAPI) serveAgentTokens(w http.ResponseWriter, r *http.Request
 // routeAgentTokens dispatches
 //
 //	GET    /api/agent-tokens              list (a person: theirs; the admin: all)
-//	POST   /api/agent-tokens              mint {name, expires_in_days?} (a person's Mac only)
+//	POST   /api/agent-tokens              mint {name, expires_in_days?, projects?,
+//	                                      write_budget_bytes?} (a person's Mac only)
+//	POST   /api/agent-tokens/{id}/scope   narrow it (agentscope.go)
 //	POST   /api/agent-tokens/{id}/revoke  revoke
 //	DELETE /api/agent-tokens/{id}         revoke
 func (h *collectionsAPI) routeAgentTokens(w http.ResponseWriter, r *http.Request, _ *continuityService, actor collectionActor, parts []string) error {
@@ -487,7 +548,7 @@ func (h *collectionsAPI) routeAgentTokens(w http.ResponseWriter, r *http.Request
 		if actor.person != nil {
 			personID = actor.person.ID
 		}
-		writeJSON(w, http.StatusOK, map[string]any{"agent_tokens": h.people.agentTokenViews(personID)})
+		writeJSON(w, http.StatusOK, map[string]any{"agent_tokens": h.people.agentTokenViews(personID, r.URL.Query().Get("ended") == "1")})
 		return nil
 	case len(parts) == 0 && r.Method == http.MethodPost:
 		return h.mintAgentToken(w, r, actor)
@@ -498,6 +559,8 @@ func (h *collectionsAPI) routeAgentTokens(w http.ResponseWriter, r *http.Request
 	case len(parts) == 1 && r.Method == http.MethodDelete,
 		len(parts) == 2 && parts[1] == "revoke" && r.Method == http.MethodPost:
 		return h.revokeAgentToken(w, actor, parts[0])
+	case len(parts) == 2 && parts[1] == "scope" && r.Method == http.MethodPost:
+		return h.narrowAgentToken(w, r, actor, parts[0])
 	case len(parts) <= 2:
 		return failf(http.StatusMethodNotAllowed, "POST .../revoke or DELETE only")
 	}
@@ -509,10 +572,12 @@ func (h *collectionsAPI) mintAgentToken(w http.ResponseWriter, r *http.Request, 
 		return failf(http.StatusForbidden, "an agent token is minted by its person, from one of their own Macs")
 	}
 	var b struct {
-		Name          string `json:"name"`
-		ExpiresInDays int    `json:"expires_in_days"`
+		Name          string          `json:"name"`
+		ExpiresInDays int             `json:"expires_in_days"`
+		Projects      json.RawMessage `json:"projects"`
+		Budget        json.RawMessage `json:"write_budget_bytes"`
 	}
-	dec := json.NewDecoder(io.LimitReader(r.Body, 4096))
+	dec := json.NewDecoder(io.LimitReader(r.Body, 16<<10))
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(&b); err != nil {
 		return fmt.Errorf("%w: invalid JSON", errCollectionInput)
@@ -528,28 +593,31 @@ func (h *collectionsAPI) mintAgentToken(w http.ResponseWriter, r *http.Request, 
 	if days < 1 || days > agentTokenMaxDays {
 		return fmt.Errorf("%w: expires_in_days is 1-%d (default %d)", errCollectionInput, agentTokenMaxDays, agentTokenMaxDays)
 	}
+	scope, err := scopeInput(b.Projects, b.Budget)
+	if err == nil && scope.Projects != nil {
+		scope.Projects, err = h.people.projectForms(r, scope.Projects)
+	}
+	if err != nil {
+		return err
+	}
 	id, token, err := newAgentToken()
 	if err != nil {
 		return err
 	}
 	who := actor.auditWho()
 	rec := who
-	rec.Action, rec.Detail = "agent-token-mint", fmt.Sprintf("agent token %s %q, expires in %d days", id, name, days)
+	rec.Action, rec.Detail = "agent-token-mint", fmt.Sprintf("agent token %s %q, expires in %d days", id, name, days)+scope.describe()
 	unit, err := h.audit.intent(rec)
 	if err != nil {
 		return err
 	}
-	t, err := h.people.mintAgentToken(actor.mac, actor.person.ID, id, token, name, days)
+	t, err := h.people.mintAgentToken(actor.mac, actor.person.ID, id, token, name, days, scope)
 	h.audit.outcome(unit, who, err)
 	if err != nil {
 		return err
 	}
 	log.Printf("manager: agent token %s (%q) minted by %s (%s) from %s", t.ID, t.Name, actor.person.ID, actor.person.Name, actor.mac)
-	writeJSON(w, http.StatusOK, map[string]any{
-		"token": token,
-		"agent_token": AgentTokenView{ID: t.ID, Name: t.Name, Person: t.Person, PersonName: actor.person.Name, Mac: t.Mac,
-			CreatedAt: t.CreatedAt, ExpiresAt: t.ExpiresAt},
-	})
+	writeJSON(w, http.StatusOK, map[string]any{"token": token, "agent_token": h.people.viewOf(t)})
 	return nil
 }
 

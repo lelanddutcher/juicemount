@@ -251,6 +251,9 @@ func (c *collectionCall) findFilterOf(q url.Values, roots []string) (*findFilter
 		if _, err := c.active(id); err != nil {
 			return nil, err
 		}
+		if err := c.requireSeen(id); err != nil {
+			return nil, err
+		}
 		f.members = map[continuity.AssetID]bool{}
 		var after continuity.AssetID
 		for {
@@ -425,7 +428,7 @@ func (c *collectionCall) fileView(hint binder.Hint, st binder.FileStat) (FileVie
 	}
 	v := FileView{AssetID: hint.AssetID, Name: path.Base(st.Path), Label: asset.Label, PathHint: hint.Path,
 		Path: "/" + st.Path, Size: st.Size, Modified: st.Mtime.UTC(), Collections: []FileCollection{}}
-	if c.actor.person != nil && c.actor.person.Access != personAccessAll {
+	if c.actor.limited() {
 		// The live path is inside the grants; a stale hint, or the name the
 		// file was first catalogued with, may come from outside them.
 		if !c.actor.covers(hint.Path) {
@@ -438,7 +441,15 @@ func (c *collectionCall) fileView(hint binder.Hint, st binder.FileStat) (FileVie
 	if len(cols) > findCollectionsPerFile {
 		cols, v.MoreCollections = cols[:findCollectionsPerFile], true
 	}
+	budget := agentFindResolveBudget
 	for _, col := range cols {
+		ok, err := c.seesCollection(col.ID, &budget)
+		if err != nil {
+			return FileView{}, err
+		}
+		if !ok {
+			continue
+		}
 		v.Collections = append(v.Collections, FileCollection{col.ID, col.Name})
 	}
 	return v, nil

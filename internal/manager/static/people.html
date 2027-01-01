@@ -50,10 +50,25 @@ Refused writes fail on the Mac as a read-only error. Reading is not limited.</p>
 and edits collections as that person, within their grants, and never reads file contents. It stops working when it
 expires, is revoked, or its Mac is revoked or given to someone else, or its person is removed: from then on every new
 request is refused and no change it has not yet made is applied (a read already running may finish).</p>
+<p class="note-bad">Projects limit what an agent finds and edits through this Manager. They do not yet limit the files it
+reads or writes through its Mac's mount, and a write budget is only recorded, not enforced.</p>
 <table>
-  <thead><tr><th>Token</th><th>Person</th><th>Minted on</th><th>Created</th><th>Expires</th><th></th></tr></thead>
+  <thead><tr><th>Token</th><th>Person</th><th>Minted on</th><th>Limits</th><th>Created</th><th>Expires</th><th></th></tr></thead>
   <tbody id="agentTokens"></tbody>
 </table>
+<div id="activity" style="display:none">
+  <h3 id="activityTitle"></h3>
+  <p class="note" id="activityNote"></p>
+  <div class="row"><button class="primary" id="undo">Undo this agent's changes</button><span id="undoOut"></span></div>
+  <table>
+    <thead><tr><th>File</th><th>Change</th><th>Undo</th></tr></thead>
+    <tbody id="activityFiles"></tbody>
+  </table>
+  <table>
+    <thead><tr><th>Time</th><th>Collection edits, refusals and undos</th><th>Result</th></tr></thead>
+    <tbody id="activityCatalog"></tbody>
+  </table>
+</div>
 </div>
 
 <h2>Who changed what</h2>
@@ -149,18 +164,61 @@ summarized per file and 10-second window.</p>
     // 404 while continuity (JM_CONTINUITY) is off: no section.
     var h = { 'Content-Type': 'application/json' };
     if (key) h['X-JuiceMount-Admin-Key'] = key;
-    fetch('api/agent-tokens', { headers: h }).then(function (r) {
+    fetch('api/agent-tokens?ended=1', { headers: h }).then(function (r) {
       if (!r.ok) { document.getElementById('agentSection').style.display = 'none'; return; }
       return r.json().then(function (body) {
         document.getElementById('agentSection').style.display = '';
         document.getElementById('agentTokens').innerHTML = (body.agent_tokens || []).map(function (t) {
           return '<tr><td>' + esc(t.name) + '<br><code>' + esc(t.id) + '</code></td><td>' + esc(t.person_name || t.person) + '</td>' +
-            '<td><code>' + esc(t.mac) + '</code></td><td>' + when(t.created_at_ms) + '</td><td>' + when(t.expires_at_ms) + '</td>' +
-            '<td><button class="danger" data-revoke-token="' + esc(t.id) + '">Revoke</button></td></tr>';
-        }).join('') || '<tr><td colspan="6" class="note">No agent tokens.</td></tr>';
+            '<td><code>' + esc(t.mac) + '</code></td><td>' + limits(t) + '</td><td>' + when(t.created_at_ms) + '</td><td>' + when(t.expires_at_ms) + '</td>' +
+            '<td><button data-activity="' + esc(t.id) + '">Changes</button> ' + (t.ended ? '<span class="note">' + esc(t.ended) + '</span>'
+              : '<button data-limit="' + esc(t.id) + '">Limit</button> <button class="danger" data-revoke-token="' + esc(t.id) + '">Revoke</button>') + '</td></tr>';
+        }).join('') || '<tr><td colspan="7" class="note">No agent tokens.</td></tr>';
       });
     }, function () {});
   }
+
+  function limits(t) {
+    var out = t.scoped ? (t.projects || []).map(function (x) { return '<code>' + esc(x) + '</code>'; }).join(' ') || 'nothing' : 'as the person';
+    if (t.write_budget_bytes) out += '<br>' + mb(t.write_budget_bytes) + ' (not enforced)';
+    return out;
+  }
+  var shown = '', query = '';
+  function showActivity(a) {
+    shown = a.agent;
+    query = a.undone_at ? '?again=1' : !a.undoable && a.uncertain ? '?uncertain=1' : '';
+    document.getElementById('activity').style.display = '';
+    document.getElementById('activityTitle').textContent = 'Changes of ' + (a.token ? a.token.name : a.agent);
+    var note = [a.file_note || ''].concat(a.warnings || []);
+    if (a.undone_at) note.push('Undone on ' + when(a.undone_at) + '.');
+    document.getElementById('activityNote').textContent = note.join(' ');
+    var run = a.undo_run, done = {};
+    ((run && run.restored) || []).forEach(function (c) { done[c.path] = c; });
+    document.getElementById('activityFiles').innerHTML = (a.files || []).map(function (c) {
+      var d = done[c.path];
+      var undo = d ? (d.error ? '<span class="note-bad">' + esc(d.error) + '</span>' : 'copied to <code>' + esc(d.restored_at) + '</code>')
+        : c.undone ? 'restored as a copy already' : c.uncertain ? '<span class="note-bad">may have a copy already (the end of that undo is not on record): look beside the file</span>' : a.partial && c.version ? '<span class="note">a record is missing: restore by hand from Version history</span>'
+        : c.version ? 'brings back the version replaced on ' + when(c.replaced_at) + ', as a copy' : '<span class="note">' + esc(c.why) + '</span>';
+      return '<tr><td><code>' + esc(c.path) + '</code></td><td>' + esc(c.change) + '</td><td>' + undo + '</td></tr>';
+    }).join('') || '<tr><td colspan="3" class="note">No file change is recorded.</td></tr>';
+    document.getElementById('activityCatalog').innerHTML = (a.catalog || []).map(function (r) {
+      return '<tr><td>' + when(r.ts_ms) + '</td><td>' + esc(r.action) + '<br>' + esc(r.detail) + '</td><td>' +
+        esc(r.type === 'refused' ? 'refused' : r.reason || r.outcome || 'no outcome recorded') + '</td></tr>';
+    }).join('');
+    document.getElementById('undo').disabled = !(a.undoable || a.uncertain || a.undone_at) || !!a.partial || !!(run && run.running);
+    document.getElementById('undoOut').textContent = run ? (run.running ? 'Restoring: ' : 'Last undo: ') + run.done + ' of ' + run.total +
+      (run.failed ? ', ' + run.failed + ' failed' : '') : '';
+    if (run && run.running) window.setTimeout(function () { if (shown === a.agent) activity(a.agent); }, 2000);
+  }
+  function activity(id) { errBox.textContent = ''; api('GET', 'agent-activity/' + id).then(showActivity, fail); }
+  document.getElementById('undo').onclick = function () {
+    var id = shown, q = query;
+    if (!window.confirm('Bring back the earlier versions as copies beside the files? Nothing is overwritten or deleted.' +
+      (q === '?again=1' ? ' This was done before: the copies are made once more.' : q ? ' Some may be restored already: this can make second copies.' : ''))) return;
+    errBox.textContent = '';
+    this.disabled = true;
+    api('POST', 'agent-activity/' + id + '/undo' + q).then(function () { activity(id); }, function (e) { activity(id); window.setTimeout(function () { fail(e); }, 500); });
+  };
 
   document.getElementById('add').onclick = function () {
     var n = document.getElementById('newName');
@@ -175,6 +233,14 @@ summarized per file and 10-second window.</p>
     if (d.revokeToken && window.confirm('Revoke agent token ' + d.revokeToken + '? Its new requests are refused from now on, and so is any change not yet made.')) {
       errBox.textContent = '';
       api('POST', 'agent-tokens/' + d.revokeToken + '/revoke').then(loadTokens, fail);
+    }
+    if (d.activity) activity(d.activity);
+    if (d.limit) {
+      var list = window.prompt('Projects this agent may work in, separated by commas (for example /Clients/A). A limit can only be narrowed.');
+      if (list) {
+        errBox.textContent = '';
+        api('POST', 'agent-tokens/' + d.limit + '/scope', { projects: list.split(',').map(function (x) { return x.trim(); }).filter(Boolean) }).then(loadTokens, fail);
+      }
     }
     if (d.policy && window.confirm('Let Macs that belong to no person write everywhere again? This has an effect only while no person is limited to grants.')) change('policy', { restrict_unassigned: false });
   });
