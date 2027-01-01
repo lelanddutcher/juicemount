@@ -12,7 +12,12 @@ LISTENER=""
 trap '[ -z "$LISTENER" ] || kill "$LISTENER" 2>/dev/null; rm -rf "$WORK"' EXIT
 export FAKE_LOG="$WORK/calls.log" FAKE_DIR="$WORK/fake" FAKE_SERVER="$SERVER"
 export FAKE_COMMIT=1111111111111111111111111111111111111111
-mkdir -p "$WORK/bin" "$FAKE_DIR"
+mkdir -p "$WORK/bin" "$FAKE_DIR" "$WORK/proc"
+# The machine: one real disk, 64 GB of memory, FUSE (tests 32-35 change it).
+echo '/dev/sda1 / ext4 rw 0 0' > "$WORK/proc/mounts"
+echo 'MemTotal:       67108864 kB' > "$WORK/proc/meminfo"
+printf 'nodev\tfuse\n' > "$WORK/proc/filesystems"
+export JM_SETUP_PROC="$WORK/proc" JM_SETUP_FUSE_DEV=/dev/null
 
 pass=0
 ok() { pass=$((pass + 1)); printf 'ok %d - %s\n' "$pass" "$1"; }
@@ -234,6 +239,12 @@ case "$*" in
   *) exit 1 ;;
 esac
 SH
+cat > "$WORK/bin/df" <<'SH'
+#!/usr/bin/env bash
+# Fake df -Pk: $FAKE_DF is "size used available" in KiB (default 1 TB).
+set -- ${FAKE_DF:-1000000000 100000000 900000000}
+printf 'Filesystem 1024-blocks Used Available Capacity Mounted on\nx %s %s %s 10%% /\n' "$1" "$2" "$3"
+SH
 # docker runs under the setup's `env -i`, so every fake reads its settings
 # from a file the run helpers write (the FAKE_* variables of that run).
 cat > "$WORK/bin/modinfo" <<'SH'
@@ -248,10 +259,11 @@ for f in "$WORK/bin/"*; do sed -i "2i . '$WORK/fake.env'" "$f"; done
 chmod +x "$WORK/bin/"*
 PLAIN="$WORK/bin-plain"
 mkdir -p "$PLAIN"
-for t in curl docker modinfo; do ln -sf "$WORK/bin/$t" "$PLAIN/$t"; done
+for t in curl docker modinfo df; do ln -sf "$WORK/bin/$t" "$PLAIN/$t"; done
 
 # run: TrueNAS fakes on PATH. run_plain: a plain Docker host.
-save_fakes() { export -p | grep -E '^declare -x FAKE_' > "$WORK/fake.env" || true; }
+# %q, not `export -p`: bash 3.2 writes a multi-line value that no shell reads back.
+save_fakes() { local v; for v in $(compgen -e FAKE_); do printf 'export %s=%q\n' "$v" "${!v}"; done > "$WORK/fake.env"; }
 run() {
   save_fakes
   set +e
@@ -830,8 +842,7 @@ ok "happy-path --upgrade updates atomically, preserves secrets, redis.acl, COMPO
 
 # 23b. Bucket versions on --upgrade: turned on where .env says nothing and the
 #      disk has room, with the cost in the plan; an explicit choice stays.
-fake_df() { printf '#!/bin/sh\necho "Filesystem 1024-blocks Used Available Capacity Mounted"\necho "x 1000000000 %s %s 1%% /"\n' "$1" "$2" > "$WORK/dfbin"; chmod +x "$WORK/dfbin"; cp "$WORK/dfbin" "$PLAIN/df"; }
-real_df="$(readlink "$PLAIN/df" 2>/dev/null || true)"; rm -f "$PLAIN/df"
+fake_df() { export FAKE_DF="1000000000 $1 $2"; }
 upgrade_versions() { # .env line or "" -> runs the upgrade
   setup_v999
   sed -i '/^JM_OBJ_VERSIONING=/d' "$D/compose/.env"
@@ -868,7 +879,7 @@ FAKE_TRASH="$((350 << 30)) 7" upgrade_versions ""
 fake_df 900000000 100000000
 upgrade_versions ""
 ! grep -q '^JM_OBJ_VERSIONING=' "$D/compose/.env" && grep -q 'stay off: only 10 % of the disk is free (95 GB)' "$WORK/err" || fail "a nearly full disk keeps versions off"
-rm -f "$PLAIN/df"; [ -z "$real_df" ] || ln -s "$real_df" "$PLAIN/df"
+unset FAKE_DF
 ok "--upgrade turns bucket versions on with the cost in the plan; an explicit choice or a nearly full disk keeps them off"
 
 # 24. Auto-rollback on up -d failure and health-check failure when jm-compose EXISTED pre-upgrade.
@@ -1068,5 +1079,132 @@ run_plain --upgrade --yes --dir "$D" --release v9.9.9
 run_plain --upgrade --allow-downgrade --yes --dir "$D" --release v9.9.9
 [ "$rc" = 0 ] && [ "$(envval "$D/compose/.env" JM_SETUP_RELEASE)" = 9.9.9 ] || fail "--allow-downgrade failed"
 ok "version downgrades are refused unless --allow-downgrade is passed"
+
+# 32. [D-H4] A RAM disk is refused before anything is downloaded or written:
+#     tmpfs, ramfs, QNAP's /dev/ramN system folders, zram, an overlay whose
+#     changes live on tmpfs. JM_SETUP_ALLOW_SMALL_DISK does not let one past.
+WREAL="$(cd -P "$WORK" && pwd -P)"
+mounts() { printf '/dev/sda1 / ext4 rw 0 0\n%s\n' "$@" > "$WORK/proc/mounts"; }
+for m in "tmpfs $WREAL tmpfs rw 0 0:tmpfs" "none $WREAL ramfs rw 0 0:ramfs" "/dev/ram0 $WREAL ext2 rw 0 0:/dev/ram0 (ext2)" "/dev/ram $WREAL ext2 rw 0 0:/dev/ram (ext2)" \
+  "/dev/zram1 $WREAL ext4 rw 0 0:/dev/zram1 (ext4)"; do
+  reset; mounts "${m%%:*}"
+  JM_SETUP_ALLOW_SMALL_DISK=1 run_plain --yes --dir "$D"
+  [ "$rc" = 1 ] && grep -q "juicemount-setup: $D is on a RAM disk (${m#*:}, mounted at $WREAL), which loses everything at the next restart; pick a folder on a data pool or volume with --dir" "$WORK/err" &&
+    nothing_written "$D" && ! grep -q 'releases/' "$FAKE_LOG" || fail "RAM disk ${m%%:*} refused"
+done
+reset; mounts "tmpfs /cow tmpfs rw 0 0" "overlay $WREAL overlay rw,lowerdir=/ro,upperdir=/cow/upper,workdir=/cow/work 0 0"
+run_plain --yes --dir "$D"
+[ "$rc" = 1 ] && grep -q "is on a RAM disk (an overlay whose changes live on tmpfs, mounted at $WREAL)" "$WORK/err" && nothing_written "$D" || fail "overlay over tmpfs refused"
+reset; mounts "/dev/ram0 /c\\040w ext2 rw 0 0" "overlay $WREAL overlay rw,upperdir=/c\\040w/up,workdir=/c\\040w/wk 0 0"
+run_plain --yes --dir "$D"
+[ "$rc" = 1 ] && grep -q "RAM disk (an overlay whose changes live on /dev/ram0 (ext2), mounted at $WREAL)" "$WORK/err" || fail "overlay over /dev/ram0 (escaped space) refused"
+reset; echo "/dev/sdb1 $WREAL/elsewhere ext4 rw 0 0" > "$WORK/proc/mounts"
+run_plain --yes --dir "$D"
+[ "$rc" = 1 ] && grep -q "mounts names no disk that holds $WREAL, so juicemount-setup cannot check" "$WORK/err" && nothing_written "$D" || fail "no mount for the folder: refused"
+reset; mounts "/dev/sdb1 /cow ext4 rw 0 0" "overlay $WREAL overlay rw,lowerdir=/ro,upperdir=/cow/upper,workdir=/cow/work 0 0" "tmpfs $WREAL/elsewhere tmpfs rw 0 0"
+run_plain --dry-run --dir "$D"
+[ "$rc" = 0 ] || fail "overlay on a real disk, beside a tmpfs at a longer path, accepted (rc=$rc)"
+ok "a RAM disk (tmpfs, ramfs, /dev/ramN, zram, overlay over tmpfs) is refused before any download; an overlay on a disk is not"
+
+# 33. The TrueNAS boot pool and a small system disk are refused for a new
+#     install; JM_SETUP_ALLOW_SMALL_DISK lets a test machine past the size;
+#     a started install on a small disk still starts.
+reset; mounts "boot-pool/ROOT/25.04 $WREAL zfs rw 0 0"
+run_plain --yes --dir "$D"
+[ "$rc" = 1 ] && grep -q "$D is on the TrueNAS boot pool (boot-pool/ROOT/25.04), the system disk; pass --pool" "$WORK/err" && nothing_written "$D" || fail "boot pool refused"
+mounts "/dev/md0 $WREAL ext4 rw 0 0"
+FAKE_DF="2400000 1000000 1400000" run_plain --yes --dir "$D"
+[ "$rc" = 1 ] && grep -q "$D is on a disk too small for JuiceMount (ext4 at $WREAL: 2.3 GB, 1.3 GB free; it needs at least 16 GB with 4 GB free), which is usually the system disk; pick a folder" "$WORK/err" &&
+  nothing_written "$D" || fail "2.3 GB system disk refused"
+FAKE_DF="1000000000 999000000 1000000" run_plain --yes --dir "$D"
+[ "$rc" = 1 ] && grep -q '953.7 GB, 1.0 GB free' "$WORK/err" || fail "a large disk with 1 GB free refused"
+FAKE_DF="2400000 1000000 1400000" JM_SETUP_ALLOW_SMALL_DISK=1 run_plain --dry-run --dir "$D"
+[ "$rc" = 0 ] && grep -q 'WARNING: .* is on a small disk (2.3 GB, 1.3 GB free); going on because JM_SETUP_ALLOW_SMALL_DISK=1' "$WORK/err" || fail "JM_SETUP_ALLOW_SMALL_DISK=1 lets a small disk past"
+mounts
+run_plain --yes --dir "$D"
+[ "$rc" = 0 ] || fail "install on a large disk (rc=$rc)"
+FAKE_DF="2400000 1000000 1400000" run_plain --dir "$D"
+[ "$rc" = 0 ] && grep -q 'Sign-in key:' "$WORK/out" || fail "a started install on a small disk is not refused"
+FAKE_DF="2400000 1000000 1400000" FAKE_REDIS_RUNNING=true FAKE_RENDERED_ACL="$NEW_ACL" run_plain --upgrade --yes --dir "$D"
+[ "$rc" = 0 ] && grep -q 'Sign-in key:' "$WORK/out" || fail "--upgrade on a small disk is not refused (rc=$rc)"
+ok "the boot pool and a small or full disk are refused for a new install, with the size; a started install is not"
+
+# 34. /dev/fuse: checked on every run, with what to do.
+reset
+JM_SETUP_FUSE_DEV="$WORK/nofuse" run_plain --yes --dir "$D"
+[ "$rc" = 1 ] && grep -q "$WORK/nofuse is missing although this kernel has FUSE.*mknod -m 666 $WORK/nofuse c 10 229" "$WORK/err" && nothing_written "$D" || fail "missing device node: mknod"
+printf 'nodev\tproc\n' > "$WORK/proc/filesystems"
+JM_SETUP_FUSE_DEV="$WORK/nofuse" run_plain --yes --dir "$D"
+[ "$rc" = 1 ] && grep -q "this system has not loaded FUSE.*Run 'modprobe fuse' as root.*modules-load.d" "$WORK/err" && nothing_written "$D" || fail "no FUSE: modprobe"
+: > "$WORK/nofuse"
+JM_SETUP_FUSE_DEV="$WORK/nofuse" run_plain --yes --dir "$D"
+[ "$rc" = 1 ] && grep -q 'exists but is not a device' "$WORK/err" || fail "a plain file is not /dev/fuse"
+rm "$WORK/nofuse"; ln -s "$WORK/gone" "$WORK/nofuse"
+JM_SETUP_FUSE_DEV="$WORK/nofuse" run_plain --yes --dir "$D"
+[ "$rc" = 1 ] && grep -q 'exists but is not a device' "$WORK/err" || fail "a broken link is not /dev/fuse"
+printf 'nodev\tfuse\n' > "$WORK/proc/filesystems"; rm "$WORK/nofuse"
+ok "a missing /dev/fuse stops setup before it writes, saying to load FUSE or create the device"
+
+# 35. The media worker's memory follows the machine's memory.
+for m in 67108864:24576:2048 8388608:3072:768 2097152:768:192 1048576:512:128; do
+  reset; echo "MemTotal: ${m%%:*} kB" > "$WORK/proc/meminfo"
+  run_plain --yes --dir "$D"
+  lim="${m#*:}"; res="${lim#*:}"; lim="${lim%%:*}"
+  [ "$rc" = 0 ] && [ "$(envval "$D/compose/.env" JM_FARM_MEM_LIMIT)" = "${lim}m" ] && [ "$(envval "$D/compose/.env" JM_FARM_MEM_RESERVATION)" = "${res}m" ] &&
+    grep -q "Memory: .* GB; media worker limit $lim MB (reserved $res MB)" "$WORK/err" || fail "memory ${m%%:*} kB: limit ${lim}m, reserved ${res}m"
+  if [ "${m%%:*}" -lt 3500000 ]; then grep -q 'WARNING: *JuiceMount wants at least 4 GB' "$WORK/err" || fail "warning below 4 GB"
+  else ! grep -q 'wants at least 4 GB' "$WORK/err" || fail "no warning at ${m%%:*} kB"; fi
+done
+reset; : > "$WORK/proc/meminfo"
+run_plain --yes --dir "$D"
+[ "$rc" = 0 ] && ! grep -q '^JM_FARM_MEM' "$D/compose/.env" || fail "unknown memory keeps the compose defaults"
+echo 'MemTotal:       67108864 kB' > "$WORK/proc/meminfo"
+ok "a new install sizes the media worker's memory to the machine (3/8, at least 512 MB; reserve a quarter, at most 2 GB)"
+
+# 36. No bash 4 construct in setup or lib/: QNAP's shell is bash 3.2. The
+#     whole suite also runs under it (docker run bash:3.2).
+if grep -nE '\b(mapfile|readarray|coproc)\b|(declare|local|typeset) -[a-zA-Z]*[An]|\$\{[A-Za-z_][A-Za-z0-9_]*(\[[^]]*\])?(,,?|\^\^?)\}|\|&|&>>|\$\{[A-Za-z_][A-Za-z0-9_]*@[QEPAaUuLK]\}|\bwait -n\b|EPOCH(SECONDS|REALTIME)|shopt -s (globstar|lastpipe)' \
+  "$SCRIPT" "$HERE"/lib/*.sh | grep -vE '^[^:]+:[0-9]+:[[:space:]]*#' > "$WORK/bash4"; then fail "bash 4 only: $(cat "$WORK/bash4")"; fi
+ok "juicemount-setup.sh and lib/ use no bash 4 construct"
+
+# 37. BusyBox (QNAP): realpath without -m, or none, and find without -quit.
+eval "$(sed -n '/^real_sh()/,/^}/p' "$SCRIPT")"
+mkdir -p "$WORK/rp/a/b"; ln -s "$WREAL/rp/a/b" "$WORK/rp/ln"; ln -s .. "$WORK/rp/a/b/up"; ln -s /nonexistent/x "$WORK/rp/dang"
+for c in "$WREAL/rp/ln/c/../d:$WREAL/rp/a/b/d" "$WREAL/rp/ln/up/b/./x:$WREAL/rp/a/b/x" "$WREAL/rp/dang/y:/nonexistent/x/y" \
+  "rp/ln/..:$WREAL/rp/a" "/../..:/" "$WREAL/rp//a///b/:$WREAL/rp/a/b" "$WREAL/rp/ln/../../rp:$WREAL/rp/rp"; do
+  got="$(cd "$WREAL" && real_sh "${c%%:*}")"
+  [ "$got" = "${c#*:}" ] || fail "real_sh ${c%%:*} is '$got', want '${c#*:}'"
+  if realpath -m / >/dev/null 2>&1; then [ "$(cd "$WREAL" && realpath -m -- "${c%%:*}")" = "$got" ] || fail "real_sh ${c%%:*} differs from GNU realpath -m"; fi
+done
+real_find="$(command -v find)"; real_rp="$(command -v realpath || true)"
+mkdir -p "$WORK/bin-bb" "$WORK/share-real/full/x"; ln -s "$WREAL/share-real" "$WORK/share"; : > "$WORK/share-real/full/x/y"
+cat > "$WORK/bin-bb/find" <<SH
+#!/bin/sh
+for a; do [ "\$a" != -quit ] || { echo "find: unrecognized: -quit" >&2; exit 1; }; done
+exec $real_find "\$@"
+SH
+for rp in busybox missing; do
+  # BusyBox 1.38 takes -m and -- for paths: it fails, yet prints each one that exists.
+  if [ "$rp" = busybox ]; then cat <<SH
+#!/bin/sh
+[ "\$1" = -m ] || exec $real_rp "\$@"
+for a; do if [ -e "\$a" ]; then $real_rp "\$a"; else echo "realpath: \$a: No such file or directory" >&2; fi; done; exit 1
+SH
+  else printf '#!/bin/sh\necho "realpath: not found" >&2; exit 127\n'; fi > "$WORK/bin-bb/realpath"
+  chmod +x "$WORK/bin-bb/"*
+  reset; save_fakes; rm -rf "$WORK/share-real/jm"
+  set +e
+  (cd "$WORK" && PATH="$WORK/bin-bb:$PLAIN:$PATH" setsid bash "$SCRIPT" --host nas.example --yes --dir share/jm/../jm > "$WORK/out" 2> "$WORK/err" < /dev/null); rc=$?
+  set -e
+  [ "$rc" = 0 ] && [ -f "$WREAL/share-real/jm/compose/.env" ] && grep -q -- "- $WREAL/share-real/jm/redis:/data" "$WREAL/share-real/jm/compose/docker-compose.yml" ||
+    fail "$rp realpath: --dir through a link installs at the real folder (rc=$rc)"
+  reset; save_fakes
+  set +e
+  PATH="$WORK/bin-bb:$PLAIN:$PATH" setsid bash "$SCRIPT" --host nas.example --yes --dir "$WORK/share/full" > "$WORK/out" 2> "$WORK/err" < /dev/null; rc=$?
+  set -e
+  [ "$rc" = 1 ] && grep -q 'already holds files but no JuiceMount settings' "$WORK/err" && [ ! -e "$WORK/share-real/full/compose" ] ||
+    fail "$rp realpath, find without -quit: a folder with files refused"
+done
+ok "without GNU realpath -m or find -quit: --dir resolves links and .., and a folder with files is still refused"
 
 echo "juicemount-setup tests: $pass passed"

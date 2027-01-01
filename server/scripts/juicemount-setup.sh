@@ -4,7 +4,9 @@
 #   curl -fsSL https://raw.githubusercontent.com/lelanddutcher/juicemount/main/server/scripts/juicemount-setup.sh | sudo bash
 #
 # Runs in the TrueNAS SCALE shell or on any Linux host with Docker Compose v2.
-# Needs only bash, coreutils, curl and docker. The person running it types no
+# Needs only bash 3.2 or newer (the shell of QNAP and older NAS systems),
+# coreutils (GNU or BusyBox), curl, docker and /dev/fuse. It refuses to install onto a RAM disk, the TrueNAS
+# boot pool or a small system disk. The person running it types no
 # secret, digest or path:
 #
 #   1. Finds the storage. TrueNAS (midclt present) or --pool: a dataset
@@ -81,6 +83,16 @@ NEW_SETTINGS=(JM_OBJ_PER_MAC_SERVER=1 JM_OBJ_PER_MAC=1 COMPOSE_PROFILES=per-mac 
 DIGESTS=(JM_MANAGER_DIGEST JM_FARM_DIGEST JM_FARM_RENDER_DIGEST JM_RESPPROXY_DIGEST)
 SAFE_PATH_RE='^/[A-Za-z0-9._/-]*$'
 FIRST_PARTY_RE='lelanddutcher/(juicemount-manager|juicemount-migrator|jm-respproxy|juicefarm)'
+# What the machine is, read from these (tests point them at fakes).
+PROC="${JM_SETUP_PROC:-/proc}"
+FUSE_DEV="${JM_SETUP_FUSE_DEV:-/dev/fuse}"
+# The smallest disk a new install accepts: smaller is a system partition
+# (Synology's is 2.3 GB) or a boot card. JM_SETUP_ALLOW_SMALL_DISK=1 lets a
+# test machine past it; nothing lets a RAM disk past.
+MIN_DISK_GB=16
+MIN_FREE_GB=4
+# Lines for a new install's .env, sized to this machine (farm_memory).
+FARM_MEM_LINES=""
 
 say() { printf '%s\n' "$*" >&2; }
 die() { printf 'juicemount-setup: %s\n' "$*" >&2; exit 1; }
@@ -165,7 +177,36 @@ cleanup() {
 }
 
 real() { # path -> absolute, .. and symlinks resolved
-  realpath -m -- "$1" 2>/dev/null || die "cannot resolve the path $1"
+  local out
+  # BusyBox realpath (QNAP) has no -m: it fails, yet prints each argument
+  # that exists. Its output counts only when it succeeds.
+  if out="$(realpath -m -- "$1" 2>/dev/null)" && [ -n "$out" ]; then printf '%s\n' "$out"; return 0; fi
+  real_sh "$1" || die "cannot resolve the path $1"
+}
+
+# realpath -m in the shell: each existing link is followed as it is met, so
+# the path built so far is always physical and ".." can simply drop its last
+# part; parts that do not exist are kept as written.
+real_sh() {
+  local todo="$1" out=/ part link hops=0
+  case "$todo" in /*) ;; *) todo="$PWD/$todo" ;; esac
+  while [ -n "$todo" ]; do
+    part="${todo%%/*}"
+    if [ "$part" = "$todo" ]; then todo=""; else todo="${todo#*/}"; fi
+    case "$part" in
+      ''|.) continue ;;
+      ..) out="${out%/*}"; [ -n "$out" ] || out=/; continue ;;
+    esac
+    if [ -L "${out%/}/$part" ]; then
+      hops=$((hops + 1)); [ "$hops" -le 40 ] || return 1
+      link="$(readlink -- "${out%/}/$part")" || return 1
+      case "$link" in /*) out=/ ;; esac
+      todo="$link${todo:+/$todo}"
+    else
+      out="${out%/}/$part"
+    fi
+  done
+  printf '%s\n' "$out"
 }
 
 refuse_system_dir() { # path label
@@ -243,10 +284,22 @@ preflight() {
   need docker "Docker is not installed. On TrueNAS, open Apps and choose a pool for apps first."
   need curl "curl is not installed."
   local t
-  for t in od realpath sha256sum; do need "$t" "$t (coreutils) is not installed."; done
+  for t in od sha256sum; do need "$t" "$t (coreutils) is not installed."; done
   docker info >/dev/null 2>&1 || die "Docker is not running, or this user may not use it: run this command as root. On TrueNAS, open Apps and choose a pool for apps first."
   docker compose version >/dev/null 2>&1 || die "Docker Compose v2 (docker compose) is not installed."
   [ -r /dev/urandom ] || die "/dev/urandom is not readable."
+  check_fuse
+}
+
+# The storage (juicefs, juicefarm) mounts through /dev/fuse; Docker refuses to
+# start a container whose device is missing, after setup wrote the install.
+check_fuse() {
+  [ ! -c "$FUSE_DEV" ] || return 0
+  [ ! -e "$FUSE_DEV" ] && [ ! -L "$FUSE_DEV" ] || die "$FUSE_DEV exists but is not a device, so JuiceMount cannot mount its storage. Remove it, run 'modprobe fuse' as root and run this command again. Nothing was changed."
+  if grep -qw fuse "$PROC/filesystems" 2>/dev/null; then
+    die "$FUSE_DEV is missing although this kernel has FUSE, so JuiceMount cannot mount its storage. Create it as root with 'mknod -m 666 $FUSE_DEV c 10 229' and run this command again. Nothing was changed."
+  fi
+  die "$FUSE_DEV is missing: this system has not loaded FUSE, which JuiceMount needs to mount its storage. Run 'modprobe fuse' as root (and add the line 'fuse' to /etc/modules-load.d/fuse.conf so it loads at every start), then run this command again. A NAS system without a FUSE module cannot run the JuiceMount server. Nothing was changed."
 }
 
 fetch() { # url dest
@@ -345,7 +398,79 @@ cannot_enter() {
   [ ! -x "$p" ] || [ ! -r "$p" ]
 }
 # Files anywhere below (empty folders do not count).
-holds_files() { [ -d "$1" ] && [ -n "$(find "$1" -mindepth 1 ! -type d -print -quit 2>/dev/null)" ]; }
+# Not -quit: BusyBox find may lack it, and its error would read as "empty".
+holds_files() { [ -d "$1" ] && [ -n "$(find "$1" -mindepth 1 ! -type d -print 2>/dev/null | head -n 1)" ]; }
+
+# ---- the disk and memory of this machine --------------------------------------
+
+# "source|type|mountpoint|options" of the mount that holds the existing
+# absolute path $1: the longest mount point above it, the last one mounted
+# when several share it.
+mount_of() {
+  awk -v p="$1" '
+    { mp = $2; gsub(/\\040/, " ", mp)
+      if ((mp == "/" || p == mp || index(p, mp "/") == 1) && length(mp) >= best) {
+        best = length(mp); line = $1 "|" $3 "|" mp "|" $4
+      } }
+    END { if (line != "") print line }' "$PROC/mounts"
+}
+
+gb() { awk -v k="$1" 'BEGIN { printf "%.1f", k / 1048576 }'; } # KiB -> GB
+
+# A new install writes every block of the volume below $ROOT. Refuse a RAM
+# disk (QNAP's system folders, tmpfs, zram: gone at the next restart), the
+# TrueNAS boot pool, and a disk too small to be a data disk.
+check_target_disk() {
+  local p dev="" fstype="" mp="" opts="" up size="" avail="" over="" ram="" pick
+  pick="pick a folder on a data pool or volume with --dir, for example --dir /volume1/juicemount on Synology or --dir /share/CACHEDEV1_DATA/juicemount on QNAP"
+  p="$ROOT"
+  while [ ! -d "$p" ]; do p="$(dirname "$p")"; done
+  p="$(cd -P "$p" 2>/dev/null && pwd -P)" || die "cannot enter $p to check its disk."
+  [ -r "$PROC/mounts" ] || die "cannot read $PROC/mounts, so juicemount-setup cannot check that $ROOT is on a real disk. Nothing was changed."
+  IFS='|' read -r dev fstype mp opts < <(mount_of "$p") || true
+  [ -n "$fstype" ] && [ -n "$mp" ] || die "$PROC/mounts names no disk that holds $p, so juicemount-setup cannot check that $ROOT is on a real disk. Nothing was changed."
+  # An overlay keeps its changes in its upper folder: judge that one's disk.
+  if [ "$fstype" = overlay ]; then
+    up="$(printf '%s\n' "$opts" | tr ',' '\n' | sed -n 's/^upperdir=//p' | sed -n 1p | sed 's/\\040/ /g')"
+    if [ -n "$up" ]; then
+      IFS='|' read -r dev fstype _ _ < <(mount_of "$up") || true
+      [ -n "$fstype" ] || die "$PROC/mounts names no disk that holds $up, the changes of the overlay at $mp, so juicemount-setup cannot check that $ROOT is on a real disk. Nothing was changed."
+      over="an overlay whose changes live on "
+    fi
+  fi
+  case "$fstype" in tmpfs|ramfs|rootfs|devtmpfs) ram="$fstype" ;; esac
+  # QNAP mounts its system folders from /dev/ram (no number) or /dev/ramN.
+  case "$dev" in /dev/ram|/dev/ram[0-9]*|/dev/zram[0-9]*) ram="$dev ($fstype)" ;; esac
+  [ -z "$ram" ] || die "$ROOT is on a RAM disk ($over$ram, mounted at $mp), which loses everything at the next restart; $pick. Nothing was changed."
+  case "$dev" in boot-pool|boot-pool/*|freenas-boot|freenas-boot/*)
+    die "$ROOT is on the TrueNAS boot pool ($dev), the system disk; pass --pool with a data pool, or --dir with a folder under /mnt/<pool>. Nothing was changed." ;;
+  esac
+  read -r size avail < <(df -Pk "$p" 2>/dev/null | awk 'NR == 2 { printf "%.0f %.0f\n", $2, $4 }') || true
+  [[ "${size:-}" =~ ^[0-9]+$ && "${avail:-}" =~ ^[0-9]+$ ]] || die "could not read the size of the disk that holds $ROOT (df -Pk $p). Nothing was changed."
+  if [ "$size" -lt $((MIN_DISK_GB * 1048576)) ] || [ "$avail" -lt $((MIN_FREE_GB * 1048576)) ]; then
+    if [ "${JM_SETUP_ALLOW_SMALL_DISK:-0}" = 1 ]; then
+      say "WARNING: $ROOT is on a small disk ($(gb "$size") GB, $(gb "$avail") GB free); going on because JM_SETUP_ALLOW_SMALL_DISK=1."
+      return 0
+    fi
+    die "$ROOT is on a disk too small for JuiceMount ($fstype at $mp: $(gb "$size") GB, $(gb "$avail") GB free; it needs at least $MIN_DISK_GB GB with $MIN_FREE_GB GB free), which is usually the system disk; $pick. Nothing was changed."
+  fi
+}
+
+# The media worker's memory limit for a new install, from this machine's
+# memory: 3/8 of it (the compose default 12g is 3/8 of 32 GB), at least 512
+# MB. Its soft floor is a quarter of that, at most the compose default 2g.
+# Sets FARM_MEM_LINES and FARM_MEM_PLAN; nothing when memory is unknown.
+FARM_MEM_PLAN=""
+farm_memory() {
+  local kb lim res
+  kb="$(awk '$1 == "MemTotal:" { print $2; exit }' "$PROC/meminfo" 2>/dev/null || true)"
+  [[ "$kb" =~ ^[1-9][0-9]*$ ]] || return 0
+  lim=$((kb * 3 / 8 / 1024)); [ "$lim" -ge 512 ] || lim=512
+  res=$((lim / 4)); [ "$res" -le 2048 ] || res=2048
+  FARM_MEM_LINES="JM_FARM_MEM_LIMIT=${lim}m"$'\n'"JM_FARM_MEM_RESERVATION=${res}m"
+  FARM_MEM_PLAN="  Memory:    $(gb "$kb") GB; media worker limit ${lim} MB (reserved ${res} MB)"
+  [ "$kb" -ge 3500000 ] || FARM_MEM_PLAN="$FARM_MEM_PLAN"$'\n'"  WARNING:   JuiceMount wants at least 4 GB of memory; with less, media work is slow and may stop."
+}
 
 # An unmounted or locked dataset shows an empty folder; refuse instead of
 # taking that folder for an empty install. A folder with content where a
@@ -534,6 +659,7 @@ write_check_env() { # path [existing .env]
     else
       printf 'JM_FARM_STORAGE_CAPACITY_BYTES=%s\n' "$CAPACITY"
       printf 'JM_FARM_NODE_META_URL=redis://farm@%s:30179/1\n' "$HOST"
+      [ -z "$FARM_MEM_LINES" ] || printf '%s\n' "$FARM_MEM_LINES"
       printf '%s\n' "${NEW_SETTINGS[@]}"
       for spec in "${NEW_SECRETS[@]}"; do
         k="${spec%%:*}" n="${spec##*:}"
@@ -613,6 +739,7 @@ write_env() { # path: a new .env, never over an existing one
       printf 'JM_FARM_NODE_META_URL=redis://farm@%s:30179/1\n' "$HOST"
       printf '# Per-Mac object keys and bucket versioning: on for this new install (COMPOSE-ROLLOUT.md).\n'
       printf '%s\n' "${NEW_SETTINGS[@]}"
+      [ -z "$FARM_MEM_LINES" ] || printf '# Media worker memory, sized to this machine when it was installed.\n%s\n' "$FARM_MEM_LINES"
     } > "$tmp"
   )
   # ln refuses an existing target: an install's .env is never replaced.
@@ -846,9 +973,10 @@ check_tcp_congestion() {
 # hand-made Compose project, or loose containers) would fight over ports
 # and data.
 check_no_other_juicemount() {
-  local proj img name
+  local proj img name id
   local -a ids=()
-  mapfile -t ids < <(docker ps -aq)
+  # No mapfile: bash 3.2 (QNAP, macOS) lacks it.
+  while read -r id; do [ -z "$id" ] || ids+=("$id"); done < <(docker ps -aq)
   [ ${#ids[@]} -gt 0 ] || return 0
   # .Config.Image keeps the reference as written; `docker ps` shows only an
   # image ID for an image pinned by digest alone. "|", not a tab: a tab is
@@ -1385,6 +1513,7 @@ main() {
 
   # Fresh, or installed but never started: stage, render and check
   # everything before the first write.
+  check_target_disk
   stage_release
   stage_files
   subs="$(data_subdirs "$STAGE/src/docker-compose.yml" "$COMPOSE_DATA_PREFIX")"
@@ -1419,7 +1548,7 @@ main() {
   [ ! -d "$CDIR/overlays" ] || cp -R "$CDIR/overlays/." "$P/overlays/"
   CAPACITY="$(storage_capacity)"
   [[ "$CAPACITY" =~ ^[0-9]+$ ]] && [ "$CAPACITY" -gt 0 ] || die "could not read the storage size for $ROOT."
-  if [ "$installed" = 1 ]; then write_check_env "$P/.env" "$CDIR/.env"; else write_check_env "$P/.env"; fi
+  if [ "$installed" = 1 ]; then write_check_env "$P/.env" "$CDIR/.env"; else farm_memory; write_check_env "$P/.env"; fi
   DC="$P/jm-compose"
   write_wrapper "$DC" "$P"
   validate_compose "$ROOT"
@@ -1447,6 +1576,7 @@ main() {
   say "  Import:    $(import_lines | sed 's/:ro$//' | tr '\n' ' ')(read-only)"
   say "  Ports:     $(ports_summary)"
   say "  Manager:   http://$HOST:30190"
+  [ -z "$FARM_MEM_PLAN" ] || say "$FARM_MEM_PLAN"
   [ "$MODE" != zfs ] || say "  Note:      exclude $ROOT_DS/bucket from recursive snapshot tasks (INSTALL-TrueNAS.md)."
   say ""
   [ "$DRY" = 0 ] || { say "Dry run: every check passed; nothing was changed."; exit 0; }
