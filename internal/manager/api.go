@@ -101,6 +101,8 @@ type API struct {
 	volTrash *volumeTrash
 	// history is the version history (history.go); nil with a mount.
 	history *historyKeeper
+	// branches makes project branches (branches.go); nil with a mount.
+	branches *branchKeeper
 	// agentAudit is the catalog audit log (agenttokens.go).
 	agentAudit *agentAudit
 
@@ -322,8 +324,12 @@ func Register(outer *http.ServeMux, prefix string, cfg Config) *JobManager {
 		historyCtx, stopHistory := context.WithCancel(context.Background())
 		mgr.onStopAll(stopHistory)
 		go a.history.run(historyCtx)
+		branchCtx, stopBranches := context.WithCancel(context.Background())
+		mgr.onStopAll(stopBranches)
+		a.branches = newBranchKeeper(branchCtx, cfg.StateFile)
 	}
 	a.registerHistory(mux, prefix)
+	a.registerBranches(mux, prefix)
 	mux.HandleFunc(prefix+"/api/trash/list", a.auth(a.handleTrashList))
 	mux.HandleFunc(prefix+"/api/trash/op", a.auth(a.handleTrashOp))
 	mux.HandleFunc(prefix+"/api/trash/prepare", a.auth(a.handleTrashPrepare))

@@ -39,6 +39,9 @@ func (v *View) LostVersions(context.Context, HistoryRules, int, bool, func(*Entr
 	return 0, errors.ErrUnsupported
 }
 func (s *Selection) In(*Entry) bool { return false }
+func (v *View) Diff(context.Context, string, string, DiffLimits) (*Diff, error) {
+	return nil, errors.ErrUnsupported
+}
 
 func perform(context.Context, *Request, func(int)) *Reply {
 	return &Reply{Err: asError(errors.ErrUnsupported)}

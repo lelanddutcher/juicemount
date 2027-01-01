@@ -42,6 +42,7 @@
     'migrations',
     'trash',
     'history',
+    'branches',
     'destinations',
     'backups',
     'maintenance',
@@ -123,6 +124,10 @@
     if (name === 'history') {
       initHistoryOnce();
       refreshHistory();
+    }
+    if (name === 'branches') {
+      initBranchesOnce();
+      refreshBranches();
     }
     // SLICE 6: lazy-init Maintenance. Wires the per-card Run buttons
     // and resumes any SSE stream that was open when the user
@@ -3159,6 +3164,111 @@
       el.hidden = true;
       el.classList.remove('ok');
     }, 4000);
+  }
+
+  // ================================================================
+  // Branches (internal/manager/branches.go).
+  // ================================================================
+
+  let branchesInited = false;
+  let branchPoll = null;
+
+  function initBranchesOnce() {
+    if (branchesInited) return;
+    branchesInited = true;
+    $('#branch-form').addEventListener('submit', (e) => { e.preventDefault(); createBranch(); });
+    $('#diff-form').addEventListener('submit', (e) => { e.preventDefault(); compareFolders(); });
+  }
+
+  function branchSay(msg) {
+    const el = $('#branch-error');
+    el.textContent = msg;
+    el.hidden = !msg;
+  }
+
+  function textRow(text, button, onClick) {
+    const li = document.createElement('li');
+    const span = document.createElement('span');
+    span.textContent = text;
+    li.append(span);
+    if (button) {
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.textContent = button;
+      b.addEventListener('click', onClick);
+      li.append(b);
+    }
+    return li;
+  }
+
+  async function refreshBranches() {
+    clearTimeout(branchPoll);
+    try {
+      const d = await api('GET', '/api/branches');
+      $('#branch-create').disabled = $('#diff-run').disabled = !d.available;
+      if (!d.available) branchSay('Branches need the standard install, where the Manager reads the volume\'s metadata.');
+      $('#branch-list').replaceChildren(...d.branches.map((b) => {
+        const what = b.status === 'running' ? `being made, ${(b.entries || 0).toLocaleString()} files and folders so far`
+          : b.status === 'done' ? `${(b.entries || 0).toLocaleString()} files and folders`
+            : 'FAILED: ' + b.error;
+        const line = `${b.to} from ${b.from}: ${what} (${new Date(b.started_at).toLocaleString()})`;
+        if (b.status !== 'done') return textRow(line);
+        return textRow(line, 'See what changed', () => {
+          $('#diff-from').value = b.from;
+          $('#diff-to').value = b.to;
+          compareFolders();
+        });
+      }));
+      if (d.branches.some((b) => b.status === 'running') && location.hash === '#/branches') {
+        branchPoll = setTimeout(refreshBranches, 2000);
+      }
+    } catch (e) {
+      branchSay(e.message || String(e));
+    }
+  }
+
+  async function createBranch() {
+    branchSay('');
+    $('#branch-create').disabled = true;
+    try {
+      await api('POST', '/api/branches', { from: $('#branch-from').value, to: $('#branch-to').value });
+    } catch (e) {
+      branchSay(e.message || String(e));
+    }
+    $('#branch-create').disabled = false;
+    await refreshBranches();
+  }
+
+  async function compareFolders() {
+    branchSay('');
+    const summary = $('#diff-summary');
+    const list = $('#diff-list');
+    list.replaceChildren();
+    summary.hidden = false;
+    summary.textContent = 'Comparing…';
+    $('#diff-run').disabled = true;
+    try {
+      const q = new URLSearchParams({ from: $('#diff-from').value, to: $('#diff-to').value });
+      const d = await api('GET', '/api/branches/diff?' + q);
+      let text = `${d.added.toLocaleString()} added, ${d.removed.toLocaleString()} removed, ${d.changed.toLocaleString()} changed.`;
+      if (d.partial) text = `NOT COMPLETE: ${d.partial} In the part that was read: ${text}`;
+      else if (!d.added && !d.removed && !d.changed) text = 'No difference in names, sizes or dates of change.';
+      if (d.more) text += ` The list shows the first ${d.changes.length.toLocaleString()}.`;
+      summary.textContent = text;
+      const size = (n) => formatBytesHuman(n || 0);
+      list.replaceChildren(...d.changes.map((c) => {
+        let more = '';
+        if (c.kind === 'file') {
+          more = c.change === 'changed' ? ` (${size(c.from_size)} → ${size(c.to_size)})`
+            : ` (${size(c.change === 'added' ? c.to_size : c.from_size)})`;
+        }
+        return textRow(`${c.change}: ${c.path}${c.kind === 'folder' ? '/' : ''}${more}`);
+      }));
+    } catch (e) {
+      summary.hidden = true;
+      branchSay(e.message || String(e));
+    }
+    $('#diff-run').disabled = false;
   }
 
   // ================================================================
