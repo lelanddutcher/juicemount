@@ -572,15 +572,31 @@ func (h *doorReadHandle) Close() error {
 	if !h.closed.CompareAndSwap(false, true) {
 		return nil
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), doorStatTimeout)
-	defer cancel()
-	err := h.cl.Release(ctx, h.ino, h.fh)
+	err := h.release(context.Background())
+	if errors.Is(err, enginehost.ErrNoPlace) {
+		// A lane that is taken sent nothing: the helper would keep the file open for
+		// good. The release waits for a place, but not the open that made room in the
+		// pool of handles (closeHandles), and for doorWriteCloseTimeout at most.
+		go func() {
+			end, cancel := context.WithTimeout(context.Background(), doorWriteCloseTimeout)
+			defer cancel()
+			_, _ = onLane(end, func() (struct{}, error) { return struct{}{}, h.release(end) })
+		}()
+		return nil
+	}
 	for _, gone := range []error{enginehost.ErrClosed, io.EOF, io.ErrUnexpectedEOF, syscall.EPIPE, syscall.ECONNRESET, net.ErrClosed} {
 		if errors.Is(err, gone) {
 			return nil
 		}
 	}
 	return mapErr(err)
+}
+
+// release is one Release of the handle, in doorStatTimeout.
+func (h *doorReadHandle) release(parent context.Context) error {
+	ctx, cancel := context.WithTimeout(parent, doorStatTimeout)
+	defer cancel()
+	return h.cl.Release(ctx, h.ino, h.fh)
 }
 
 var wireTypes = map[uint8]uint32{1: unix.S_IFREG, 2: unix.S_IFDIR, 3: unix.S_IFLNK, 4: unix.S_IFIFO, 5: unix.S_IFBLK, 6: unix.S_IFCHR, 7: unix.S_IFSOCK}

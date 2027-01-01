@@ -555,6 +555,9 @@ func (c *folderHelper) ReadDir(ctx context.Context, ino uint64, plus bool, _ uin
 }
 
 func (c *folderHelper) Readlink(ctx context.Context, ino uint64) (string, error) {
+	if err := c.begin(ctx, "readlink"); err != nil {
+		return "", err
+	}
 	at, err := c.find(ino)
 	if err != nil {
 		return "", err

@@ -178,8 +178,13 @@ func (e *DirectEngine) resolveIno(ctx context.Context, cl hybridClient, ref Node
 	return cur, nil
 }
 
-// errNoHelper is the EIO of a call that no helper took.
+// errNoHelper is the EIO of a call that no helper took while the next one is expected
+// (blipParkWindow). A change answers it with "try later" (foregroundErr).
 var errNoHelper = fmt.Errorf("no engine helper: %w", syscall.EIO)
+
+// errHelperGone is the EIO of a call that no helper took, or whose helper went away,
+// when none has answered for blipParkWindow: an outage, which is told.
+var errHelperGone = fmt.Errorf("no engine helper for %v: %w", blipParkWindow, syscall.EIO)
 
 // helperAway reports that the volume has no mount and its helper is not there now.
 func (h *JuiceMountHandler) helperAway() bool {
@@ -191,11 +196,43 @@ func (h *JuiceMountHandler) helperAway() bool {
 // expected (blipParkWindow): the read is good a moment later. An error would end the
 // program, and a database would call its file damaged.
 func (e *DirectEngine) restarts(err error) bool {
-	if err == nil || !blipParkEnabled || !e.lost(err) {
-		return false
-	}
+	return err != nil && blipParkEnabled && e.lost(err) && e.awayShort()
+}
+
+// awayShort reports that no helper has been away, or not for blipParkWindow yet.
+func (e *DirectEngine) awayShort() bool {
 	at := e.awayAt.Load()
 	return at == 0 || time.Since(time.Unix(0, at)) < blipParkWindow
+}
+
+// client is the helper for a call, or errNoHelper. Past blipParkWindow without one it
+// is errHelperGone.
+func (e *DirectEngine) client() (hybridClient, error) {
+	if cl := e.src.Client(); cl != nil {
+		return cl, nil
+	}
+	e.awayAt.CompareAndSwap(0, time.Now().UnixNano())
+	if blipParkEnabled && !e.awayShort() {
+		return nil, errHelperGone
+	}
+	return nil, errNoHelper
+}
+
+// heard keeps when the helper went away, if err says that it did (helperCut): a helper
+// that dies in each call is away as one that is not there. Any other end of a call is
+// an answer. Past blipParkWindow the cut is errHelperGone.
+func (e *DirectEngine) heard(err error) error {
+	if !helperCut(err) {
+		if e.awayAt.Load() != 0 {
+			e.awayAt.Store(0)
+		}
+		return err
+	}
+	e.awayAt.CompareAndSwap(0, time.Now().UnixNano())
+	if blipParkEnabled && !e.awayShort() {
+		return fmt.Errorf("%w: %v", errHelperGone, err)
+	}
+	return err
 }
 
 type directPair[A, B any] struct {
@@ -208,26 +245,21 @@ func directCall[T any](ctx context.Context, e *DirectEngine, check func(hybridCl
 	if err := checkWrite(ctx, liveWrite(&e.closed, ctx), refs, bad, names...); err != nil {
 		return zero, err
 	}
-	cl := e.src.Client()
-	switch {
-	case cl == nil:
-		e.awayAt.CompareAndSwap(0, time.Now().UnixNano())
-		return zero, errNoHelper
-	case e.awayAt.Load() != 0:
-		e.awayAt.Store(0)
+	cl, err := e.client()
+	if err != nil {
+		return zero, err
 	}
 	if check != nil && !check(cl) {
 		return zero, syscall.ENOSYS
 	}
 	inos := make([]uint64, len(refs))
 	for i, r := range refs {
-		var err error
 		if inos[i], err = e.resolveIno(ctx, cl, r); err != nil {
-			return zero, err
+			return zero, e.heard(err)
 		}
 	}
 	v, err := fn(cl, inos)
-	if err != nil {
+	if err = e.heard(err); err != nil {
 		return zero, writeErr(ctx, err)
 	}
 	return v, nil
@@ -321,9 +353,16 @@ func (e *DirectEngine) Lookup(ctx context.Context, parent NodeRef, name string) 
 		}
 		return a, err
 	}
-	return e.directAttr(ctx, hybridClient.SupportsMeta, []NodeRef{parent}, !validMetaName(name), nil, func(cl hybridClient, inos []uint64) (wire.Attr, error) { return cl.Lookup(ctx, inos[0], name) })
+	return readWhenFree(ctx, func() (EngineMetaAttr, error) {
+		return e.directAttr(ctx, hybridClient.SupportsMeta, []NodeRef{parent}, !validMetaName(name), nil, func(cl hybridClient, inos []uint64) (wire.Attr, error) { return cl.Lookup(ctx, inos[0], name) })
+	})
 }
 func (e *DirectEngine) ReadDir(ctx context.Context, dir NodeRef, plus bool, offset uint64, maxEntries uint32, cookieVerf uint64, afterName string) (EngineReadDirPage, error) {
+	return readWhenFree(ctx, func() (EngineReadDirPage, error) {
+		return e.readDir(ctx, dir, plus, offset, maxEntries, cookieVerf, afterName)
+	})
+}
+func (e *DirectEngine) readDir(ctx context.Context, dir NodeRef, plus bool, offset uint64, maxEntries uint32, cookieVerf uint64, afterName string) (EngineReadDirPage, error) {
 	return directCall(ctx, e, hybridClient.SupportsMeta, []NodeRef{dir}, false, nil, func(cl hybridClient, inos []uint64) (EngineReadDirPage, error) {
 		r, err := cl.ReadDir(ctx, inos[0], plus, offset, maxEntries, cookieVerf, []byte(afterName))
 		if err != nil {
@@ -345,7 +384,9 @@ func (e *DirectEngine) ReadDir(ctx context.Context, dir NodeRef, plus bool, offs
 	})
 }
 func (e *DirectEngine) Readlink(ctx context.Context, ref NodeRef) (string, error) {
-	return directCall(ctx, e, hybridClient.SupportsMeta, []NodeRef{ref}, false, nil, func(cl hybridClient, inos []uint64) (string, error) { return cl.Readlink(ctx, inos[0]) })
+	return readWhenFree(ctx, func() (string, error) {
+		return directCall(ctx, e, hybridClient.SupportsMeta, []NodeRef{ref}, false, nil, func(cl hybridClient, inos []uint64) (string, error) { return cl.Readlink(ctx, inos[0]) })
+	})
 }
 func (e *DirectEngine) StatFS(ctx context.Context) (EngineStatFS, error) {
 	return directCall(ctx, e, hybridClient.SupportsMeta, nil, false, nil, func(cl hybridClient, _ []uint64) (EngineStatFS, error) {

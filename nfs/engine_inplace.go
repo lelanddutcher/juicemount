@@ -194,6 +194,15 @@ func (e *DirectEngine) lost(err error) bool {
 	if errors.Is(err, errNoHelper) || errors.As(err, &refused) && refused.Op == wire.OpHello {
 		return true
 	}
+	return helperCut(err)
+}
+
+// helperCut reports that a helper went away in a call, before its answer. A wrapped
+// errno is a net.Error too: errHelperGone is none.
+func helperCut(err error) bool {
+	if err == nil || errors.Is(err, errHelperGone) {
+		return false
+	}
 	if _, answered := hybridErr(err); answered || errors.Is(err, context.DeadlineExceeded) { // which is a net.Error too
 		return false
 	}
