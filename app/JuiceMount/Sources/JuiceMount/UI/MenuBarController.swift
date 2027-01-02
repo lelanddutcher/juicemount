@@ -105,6 +105,11 @@ final class MenuBarController: NSObject {
             updaterController.startUpdater()
             updaterStarted = true
         }
+        // E-21: keep Sparkle strictly user-driven (zero silent downloads or
+        // automatic installs); opt-in background update checks use the
+        // lightweight read-only notice in ServerController.
+        updaterController.updater.automaticallyChecksForUpdates = false
+        updaterController.updater.automaticallyDownloadsUpdates = false
         updaterController.checkForUpdates(nil)
     }
 
@@ -398,6 +403,16 @@ final class MenuBarController: NSObject {
         }
     }
 
+    /// Closes all windows and popovers before handing off to a freshly
+    /// launched copy in `/Applications` (E-25).
+    func closeWindowsForRelaunch() {
+        if popover.isShown { popover.performClose(nil) }
+        onboardingWindow?.close()
+        preferencesWindow?.close()
+        searchWindow?.close()
+        previousVersionsWindow?.close()
+    }
+
     func openSearchWindow() {
         if let window = searchWindow {
             window.makeKeyAndOrderFront(nil)
@@ -481,13 +496,14 @@ final class MenuBarController: NSObject {
                     self.server.start()
                 }
             case .error, .disconnected:
-                // Review P2-A: Continue from a failed state used to silently
-                // no-op — the user fixed the backend, re-ran the checks
-                // (green), clicked Continue, and nothing happened. Drive the
-                // recovery the popover prescribes ("Stop everything, then
-                // Start") for them.
-                self.server.stop { [weak self] in
-                    self?.server.start()
+                // E-10: if nothing is running (e.g. a failed first Start),
+                // retry Start directly instead of forcing a full Stop first.
+                if !NFSBridge.isRunning {
+                    self.server.start()
+                } else {
+                    self.server.stop { [weak self] in
+                        self?.server.start()
+                    }
                 }
             default:
                 break // already starting/running — nothing to do

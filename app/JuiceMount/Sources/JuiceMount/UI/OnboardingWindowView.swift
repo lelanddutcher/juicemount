@@ -179,6 +179,14 @@ struct OnboardingWindowView: View {
     /// H-3 L3: privileged eject helper. nil while the first check runs.
     @State private var helper: UnmountHelperReadiness?
     @State private var helperBusy = false
+    /// E-10: single plain-English NAS / Manager address entry.
+    @State private var serverAddressDraft = ""
+    @State private var serverAddressError: String?
+    @State private var serverAddressSavedNote: String?
+
+    private var appLocationIssue: AppLocationGuard.Issue? {
+        AppBundleMover.currentIssue
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
@@ -186,21 +194,78 @@ struct OnboardingWindowView: View {
             VStack(alignment: .leading, spacing: 4) {
                 Text("Welcome to JuiceMount")
                     .font(.title2.bold())
-                Text("Let's make sure this Mac has everything the mount needs. JuiceMount streams your storage as a local volume — these three pieces make that work.")
+                Text("Let's make sure this Mac has everything the mount needs. JuiceMount streams your storage as a local volume — enter your NAS address and review the checks below.")
                     .font(.callout)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
 
+            if let locationIssue = appLocationIssue {
+                HStack(alignment: .top, spacing: 10) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .foregroundStyle(MenuPopoverView.glanceAmber)
+                        .padding(.top, 2)
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(locationIssue.headline)
+                            .font(.subheadline.weight(.semibold))
+                        Text("\(locationIssue.shortExplanation) \(locationIssue.guidance)")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                        Button(locationIssue.canOfferAutomaticMove
+                               ? (locationIssue.copiesInsteadOfMoves ? "Copy to Applications…" : "Move to Applications…")
+                               : "Open Applications Folder") {
+                            AppBundleMover.guideOrMoveToApplications()
+                        }
+                        .controlSize(.small)
+                    }
+                    Spacer()
+                }
+                .padding(10)
+                .background(
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .fill(MenuPopoverView.glanceAmber.opacity(0.12))
+                )
+            }
+
             Divider()
 
-            VStack(alignment: .leading, spacing: 5) {
+            // E-10: one plain-English server address box (hostname, IP, or Manager URL)
+            // so first-time users never have to hand-type `redis://host:port/db`.
+            VStack(alignment: .leading, spacing: 6) {
+                Text("Server address")
+                    .font(.subheadline.weight(.semibold))
+                HStack(spacing: 8) {
+                    TextField("nas.local, 10.0.0.5, or http://nas:30190", text: $serverAddressDraft)
+                        .textFieldStyle(.roundedBorder)
+                        .font(.body.monospaced())
+                        .onSubmit { applyServerAddress() }
+                    Button("Apply & Check") { applyServerAddress() }
+                        .disabled(serverAddressDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || checking)
+                }
+                if let serverAddressError {
+                    Text(serverAddressError)
+                        .font(.caption)
+                        .foregroundStyle(.red)
+                        .fixedSize(horizontal: false, vertical: true)
+                } else if let serverAddressSavedNote {
+                    Text(serverAddressSavedNote)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                } else {
+                    Text("Enter your NAS hostname, IP address, or Manager web address. JuiceMount fills in the connection details automatically.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+
                 Toggle("Use this Mac's existing private network", isOn: Binding(
                     get: { server.preferences.useExistingPrivateNetwork },
                     set: { server.preferences.useExistingPrivateNetwork = $0 }
                 ))
                 if server.preferences.useExistingPrivateNetwork {
-                    Text("Connect this Mac to your NAS through Tailscale or your trusted VPN. In Preferences → Connection, set Redis URL to the NAS's private address. Set the S3 endpoint override only if the stored object-store address is unreachable from this Mac. No JuiceMount Link pairing code is needed.")
+                    Text("Uses your Mac's LAN, Tailscale, or trusted VPN route directly. No JuiceMount Link pairing code is needed.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
@@ -240,12 +305,16 @@ struct OnboardingWindowView: View {
 
                 checkRow(
                     ok: report.map(\.backendReachable),
-                    title: "Redis connection",
-                    passDetail: "TCP connection succeeded at \(report?.backendDetail ?? ""). This does not verify TLS, Redis authentication, or access to stored files.",
-                    failDetail: "Can't reach Redis (\(report?.backendDetail ?? "")).",
-                    fixHint: server.preferences.useExistingPrivateNetwork
-                        ? "Check that this Mac's private network is connected. In Preferences → Connection, enter the NAS's private Redis address, then Re-check. A JuiceMount Link pairing code is not required."
-                        : "Check that the server is running and the Redis URL in Preferences → Connection points at it. Link pairing is checked when JuiceMount starts."
+                    title: "NAS connection",
+                    passDetail: "Reached your server at \(report?.backendDetail ?? ""). Authentication and volume access are checked when you Start.",
+                    failDetail: ServerAddressInput.isUnconfiguredDefaultRedisURL(server.preferences.redisURL)
+                        ? "No NAS address entered yet."
+                        : "Can't reach the server (\(report?.backendDetail ?? "")).",
+                    fixHint: ServerAddressInput.isUnconfiguredDefaultRedisURL(server.preferences.redisURL)
+                        ? "Enter your NAS hostname, IP address, or Manager web address in the Server address box above, then click Apply & Check."
+                        : (server.preferences.useExistingPrivateNetwork
+                            ? "Confirm your NAS is powered on and this Mac is on the same network or VPN. You can also adjust advanced settings or request server access in Preferences → Connection."
+                            : "Check that the server is running and Link is configured in Preferences → Connection.")
                 ) {
                     Button("Open Preferences…") {
                         (NSApp.delegate as? AppDelegate)?.menuBarController?.openPreferencesWindow()
@@ -285,12 +354,24 @@ struct OnboardingWindowView: View {
                     VStack(alignment: .leading, spacing: 2) {
                         Text("Mount permission")
                             .font(.body.weight(.medium))
-                        Text("macOS may ask for your administrator password when JuiceMount creates the mount folder, and separately ask JuiceMount for permission to access network volumes.")
+                        Text("macOS may ask for an administrator password when JuiceMount creates the mount folder or approves background helpers, and separately ask JuiceMount for permission to access network volumes.")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                             .fixedSize(horizontal: false, vertical: true)
                     }
                     Spacer()
+                }
+
+                Divider()
+                VStack(alignment: .leading, spacing: 4) {
+                    Toggle("Check for updates automatically", isOn: Binding(
+                        get: { server.preferences.automaticUpdateChecksEnabled },
+                        set: { server.setAutomaticUpdateChecksEnabled($0) }
+                    ))
+                    Text("Checks GitHub once a day and shows a notice in the menu when a newer JuiceMount release is available. Never downloads or installs automatically.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
             }
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -332,7 +413,15 @@ struct OnboardingWindowView: View {
         .padding(20)
         .frame(width: 480)
         .frame(minHeight: 430)
-        .onAppear { runChecks() }
+        .onAppear {
+            if serverAddressDraft.isEmpty {
+                serverAddressDraft = ServerAddressInput.displayAddress(
+                    redisURL: server.preferences.redisURL,
+                    managerURL: server.preferences.managerURL
+                )
+            }
+            runChecks()
+        }
         // Re-check when the user comes back from System Settings. runChecks
         // is single-flight and every probe is bounded, so repeated focus
         // changes cannot stack work or hang the window.
@@ -348,6 +437,23 @@ struct OnboardingWindowView: View {
     private var continueTitle: String {
         guard let r = report else { return "Continue" }
         return r.criticalOK ? "Continue" : "Continue Anyway"
+    }
+
+    private func applyServerAddress() {
+        serverAddressError = nil
+        serverAddressSavedNote = nil
+        switch server.preferences.applyServerAddress(serverAddressDraft) {
+        case .success(let resolved):
+            let managerText = resolved.managerURL.isEmpty
+                ? (server.preferences.effectiveManagerURL ?? "")
+                : resolved.managerURL
+            serverAddressSavedNote = managerText.isEmpty
+                ? "Saved server \(resolved.host)."
+                : "Saved \(resolved.host) (Manager: \(managerText))."
+            runChecks()
+        case .failure(let err):
+            serverAddressError = err.localizedDescription
+        }
     }
 
     private func runChecks() {

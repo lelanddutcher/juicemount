@@ -108,6 +108,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // already-onboarded machine, startup proceeds exactly as before —
         // the preflight file checks are instant and the TCP dial is bounded
         // at 3 s, well inside the existing start budget.
+        // E-25: if JuiceMount was opened from Downloads, a disk image, or
+        // Gatekeeper App Translocation, open Setup Assistant immediately so
+        // the user is guided to move JuiceMount.app into /Applications before
+        // any helper/login-item registration or mount attempt.
+        if AppBundleMover.currentIssue != nil {
+            menuBarController.openOnboardingWindow()
+            return
+        }
+
         if !NFSBridge.isRunning {
             if !server.preferences.hasCompletedOnboarding {
                 menuBarController.openOnboardingWindow()
@@ -187,6 +196,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var quitCheckInFlight = false
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        // E-25: AppBundleMover verified the service is stopped, moved/copied
+        // the bundle into /Applications, and launched the installed copy. Exit
+        // immediately without checking /spool, showing quit dialogs, or calling
+        // NFSBridge.shutdown() against the freshly launched app's service.
+        if AppBundleMover.terminatingForRelaunch {
+            return .terminateNow
+        }
         if quitShutdownInFlight {
             shutdownQuitPanel?.makeKeyAndOrderFront(nil)
             return .terminateCancel

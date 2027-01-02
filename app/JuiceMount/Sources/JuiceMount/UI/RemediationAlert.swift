@@ -39,166 +39,163 @@ public enum RemediationCategory {
     /// dedicated case if a specific category becomes common.
     case generic(action: String)
 
-    fileprivate var title: String {
+    fileprivate var kind: RemediationKind {
         switch self {
-        case .pinFailed: return "Pin failed"
-        case .unpinFailed: return "Un-pin failed"
-        case .reclaimFailed: return "Reclaim failed"
-        case .clearCacheFailed: return "Clear cache failed"
-        case .diagnosticsExportFailed: return "Diagnostics export failed"
-        case .syncNowFailed: return "Sync Now failed"
-        case .startFailed: return "Start failed"
-        case .stopFailed: return "Stop failed"
-        case .mountFailed: return "Mount failed"
-        case .generic(let action): return "\(action) failed"
+        case .pinFailed: return .pinFailed
+        case .unpinFailed: return .unpinFailed
+        case .reclaimFailed: return .reclaimFailed
+        case .clearCacheFailed: return .clearCacheFailed
+        case .diagnosticsExportFailed: return .diagnosticsExportFailed
+        case .syncNowFailed: return .syncNowFailed
+        case .startFailed: return .startFailed
+        case .stopFailed: return .stopFailed
+        case .mountFailed: return .mountFailed
+        case .generic(let action): return .generic(action: action)
         }
     }
 
-    /// Best-guess cause line based on the raw error string. Per-
-    /// category heuristics layered on top of common patterns
-    /// (network errors, permission denials, missing files). When
-    /// nothing matches the heuristic, returns a category-specific
-    /// generic explanation.
-    fileprivate func cause(for rawError: String) -> String {
-        let lower = rawError.lowercased()
+    fileprivate var title: String { kind.title }
 
-        // Cross-cutting patterns checked first — they apply to any
-        // category.
-        if lower.contains("no route to host") {
-            return "The backend server is unreachable from this Mac. " +
-                   "Wi-Fi may have dropped, or the server's IP changed."
+    fileprivate func advice(for rawError: String) -> RemediationAdvice.Content {
+        RemediationAdvice.build(kind: kind, rawError: rawError)
+    }
+}
+
+/// Guides the user to move JuiceMount.app into /Applications (E-25) when it
+/// was launched from ~/Downloads, a disk image, or Gatekeeper App Translocation.
+/// Never silently overwrites an existing /Applications/JuiceMount.app copy.
+@MainActor
+enum AppBundleMover {
+    /// Set immediately before terminating this process to hand off to the
+    /// freshly launched `/Applications/JuiceMount.app` copy. Checked at the
+    /// top of `AppDelegate.applicationShouldTerminate` so AppKit exits at once
+    /// without probing `/spool`, showing quit dialogs, or calling
+    /// `NFSBridge.shutdown()` against the newly launched app's service.
+    static private(set) var terminatingForRelaunch = false
+    private static var moveInFlight = false
+
+    static var currentIssue: AppLocationGuard.Issue? {
+        AppLocationGuard.issue(
+            forBundlePath: Bundle.main.bundlePath,
+            isolated: AppIsolation.active != nil
+        )
+    }
+
+    static func guideOrMoveToApplications() {
+        guard !moveInFlight, let issue = currentIssue else { return }
+        // Never move a running app bundle out from under an active serving
+        // process or mounted volume.
+        if NFSBridge.isRunning {
+            showGuidanceAlert(
+                title: "Stop JuiceMount before moving it",
+                message: "JuiceMount's background service or mounted volume is currently running. Click Stop everything in the menu first, then move JuiceMount to Applications."
+            )
+            return
         }
-        if lower.contains("connection refused") {
-            return "The backend service is reachable but not " +
-                   "accepting connections. The server-side container " +
-                   "may be stopped or restarting."
-        }
-        if lower.contains("permission denied") || lower.contains("eacces") {
-            return "Permission denied. Creating the mount folder needs " +
-                   "your administrator approval, and macOS separately " +
-                   "asks JuiceMount for access to network volumes."
+        let currentURL = Bundle.main.bundleURL
+        let applicationsURL = URL(fileURLWithPath: "/Applications", isDirectory: true)
+        let destURL = applicationsURL.appendingPathComponent("JuiceMount.app", isDirectory: true)
+
+        // Translocated bundles live on a read-only randomized mount whose copy
+        // keeps quarantine; Finder drag from Downloads into Applications clears it.
+        guard issue.canOfferAutomaticMove else {
+            revealApplicationsAndSource(currentURL: currentURL, applicationsURL: applicationsURL, isTranslocated: true)
+            showGuidanceAlert(
+                title: issue.headline,
+                message: "\(issue.shortExplanation)\n\n\(issue.guidance)"
+            )
+            return
         }
 
-        // Category-specific.
-        switch self {
-        case .pinFailed:
-            if lower.contains("not initialized") {
-                return "The pin store isn't ready yet — the server " +
-                       "may still be starting, or the pin database " +
-                       "got into a bad state."
+        if FileManager.default.fileExists(atPath: destURL.path) {
+            let alert = NSAlert()
+            alert.messageText = "JuiceMount is already in Applications"
+            alert.informativeText = "An existing copy of JuiceMount.app is already in /Applications. Open Applications in Finder to replace it or launch the installed copy."
+            alert.alertStyle = .informational
+            let openButton = alert.addButton(withTitle: "Open Applications Folder")
+            openButton.keyEquivalent = "\r"
+            alert.addButton(withTitle: "Cancel")
+            NSApp.activate(ignoringOtherApps: true)
+            if alert.runModal() == .alertFirstButtonReturn {
+                revealApplicationsAndSource(currentURL: currentURL, applicationsURL: applicationsURL, isTranslocated: false)
             }
-            return "The pin store rejected the request. Common " +
-                   "causes: server not fully started, or the path " +
-                   "isn't under the JuiceMount mount."
-        case .unpinFailed:
-            return "The pin store couldn't remove the entry. The " +
-                   "path may already be un-pinned, or the pin " +
-                   "database is locked by another operation."
-        case .reclaimFailed:
-            return "macOS reports purgeable space but tmutil " +
-                   "couldn't free any. The reclaimable space may be " +
-                   "in iCloud Drive or system caches that the OS " +
-                   "manages on its own under disk pressure."
-        case .clearCacheFailed:
-            return "Some chunk files couldn't be removed. The cache " +
-                   "directory may have permission issues, or the " +
-                   "JuiceFS daemon has file descriptors holding them."
-        case .diagnosticsExportFailed:
-            return "Couldn't write the diagnostic zip. Check that " +
-                   "the destination has write permission and free space."
-        case .syncNowFailed:
-            return "The /verify-pins endpoint didn't respond. The " +
-                   "NFS server may be shutting down or already stopped."
-        case .startFailed:
-            if lower.contains("belongs to another app build") || lower.contains("background service is unavailable") {
-                return "Another JuiceMount copy or a stale Login Item " +
-                       "registration may be holding the background " +
-                       "service, so this copy can't use it. Your " +
-                       "existing storage was left untouched."
+            return
+        }
+
+        moveInFlight = true
+        var stagingURL: URL?
+        do {
+            if issue.copiesInsteadOfMoves {
+                // Stage copy to a hidden sibling in /Applications first so a
+                // failed or interrupted copy never leaves a broken bundle.
+                let staged = applicationsURL.appendingPathComponent(
+                    ".JuiceMount.app.staging-\(UUID().uuidString)",
+                    isDirectory: true
+                )
+                stagingURL = staged
+                try FileManager.default.copyItem(at: currentURL, to: staged)
+                try FileManager.default.moveItem(at: staged, to: destURL)
+                stagingURL = nil
+            } else {
+                try FileManager.default.moveItem(at: currentURL, to: destURL)
             }
-            return "The NFS server couldn't initialize. The most " +
-                   "common cause is a configuration error: wrong " +
-                   "Redis URL, wrong bucket, or wrong credentials."
-        case .stopFailed:
-            return "The teardown sequence hit an error. The mount " +
-                   "may be in an inconsistent state — check " +
-                   "Activity Monitor for stray juicefs processes."
-        case .mountFailed:
-            if lower.contains("mount already in flight") {
-                return "A mount, or a macOS administrator permission " +
-                       "prompt for one, is already waiting. The password " +
-                       "dialog may be hidden behind other windows."
+            let config = NSWorkspace.OpenConfiguration()
+            config.activates = true
+            // Launch a distinct instance at /Applications/JuiceMount.app so
+            // macOS does not simply activate the current PID before terminate.
+            config.createsNewApplicationInstance = true
+            NSWorkspace.shared.openApplication(at: destURL, configuration: config) { _, error in
+                Task { @MainActor in
+                    if let error {
+                        moveInFlight = false
+                        showGuidanceAlert(
+                            title: "Moved to Applications",
+                            message: "JuiceMount was placed in /Applications, but could not be opened automatically (\(error.localizedDescription)). Open JuiceMount from Applications."
+                        )
+                    } else {
+                        terminatingForRelaunch = true
+                        (NSApp.delegate as? AppDelegate)?.menuBarController?.closeWindowsForRelaunch()
+                        NSApp.terminate(nil)
+                    }
+                }
             }
-            return "macOS couldn't mount the NFS volume. Common " +
-                   "causes: the admin-password prompt was cancelled, " +
-                   "or something else is occupying the mount point."
-        case .generic:
-            return "An unexpected error occurred."
+        } catch {
+            moveInFlight = false
+            if let stagingURL {
+                try? FileManager.default.removeItem(at: stagingURL)
+            }
+            revealApplicationsAndSource(currentURL: currentURL, applicationsURL: applicationsURL, isTranslocated: false)
+            showGuidanceAlert(
+                title: issue.headline,
+                message: "macOS didn't allow moving JuiceMount automatically (\(error.localizedDescription)). Drag JuiceMount.app into Applications (or ~/Applications), then open it from there."
+            )
         }
     }
 
-    /// Concrete next-step instructions for the user. Per-category
-    /// scripts; intentionally specific rather than generic
-    /// "try restarting" advice.
-    fileprivate func tryThis(for rawError: String) -> String {
-        let lower = rawError.lowercased()
-        switch self {
-        case .pinFailed:
-            return "Open Preferences and confirm the server is " +
-                   "showing the green dots in the popover. If not, " +
-                   "click Stop everything, wait 5s, then Start."
-        case .unpinFailed:
-            return "Restart JuiceMount: Stop mount and finish sync → " +
-                   "Start. If the pin still appears, file an issue " +
-                   "with the diagnostic below."
-        case .reclaimFailed:
-            return "Wait an hour and try again — macOS purges " +
-                   "snapshots on its own schedule. If the disk-free " +
-                   "row still shows reclaimable space, file an issue."
-        case .clearCacheFailed:
-            return "Stop mount and finish sync, then run from terminal:\n" +
-                   "  rm -rf ~/.juicefs/cache/*/raw/chunks/*\n" +
-                   "Then Start again."
-        case .diagnosticsExportFailed:
-            return "Try a different destination (Desktop usually " +
-                   "works). Confirm at least 100 MB free disk space."
-        case .syncNowFailed:
-            return "Open the popover and check the 4 health dots. " +
-                   "If any are red, fix the backend first " +
-                   "(usually a network issue)."
-        case .startFailed:
-            if lower.contains("belongs to another app build") || lower.contains("background service is unavailable") {
-                return "Quit any other JuiceMount copy, then open System " +
-                       "Settings → General → Login Items & Extensions, " +
-                       "toggle JuiceMount off and on, and click Start again."
+    private static func revealApplicationsAndSource(currentURL: URL, applicationsURL: URL, isTranslocated: Bool) {
+        NSWorkspace.shared.open(applicationsURL)
+        if isTranslocated {
+            let downloadsApp = FileManager.default.homeDirectoryForCurrentUser
+                .appendingPathComponent("Downloads/JuiceMount.app")
+            if FileManager.default.fileExists(atPath: downloadsApp.path) {
+                NSWorkspace.shared.activateFileViewerSelecting([downloadsApp])
+            } else {
+                let downloads = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Downloads")
+                NSWorkspace.shared.open(downloads)
             }
-            return "Open Preferences, verify the active profile's " +
-                   "Redis URL and bucket URL. Test them from " +
-                   "terminal with:\n" +
-                   "  redis-cli -u <your-redis-url> ping\n" +
-                   "  curl <your-bucket-url>"
-        case .stopFailed:
-            return "Quit JuiceMount entirely (status bar → Quit), " +
-                   "wait 5s, then reopen the app. Check Activity " +
-                   "Monitor for stray 'juicefs' processes and kill " +
-                   "any you find."
-        case .mountFailed:
-            if lower.contains("mount already in flight") {
-                return "Look for the macOS password dialog (check behind " +
-                       "other windows or the Dock) and approve it. If it " +
-                       "already closed, wait a moment while the mount " +
-                       "finishes, then check the menu bar before trying again."
-            }
-            return "Click Mount Now again and approve the password " +
-                   "prompt. If a stuck volume still occupies the mount " +
-                   "point, quit JuiceMount and restart the Mac. " +
-                   "JuiceMount never ejects a volume by its folder path, " +
-                   "because that could eject a different volume."
-        case .generic:
-            return "Try Stop everything → Start. If the error " +
-                   "repeats, file an issue with the diagnostic " +
-                   "below."
+        } else {
+            NSWorkspace.shared.activateFileViewerSelecting([currentURL])
         }
+    }
+
+    private static func showGuidanceAlert(title: String, message: String) {
+        let alert = NSAlert()
+        alert.messageText = title
+        alert.informativeText = message
+        alert.alertStyle = .informational
+        alert.addButton(withTitle: "OK")
+        NSApp.activate(ignoringOtherApps: true)
+        alert.runModal()
     }
 }
 
@@ -212,6 +209,13 @@ public func presentRemediation(
     rawError: String,
     extraContext: String? = nil
 ) {
+    // E-25: running from Downloads, a disk image, or App Translocation must
+    // guide moving JuiceMount.app into /Applications before registering
+    // helpers or Login Items.
+    if AppLocationGuard.isLocationRefusal(rawError) {
+        presentMoveToApplications(category, message: rawError, extraContext: extraContext)
+        return
+    }
     // Founder Q1 gate: Start was refused because the privileged eject
     // helper is not approved or not answering. That is not a configuration
     // error, so it gets its own alert with the one fix that works.
@@ -220,14 +224,10 @@ public func presentRemediation(
         return
     }
     let work = {
+        let advice = category.advice(for: rawError)
         let alert = NSAlert()
-        alert.messageText = category.title
-        alert.informativeText = """
-            \(category.cause(for: rawError))
-
-            Try this:
-            \(category.tryThis(for: rawError))
-            """
+        alert.messageText = advice.title
+        alert.informativeText = advice.informativeText
         alert.alertStyle = .warning
 
         let okButton = alert.addButton(withTitle: "OK")
@@ -237,6 +237,7 @@ public func presentRemediation(
         // overwriting whatever was on the clipboard.
         copyButton.keyEquivalent = ""
 
+        NSApp.activate(ignoringOtherApps: true)
         let response = alert.runModal()
         if response == .alertSecondButtonReturn {
             let snippet = buildDiagnostic(
@@ -253,6 +254,44 @@ public func presentRemediation(
         work()
     } else {
         DispatchQueue.main.async(execute: work)
+    }
+}
+
+/// E-25 refusal: guide moving JuiceMount.app into /Applications before
+/// registering background services or helpers. Safe to call from any queue.
+private func presentMoveToApplications(_ category: RemediationCategory, message: String, extraContext: String?) {
+    let work: @MainActor () -> Void = {
+        let issue = AppBundleMover.currentIssue
+        let alert = NSAlert()
+        alert.messageText = issue?.headline ?? "Move JuiceMount to Applications"
+        alert.informativeText = message
+        alert.alertStyle = .warning
+        let primaryTitle = (issue?.canOfferAutomaticMove == true)
+            ? (issue?.copiesInsteadOfMoves == true ? "Copy to Applications…" : "Move to Applications…")
+            : "Open Applications Folder"
+        let moveBtn = alert.addButton(withTitle: primaryTitle)
+        moveBtn.keyEquivalent = "\r"
+        alert.addButton(withTitle: "Not Now")
+        let copy = alert.addButton(withTitle: "Copy diagnostic")
+        copy.keyEquivalent = ""
+        NSApp.activate(ignoringOtherApps: true)
+        switch alert.runModal() {
+        case .alertFirstButtonReturn:
+            AppBundleMover.guideOrMoveToApplications()
+        case .alertThirdButtonReturn:
+            let pb = NSPasteboard.general
+            pb.clearContents()
+            pb.setString(buildDiagnostic(category: category, rawError: message, extraContext: extraContext), forType: .string)
+        default:
+            break
+        }
+    }
+    if Thread.isMainThread {
+        MainActor.assumeIsolated { work() }
+    } else {
+        DispatchQueue.main.async {
+            MainActor.assumeIsolated { work() }
+        }
     }
 }
 

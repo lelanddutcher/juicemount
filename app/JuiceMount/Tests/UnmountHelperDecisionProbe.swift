@@ -134,6 +134,35 @@ struct UnmountHelperDecisionProbe {
         d = FakeDaemon(.notFound)
         check(service(d).prepare(isolated: true, mountActive: false) == .notApplicable && d.registerCalls == 0, "isolated install never registers")
 
+        // E-25: never register the root helper from Downloads, a disk image, temp dirs, or App Translocation;
+        // allow /Applications, ~/Applications, and local dev build bundles.
+        check(D.bundleLocationProblem(bundlePath: "/Applications/JuiceMount.app", home: "/Users/example") == nil, "/Applications allowed")
+        check(D.bundleLocationProblem(bundlePath: "/Users/example/Applications/JuiceMount.app", home: "/Users/example") == nil, "~/Applications allowed")
+        check(D.bundleLocationProblem(bundlePath: "/Users/example/src/build/JuiceMount.app", home: "/Users/example") == nil, "dev build allowed")
+        check(D.bundleLocationProblem(bundlePath: "/tmp/probe", home: "/Users/example") == nil, "non-.app binary allowed")
+        for badPath in [
+            "/Users/example/Downloads/JuiceMount.app",
+            "/Volumes/JuiceMount/JuiceMount.app",
+            "/tmp/JuiceMount.app",
+            "/private/var/folders/x/T/AppTranslocation/ABC/d/JuiceMount.app"
+        ] {
+            let problem = D.bundleLocationProblem(bundlePath: badPath, home: "/Users/example")
+            check(problem?.hasPrefix(D.moveToApplicationsPrefix) == true, "bad bundle path not refused: \(badPath)")
+        }
+        let currentDownloadsApp = (NSHomeDirectory() as NSString).appendingPathComponent("Downloads/JuiceMount.app")
+        for unsafeBundle in [currentDownloadsApp, "/Volumes/JuiceMount/JuiceMount.app"] {
+            d = FakeDaemon(.notFound)
+            let unsafeService = UnmountHelperService(
+                daemon: d, currentBuild: "8", defaults: defaults,
+                bundlePath: unsafeBundle, ping: { nil })
+            if case .unavailable(let msg) = unsafeService.prepare(isolated: false, mountActive: false) {
+                check(msg.hasPrefix(D.moveToApplicationsPrefix) && d.registerCalls == 0,
+                      "unsafe bundle must refuse before register(), calls=\(d.registerCalls)")
+            } else {
+                check(false, "unsafe bundle did not return .unavailable: \(unsafeBundle)")
+            }
+        }
+
         reset("7")
         d = FakeDaemon(.enabled, afterRegister: .enabled, registerError: AlreadyRegistered())
         check(service(d, build: "8").prepare(isolated: false, mountActive: false) == .ready, "update re-register tolerates already-registered")

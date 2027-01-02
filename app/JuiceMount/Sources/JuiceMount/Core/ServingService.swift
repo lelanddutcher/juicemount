@@ -107,6 +107,14 @@ enum ServingService {
             } while ProcessInfo.processInfo.systemUptime < deadline
             throw Failure.unavailable("The isolated background service is unavailable; Start was not sent.")
         }
+        // E-25: never register SMAppService from Downloads, a disk image,
+        // App Translocation, or another path outside /Applications.
+        if let locationIssue = AppLocationGuard.issue(
+            forBundlePath: Bundle.main.bundlePath,
+            isolated: false
+        ) {
+            throw Failure.unavailable(locationIssue.registrationRefusalMessage)
+        }
         var attemptedRegister = false
         var registerError: Error?
         decide: while true {

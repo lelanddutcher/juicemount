@@ -176,7 +176,7 @@ struct SearchWindowView: View {
     }
 
     private var resultsTable: some View {
-        Table(results, selection: $selection) {
+        Table(of: NFSBridge.SearchResult.self, selection: $selection) {
             TableColumn("Name") { result in
                 HStack(spacing: 8) {
                     Image(systemName: iconName(for: result))
@@ -204,6 +204,11 @@ struct SearchWindowView: View {
                     .foregroundStyle(.secondary)
             }
             .width(80)
+        } rows: {
+            ForEach(results) { result in
+                TableRow(result)
+                    .itemProvider(dragProviderFactory(for: result))
+            }
         }
         .tableStyle(.inset)
         .contextMenu(forSelectionType: NFSBridge.SearchResult.ID.self) { ids in
@@ -250,6 +255,9 @@ struct SearchWindowView: View {
                 .buttonStyle(.plain)
                 .keyboardShortcut("y", modifiers: .command)
                 .disabled(selection.isEmpty)
+                .font(.caption2)
+                .foregroundStyle(.tertiary)
+            Text("Drag to Finder / editor")
                 .font(.caption2)
                 .foregroundStyle(.tertiary)
             Text("↩: show in Finder")
@@ -344,10 +352,21 @@ struct SearchWindowView: View {
         pb.setString(paths.joined(separator: "\n"), forType: .string)
     }
 
+    private func dragProviderFactory(for result: NFSBridge.SearchResult) -> () -> NSItemProvider? {
+        let url = fileURL(for: result)
+        let name = result.name
+        return {
+            guard let url else { return nil }
+            return SearchNavigation.dragItemProvider(for: url, suggestedName: name)
+        }
+    }
+
     private func fileURL(for result: NFSBridge.SearchResult) -> URL? {
-        let mountPoint = server.preferences.mountPoint
-        let fullPath = mountPoint.hasSuffix("/") ? mountPoint + result.path : mountPoint + "/" + result.path
-        return URL(fileURLWithPath: fullPath)
+        SearchNavigation.fileURL(
+            mountPoint: server.preferences.mountPoint,
+            relativePath: result.path,
+            isDirectory: result.isDir
+        )
     }
 
     // MARK: - Display helpers
