@@ -202,7 +202,8 @@ struct PreferencesWindowView: View {
                         Text("/Volumes/")
                             .font(.body.monospaced())
                             .foregroundStyle(.secondary)
-                        TextField("zpool", text: $preferences.volumeName)
+                        TextField("", text: $preferences.volumeName, prompt: Text(verbatim: "zpool"))
+                            .labelsHidden()
                             .textFieldStyle(.roundedBorder)
                             .font(.body.monospaced())
                             .frame(width: 180, alignment: .leading)
@@ -218,7 +219,8 @@ struct PreferencesWindowView: View {
                 DisclosureGroup("Use a custom location instead", isExpanded: $customMountExpanded) {
                     LabeledContent("Mount point") {
                         HStack(spacing: 6) {
-                            TextField("/Volumes/zpool", text: $preferences.mountPoint)
+                            TextField("", text: $preferences.mountPoint, prompt: Text(verbatim: "/Volumes/zpool"))
+                                .labelsHidden()
                                 .textFieldStyle(.roundedBorder)
                                 .font(.body.monospaced())
                                 .frame(width: 240, alignment: .leading)
@@ -238,7 +240,8 @@ struct PreferencesWindowView: View {
                 // Manager URL, and any matching S3 override in one step).
                 LabeledContent("NAS address") {
                     HStack(spacing: 6) {
-                        TextField("nas.local, 10.0.0.5, or http://nas:30190", text: $nasAddressDraft)
+                        TextField("", text: $nasAddressDraft, prompt: Text(verbatim: "nas.local, 10.0.0.5, or http://nas:30190"))
+                            .labelsHidden()
                             .textFieldStyle(.roundedBorder)
                             .font(.body.monospaced())
                             .frame(width: 230, alignment: .leading)
@@ -258,7 +261,8 @@ struct PreferencesWindowView: View {
                 }
 
                 LabeledContent("Redis URL") {
-                    TextField("redis://127.0.0.1:6379/1", text: $preferences.redisURL)
+                    TextField("", text: $preferences.redisURL, prompt: Text(verbatim: "redis://127.0.0.1:6379/1"))
+                        .labelsHidden()
                         .textFieldStyle(.roundedBorder)
                         .font(.body.monospaced())
                         .frame(width: 300, alignment: .leading)
@@ -269,7 +273,8 @@ struct PreferencesWindowView: View {
                 }
                 LabeledContent("Redis password") {
                     HStack(spacing: 6) {
-                        SecureField("Password for this Mac", text: $redisPasswordDraft)
+                        SecureField("", text: $redisPasswordDraft, prompt: Text(verbatim: "Password for this Mac"))
+                            .labelsHidden()
                             .textFieldStyle(.roundedBorder)
                             .frame(width: 220, alignment: .leading)
                             .onSubmit(saveRedisPassword)
@@ -279,7 +284,8 @@ struct PreferencesWindowView: View {
                 }
                 redisPasswordStatusLine
                 LabeledContent("S3 endpoint override") {
-                    TextField("http://<server-ip>:9000/<bucket>", text: $preferences.s3EndpointOverride)
+                    TextField("", text: $preferences.s3EndpointOverride, prompt: Text(verbatim: "http://<server-ip>:9000/<bucket>"))
+                        .labelsHidden()
                         .textFieldStyle(.roundedBorder)
                         .font(.body.monospaced())
                         .frame(width: 300, alignment: .leading)
@@ -312,7 +318,8 @@ struct PreferencesWindowView: View {
             Section {
                 DisclosureGroup("Advanced addresses", isExpanded: $advancedAddressesExpanded) {
                     LabeledContent("NFS listen address") {
-                        TextField("127.0.0.1:11049", text: $preferences.nfsListenAddr)
+                        TextField("", text: $preferences.nfsListenAddr, prompt: Text(verbatim: "127.0.0.1:11049"))
+                            .labelsHidden()
                             .textFieldStyle(.roundedBorder)
                             .font(.body.monospaced())
                             .frame(width: 200, alignment: .leading)
@@ -322,7 +329,8 @@ struct PreferencesWindowView: View {
                             }
                     }
                     LabeledContent("Metrics address") {
-                        TextField("127.0.0.1:11050", text: $preferences.metricsAddr)
+                        TextField("", text: $preferences.metricsAddr, prompt: Text(verbatim: "127.0.0.1:11050"))
+                            .labelsHidden()
                             .textFieldStyle(.roundedBorder)
                             .font(.body.monospaced())
                             .frame(width: 200, alignment: .leading)
@@ -349,7 +357,8 @@ struct PreferencesWindowView: View {
                         .foregroundStyle(MenuPopoverView.glanceAmber)
                 }
                 LabeledContent("Server URL") {
-                    TextField("http://<nas-ip>:30193", text: $preferences.linkServerURL)
+                    TextField("", text: $preferences.linkServerURL, prompt: Text(verbatim: "http://<nas-ip>:30193"))
+                        .labelsHidden()
                         .textFieldStyle(.roundedBorder)
                         .font(.body.monospaced())
                         .onChange(of: preferences.linkServerURL) { _, newValue in
@@ -359,13 +368,15 @@ struct PreferencesWindowView: View {
                         .disabled(preferences.useExistingPrivateNetwork)
                 }
                 LabeledContent("Pairing Code") {
-                    SecureField("hskey-auth-…", text: $preferences.linkAuthKey)
+                    SecureField("", text: $preferences.linkAuthKey, prompt: Text(verbatim: "hskey-auth-…"))
+                        .labelsHidden()
                         .textFieldStyle(.roundedBorder)
                         .font(.body.monospaced())
                         .disabled(preferences.useExistingPrivateNetwork)
                 }
                 LabeledContent("Hostname") {
-                    TextField("juicemount-mac", text: $preferences.linkHostname)
+                    TextField("", text: $preferences.linkHostname, prompt: Text(verbatim: "juicemount-mac"))
+                        .labelsHidden()
                         .textFieldStyle(.roundedBorder)
                         .disabled(preferences.useExistingPrivateNetwork)
                 }
@@ -425,7 +436,8 @@ struct PreferencesWindowView: View {
     private var serverAccessSection: some View {
         Section {
             LabeledContent("Manager URL") {
-                TextField(preferences.effectiveManagerURL ?? "http://<nas-ip>:30190", text: $preferences.managerURL)
+                TextField("", text: $preferences.managerURL, prompt: Text(verbatim: preferences.effectiveManagerURL ?? "http://<nas-ip>:30190"))
+                    .labelsHidden()
                     .textFieldStyle(.roundedBorder)
                     .font(.body.monospaced())
                     .frame(width: 300, alignment: .leading)
@@ -618,7 +630,8 @@ struct PreferencesWindowView: View {
             Text("New agent token")
                 .font(.headline)
             LabeledContent("Name") {
-                TextField("Claude Desktop", text: $newTokenName)
+                TextField("", text: $newTokenName, prompt: Text(verbatim: "Claude Desktop"))
+                    .labelsHidden()
                     .textFieldStyle(.roundedBorder)
                     .frame(width: 220)
             }
@@ -1117,7 +1130,8 @@ struct PreferencesWindowView: View {
                             fallback: Int) -> some View {
         LabeledContent(label) {
             HStack(spacing: 5) {
-                TextField("\(fallback)", value: clamped(value, range), format: .number)
+                TextField("", value: clamped(value, range), format: .number, prompt: Text(verbatim: "\(fallback)"))
+                    .labelsHidden()
                     .textFieldStyle(.roundedBorder) // R-9 field style — was missed on the shared numericRow (Cache & Storage pane)
                     .frame(width: 70)
                     .multilineTextAlignment(.trailing)
