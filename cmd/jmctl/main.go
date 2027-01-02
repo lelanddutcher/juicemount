@@ -54,6 +54,13 @@ Commands:
   force-eject                  POST /force-eject        — privileged umount (admin prompt)
   stop                         POST /stop               — soft-stop the NFS server
 
+  status [-require-mount DIR]  service, volume and save queue; works while the volume is down
+  start [-require-mount DIR]   start the volume with the settings of its last start
+  restart [-require-mount DIR] [-expect-failed N]
+                               full stop, then start; refuses while saves are unfinished
+                               or their state is unknown. N is the exact number of failed
+                               saves you already know about (default 0). They are kept.
+
   get-metric RPC FIELD         scrape /metrics; print one number from rpcs.<RPC>.<FIELD>
                                e.g.  jmctl get-metric READ p95_us
                                      jmctl get-metric WRITE mean_us
@@ -76,6 +83,8 @@ Exit: 0 success; 1 command failure; 2 usage error.
 	args := flag.Args()[1:]
 
 	switch cmd {
+	case "status", "start", "restart":
+		os.Exit(newServiceCLI(c).run(cmd, args))
 	case "health":
 		os.Exit(c.printGet("/health"))
 	case "metrics":

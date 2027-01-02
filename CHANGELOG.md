@@ -11,6 +11,12 @@
   checked answers "try later". Preview warming and the preparation of
   small metadata files now work without a mount. The app refuses to start at `direct` while the
   write spool is off, and says so, where every save used to fail with an I/O error.
+- `jmctl` can now start, restart and report on the volume: `jmctl status`, `jmctl start`
+  and `jmctl restart`. They talk to the background service directly, so they work while the
+  volume is down, and they reuse the settings of the last start. The service restores the
+  password from the Keychain itself; `jmctl` never sees it. `restart` refuses while saves are
+  unfinished or their state is unknown, and checks that the start would be accepted before it
+  stops anything.
 - A library with more entries than the memory limit (500,000) needs less memory while the app
   opens its local file list: only the entries that stay in memory are built. In a synthetic
   test with 1,000,000 files this step took half as long.
